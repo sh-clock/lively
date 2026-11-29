@@ -12370,7 +12370,15 @@ static int fx_water_zone_collect(Frame *fb, const Renderer *R,
                  * drawn LAST = ON TOP of the ring pair). */
                 int glintOn = 0, glintPx = 0, glintPy = 0;
                 int glintR = 0, glintG = 0, glintB = 0;
-                if (d > 0.5f) {
+                /* w55 e5r2 (cross-question d4p, closed): the engine near-gate
+                 * is (RotTransPers()*4) >= 128 (func_8008E794,
+                 * lens_flare.c:640; the same 0.5m family as billboard.c:263).
+                 * RotTransPers returns SZ3>>2 (libgte smp_02.o disassembly —
+                 * the ipd2gltf/V45 E-1 chain), so the gate is Q8 view z >=
+                 * 128, i.e. the MIRRORED point >= 0.5 m ahead INCLUSIVE. The
+                 * old `d > 0.5f` failed only at exactly 0.5 m — the literal
+                 * Q8-lattice form restores the engine boundary.        */
+                if ((int)(d * 256.0f) >= 128) {
                     /* the engine glint projection: the mirrored point
                      * (v40: NTSC GTE H=224)                             */
                     float invd = 224.0f / d;
