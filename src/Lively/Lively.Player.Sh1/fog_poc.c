@@ -1733,7 +1733,7 @@ static int sh_cos_q12(int angle) {
     return kSineTable[(angle & 0xFFF) + 0x400];
 }
 
-static void sh1x_load(Sh1x *sx, const JValue *json) {
+static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
     memset(sx, 0, sizeof(*sx));
     const JValue *scenes = jarr(json, "scenes");
     const JValue *sceneDef = jat(scenes, jint(json, "scene", 0));
@@ -1857,8 +1857,18 @@ static void sh1x_load(Sh1x *sx, const JValue *json) {
          * the GLB path must too (SH_MAP_EFFECTS_INFOS is a fixed 21). */
         if (p0 >= 0 && p1 >= 0) {
             if (p0 > 20 || p1 > 20) {
-                fprintf(stderr, "[sh1x] env presetIdx {%d,%d} out of range"
-                        " (0..20) — ignored\n", p0, p1);
+                /* W55 (a1q-F2): the mapLink neighbor probe contract is
+                 * SILENT for present-but-invalid files (v27.2 C-D3:
+                 * "parse errors go to stderr only for the MAIN load";
+                 * v43 E-03-3 gated scene_load_glb_q's own messages for
+                 * exactly this reason) — these three sh1x_load warnings
+                 * were the remaining ungated stderr sites on the quiet
+                 * path (a neighbor GLB with out-of-range env presets or a
+                 * short waterTex/waterRefract pixels blob printed during
+                 * the NEIGHBOR load). */
+                if (!quiet)
+                    fprintf(stderr, "[sh1x] env presetIdx {%d,%d} out of range"
+                            " (0..20) — ignored\n", p0, p1);
                 p0 = p1 = -1;
             }
         }
@@ -1954,9 +1964,10 @@ static void sh1x_load(Sh1x *sx, const JValue *json) {
             g_waterTexInit = 2;
             sx->hasWaterTex = 1;
         } else if (nb >= 0) {
-            fprintf(stderr, "sh1x: waterTex: decoded %d bytes (expect "
-                            "8192) — using the compiled-in default sheet\n",
-                    nb);
+            if (!quiet)
+                fprintf(stderr, "sh1x: waterTex: decoded %d bytes (expect "
+                                "8192) — using the compiled-in default sheet\n",
+                        nb);
         }
     }
     /* v45: SH1X.envEffects.waterRefract — the DR_WAVE payload (the sewer
@@ -2002,10 +2013,11 @@ static void sh1x_load(Sh1x *sx, const JValue *json) {
                                                 the new sheet (see
                                                 fx_water_live_rgba) */
             } else if (nb >= 0) {
-                fprintf(stderr, "sh1x: waterRefract: decoded %d bytes "
-                                "(expect 4096) — the compiled-in DR_WAVE "
-                                "default stands\n",
-                        nb);
+                if (!quiet)
+                    fprintf(stderr, "sh1x: waterRefract: decoded %d bytes "
+                                    "(expect 4096) — the compiled-in DR_WAVE "
+                                    "default stands\n",
+                            nb);
             }
         }
     }
@@ -2921,9 +2933,20 @@ static int sh_node_ot_base(const JValue *node) {
 
 /* walk a mesh node (recursive; composes transforms) */
 static void glb_walk_node(Glb *g, const JValue *nodes, int nodeIdx, mat4 parent,
-                          SceneBuild *sb, const JValue *meshes) {
+                          SceneBuild *sb, const JValue *meshes, int depth) {
     const JValue *node = jat(nodes, nodeIdx);
     if (!node) return;
+    /* W55 (a1q-F1): the glTF 2.0 node hierarchy MUST be acyclic (spec §5.24
+     * nodes; the official glTF validator's NODE_CYCLIC) — a malformed
+     * <room>.glb whose children indices close a cycle (A a child of B, B a
+     * child of A) recursed here until the stack exhausted (SEGV), reachable
+     * through BOTH the main --glb load AND the silent mapLink neighbor
+     * probe (sh1x_load_neighbors loads every <room>.glb next to the active
+     * room — the same crafted-neighbor-GLB class as V42 D-5 / v27.2 C-D2,
+     * both fixed for ASan-proven SEGVs). Depth-cap the walk at the same 64
+     * the file's JSON parser uses (jparse_value); every legit rip tree is
+     * <= 4 deep (root -> instance -> mesh), so nothing real is clipped. */
+    if (depth > 64) return;
     mat4 local = node_matrix(node);
     mat4 world = mat4_mul(&parent, &local);
     int meshIdx = jint(node, "mesh", -1);
@@ -3007,7 +3030,8 @@ static void glb_walk_node(Glb *g, const JValue *nodes, int nodeIdx, mat4 parent,
     const JValue *children = jarr(node, "children");
     int nc = jcount(children);
     for (int c = 0; c < nc; c++)
-        glb_walk_node(g, nodes, (int)jat(children, c)->num, world, sb, meshes);
+        glb_walk_node(g, nodes, (int)jat(children, c)->num, world, sb, meshes,
+                      depth + 1);
 }
 
 /* full GLB -> Scene load. Returns 1 on success. */
@@ -3049,7 +3073,7 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
     }
     mat4 ident = mat4_identity();
     for (int i = 0; i < nRoots; i++)
-        glb_walk_node(&g, nodes, (int)jat(roots, i)->num, ident, &sb, meshes);
+        glb_walk_node(&g, nodes, (int)jat(roots, i)->num, ident, &sb, meshes, 0);
 
     if (sb.itn == 0) {
         /* v43 (E-03-3): same quiet contract as above                  */
@@ -3202,7 +3226,7 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
     if (s->bounds.diag <= 0.0f) s->bounds.diag = 10.0f;
 
     /* v24: the SH1X container (before glb_close frees the JSON) */
-    sh1x_load(&s->sh1x, g.json);
+    sh1x_load(&s->sh1x, g.json, quiet);
 
     glb_close(&g);
     return 1;
@@ -12364,7 +12388,15 @@ static int fx_water_zone_collect(Frame *fb, const Renderer *R,
                  * drawn LAST = ON TOP of the ring pair). */
                 int glintOn = 0, glintPx = 0, glintPy = 0;
                 int glintR = 0, glintG = 0, glintB = 0;
-                if (d > 0.5f) {
+                /* w55 e5r2 (cross-question d4p, closed): the engine near-gate
+                 * is (RotTransPers()*4) >= 128 (func_8008E794,
+                 * lens_flare.c:640; the same 0.5m family as billboard.c:263).
+                 * RotTransPers returns SZ3>>2 (libgte smp_02.o disassembly —
+                 * the ipd2gltf/V45 E-1 chain), so the gate is Q8 view z >=
+                 * 128, i.e. the MIRRORED point >= 0.5 m ahead INCLUSIVE. The
+                 * old `d > 0.5f` failed only at exactly 0.5 m — the literal
+                 * Q8-lattice form restores the engine boundary.        */
+                if ((int)(d * 256.0f) >= 128) {
                     /* the engine glint projection: the mirrored point
                      * (v40: NTSC GTE H=224)                             */
                     float invd = 224.0f / d;
