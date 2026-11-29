@@ -1329,7 +1329,7 @@ typedef struct {
     int rawVyFloor, rawAngAccel, rawAngVelFloor;  /* dampedSwing verbatim  */
     int rawKickVel, rawOpenLimit, rawBounceHi;
     int rawSettle, rawRebound;      /* kickSwing verbatim (map1_s03)         */
-    int kickPhase;                  /* kickSwing: 0 armed 1 kick 2 bounce    */
+    int kickPhase;                  /* kickSwing: 0 armed 1 kick 2 flag-set 3 settled */
     int gated;                      /* v27: driver currently gated OFF       */
     int sharedLeader;               /* v27: index of the sharedRot leader anim */
     int jsonIdx;                    /* v43 (E-02-2): the SOURCE propAnims JSON
@@ -1866,7 +1866,11 @@ static void sh1x_load(Sh1x *sx, const JValue *json) {
             sx->hasEnv = 1;
             sx->envIdx0 = p0;
             sx->envIdx1 = p1;
-            sx->envField16 = jint(envarr, "field16", 1);   /* w10: the drawCase arg — 1 the map0 form when the env omits it */
+            sx->envField16 = jint(envarr, "field16", 1);   /* w10: the drawCase arg
+                                                 * (field_16) — 1 the map0
+                                                 * form when the env omits
+                                                 * it (the camtrack twin's
+                                                 * r16 fallback)          */
             sx->envField17 = jint(envarr, "field17", 0);
             /* envIsDark resolved at boot (needs the preset table defined
              * below): idx1 Spot && idx0 != idx1 = the dark-room
@@ -3628,7 +3632,7 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
          *   arcBounds = raw.arcMinDeg != null && raw.arcMaxDeg != null &&
          *               num(raw.arcMaxDeg, 1) > num(raw.arcMinDeg, 0)
          * v48 audit (A18-1): the JS `!= null` gate rejects an EXPLICIT JSON
-         * null too (camtrack.html:6621; the Java twin CamtrackDoc.java:1382
+         * null too (camtrack.html:6855; the Java twin CamtrackDoc.java:1504-1505
          * `if (mn == null || mx == null) return false;` likewise), but the C
          * presence gate jget()!=NULL passes a JV_NULL node through — so
          * {"arcMinDeg": null, "arcMaxDeg": null} parsed as arcBounds=TRUE
@@ -3739,12 +3743,12 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
         /* sanitizeTrack reconstruction (same rule as the circle arc):
          *   yawBounds = raw.yawMinDeg != null && raw.yawMaxDeg != null &&
          *               num(raw.yawMaxDeg, 1) > num(raw.yawMinDeg, 0)
-         * v48 audit (A18-1): the JS `!= null` gate (camtrack.html:6767) also
+         * v48 audit (A18-1): the JS `!= null` gate (camtrack.html:7001) also
          * rejects an explicit JSON null — see the arcBounds note above. */
         t->yawBounds = jget(raw, "yawMinDeg") != NULL && jget(raw, "yawMinDeg")->type != JV_NULL &&
                        jget(raw, "yawMaxDeg") != NULL && jget(raw, "yawMaxDeg")->type != JV_NULL &&
                        jnum(raw, "yawMaxDeg", 1.0) > jnum(raw, "yawMinDeg", 0.0);
-        /* camtrack.html:6769 — same `!= null` semantics for the pitch pair. */
+        /* camtrack.html:7003 — same `!= null` semantics for the pitch pair. */
         t->pitchBounds = jget(raw, "pitchMinDeg") != NULL && jget(raw, "pitchMinDeg")->type != JV_NULL &&
                          jget(raw, "pitchMaxDeg") != NULL && jget(raw, "pitchMaxDeg")->type != JV_NULL &&
                          jnum(raw, "pitchMaxDeg", 1.0) > jnum(raw, "pitchMinDeg", 0.0);
@@ -7072,9 +7076,11 @@ static void snow_ground_build(Snow *S, const CamTrack *trk) {
         float bx = trk->end.x,   bz = trk->end.z;
         float len = sqrtf((bx-ax)*(bx-ax) + (bz-az)*(bz-az));
         /* w10: the (int) cast of a non-finite / oversize len is UB
-         * (inf -> INT_MIN -> negative nSmp -> huge size_t malloc ->
-         * NULL -> SIGSEGV; finite len > ~5.37e8 m -> the hang). Clamp
-         * into the sampler's own domain BEFORE the cast. */
+         * (x86-64: inf -> INT_MIN -> nSmp -2147483647 -> the <1 clamp
+         * is eliminated at -O2 -> malloc(0xfffffffe...) -> NULL ->
+         * SIGSEGV; finite len > ~5.37e8 m -> the negative/unsigned loop
+         * ~4.3e9 probes = a hang). Clamp into the sampler's own domain
+         * BEFORE the cast (mirrors the T guard above). */
         int   nSmp = (isfinite(len) && len > 0.5f)
                   ? (int)(fminf(len, 1024.0f) / 0.25f) + 1 : 1;
         if (nSmp < 1) nSmp = 1;
@@ -9225,14 +9231,26 @@ static void fx_blit_gouraud_tri(Frame *fb, int x0, int y0, const int c0[3],
             if (neg && pos) continue;
             double tot = e0 + e1 + e2;
             if (tot == 0) continue;
-            double w0 = e0 / tot, w1 = e1 / tot, w2 = e2 / tot;
+            /* w10 (E-10-3 class — the mesh rasterizer's v43 rule): the
+             * COLOR plane rides the INTEGER pixel position (the GPU's
+             * color accumulator is anchored at integer x/y with its own
+             * +2048 init bias — the +0.5 rounding below stays); the
+             * COVERAGE test keeps the pixel-center edge functions. The
+             * caustic ring's g4 corners (20,18,12 -> 4,4,4) genuinely
+             * gradient, so the half-pixel phase shift gave real +-1
+             * mid-triangle color divergence. */
+            double bx = (double)xx, by = (double)yy;
+            double f0 = (double)(x2 - x1) * (by - y1) - (double)(y2 - y1) * (bx - x1);
+            double f1 = (double)(x0 - x2) * (by - y2) - (double)(y0 - y2) * (bx - x2);
+            double f2 = (double)(x1 - x0) * (by - y0) - (double)(y1 - y0) * (bx - x0);
+            double c0w = f0 / tot, c1w = f1 / tot, c2w = f2 / tot;
             size_t pi = (size_t)yy * fb->w + xx;
             if (depthM > 0.0f && fb->z && fb->z[pi] < depthM)
                 continue;               /* occluded by nearer opaque geometry */
             uint8_t *p = fb->rgb + pi * 3;
             /* per-channel u8 interpolation -> 5-bit store               */
             for (int ch = 0; ch < 3; ch++) {
-                double dv = c0[ch] * w0 + c1[ch] * w1 + c2[ch] * w2;
+                double dv = c0[ch] * c0w + c1[ch] * c1w + c2[ch] * c2w;
                 int ci = (int)(dv < 0 ? dv - 0.5 : dv + 0.5);   /* round */
                 if (ci < 0) ci = 0;
                 if (ci > 255) ci = 255;
@@ -11729,7 +11747,7 @@ static void sh1x_anims_tick(Sh1x *sx, double dt, const v3 *camGltf) {
                     * levitating stone, 5 sub-states of cutscene case 13):
                     * 1) slide vz = (stepData*Q12(0.1))/Q12(2) - Q12(140.6),
                     * stepData += dt up to Q12(2.0) (model swaps to
-n                    * STONE3_H — NOT ported: one GLB model per entry);
+                    * STONE3_H — NOT ported: one GLB model per entry);
                     * 2) rise vel += g>>1, vy += dt*vel to the -1.05 m
                     * cap (y-down: UP); 3) wobble 0.5s: rotZ +=
                     * dt*Q12_ANGLE(-25), vy = MULT(cos, Q12(0.15)) -
@@ -12751,23 +12769,23 @@ static void fx_pass(Frame *fb, const Renderer *R, const CamPose *cam) {
      * ang_z <= 90deg, lens_flare.c:338-349/364-375) exists to keep the
      * dim glow BEHIND THE LIGHT'S OWN CARRIER: Game_FlashlightAttribsSet
      * (effects.c:204-218) pins the light at playerBoneCoords[HarryBone_
-     * Torso] + (-0.08, -0.28, 0.12) -- INSIDE Harry's model -- so in-game
+     * Torso] + (-0.08, -0.28, 0.12) — INSIDE Harry's model — so in-game
      * the occluded quads land behind Harry's own front surfaces and are
      * NEVER visible when the light faces away (the owner's rule: the
-     * flare happens only when a light FACES the camera). The port's
+     * flare happens only when a light FACES the camera). The PoC's
      * light (the user light / the camdat light) has NO carrier body:
      * the V42 form left the dim quads (grey 30, 45px + 0x10, 22px)
-     * floating unoccluded in open air -- the "ball in the camera's face
+     * floating unoccluded in open air — the "ball in the camera's face
      * at all times" report. The branch maps to a NO-OP: the engine's
      * own in-game behavior for the emulated object (Harry's flashlight:
-     * the flare only when center_visible -- the >=75deg seed +
+     * the flare only when center_visible — the >=75deg seed +
      * readback chain) is preserved exactly. Quad 3 + the ghosts +
-     * streaks are rate-scaled (0 when not visible) -- unaffected. */
+     * streaks are rate-scaled (0 when not visible) — unaffected. */
     float flareGate = -1.0f;               /* visible: paint in front  */
     if (!visF) {
         /* V53: the occluded branch does not draw (see above); quad 3 +
          * the ghosts/streaks below stay rate-scaled (front_ot through
-         * the decay window, lens_flare.c:394/442/459/474/489) -- the
+         * the decay window, lens_flare.c:394/442/459/474/489) — the
          * engine's fade-out is preserved.                            */
     } else {
 
@@ -14529,20 +14547,20 @@ static int sh_tvpaint_collect(const Sh1x *sx, const mat4 *viewProj,
                         }
                         q->tex = tex;
                         q->bright = var_s2;
-                        /* the sub-quad OTZ: MAX corner SZ (Q8) >> 3 --
+                        /* the sub-quad OTZ: MAX corner SZ (Q8) >> 3 —
                          * the SAME bucket space as the mesh walk
                          * ((OTZ>>1)>>2 = Q8>>3, bodyprog_80056D8C.c:855).
                          * V53 (the TV-rotation regression fix): the v48
                          * A-1 form ((Q8*4)>>3 = Q8>>1) claimed the engine
-                         * sorts the paint "4x NEARER" -- but the OT walk
+                         * sorts the paint "4x NEARER" — but the OT walk
                          * is FAR bucket -> NEAR bucket (the established
                          * family head above), so 4x the bucket = 4x
                          * FARTHER: the paint buried under every
-                         * nearer-bucketed quad sharing its pixels --
+                         * nearer-bucketed quad sharing its pixels —
                          * including geometry physically BEHIND it (the
                          * 201_3_BA wall at ~14.7 m drew over the 9.2 m
                          * paint; the user's report: the screens "rotated
-                         * on the floor" -- the paint visible only through
+                         * on the floor" — the paint visible only through
                          * STP holes, lying in the geometry). Reverted to
                          * the v40 form, byte-identical to the camtrack
                          * twin (its `Math.floor(zm*256)>>3`). The
@@ -14551,7 +14569,7 @@ static int sh_tvpaint_collect(const Sh1x *sx, const mat4 *viewProj,
                          * it is NOT depth-comparable with mesh buckets
                          * and the real game's visible TVs imply the
                          * paint's pixels never collide with in-range
-                         * mesh in the engine's own camera setups -- kept
+                         * mesh in the engine's own camera setups — kept
                          * out of the port until that is resolved with
                          * emulator evidence, per the accuracy-first
                          * rule (a wrong verbatim beats no port only in
@@ -14583,11 +14601,8 @@ static int sh_tvpaint_collect(const Sh1x *sx, const mat4 *viewProj,
                 q->bright = var_s2;
                 float zm = fmaxf(fmaxf(rv[0].z, rv[1].z),
                                  fmaxf(rv[2].z, rv[3].z));
-                /* V44 (D-3): SZ truncates; the *4<<2 scale is the engine's
-                 * `RotTransPers(...) * 4` (map4_s03.c:1292) — see the
-                 * big-screen comment above (v48: the <<2 was dropped). */
-                                /* V44 (D-3): SZ truncates. V53: the Q8>>3 mesh-space
-                 * bucket (the v48 *4 form reverted -- see the big-screen
+                /* V44 (D-3): SZ truncates. V53: the Q8>>3 mesh-space
+                 * bucket (the v48 *4 form reverted — see the big-screen
                  * comment above). */
                 int bucket = (int)floorf(zm * 256.0f) >> 3;
                 if (!(bucket > 0 && bucket < 2047)) {
@@ -15739,13 +15754,14 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
     sh1x_water_fx_draw(fb, R, cam);
     if (getenv("FOGPOC_FXDBG"))
         fprintf(stderr, "[fx] field_0=%d lensFlareInt=%d lightModeGate=%d "
-                "fi=%d spotInt=%d nowRate=%d tgt=%d sync=%d\n",
+                "fi=%d spotInt=%d nowRate=%d tgt=%d sync=%d angZ=%d scrL=(%d,%d,%d)\n",
                 R->env->field_0, R->env->cur.flashlightLensFlareIntensity,
                 (R->env->field_0 == SHENUM_1) &&
                 (R->env->cur.flashlightLensFlareIntensity != 0),
                 R->env->flashlightIntensity, R->env->light.intensity,
                 g_flaresys.nowEffRate, g_flaresys.tgtEffRate,
-                g_flaresys.syncDrawExecF);
+                g_flaresys.syncDrawExecF, g_flaresys.scrLAngZ,
+                g_flaresys.scrLPos[0], g_flaresys.scrLPos[1], g_flaresys.scrLPos[2]);
 
     /* ---- v4: WorldGfx_2dEffectsDraw screen-brightness overlay -------------
      * Full-screen additive semi-trans G4 at the FRONT of the OT (drawn last,
