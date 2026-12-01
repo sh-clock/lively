@@ -3343,11 +3343,19 @@ static int scene_merge(Scene *dst, Scene *src) {
 }
 
 /* Load the mapLink neighbors of the room at glbPath into sc. Returns the
- * number merged. Interior rooms and rooms without mapLink extras are a
- * no-op (the engine loads interiors on door transitions, not streamed). */
+ * number merged. Rooms without mapLink extras or without join-data
+ * neighbors are a no-op. W59: the old isExterior gate was RETIRED — the
+ * engine's own chunk streaming has no such split: WorldMap_MakeGrid
+ * (decomp world/map.c:386-419) attaches EVERY <tag><XX><ZZ>.IPD of the
+ * map into the chunks grid and Fs_QueueChunksLoad streams the joined
+ * neighbors for interior maps exactly like exterior ones (the Nowhere
+ * ER chain: e.g. ERFDFE <-> ERFDFF, activeChunks=2 — the elevator bay's
+ * authentic surroundings are the streamed neighbor chunk, not a door
+ * transition). isExterior stays in the extras as the unbiased MAP_INFOS
+ * flag (it feeds the env-pair drawCase, effects.c:221-268 — never the
+ * chunk load). */
 static int sh1x_load_neighbors(Scene *sc, const char *glbPath) {
     if (!g_mapLinkLoad || !sc->sh1x.hasMapLink) return 0;
-    if (!sc->sh1x.mapLink.isExterior) return 0;
     if (!sc->sh1x.mapLink.nNbs) return 0;
     char dir[512];
     snprintf(dir, sizeof(dir), "%s", glbPath);
