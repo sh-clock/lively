@@ -14596,16 +14596,42 @@ static int sh_tvpaint_collect(const Sh1x *sx, const mat4 *viewProj,
                          * STP holes, lying in the geometry). Reverted to
                          * the v40 form, byte-identical to the camtrack
                          * twin (its `Math.floor(zm*256)>>3`). The
-                         * literal decomp *4 (map4_s03.c:1292) remains an
-                         * OPEN engine question: under the far-first walk
-                         * it is NOT depth-comparable with mesh buckets
-                         * and the real game's visible TVs imply the
-                         * paint's pixels never collide with in-range
-                         * mesh in the engine's own camera setups — kept
-                         * out of the port until that is resolved with
-                         * emulator evidence, per the accuracy-first
-                         * rule (a wrong verbatim beats no port only in
-                         * form, never in output).
+                         * literal decomp *4 (map4_s03.c:1292) was an
+                         * OPEN engine question (V53): under the far-first
+                         * walk it seemed NOT depth-comparable with mesh
+                         * buckets — RESOLVED by W55 below: RotTransPers
+                         * returns SZ3>>2, so the *4 RESTORES the Q8 scale
+                         * and the bucket IS the mesh space — and the
+                         * restored form is PROVEN IDENTICAL to the V53
+                         * revert (see the W55 block below).
+                         * V44 (D-3): truncates, no +0.5. */
+                        /* W55 (F16 RESOLVED — code form PROVEN IDENTICAL,
+                         * no change): RotTransPers returns SZ3 >> 2 — the
+                         * PSY-Q runtime headers ship in the decomp repo
+                         * itself: include/psyq/gtemac.h:7-13 (the C
+                         * function's return = gte_RotTransPers's 5th macro
+                         * output = gte_stszotz's store) + include/psyq/
+                         * inline_c.h:1082-1087 (gte_stszotz = "mfc2 $12,
+                         * $19; nop; sra $12, $12, 2; sw $12, 0(%0)" —
+                         * COP2 reg 19 = SZ3, arithmetic >> 2). Therefore
+                         * the literal *4 (map4_s03.c:1292) is (SZ3>>2)*4 =
+                         * SZ3 & ~3 — the Q6-return -> Q8-SCALE RESTORE
+                         * (the same idiom at lens_flare.c:640
+                         * ((Ret*4) >= 128 == SZ >= 128 == 0.5 m) and
+                         * billboard.c:264 (temp_v0_2 << 2 == the Q8 depth)),
+                         * NOT a 4x-farther sort: the paint bucket IS
+                         * depth-comparable with the mesh Q8>>3 walk by
+                         * design. The bucket: (max(SZ_i & ~3)) >> 3 —
+                         * the &~3 commutes with max (monotone) — and this
+                         * is IDENTICAL to plain maxSZ >> 3 for EVERY
+                         * non-negative SZ: a bucket spans 8 counts, the
+                         * truncation drops at most (z mod 4) <= 3 < the
+                         * distance to the bucket floor (z - z mod 8), so
+                         * (z & ~3) >> 3 == z >> 3 always (proved by
+                         * residues; renders byte-identical). The V53
+                         * revert is therefore the EXACT engine form; the
+                         * v48 "4x NEARER" and v53 "not depth-comparable"
+                         * readings both assumed the return was raw Q8.
                          * V44 (D-3): truncates, no +0.5. */
                         float zm = fmaxf(fmaxf(q->v[0].z, q->v[1].z),
                                          fmaxf(q->v[2].z, q->v[3].z));
@@ -14635,7 +14661,13 @@ static int sh_tvpaint_collect(const Sh1x *sx, const mat4 *viewProj,
                                  fmaxf(rv[2].z, rv[3].z));
                 /* V44 (D-3): SZ truncates. V53: the Q8>>3 mesh-space
                  * bucket (the v48 *4 form reverted — see the big-screen
-                 * comment above). */
+                 * comment above). W55 (F16 resolved): the literal engine
+                 * form ((RotTransPers()*4)>>3 = (SZ3 & ~3) >> 3 — the
+                 * return is SZ3>>2, gte_stszotz, inline_c.h:1082-1087)
+                 * is PROVEN IDENTICAL to plain SZ>>3 for every
+                 * non-negative SZ (the &~3 truncation can never cross
+                 * the 8-wide bucket floor) — the W55 block at the
+                 * big-screen site above. */
                 int bucket = (int)floorf(zm * 256.0f) >> 3;
                 if (!(bucket > 0 && bucket < 2047)) {
                     (*nTvq)--;               /* the engine drops this quad */
