@@ -53,7 +53,13 @@ for rel, why in REQUIRED:
 bundle = os.path.join(publish, "bundle", "wallpapers", "2.zip")
 if os.path.isfile(bundle):
     import zipfile
-    EXPECTED_SCENES = 44
+    # W61: the bundle inventory is 44 camdat scenes + 16 mapLink neighbor
+    # GLBs (the W59 elevator-surroundings wiring + the DR01FE water room;
+    # the engine streams joined neighbors from the same sh1/ dir —
+    # sh1x_load_neighbors, WorldMap_MakeGrid). The E-7 freshness check
+    # below independently enforces zip == source dir, so this count is
+    # the FULL bundle inventory, not just the camdat registry.
+    EXPECTED_SCENES = 60
     with zipfile.ZipFile(bundle) as z:
         names = set(z.namelist())
         if "sh1-wallpaper/LivelyInfo.json" not in names:
