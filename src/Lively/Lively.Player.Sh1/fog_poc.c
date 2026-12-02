@@ -5786,30 +5786,24 @@ static void sh_user_light_world_pos(v3 camPos, Quat camQ, float out[3]) {
      * (no look-at: free debug cams / boot primes). Mode 2 (the authored
      * ahead) keeps the camera-relative form — the explicit authoring. */
     if (g_userLightMode == 0 && g_poseLookAtValid) {
-        out[0] = g_poseLookAt[0]; out[1] = g_poseLookAt[1];
-        out[2] = g_poseLookAt[2];
-        return;
-    }
-    /* V53: mode 0 with NO look-at (the FIXED yaw/pitch tracks — the
-     * editor's most common authored camera): park the light where the
-     * camera's view ray meets the water plane, 1.0 m above the surface
-     * (the Harry-torso stand-in). No water / ray away from the plane ->
-     * the legacy camera+ahead fallback below.                          */
-    if (g_userLightMode == 0 && g_waterPlaneY > -1e8f) {
-        v3 Xa, Ya, Za;
-        quat_axes(camQ, &Xa, &Ya, &Za);
-        /* forward = -Z (glTF); the ray from camPos along forward */
-        float fx2 = -Za.x, fy2 = -Za.y, fz2 = -Za.z;
-        if (fy2 < -1e-4f && camPos.y > g_waterPlaneY + 1.0f) {
-            float t = (camPos.y - (g_waterPlaneY + 1.0f)) / (-fy2);
-            if (t > 0.5f && t < 60.0f) {
-                out[0] = camPos.x + fx2 * t;
-                out[1] = g_waterPlaneY + 1.0f;
-                out[2] = camPos.z + fz2 * t;
-                return;
-            }
+        /* W59: a WATER-SURFACE look-at is NOT a plausible Harry stand —
+         * Harry walks the walkway, never the water. Framing the water
+         * keeps the light on the SHORE anchor (the camera-Harry form
+         * below); only a look-at above the water band (+0.5 m) anchors
+         * at the framed subject (the V53 Harry-stands-there emulation). */
+        if (!(g_waterPlaneY > -1e8f && g_poseLookAt[1] < g_waterPlaneY + 0.5f)) {
+            out[0] = g_poseLookAt[0]; out[1] = g_poseLookAt[1];
+            out[2] = g_poseLookAt[2];
+            return;
         }
     }
+    /* W59: the V53 water-plane PARKING is RETIRED — the light hovering
+     * over the framed water spot is not a Harry that exists in the game:
+     * the authentic water shot keeps the light on the SHORE anchor (the
+     * camera-Harry form below), the walls near the walkway lit (the
+     * light<8 cliff), and the pool forms where the beam (aimed down
+     * across the water toward the viewer — the W59 beam fix) meets the
+     * surface, exactly the classic fixed-camera geometry. */
     /* mode 0 fallback: the engine TRAIL default; mode 2: the authored ahead */
     float extraAhead = (g_userLightMode == 2) ? g_userLightAheadM
                                               : SH_LIGHT_TRAIL_M;
@@ -6432,7 +6426,10 @@ static void sh_env_update_pose(ShEnv *env, v3 camPos, Quat camQ) {
         float wy[3];
         sh_user_light_world_pos(camPos, camQ, wy);
         float dy = wy[1] - g_waterPlaneY;
-        if (dy > -0.05f && dy < 1.6f) {
+        /* W59: the beam descends from the SHORE anchor (up to 6 m above
+         * the water — the walkway rail) toward the viewer's shore, the
+         * classic aim-across-the-water the angle gate encodes. */
+        if (dy > 0.05f && dy < 6.0f) {
             /* the beam target: the midpoint between the light and the
              * viewer's shore position, riding just above the surface —
              * the beam DESCENDS toward the viewer across the water (the
@@ -12078,11 +12075,34 @@ static void fx_light_anchor(const Sh1x *sx, const CamPose *cam) {
  * drawn LAST over everything). Per-frame semantics unchanged: the exec
  * sets g_flaresys (scr pos/angles/tgt rate), the draw consumes them in
  * the SAME frame. */
+/* W60: the shot-path per-tick flare advance. The ENGINE runs
+ * shLensFlareExec EVERY RENDERED FRAME (WorldGfx_2dEffectsDraw,
+ * draw.c:431-446) and the game renders every tick, so the target-rate
+ * easing (lens_flare.c:182-192: now += (tgt-now)/2) advances 30x/s. The
+ * realtime window matches (render_frame per displayed frame). The
+ * DETERMINISTIC SHOT paths walk the ticks WITHOUT rendering — a single
+ * final fx_pass eased the rate exactly ONCE, freezing every still at
+ * half-target (measured: nowRate 1170 stuck vs tgt 2340 at t=4/10/20 —
+ * every --shot render AND every GIF frame, one process each). Fix: run
+ * the exec half (the light screen info + the target, no framebuffer
+ * reads — fx_lens_exec never touches fb) plus one easing step per
+ * walked tick, exactly the engine's per-tick cadence. The occlusion
+ * probe stays at paint time (fx_pass probes the final depth buffer);
+ * the walk assumes the bounds-visible branch — the engine's own steady
+ * state for a static light once the VRAM feedback stabilises (frame 2+:
+ * the white TILE reads the PREVIOUS frame's identical position). */
+static void fx_lens_exec(Frame *fb, const Renderer *R, const CamPose *cam);
+
+static void fx_flare_walk_tick(const Renderer *R, const CamPose *cp) {
+    fx_lens_exec(NULL, R, cp);
+    int add = g_flaresys.tgtEffRate - g_flaresys.nowEffRate;
+    g_flaresys.nowEffRate += fx_div_fast(add, 2);
+}
+
 static void fx_lens_exec(Frame *fb, const Renderer *R, const CamPose *cam) {
     const Sh1x *sx = &R->sc->sh1x;
     const ShEnv *env = R->env;
     if (!env) return;
-
     /* ---- GATE 1 (shLensFlareExec trigger, bodyprog_80055028.c:102-106):
      * lightMode == Spot AND lensFlareIntensity != 0 — this gates the
      * WHOLE shLensFlareExec call: the flare branch AND the water shimmer
@@ -12454,6 +12474,13 @@ static int fx_water_zone_collect(Frame *fb, const Renderer *R,
                  * before func_8008EA68) = the LOWEST water seq = painted
                  * LAST within 641 = ON TOP of the ring's opaque pair
                  * (W1-13). */
+                if (getenv("FOGPOC_GINTDBG"))
+                    fprintf(stderr, "[gint] zone=%d light=(%.2f,%.2f,%.2f) "
+                            "mirror=(%.2f,%.2f,%.2f) d=%.2f glintOn=%d "
+                            "px,py=(%d,%d) rgb=(%d,%d,%d) angZ=%d illum=%.2f\n",
+                            z, lx, ly, lz, gx, gy, gz, d, glintOn,
+                            glintPx, glintPy, glintR, glintG, glintB,
+                            g_flaresys.scrLAngZ, posY);
                 if (glintOn)
                     fx_emit_glint(post, nPost, seq, maxPost,
                                   glintPx, glintPy,
@@ -20027,6 +20054,10 @@ int main(int argc, char **argv) {
     }
 #endif
     const char *glbPath = NULL, *camdatPath = NULL, *inputDir = NULL;
+    int camdatEnvOff = 0;  /* W59: --no-camdat-env — the camdat (auto or
+                             * explicit) supplies the CAMERA TRACK ONLY; the
+                             * room's own SH1X.env default boots (the anim
+                             * matrix launchers' plain-default contract). */
     int camdatAuto = 0;    /* v33: auto-discovered camdat — its env is NOT
                             * authored for THIS room; the GLB SH1X.env owns
                             * the boot env in that case */
@@ -20101,6 +20132,7 @@ int main(int argc, char **argv) {
         const char *a = argv[i];
         if (!strcmp(a, "--glb") && i + 1 < argc) glbPath = argv[++i];
         else if (!strcmp(a, "--camdat") && i + 1 < argc) camdatPath = argv[++i];
+        else if (!strcmp(a, "--no-camdat-env")) camdatEnvOff = 1;
         else if (!strcmp(a, "--input") && i + 1 < argc) inputDir = argv[++i];
         else if (!strcmp(a, "--out") && i + 1 < argc) outdir = argv[++i];
         else if (!strcmp(a, "--res") && i + 1 < argc) {
@@ -21131,7 +21163,10 @@ int main(int argc, char **argv) {
         { const char *bs2 = strrchr(glbPath, '\\'); if (bs2 && (!gb || bs2 > gb)) gb = bs2; }
         #endif
         gb = gb ? gb + 1 : glbPath;
-        if (mb && gb && !strcmp(mb, gb)) camdatAuto = 0;
+        if (mb && gb && !strcmp(mb, gb) && !camdatEnvOff) camdatAuto = 0;
+        /* W59: --no-camdat-env keeps the auto camdat at track-only even
+         * when it matches the booted room (the launcher's plain-default
+         * contract; the user still selects other envs live). */
     }
     if (trackSel >= 0) {                 /* --track N (like the editor's
                                           * track selection / play button) */
@@ -21191,7 +21226,7 @@ int main(int argc, char **argv) {
      * sharedFunc_800D0B18 512-tick sine cross-fade (resolved below).   */
     if (bootWeatherTarget < 0 && track->weatherTarget >= 0)
         bootWeatherTarget = track->weatherTarget;
-    if (cd.hasEnv && !camdatAuto) {
+    if (cd.hasEnv && !camdatAuto && !camdatEnvOff) {
         if (psxForced < 0 && cd.envPsxWobble >= 0) {
             opts.ps1 = cd.envPsxWobble ? 1 : 0;          /* 0 = --modern    */
             opts.linear = cd.envPsxWobble ? 0 : 1;
@@ -21855,6 +21890,7 @@ int main(int argc, char **argv) {
             }
             sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
             sh_env_sync_live(&Es, P.t, cp.pos, cp.q, 0);
+            fx_flare_walk_tick(&R, &cp); /* W60: the per-tick flare exec+ease */
             /* v43 (E-19/20-1): the four per-tick calls now run AFTER the
              * tSim advance — POST-advance, exactly like live_advance
              * (playback_step bumps sessionT FIRST, then the anims/water
@@ -22050,6 +22086,7 @@ int main(int argc, char **argv) {
             }
             sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
             sh_env_sync_live(&Es, P.t, cp.pos, cp.q, 0);
+            fx_flare_walk_tick(&R, &cp); /* W60: the per-tick flare exec+ease */
             /* v43 (E-19/20-1): the four per-tick calls now run AFTER the
              * tSim advance — POST-advance, exactly like live_advance
              * (playback_step bumps sessionT FIRST, then the anims/water
@@ -22077,6 +22114,15 @@ int main(int argc, char **argv) {
         sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
         sh_env_sync_live(&Es, P.t, cp.pos, cp.q, 0);
         sh1x_anims_sync((Sh1x *)&R.sc->sh1x, tSim, &cp.pos); /* v43: hold at the final session time (the in-loop call is post-advance, live parity; the V44 C-6 3rd arg kept) */
+        if (getenv("FOGPOC_ENVRENDERDBG"))
+            fprintf(stderr, "[envrenderdbg] tSim=%.6f ticksDone=%d fi=%d on=%d spot=%d "
+                    "L28=(%d,%d,%d) Lpos=(%d,%d,%d) DQA=%d lensFlare=%d pairBoot=(%d,%d)\n",
+                    tSim, Es.ticksDone, Es.flashlightIntensity, Es.isFlashlightOn,
+                    Es.cur.effectsInfo.spotLightIntensity,
+                    Es.light.field_28[0], Es.light.field_28[1], Es.light.field_28[2],
+                    Es.light.pos[0], Es.light.pos[1], Es.light.pos[2], Es.light.dqa,
+                    Es.lensFlareType, Es.env84[0].effectsInfo.spotLightIntensity,
+                    Es.env84[1].effectsInfo.spotLightIntensity);
         render_frame(&fb, &R, &cp);
         char out[1024];
         if (cli_path_is_abs(shots[i].file)) snprintf(out, sizeof(out), "%s", shots[i].file);
