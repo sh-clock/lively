@@ -17,6 +17,7 @@ Video/web players (webview2/cef/mpv/vlc) are runtime downloads (optional).
 Usage: python tools/sh1_layout_audit.py <publish-dir>
 Exit 1 with a precise listing if anything mandatory is missing.
 """
+import json
 import os
 import sys
 
@@ -53,12 +54,14 @@ for rel, why in REQUIRED:
 bundle = os.path.join(publish, "bundle", "wallpapers", "2.zip")
 if os.path.isfile(bundle):
     import zipfile
-    # W61: the bundle inventory is 44 camdat scenes + 16 mapLink neighbor
-    # GLBs (the W59 elevator-surroundings wiring + the DR01FE water room;
-    # the engine streams joined neighbors from the same sh1/ dir —
-    # sh1x_load_neighbors, WorldMap_MakeGrid). The E-7 freshness check
-    # below independently enforces zip == source dir, so this count is
-    # the FULL bundle inventory, not just the camdat registry.
+    # W62 (w62-E m1 correction): the bundle inventory is 45 camdat scenes
+    # + 15 mapLink neighbor GLBs = 60 (the W59 elevator-surroundings wiring
+    # + the DR01FE water room — NOW a proper camdat scene with its own
+    # track, reachable from the dropdown; the engine streams joined
+    # neighbors from the same sh1/ dir — sh1x_load_neighbors,
+    # WorldMap_MakeGrid). The E-7 freshness check below independently
+    # enforces zip == source dir, so this count is the FULL bundle
+    # inventory, not just the camdat registry.
     EXPECTED_SCENES = 60
     with zipfile.ZipFile(bundle) as z:
         names = set(z.namelist())
@@ -77,6 +80,45 @@ if os.path.isfile(bundle):
             missing.append((f"2.zip:sh1-wallpaper/sh1/*.glb",
                             f"expected {EXPECTED_SCENES} scene GLBs, "
                             f"found {len(glbs)}"))
+        # W62 (w62-E m1): the inventory SPLIT must be exact — every camdat
+        # model file must be bundled (a models[] entry without its GLB is a
+        # dead dropdown row), and every GLB must be reachable: a camdat
+        # scene OR a mapLink neighbor referenced from some bundled GLB's
+        # extras (an orphan GLB is dead weight — the pre-W62 DR01FE state).
+        cam = json.loads(z.read("sh1-wallpaper/sh1/camdat.json"))
+        model_files = {m["file"] for m in cam["models"]}
+        bundled = {n.rsplit("/", 1)[-1] for n in glbs}
+        dead_rows = model_files - bundled
+        if dead_rows:
+            missing.append(("2.zip:camdat models[]",
+                            f"dropdown rows without a bundled GLB: "
+                            f"{sorted(dead_rows)}"))
+        orphans = bundled - model_files
+        if orphans:
+            # mapLink neighbors: parse every bundled GLB's JSON chunk and
+            # collect the SH1X.mapLink.neighbors files (the W62-E m1 rule:
+            # a bundled GLB must be a camdat scene OR a referenced neighbor).
+            import struct as _struct
+            neighbors = set()
+            for g in glbs:
+                raw = z.read(g)
+                if raw[:4] != b'glTF' or len(raw) < 20:
+                    continue
+                jlen = _struct.unpack('<I', raw[12:16])[0]
+                try:
+                    j = json.loads(raw[20:20 + jlen])
+                except Exception:
+                    continue
+                for sc in j.get('scenes', []):
+                    ml = (sc.get('extras') or {}).get('SH1X', {}).get('mapLink', {})
+                    for nb in ml.get('neighbors', []) or []:
+                        if nb.get('file'):
+                            neighbors.add(nb['file'])
+            true_orphans = {o for o in orphans if o not in neighbors}
+            if true_orphans:
+                missing.append(("2.zip:sh1 orphan GLBs",
+                                f"bundled but unreachable (no camdat entry, "
+                                f"no mapLink reference): {sorted(true_orphans)}"))
         info = z.read("sh1-wallpaper/LivelyInfo.json").decode("utf-8")
         if '"Type": "sh1"' not in info and '"Type":"sh1"' not in info:
             missing.append(("2.zip:LivelyInfo.json Type",

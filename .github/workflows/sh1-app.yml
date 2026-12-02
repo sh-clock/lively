@@ -22,6 +22,8 @@ jobs:
     # re-copy -> {"Type":16} -> revert (2nd scene switched + defaults
     # reloaded) -> suspend/resume -> clean exit.
     runs-on: ubuntu-latest
+    # w62-E m3: bound a hang — the serialized release queue waits on this job
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -38,6 +40,9 @@ jobs:
   build:
     needs: ipc16-gate   # a red Type-16 gate must BLOCK the release upload
     runs-on: windows-latest
+    # w62-E m3: no timeout = the 6h default; two dotnet publishes + the
+    # gate renders hang the serialized main queue if anything wedges
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -92,8 +97,9 @@ jobs:
           zig cc -target x86_64-windows-gnu -O2 -std=c99 -DLIVELY_PLAYER `
             -o Lively.Player.Sh1.exe `
             src/Lively/Lively.Player.Sh1/fog_poc.c -luser32 -lgdi32
+          if ($LASTEXITCODE -ne 0) { throw "zig cc (player) FAILED" }  # w62-E m6: the trailing 'zig version' masked a failed build (pwsh steps go green on the LAST exit code)
+          if (!(Test-Path Lively.Player.Sh1.exe)) { throw "player exe missing" }
           Get-Item Lively.Player.Sh1.exe | Select-Object Length
-          zig version
 
       - name: Build the Lively app core (with the sh1 integration)
         run: |
@@ -149,8 +155,12 @@ jobs:
       - name: Regression gates (the engine renders + moves + the water flows)
         shell: pwsh
         run: |
+          # w62-E m4: this step needs Pillow itself — it previously relied on
+          # the Real-user IPC step's install (a hidden cross-step dependency)
+          python -m pip install --quiet pillow
           zig cc -target x86_64-windows-gnu -O2 -std=c99 `
             -o fog_gate.exe src/Lively/Lively.Player.Sh1/fog_poc.c -luser32 -lgdi32
+          if ($LASTEXITCODE -ne 0) { throw "zig cc (gate binary) FAILED" }  # w62-E m6
           ./fog_gate.exe --glb bundle/wallpapers/sh1-wallpaper/sh1/THRF9FD.glb `
               --camdat bundle/wallpapers/sh1-wallpaper/sh1/camdat.json `
               --input bundle/wallpapers/sh1-wallpaper/sh1 `

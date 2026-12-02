@@ -5,7 +5,9 @@ import sys
 try:
     import yaml
 except ImportError:
-    print("PyYAML not installed — SKIPPED (non-fatal)"); sys.exit(0)
+    print("YAML CHECK FAILED: PyYAML not installed — the gate must run, not skip"
+          " (w62-E m5: the old silent skip let hand-broken YAML past CI)")
+    sys.exit(1)
 for f in (".github/workflows/sh1-app.yml",):
     try:
         yaml.safe_load(open(f))

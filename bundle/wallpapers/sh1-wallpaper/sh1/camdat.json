@@ -2711,6 +2711,69 @@
      "durationSec": 0
     }
    ]
+  },
+  {
+   "file": "DR01FE.glb",
+   "addedAt": "2026-12-02T00:00:00.000Z",
+   "bounds": {
+    "min": [
+     -0.2,
+     -0.5,
+     -0.16
+    ],
+    "max": [
+     64.02,
+     5.01,
+     64.0
+    ]
+   },
+   "fogon": true,
+   "nighton": true,
+   "flashlighton": true,
+   "env": {
+    "pair": [
+     6,
+     3
+    ],
+    "weatherTarget": 5,
+    "bootWeather": -1,
+    "lensFlare": 0,
+    "flashlightOn": true,
+    "psxWobble": true,
+    "dither": true,
+    "particles": true,
+    "engine": true,
+    "dayEnv": 6,
+    "nightEnv": 3
+   },
+   "tracks": [
+    {
+     "id": "water-ripples",
+     "name": "water ripples ambient",
+     "type": "line",
+     "enabled": true,
+     "fovDeg": 55,
+     "loopMode": "pingPong",
+     "start": [
+      55.5,
+      2.2,
+      55.0
+     ],
+     "end": [
+      54.9,
+      2.1,
+      54.4
+     ],
+     "speedMS": 0.06,
+     "lookMode": "point",
+     "lookAt": [
+      48.5,
+      0.5,
+      50.0
+     ],
+     "durationSec": 60.0
+    }
+   ]
   }
  ]
 }

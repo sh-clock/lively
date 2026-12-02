@@ -19265,7 +19265,15 @@ static DWORD WINAPI lp_stdin_thread(LPVOID arg) {
                         double v = atof(p + 8);
                         if (v >= 1.0 && v <= 240.0)
                             g_lp_fps_cap = (int)(v + 0.5);
+                        else
+                            lp_send_console(1, "fps slider value out of "
+                                              "range [1,240]");
                     }
+                } else {
+                    /* w62-E m2: the slider-name asymmetry — 'scene' reported
+                     * unknown values but 'fps' was the only known slider and
+                     * everything else fell through SILENTLY. Report it. */
+                    lp_send_console(1, "unknown slider name (only fps)");
                 }
                 break;
             }
@@ -19304,15 +19312,30 @@ static DWORD WINAPI lp_stdin_thread(LPVOID arg) {
                     if (idx >= 0 && idx < (int)(sizeof(lp_pairs)/sizeof(lp_pairs[0])))
                         pv = lp_pairs[idx];
                     else if (haveStr) pv = vals;
-                    if (pv && !strcmp(pv, "camdat")) {
+                    if (!pv) {
+                        /* w62-E m2: the asymmetry — 'scene' reported its
+                         * out-of-range values; envpair dropped them silently */
+                        lp_send_console(1, "envpair dropdown value out of "
+                                          "range (int index or \"A,B\"/"
+                                          "\"camdat\")");
+                    } else if (!strcmp(pv, "camdat")) {
                         g_lp_prop_pair0 = -2;  /* revert to authored env */
-                    } else if (pv) {
+                    } else {
                         int a = -1, b = -1;
                         if (sscanf(pv, "%d,%d", &a, &b) == 2 &&
                             a >= 0 && a <= 20 && b >= 0 && b <= 20) {
                             g_lp_prop_pair0 = a; g_lp_prop_pair1 = b;
+                        } else {
+                            /* w62-E m2: not "camdat", not "A,B" in 0..20 —
+                             * report instead of dropping the command */
+                            lp_send_console(1, "envpair value not a pair "
+                                              "0..20 (got a bad A,B string)");
                         }
                     }
+                } else {
+                    /* w62-E m2: unknown dropdown name — report (the scene
+                     * case's precedent), do not drop silently */
+                    lp_send_console(1, "unknown dropdown name (scene or envpair)");
                 }
                 break;
             }
@@ -19327,6 +19350,11 @@ static DWORD WINAPI lp_stdin_thread(LPVOID arg) {
                     else if (!strcmp(name, "wobble"))     g_lp_prop_wobble = v;
                     else if (!strcmp(name, "flashlight")) g_lp_prop_flashlight = v;
                     /* "night" handled at boot only (a boot env, not live) */
+                    else
+                        /* w62-E m2: unknown checkbox names were dropped
+                         * silently while 'scene' reported errors — report */
+                        lp_send_console(1, "unknown checkbox name (fog/snow/"
+                                          "dither/wobble/flashlight)");
                 }
                 break;
             }
