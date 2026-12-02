@@ -214,6 +214,13 @@ static void ensure_parent_dir(const char *path) {
 
 /* whole-file reader (GLB / camdat.json / TIM) */
 static uint8_t *read_whole_file(const char *path, long *lenOut) {
+    /* w62-B F2: a DIRECTORY (or any non-regular file) is not a scene
+     * input. fopen() on a dir succeeds on Linux, ftell() returns
+     * LONG_MAX and the huge malloc ASAN-aborts (allocation-size-too-big);
+     * plain builds just fail the fread. Reject non-regular files up
+     * front — the callers report their own clean errors. */
+    struct stat rst;
+    if (stat(path, &rst) != 0 || !S_ISREG(rst.st_mode)) return NULL;
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     fseek(f, 0, SEEK_END);
@@ -5308,7 +5315,7 @@ static int gte_dpcs_fc0(int c, int k) {
  *      MAC    = (IR'*IR0 + in_MAC) >> 12
  *      out    = clamp(MAC>>4, 0, 255)                                       */
 static int gte_dpcl_fc0(int tint, int lightIR, int fogIR0) {
-    int64_t inMac = (int64_t)((int64_t)tint * lightIR) << 4;
+    int64_t inMac = (int64_t)((int64_t)tint * lightIR) * 16;  /* <<4 on a possibly-negative value is UB (w62-B F1); *16 is bit-identical and defined */
     int IR = clamp16((int)(((int64_t)0 - inMac) >> 12));   /* FC = 0 */
     int64_t mac = ((int64_t)IR * fogIR0 + inMac) >> 12;
     /* V42 C-1: the SIGNED saturation (negative -> 0) — swanstation
@@ -6261,7 +6268,7 @@ static void sh_billboard_colors(const ShEnv *env, const int anchorQ8[3],
         if (var_a1 > 64) var_a1 = 64;             /* dead engine clamp */
         for (int c = 0; c < 3; c++) {
             int sum = env->field_24[c] + ((env->worldTintColor[c] * var_a1) >> 7);
-            bk[c] = ((int)(((int64_t)sum * fogAlpha) >> 12)) << 4;  /* SetBackColor: BK = arg<<4 */
+            bk[c] = ((int)(((int64_t)sum * fogAlpha) >> 12)) * 16;  /* SetBackColor: BK = arg<<4; the <<4-on-negative is UB (w62-B F1) — *16 bit-identical */  /* SetBackColor: BK = arg<<4 */
         }
     } else {
         /* func_8005A838 (enum-2 directional): light source = field_28
@@ -6271,7 +6278,7 @@ static void sh_billboard_colors(const ShEnv *env, const int anchorQ8[3],
             llmRow0[c] = v >> 1;
         }
         for (int c = 0; c < 3; c++)
-            bk[c] = ((int)(((int64_t)env->field_24[c] * fogAlpha) >> 12)) << 4;
+            bk[c] = ((int)(((int64_t)env->field_24[c] * fogAlpha) >> 12)) * 16;  /* <<4-on-negative UB (w62-B F1) — *16 bit-identical */
     }
 
     /* ---- Gfx_BillboardDraw:191-239 — fog scale, magnitude rescale,
@@ -6527,9 +6534,9 @@ static void sh_env_update_pose(ShEnv *env, v3 camPos, Quat camQ) {
             L->pos[1] = (int)(wp[1] * 4096.0f);
             L->pos[2] = (int)(wp[2] * 4096.0f);
         } else {
-            L->pos[0] = (((int)(wp[0] * 4096.0f)) >> 4) << 4;
-            L->pos[1] = (((int)(wp[1] * 4096.0f)) >> 4) << 4;
-            L->pos[2] = (((int)(wp[2] * 4096.0f)) >> 4) << 4;
+            L->pos[0] = (((int)(wp[0] * 4096.0f)) >> 4) * 16;  /* Q8 grid: (v>>4)<<4 — <<4 on the negative >>4 result is UB (w62-B F1); *16 bit-identical */
+            L->pos[1] = (((int)(wp[1] * 4096.0f)) >> 4) * 16;
+            L->pos[2] = (((int)(wp[2] * 4096.0f)) >> 4) * 16;
         }
     }
 
@@ -12059,9 +12066,9 @@ static void fx_light_anchor(const Sh1x *sx, const CamPose *cam) {
         g_fxLightPos[1] = (int)(wp[1] * 4096.0f);
         g_fxLightPos[2] = (int)(wp[2] * 4096.0f);
     } else {
-        g_fxLightPos[0] = (((int)(wp[0] * 4096.0f)) >> 4) << 4;
-        g_fxLightPos[1] = (((int)(wp[1] * 4096.0f)) >> 4) << 4;
-        g_fxLightPos[2] = (((int)(wp[2] * 4096.0f)) >> 4) << 4;
+        g_fxLightPos[0] = (((int)(wp[0] * 4096.0f)) >> 4) * 16;  /* Q8 grid — <<4-on-negative UB (w62-B F1); *16 bit-identical */
+        g_fxLightPos[1] = (((int)(wp[1] * 4096.0f)) >> 4) * 16;
+        g_fxLightPos[2] = (((int)(wp[2] * 4096.0f)) >> 4) * 16;
     }
 }
 
@@ -16227,7 +16234,7 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
 #define R2_Q12(x)     ((int32_t)llround((double)(x) * 4096.0))
 #define R2_ANG(deg)   ((int32_t)llround((double)(deg) / 360.0 * 4096.0))
 #define R2_MUL(a, b)  ((int32_t)(((int64_t)(a) * (int64_t)(b)) >> 12))
-#define R2_ANGNORM(a) ((int32_t)(((int32_t)(a) << 20) >> 20))
+#define R2_ANGNORM(a) ((int32_t)((int32_t)(((uint32_t)((int32_t)(a))) << 20) >> 20))  /* (a<<20)>>20 signed-wrap; the signed <<20 is UB (w62-B F1) — the unsigned-shift idiom keeps the exact bit pattern */
 
 /* engine constants (every value is the truncated fixed-point the engine
  * compiles to — Q12(x) = (s32)(x*4096), Q12_ANGLE(deg) = (s32)(deg/360*4096)) */
@@ -20537,6 +20544,18 @@ int main(int argc, char **argv) {
                 !isfinite(ovr.target.y) || !isfinite(ovr.target.z) ||
                 !isfinite(ovr.fovDeg)) {
                 fprintf(stderr, "bad --cam (all values must be finite)\n");
+                return 1;
+            }
+            /* w62-B F3: FINITE but out-of-domain values (e.g. 1e30) still
+             * overflow the engine's Q12 int32 conversions downstream
+             * ((int)floorf(v*4096) past INT_MAX = UB, 3 sites). The engine's
+             * world domain is room-scale (largest joined diag ~130 m);
+             * |v| <= 1e5 m is far beyond any legitimate camera and keeps
+             * v*4096 inside int32 with headroom. */
+            if (fabsf(ovr.eye.x) > 1e5f || fabsf(ovr.eye.y) > 1e5f ||
+                fabsf(ovr.eye.z) > 1e5f || fabsf(ovr.target.x) > 1e5f ||
+                fabsf(ovr.target.y) > 1e5f || fabsf(ovr.target.z) > 1e5f) {
+                fprintf(stderr, "bad --cam (out of engine domain |v| <= 1e5)\n");
                 return 1;
             }
         }
