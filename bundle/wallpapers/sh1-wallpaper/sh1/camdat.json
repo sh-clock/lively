@@ -496,7 +496,7 @@
      4
     ],
     "weatherTarget": 0,
-    "bootWeather": -1,
+    "bootWeather": 0,
     "lensFlare": 0,
     "flashlightOn": true,
     "psxWobble": true,
@@ -551,7 +551,7 @@
      4
     ],
     "weatherTarget": 0,
-    "bootWeather": -1,
+    "bootWeather": 0,
     "lensFlare": 0,
     "flashlightOn": true,
     "psxWobble": true,
@@ -606,7 +606,7 @@
      4
     ],
     "weatherTarget": 0,
-    "bootWeather": -1,
+    "bootWeather": 0,
     "lensFlare": 0,
     "flashlightOn": true,
     "psxWobble": true,
@@ -716,7 +716,7 @@
      4
     ],
     "weatherTarget": 0,
-    "bootWeather": -1,
+    "bootWeather": 0,
     "lensFlare": 0,
     "flashlightOn": true,
     "psxWobble": true,
@@ -952,7 +952,7 @@
      4
     ],
     "weatherTarget": 0,
-    "bootWeather": -1,
+    "bootWeather": 0,
     "lensFlare": 0,
     "flashlightOn": true,
     "psxWobble": true,
@@ -1015,7 +1015,7 @@
      4
     ],
     "weatherTarget": 0,
-    "bootWeather": -1,
+    "bootWeather": 0,
     "lensFlare": 0,
     "flashlightOn": true,
     "psxWobble": true,
@@ -1070,7 +1070,7 @@
      4
     ],
     "weatherTarget": 0,
-    "bootWeather": -1,
+    "bootWeather": 0,
     "lensFlare": 0,
     "flashlightOn": true,
     "psxWobble": true,
@@ -1125,7 +1125,7 @@
      4
     ],
     "weatherTarget": 0,
-    "bootWeather": -1,
+    "bootWeather": 0,
     "lensFlare": 0,
     "flashlightOn": true,
     "psxWobble": true,

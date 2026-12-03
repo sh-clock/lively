@@ -19777,7 +19777,23 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                         if (nc->hasEnv && nc->envPair0 >= 0) { a = nc->envPair0; b = nc->envPair1; }
                         else if (ns->sh1x.hasEnv) { a = ns->sh1x.envIdx0; b = ns->sh1x.envIdx1; }
                         if (a >= 0 && b >= 0) sh_env_set_pair(&A->env, a, b);
-                        if (ns->sh1x.hasEnv && ns->sh1x.envField17 >= 0) {
+                        /* W64-f2: the BOOT recipe precedence is CLI > the
+                         * camdat env.bootWeather > the GLB field17 recipe
+                         * (the fresh-boot chain, fog_poc.c:21871+: the v13
+                         * camdat-env boot branch "applied UNCONDITIONALLY
+                         * like the v2 editor's setBootWeather" BEATS the
+                         * v33 S20 GLB branch). The switch must mirror it or
+                         * an authored boot recipe (the ER MAP7 scenes'
+                         * bootWeather 0 — the W64 "no rain in Nowhere"
+                         * recipe-layer fix) is silently dropped on every
+                         * live switch and the GLB recipe (their raw
+                         * field17=6) arms the rain transient the authored
+                         * recipe exists to prevent. */
+                        if (nc->hasEnv && nc->envBootWeather >= 0) {
+                            particle_environment_set(&A->snow, nc->envBootWeather,
+                                            ns->sh1x.hasEnv ? ns->sh1x.envField16 : 1);
+                            A->snow.snowTypeEnable = 1;
+                        } else if (ns->sh1x.hasEnv && ns->sh1x.envField17 >= 0) {
                             particle_environment_set(&A->snow, ns->sh1x.envField17,
                                             ns->sh1x.envField16);   /* arg1 = field_16 verbatim (load_screen.c:36, W65 port of PoC #283) */
                             A->snow.snowTypeEnable = 1;
