@@ -9732,7 +9732,7 @@ typedef struct {
     int    sizePx;        /* sprite size in PoC px (engine size * scale)   */
     int    u0t;           /* sprite texel origin u (0 base, 3 near)        */
     int    clutRow;       /* VRAM clut row 96..103                         */
-    int    prim;          /* flat prim color 0..255 (engine u8 semantics)  */
+    int    primR, primG, primB; /* flat prim color (engine u8 semantics)   */
     float  depth;         /* view depth (m) for occlusion ordering         */
 } SnowFlakeDraw;
 
@@ -9759,10 +9759,12 @@ static void snow_blit_flake(Frame *fb, const SnowFlakeDraw *fd) {
             size_t pi = (size_t)py * fb->w + px;
             if (fd->depth >= fb->z[pi]) continue;    /* occluded by opaque  */
             uint8_t *bp = fb->rgb + pi * 3;
-            /* texel modulated by prim (PS1: F5 = min(31, texel5*prim>>7))  */
-            int fr = (t5r * fd->prim) >> 7; if (fr > 31) fr = 31;
-            int fg = (t5g * fd->prim) >> 7; if (fg > 31) fg = 31;
-            int fbb = (t5b * fd->prim) >> 7; if (fbb > 31) fbb = 31;
+            /* texel modulated by prim (PS1: F5 = min(31, texel5*prim>>7)) —
+             * per-channel (decomp particle.c:2590-2620: the else-branch
+             * colored path carries full SnowColor r/g/b into r0/g0/b0)  */
+            int fr = (t5r * fd->primR) >> 7; if (fr > 31) fr = 31;
+            int fg = (t5g * fd->primG) >> 7; if (fg > 31) fg = 31;
+            int fbb = (t5b * fd->primB) >> 7; if (fbb > 31) fbb = 31;
             if (stp) {
                 /* tpage 44 bits 5-6 = ABR 1: B + F, saturating in 5-bit    */
                 int or5 = (bp[0] >> 3) + fr; if (or5 > 31) or5 = 31;
@@ -14986,21 +14988,42 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
              * quads, the fog term one step farther, the cull/tier/clut
              * edges flipping one step early).                             */
             int otz = (int)floorf(depth * 64.0f);
-            /* D_800C39A0 == 1 branch: prim = snowBase - (fog(OTZ) >> 2).
-             * v4: snowBase = func_8003EDB8 = field_1C[isFlashlightOn].field_21.r
-             * (the slot by flashlight BOOLEAN — day 48, night-off 16,
-             * night-on 48; instant flip, NOT blended).
-             * Engine stores into u8 — the subtraction can wrap past ~13.7m;
-             * exact u8 semantics kept (1px additive far flakes — engine
-             * behaviour, see AUDIT.md).                                       */
-            int snowBase = R->env ? sh_env_snow_base(R->env)[0] : SNOW_PRIM_BASE;
-            int prim = (int)((unsigned)(snowBase -
+            /* The flake prim color — decomp particle.c:2590-2599, BOTH
+             * branches: D_800C39A0 == 1||4 grades ONE channel (SnowColor.r
+             * minus the fog term -> gray); every OTHER drawCase carries
+             * the FULL WorldEnv SnowColor r/g/b — the COLORED path (e.g.
+             * ER03FD {9,9} field_16=3 -> drawCase 3 -> {64,32,16} amber).
+             * v4: SnowColor = func_8003EDB8 = field_1C[isFlashlightOn]
+             * .field_21 (the slot by flashlight BOOLEAN — instant flip,
+             * NOT blended).
+             * Engine stores into u8 — the ==1||4 subtraction can wrap
+             * past ~13.7m; exact u8 semantics kept (1px additive far
+             * flakes — engine behaviour, see AUDIT.md).                    */
+            int primR, primG, primB;
+            if (S->drawCase == 1 || S->drawCase == 4) {
+                int snowBase = R->env ? sh_env_snow_base(R->env)[0]
+                                      : SNOW_PRIM_BASE;
+                int prim = (int)((unsigned)(snowBase -
                               (engine_fog_80055A50(R->fog, otz) >> 2)) & 0xFFu);
+                primG = primB = primR = prim;
+            } else {
+                /* particle.c:2594-2599 — the colored path verbatim: full
+                 * SnowColor r/g/b, no fog term. SNOW_PRIM_BASE fallback =
+                 * MAP_EFFECTS_INFOS[1].field_21 {48,48,48} (all-equal —
+                 * the no-env boot is gray either way).                    */
+                const uint8_t *snowCol = R->env ? sh_env_snow_base(R->env)
+                                               : NULL;
+                primR = snowCol ? snowCol[0] : SNOW_PRIM_BASE;
+                primG = snowCol ? snowCol[1] : SNOW_PRIM_BASE;
+                primB = snowCol ? snowCol[2] : SNOW_PRIM_BASE;
+            }
             int zHalf = otz >> 1;
             if (p->state >= 2) {
                 if (p->state < 31) {
-                    prim -= (prim * (int)p->state) >> 5;   /* resting fade  */
-                    prim &= 0xFF;                          /* engine u8     */
+                    primR -= (primR * (int)p->state) >> 5;  /* resting fade  */
+                    primG -= (primG * (int)p->state) >> 5;
+                    primB -= (primB * (int)p->state) >> 5;
+                    primR &= 0xFF; primG &= 0xFF; primB &= 0xFF; /* engine u8 */
                 } else {
                     continue;              /* engine resets state and returns */
                 }
@@ -15015,7 +15038,8 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
             pe.fd.sx = (int)sx; pe.fd.sy = (int)sy;
             pe.fd.sizePx = size * snowScale;
             pe.fd.u0t = u0t; pe.fd.clutRow = clutRow;
-            pe.fd.prim = prim; pe.fd.depth = depth;
+            pe.fd.primR = primR; pe.fd.primG = primG; pe.fd.primB = primB;
+            pe.fd.depth = depth;
             post[nPost++] = pe; nFlake++;
 
             /* FOGPOC_SNOWDUMP: debug — flake world/screen/occlusion state */
@@ -15025,9 +15049,9 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                           ? -1 : (fd_depth_ge_z(depth, fb, px, py) ? 1 : 0);
                 fprintf(R->snowDump,
                         "flake i=%d state=%d wx=%.3f wy=%.3f wz=%.3f sx=%d sy=%d "
-                        "depth=%.3f otz=%d clut=%d prim=%d occ=%d\n",
+                        "depth=%.3f otz=%d clut=%d prim=%d,%d,%d occ=%d\n",
                         i, p->state, wx, wy, wz, px, py, depth, otz, clutRow,
-                        prim, occ);
+                        primR, primG, primB, occ);
             }
         }
 
