@@ -2996,7 +2996,8 @@ static int sh_node_ot_base(const JValue *node) {
 
 /* walk a mesh node (recursive; composes transforms) */
 static void glb_walk_node(Glb *g, const JValue *nodes, int nodeIdx, mat4 parent,
-                          SceneBuild *sb, const JValue *meshes, int depth) {
+                          SceneBuild *sb, const JValue *meshes, int depth,
+                          int *path, int pathLen) {
     const JValue *node = jat(nodes, nodeIdx);
     if (!node) return;
     /* W55 (a1q-F1): the glTF 2.0 node hierarchy MUST be acyclic (spec §5.24
@@ -3010,6 +3011,21 @@ static void glb_walk_node(Glb *g, const JValue *nodes, int nodeIdx, mat4 parent,
      * the file's JSON parser uses (jparse_value); every legit rip tree is
      * <= 4 deep (root -> instance -> mesh), so nothing real is clipped. */
     if (depth > 64) return;
+    /* W65 (hostile battery): the depth cap alone does NOT terminate a
+     * cycle's PATH EXPLOSION — a mutual A<->B cycle keeps every original
+     * child list intact, so the walk re-emits the whole subtree on every
+     * path down to depth 64 (branch^64 appends — observed as unbounded
+     * memory growth / OOM-SIGKILL on the cyclic hostile mutants, identical
+     * pre- and post-W63). Per-path ANCESTOR membership now cuts the cycle:
+     * a node is skipped only when it is its OWN ANCESTOR on this path, so a
+     * legit multi-parent DAG (a node shared by several parents — legal in
+     * glTF 2.0) still renders on every path, and any true cycle (every
+     * cycle revisits an ancestor) terminates. The residual hostile class
+     * (an ACYCLIC wide DAG of depth 64) stays depth-capped exactly as W55
+     * accepted it. path[] holds <= 65 indices (depth 0..64). */
+    for (int i = 0; i < pathLen; i++)
+        if (path[i] == nodeIdx) return;
+    path[pathLen] = nodeIdx;
     mat4 local = node_matrix(node);
     mat4 world = mat4_mul(&parent, &local);
     int meshIdx = jint(node, "mesh", -1);
@@ -3094,7 +3110,7 @@ static void glb_walk_node(Glb *g, const JValue *nodes, int nodeIdx, mat4 parent,
     int nc = jcount(children);
     for (int c = 0; c < nc; c++)
         glb_walk_node(g, nodes, (int)jat(children, c)->num, world, sb, meshes,
-                      depth + 1);
+                      depth + 1, path, pathLen + 1);
 }
 
 /* full GLB -> Scene load. Returns 1 on success. */
@@ -3135,8 +3151,10 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
         glb_close(&g); return 0;
     }
     mat4 ident = mat4_identity();
+    int walkPath[65];
     for (int i = 0; i < nRoots; i++)
-        glb_walk_node(&g, nodes, (int)jat(roots, i)->num, ident, &sb, meshes, 0);
+        glb_walk_node(&g, nodes, (int)jat(roots, i)->num, ident, &sb, meshes, 0,
+                      walkPath, 0);
 
     if (sb.itn == 0) {
         /* v43 (E-03-3): same quiet contract as above                  */
