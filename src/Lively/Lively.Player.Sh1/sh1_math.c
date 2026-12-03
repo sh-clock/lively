@@ -1,0 +1,208 @@
+/* ==================================================================== */
+/* MATH — v3 / mat4 (three.js conventions) + quaternion (camdat camera)   */
+/* ==================================================================== */
+typedef struct { float x, y, z; } v3;
+static v3 v3_sub(v3 a, v3 b) { v3 r = {a.x - b.x, a.y - b.y, a.z - b.z}; return r; }
+static v3 v3_add(v3 a, v3 b) { v3 r = {a.x + b.x, a.y + b.y, a.z + b.z}; return r; }
+static v3 v3_scale(v3 a, float s) { v3 r = {a.x * s, a.y * s, a.z * s}; return r; }
+static float v3_dot(v3 a, v3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static v3 v3_cross(v3 a, v3 b) {
+    v3 r = {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+    return r;
+}
+static float v3_len(v3 a) { return sqrtf(v3_dot(a, a)); }
+static v3 v3_norm(v3 a) {
+    float l = v3_len(a);
+    if (l > 1e-9f) return v3_scale(a, 1.0f / l);
+    v3 d = {0.0f, 0.0f, -1.0f}; /* normSafe default (camtrack convention) */
+    return d;
+}
+static float v3_dist(v3 a, v3 b) { return v3_len(v3_sub(a, b)); }
+
+/* column-major 4x4 like glTF/three.js: m[c*4+r] */
+typedef struct { float m[16]; } mat4;
+
+static mat4 mat4_identity(void) {
+    mat4 r; memset(&r, 0, sizeof(r));
+    r.m[0] = r.m[5] = r.m[10] = r.m[15] = 1.0f;
+    return r;
+}
+static mat4 mat4_mul(const mat4 *a, const mat4 *b) { /* a*b, column-major */
+    mat4 r;
+    for (int c = 0; c < 4; c++)
+        for (int rr = 0; rr < 4; rr++) {
+            float s = 0;
+            for (int k = 0; k < 4; k++) s += a->m[k * 4 + rr] * b->m[c * 4 + k];
+            r.m[c * 4 + rr] = s;
+        }
+    return r;
+}
+
+/* ---- quaternion (three.js semantics) --------------------------------- */
+typedef struct { float x, y, z, w; } Quat;
+static Quat quat_id(void) { Quat q = {0, 0, 0, 1}; return q; }
+static float quat_dot(Quat a, Quat b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+static Quat quat_neg(Quat q) {
+    Quat r = {-q.x, -q.y, -q.z, -q.w};
+    return r;
+}
+static Quat quat_norm(Quat q) {
+    float l = sqrtf(quat_dot(q, q));
+    if (l > 1e-12f) { q.x /= l; q.y /= l; q.z /= l; q.w /= l; }
+    return q;
+}
+/* Hamilton product a*b (three.js Quaternion.multiply order) */
+static Quat quat_mul(Quat a, Quat b) {
+    Quat r;
+    r.w = a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z;
+    r.x = a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y;
+    r.y = a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x;
+    r.z = a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w;
+    return r;
+}
+static double quat_angle_to(Quat a, Quat b) {
+    /* three.js: 2 * acos(clamp(|dot|, -1, 1)) */
+    double d = (double)quat_dot(a, b);
+    if (d > 1.0) d = 1.0;
+    if (d < -1.0) d = -1.0;
+    return 2.0 * acos(fabs(d));
+}
+/* three.js Quaternion.slerp: this=qA rotates toward qB by t (mathematically
+ * the standard slerp with sign fix + linear blend near 0 angle) */
+static Quat quat_slerp(Quat a, Quat b, float t) {
+    if (t <= 0.0f) return a;
+    if (t >= 1.0f) return b;
+    double cosHalf = (double)quat_dot(a, b);
+    Quat target = b;
+    if (cosHalf < 0) {
+        target = quat_neg(b);
+        cosHalf = -cosHalf;
+    }
+    if (cosHalf >= 1.0) return a; /* identical */
+    double sqrSinHalf = 1.0 - cosHalf * cosHalf;
+    if (sqrSinHalf <= 1e-12) {   /* three.js Number.EPSILON branch: lerp */
+        Quat r;
+        float s = 1.0f - t;
+        r.x = s * a.x + t * target.x;
+        r.y = s * a.y + t * target.y;
+        r.z = s * a.z + t * target.z;
+        r.w = s * a.w + t * target.w;
+        return quat_norm(r);
+    }
+    double sinHalf = sqrt(sqrSinHalf);
+    double halfTheta = atan2(sinHalf, cosHalf);
+    double ratioA = sin((1.0 - t) * halfTheta) / sinHalf;
+    double ratioB = sin((double)t * halfTheta) / sinHalf;
+    Quat r;
+    r.x = (float)((double)a.x * ratioA + (double)target.x * ratioB);
+    r.y = (float)((double)a.y * ratioA + (double)target.y * ratioB);
+    r.z = (float)((double)a.z * ratioA + (double)target.z * ratioB);
+    r.w = (float)((double)a.w * ratioA + (double)target.w * ratioB);
+    return r;
+}
+
+/* three.js Matrix4.lookAt(eye, target, up=(0,1,0)) -> camera MODEL
+ * quaternion (z = normalize(eye-target), x = norm(cross(up,z)),
+ * y = cross(z,x); the parallel-up fallback perturbs z exactly like
+ * three.js r170). */
+static Quat quat_from_lookat(v3 eye, v3 target) {
+    v3 up = {0.0f, 1.0f, 0.0f};
+    v3 z = v3_sub(eye, target);
+    if (v3_dot(z, z) == 0.0f) { z.z += 1.0f; }  /* three.js: eye==target */
+    z = v3_norm(z);
+    v3 x = v3_cross(up, z);
+    if (v3_dot(x, x) == 0.0f) {
+        /* up parallel to z — three.js perturbs z and retries */
+        if (fabsf(up.z) == 1.0f) { z.x += 0.0001f; }
+        else                     { z.z += 0.0001f; }
+        z = v3_norm(z);
+        x = v3_cross(up, z);
+    }
+    x = v3_norm(x);
+    v3 y = v3_cross(z, x);
+
+    /* rotation matrix with columns x|y|z -> quaternion (Shepperd) */
+    float m00 = x.x, m10 = x.y, m20 = x.z;   /* column 0 */
+    float m01 = y.x, m11 = y.y, m21 = y.z;   /* column 1 */
+    float m02 = z.x, m12 = z.y, m22 = z.z;   /* column 2 */
+    float tr = m00 + m11 + m22;
+    Quat q;
+    if (tr > 0.0f) {
+        float s = sqrtf(tr + 1.0f) * 2.0f;
+        q.w = 0.25f * s;
+        q.x = (m21 - m12) / s;
+        q.y = (m02 - m20) / s;
+        q.z = (m10 - m01) / s;
+    } else if (m00 > m11 && m00 > m22) {
+        float s = sqrtf(1.0f + m00 - m11 - m22) * 2.0f;
+        q.w = (m21 - m12) / s;
+        q.x = 0.25f * s;
+        q.y = (m01 + m10) / s;
+        q.z = (m02 + m20) / s;
+    } else if (m11 > m22) {
+        float s = sqrtf(1.0f + m11 - m00 - m22) * 2.0f;
+        q.w = (m02 - m20) / s;
+        q.x = (m01 + m10) / s;
+        q.y = 0.25f * s;
+        q.z = (m12 + m21) / s;
+    } else {
+        float s = sqrtf(1.0f + m22 - m00 - m11) * 2.0f;
+        q.w = (m10 - m01) / s;
+        q.x = (m02 + m20) / s;
+        q.y = (m12 + m21) / s;
+        q.z = 0.25f * s;
+    }
+    return quat_norm(q);
+}
+
+/* three.js Euler order 'YXZ' (angles in radians): q = qY * qX * qZ */
+static Quat quat_from_euler_yxz(float pitchRad, float yawRad, float rollRad) {
+    Quat qy; /* around Y */
+    qy.w = cosf(yawRad * 0.5f);  qy.x = 0.0f;
+    qy.y = sinf(yawRad * 0.5f);  qy.z = 0.0f;
+    Quat qx; /* around X */
+    qx.w = cosf(pitchRad * 0.5f); qx.x = sinf(pitchRad * 0.5f);
+    qx.y = 0.0f;                  qx.z = 0.0f;
+    Quat qz; /* around Z */
+    qz.w = cosf(rollRad * 0.5f); qz.x = 0.0f; qz.y = 0.0f;
+    qz.z = sinf(rollRad * 0.5f);
+    return quat_mul(qy, quat_mul(qx, qz));
+}
+
+/* camera-basis axes from a camera MODEL quaternion (columns of the
+ * rotation matrix); the camera looks along -Z. */
+static void quat_axes(Quat q, v3 *outX, v3 *outY, v3 *outZ) {
+    float x = q.x, y = q.y, z = q.z, w = q.w;
+    outX->x = 1 - 2 * (y * y + z * z); outX->y = 2 * (x * y + w * z); outX->z = 2 * (x * z - w * y);
+    outY->x = 2 * (x * y - w * z);     outY->y = 1 - 2 * (x * x + z * z); outY->z = 2 * (y * z + w * x);
+    outZ->x = 2 * (x * z + w * y);     outZ->y = 2 * (y * z - w * x);     outZ->z = 1 - 2 * (x * x + y * y);
+}
+
+/* view matrix (matrixWorldInverse) from camera pos + model quaternion:
+ * view = R^T * T(-pos) — rotation ROWS = camera basis axes (X, Y, Z),
+ * translation component c = -dot(axis_c, pos)                              */
+static mat4 mat4_view_from_quat(v3 pos, Quat q) {
+    v3 X, Y, Z;
+    quat_axes(q, &X, &Y, &Z);
+    mat4 r;
+    r.m[0] = X.x; r.m[4] = X.y; r.m[8]  = X.z; r.m[12] = -v3_dot(X, pos);
+    r.m[1] = Y.x; r.m[5] = Y.y; r.m[9]  = Y.z; r.m[13] = -v3_dot(Y, pos);
+    r.m[2] = Z.x; r.m[6] = Z.y; r.m[10] = Z.z; r.m[14] = -v3_dot(Z, pos);
+    r.m[3] = 0;   r.m[7] = 0;   r.m[11] = 0;   r.m[15] = 1.0f;
+    return r;
+}
+
+/* three.js PerspectiveCamera.updateProjectionMatrix — exact */
+static mat4 mat4_perspective(float fovYDeg, float aspect, float zn, float zf) {
+    float f = 1.0f / tanf(fovYDeg * (float)M_PI / 180.0f / 2.0f);
+    mat4 r; memset(&r, 0, sizeof(r));
+    r.m[0]  = f / aspect;
+    r.m[5]  = f;
+    r.m[10] = (zf + zn) / (zn - zf);
+    r.m[11] = -1.0f;
+    r.m[14] = (2.0f * zf * zn) / (zn - zf);
+    return r;
+}
+

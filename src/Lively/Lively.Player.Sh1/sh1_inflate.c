@@ -1,0 +1,329 @@
+/* ==================================================================== */
+/* INFLATE (RFC 1951) + PNG DECODER — in-app GLTF texture decoding        */
+/* (self-contained: no zlib dependency; puff-style bit-by-bit decode is   */
+/*  fast enough for the 26 small room textures even on ARM)              */
+/* ==================================================================== */
+typedef struct {
+    const uint8_t *in;  size_t inN, inPos;
+    uint32_t bitbuf;    int bitcnt;
+    uint8_t *out;       size_t outN, outPos;
+    int failed;
+} InflateState;
+
+static int inf_bits(InflateState *s, int need) {
+    long val = (long)(s->bitbuf & ((1u << need) - 1u));
+    int got = s->bitcnt;
+    while (got < need) {
+        if (s->inPos >= s->inN) { s->failed = 1; return -1; }
+        s->bitbuf |= (uint32_t)s->in[s->inPos++] << got;
+        got += 8;
+    }
+    val = (long)(s->bitbuf & (((uint32_t)1 << need) - 1u));
+    s->bitbuf >>= need;
+    s->bitcnt = got - need;
+    /* keep bitbuf small so the (1u<<need) masks above don't overflow: need<=13 */
+    return (int)val;
+}
+
+/* canonical Huffman decoder */
+typedef struct { short count[16]; short sym[288]; } Huff;
+
+static void huff_build(Huff *h, const short *lengths, int n) {
+    for (int i = 0; i < 16; i++) h->count[i] = 0;
+    for (int i = 0; i < n; i++) h->count[lengths[i]]++;
+    short offs[16];
+    offs[0] = offs[1] = 0;
+    for (int len = 1; len < 15; len++)
+        offs[len + 1] = (short)(offs[len] + h->count[len]);
+    for (int i = 0; i < n; i++)
+        if (lengths[i]) h->sym[offs[lengths[i]]++] = (short)i;
+}
+static int huff_decode(InflateState *s, const Huff *h) {
+    int code = 0, first = 0, index = 0;
+    for (int len = 1; len <= 15; len++) {
+        int b = inf_bits(s, 1);
+        if (b < 0) return -1;
+        code |= b;
+        int count = h->count[len];
+        if (code - count < first)
+            return h->sym[index + (code - first)];
+        index += count;
+        first += count;
+        first <<= 1;
+        code <<= 1;
+    }
+    s->failed = 1;
+    return -1;
+}
+
+static const short LEN_BASE[29] = {
+    3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258 };
+static const short LEN_EXTRA[29] = {
+    0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0 };
+static const short DIST_BASE[30] = {
+    1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577 };
+static const short DIST_EXTRA[30] = {
+    0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13 };
+
+static int inflate_codes(InflateState *s, const Huff *lc, const Huff *dc) {
+    for (;;) {
+        int sym = huff_decode(s, lc);
+        if (sym < 0) return 0;
+        if (sym < 256) {
+            if (s->outPos >= s->outN) { s->outN += 4096; s->out = (uint8_t *)realloc(s->out, s->outN); }
+            s->out[s->outPos++] = (uint8_t)sym;
+        } else if (sym == 256) {
+            return 1;
+        } else {
+            sym -= 257;
+            if (sym >= 29) { s->failed = 1; return 0; }
+            int len = LEN_BASE[sym];
+            int extra = LEN_EXTRA[sym];
+            if (extra) { int e = inf_bits(s, extra); if (e < 0) return 0; len += e; }
+            int dsym = huff_decode(s, dc);
+            if (dsym < 0) return 0;
+            if (dsym >= 30) { s->failed = 1; return 0; }
+            int dist = DIST_BASE[dsym];
+            int dextra = DIST_EXTRA[dsym];
+            if (dextra) { int e = inf_bits(s, dextra); if (e < 0) return 0; dist += e; }
+            if ((size_t)dist > s->outPos) { s->failed = 1; return 0; }
+            if (s->outPos + (size_t)len > s->outN) {
+                while (s->outPos + (size_t)len > s->outN) s->outN += 4096;
+                s->out = (uint8_t *)realloc(s->out, s->outN);
+            }
+            for (int i = 0; i < len; i++) {
+                s->out[s->outPos] = s->out[s->outPos - (size_t)dist];
+                s->outPos++;
+            }
+        }
+    }
+}
+
+static int inflate_fixed(InflateState *s) {
+    short lengths[288];
+    for (int i = 0; i < 144; i++) lengths[i] = 8;
+    for (int i = 144; i < 256; i++) lengths[i] = 9;
+    for (int i = 256; i < 280; i++) lengths[i] = 7;
+    for (int i = 280; i < 288; i++) lengths[i] = 8;
+    Huff lc; huff_build(&lc, lengths, 288);
+    short dlengths[30];
+    for (int i = 0; i < 30; i++) dlengths[i] = 5;
+    Huff dc; huff_build(&dc, dlengths, 30);
+    return inflate_codes(s, &lc, &dc);
+}
+
+static int inflate_dynamic(InflateState *s) {
+    static const short ORDER[19] =
+        {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
+    int nlit = inf_bits(s, 5);  if (nlit < 0) return 0;
+    int ndist = inf_bits(s, 5); if (ndist < 0) return 0;
+    int ncode = inf_bits(s, 4); if (ncode < 0) return 0;
+    nlit += 257; ndist += 1; ncode += 4;
+    if (nlit > 286 || ndist > 30) { s->failed = 1; return 0; }
+    short lengths[320];
+    memset(lengths, 0, sizeof(lengths));
+    for (int i = 0; i < ncode; i++) {
+        int b = inf_bits(s, 3); if (b < 0) return 0;
+        lengths[ORDER[i]] = (short)b;
+    }
+    /* build the code-length Huffman tree */
+    Huff cl;
+    huff_build(&cl, lengths, 19);
+    int n = 0;
+    while (n < nlit + ndist) {
+        int sym = huff_decode(s, &cl);
+        if (sym < 0) return 0;
+        if (sym < 16) {
+            lengths[n++] = (short)sym;
+        } else if (sym == 16) {
+            if (n == 0) { s->failed = 1; return 0; }
+            int rep = inf_bits(s, 2); if (rep < 0) return 0;
+            rep += 3;
+            short prev = lengths[n - 1];
+            while (rep-- && n < nlit + ndist) lengths[n++] = prev;
+        } else if (sym == 17) {
+            int rep = inf_bits(s, 3); if (rep < 0) return 0;
+            rep += 3;
+            while (rep-- && n < nlit + ndist) lengths[n++] = 0;
+        } else { /* 18 */
+            int rep = inf_bits(s, 7); if (rep < 0) return 0;
+            rep += 11;
+            while (rep-- && n < nlit + ndist) lengths[n++] = 0;
+        }
+    }
+    if (lengths[256] == 0) { s->failed = 1; return 0; }
+    Huff lc; huff_build(&lc, lengths, nlit);
+    Huff dc; huff_build(&dc, lengths + nlit, ndist);
+    return inflate_codes(s, &lc, &dc);
+}
+
+/* raw DEFLATE stream decode (zlib wrapper: 2-byte hdr + adler32 trailer) */
+static uint8_t *inflate_zlib(const uint8_t *in, size_t inN, size_t *outN) {
+    if (inN < 6) return NULL;
+    /* zlib header: CMF/FLG — check CM=8, FCHECK (ignore FDICT: rips never use it) */
+    if ((in[0] & 0x0F) != 8 || ((in[0] << 8) | in[1]) % 31 != 0) return NULL;
+    if (in[1] & 0x20) return NULL; /* FDICT unsupported (not produced by encoders) */
+    InflateState s;
+    memset(&s, 0, sizeof(s));
+    s.in = in + 2; s.inN = inN - 2 - 4;  /* skip trailing adler32 */
+    s.out = (uint8_t *)malloc(4096); s.outN = 4096;
+    int final = 0;
+    while (!final) {
+        final = inf_bits(&s, 1);
+        if (final < 0) break;
+        int type = inf_bits(&s, 2);
+        if (type < 0) break;
+        if (type == 0) {
+            /* stored block: realign to byte boundary */
+            s.bitbuf = 0; s.bitcnt = 0;
+            if (s.inPos + 4 > s.inN) { s.failed = 1; break; }
+            unsigned len = (unsigned)s.in[s.inPos] | ((unsigned)s.in[s.inPos + 1] << 8);
+            unsigned nlen = (unsigned)s.in[s.inPos + 2] | ((unsigned)s.in[s.inPos + 3] << 8);
+            s.inPos += 4;
+            if (len != (~nlen & 0xFFFF)) { s.failed = 1; break; }
+            if (s.inPos + len > s.inN) { s.failed = 1; break; }
+            while (s.outPos + len > s.outN) { s.outN *= 2; s.out = (uint8_t *)realloc(s.out, s.outN); }
+            memcpy(s.out + s.outPos, s.in + s.inPos, len);
+            s.outPos += len; s.inPos += len;
+        } else if (type == 1) {
+            if (!inflate_fixed(&s)) { s.failed = 1; break; }
+        } else if (type == 2) {
+            if (!inflate_dynamic(&s)) { s.failed = 1; break; }
+        } else {
+            s.failed = 1; break;
+        }
+        if (s.failed) break;
+    }
+    if (s.failed) { free(s.out); return NULL; }
+    *outN = s.outPos;
+    return s.out;
+}
+
+/* PNG decoder: 8-bit RGB/RGBA/palette/gray, non-interlaced (glTF rips).
+ * Returns RGBA8 (w*h*4) or NULL. */
+static uint8_t *png_decode_rgba(const uint8_t *d, size_t n, int *wOut, int *hOut) {
+    static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (n < 8 || memcmp(d, sig, 8) != 0) return NULL;
+    size_t p = 8;
+    int w = 0, h = 0, depth = 0, ctype = 0, interlace = 0;
+    uint8_t *idat = NULL; size_t idatN = 0, idatCap = 0;
+    uint8_t palette[256 * 3]; int palN = 0;
+    uint8_t trns[256]; int trnsN = 0;
+    while (p + 8 <= n) {
+        uint32_t len = ((uint32_t)d[p] << 24) | ((uint32_t)d[p+1] << 16) |
+                       ((uint32_t)d[p+2] << 8) | d[p+3];
+        const char *typ = (const char *)d + p + 4;
+        const uint8_t *data = d + p + 8;
+        /* v48 (PNG-1): a chunk whose declared length runs past the buffer
+         * early-returns — but idat (the heap buffer accumulated from any
+         * prior IDAT chunks) was NOT freed on this path (every other
+         * failure path frees it); free it here like the rest. */
+        if (p + 8 + (size_t)len + 4 > n) { free(idat); return NULL; }
+        if (!memcmp(typ, "IHDR", 4) && len >= 13) {
+            w = (int)(((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
+                      ((uint32_t)data[2] << 8) | data[3]);
+            h = (int)(((uint32_t)data[4] << 24) | ((uint32_t)data[5] << 16) |
+                      ((uint32_t)data[6] << 8) | data[7]);
+            depth = data[8]; ctype = data[9];
+            interlace = data[12];
+        } else if (!memcmp(typ, "PLTE", 4)) {
+            palN = (int)(len / 3);
+            if (palN > 256) palN = 256;
+            memcpy(palette, data, (size_t)palN * 3);
+        } else if (!memcmp(typ, "tRNS", 4)) {
+            trnsN = (int)(len < 256 ? len : 256);
+            memcpy(trns, data, (size_t)trnsN);
+        } else if (!memcmp(typ, "IDAT", 4)) {
+            if (idatN + len > idatCap) {
+                idatCap = (idatN + len) * 2 + 1024;
+                idat = (uint8_t *)realloc(idat, idatCap);
+            }
+            memcpy(idat + idatN, data, len);
+            idatN += len;
+        } else if (!memcmp(typ, "IEND", 4)) {
+            break;
+        }
+        p += 8 + len + 4;
+    }
+    if (!idat || w <= 0 || h <= 0 || interlace != 0 || depth != 8) { free(idat); return NULL; }
+    int channels = ctype == 6 ? 4 : ctype == 2 ? 3 : ctype == 3 ? 1 : ctype == 0 ? 1 : ctype == 4 ? 2 : -1;
+    if (channels < 0) { free(idat); return NULL; }
+    /* v48 (PNG-2): color-type-3 (palette) without a usable PLTE — palN 0
+     * (chunk missing, or shorter than one RGB entry) — used to decode
+     * "successfully" with palette[idx*3..] read UNINITIALIZED (the
+     * idx >= palN clamp routes every index to palette[0..2], stack
+     * garbage painted as the texture). A paletted image without a
+     * palette is spec-invalid; fail the decode like the other
+     * invalid-PNG cases. (palN >= 1 keeps the clamp: palette[0..2] is
+     * then initialized.) */
+    if (ctype == 3 && palN == 0) { free(idat); return NULL; }
+
+    size_t rawN = 0;
+    uint8_t *raw = inflate_zlib(idat, idatN, &rawN);
+    free(idat);
+    if (!raw) return NULL;
+
+    size_t stride = (size_t)w * (size_t)channels;
+    if (rawN < (stride + 1) * (size_t)h) { free(raw); return NULL; }
+
+    /* un-filter */
+    uint8_t *lines = (uint8_t *)malloc(stride * (size_t)h);
+    for (int y = 0; y < h; y++) {
+        const uint8_t *src = raw + (size_t)y * (stride + 1);
+        uint8_t filter = src[0];
+        const uint8_t *cur = src + 1;
+        uint8_t *dst = lines + (size_t)y * stride;
+        const uint8_t *prev = y > 0 ? lines + (size_t)(y - 1) * stride : NULL;
+        for (size_t x = 0; x < stride; x++) {
+            int a = x >= (size_t)channels ? dst[x - (size_t)channels] : 0;
+            int b = prev ? prev[x] : 0;
+            int c = (prev && x >= (size_t)channels) ? prev[x - (size_t)channels] : 0;
+            int v = cur[x];
+            switch (filter) {
+            case 0: dst[x] = (uint8_t)v; break;
+            case 1: dst[x] = (uint8_t)(v + a); break;
+            case 2: dst[x] = (uint8_t)(v + b); break;
+            case 3: dst[x] = (uint8_t)(v + ((a + b) >> 1)); break;
+            case 4: {
+                int pp = a + b - c;
+                int pa = pp > a ? pp - a : a - pp;
+                int pb = pp > b ? pp - b : b - pp;
+                int pc = pp > c ? pp - c : c - pp;
+                dst[x] = (uint8_t)(v + ((pa <= pb && pa <= pc) ? a : (pb <= pc) ? b : c));
+                break;
+            }
+            default: free(raw); free(lines); return NULL;
+            }
+        }
+    }
+    free(raw);
+
+    /* expand to RGBA8 */
+    uint8_t *rgba = (uint8_t *)malloc((size_t)w * h * 4);
+    for (int y = 0; y < h; y++) {
+        const uint8_t *line = lines + (size_t)y * stride;
+        uint8_t *dst = rgba + (size_t)y * w * 4;
+        for (int x = 0; x < w; x++) {
+            const uint8_t *px = line + (size_t)x * channels;
+            uint8_t r = 0, g = 0, b = 0, a = 255;
+            switch (ctype) {
+            case 6: r = px[0]; g = px[1]; b = px[2]; a = px[3]; break;
+            case 2: r = px[0]; g = px[1]; b = px[2]; break;
+            case 0: r = g = b = px[0]; break;
+            case 4: r = g = b = px[0]; a = px[1]; break;
+            case 3: {
+                int idx = px[0];
+                if (idx >= palN) idx = 0;
+                r = palette[idx * 3]; g = palette[idx * 3 + 1]; b = palette[idx * 3 + 2];
+                a = idx < trnsN ? trns[idx] : 255;
+                break;
+            }
+            }
+            dst[x * 4 + 0] = r; dst[x * 4 + 1] = g; dst[x * 4 + 2] = b; dst[x * 4 + 3] = a;
+        }
+    }
+    free(lines);
+    *wOut = w; *hOut = h;
+    return rgba;
+}
+

@@ -1,0 +1,322 @@
+/* ==================================================================== */
+/* MINI JSON PARSER (for the glTF chunk + camdat.json)                    */
+/* ==================================================================== */
+typedef enum { JV_NULL, JV_BOOL, JV_NUM, JV_STR, JV_ARR, JV_OBJ } JType;
+
+typedef struct JValue JValue;
+struct JValue {
+    JType type;
+    double num;
+    int boolean;
+    char *str;                 /* JV_STR (unescaped, NUL-terminated) */
+    char *key;                 /* JV_OBJ/ARR element key (NULL in arrays) */
+    JValue **items;            /* JV_ARR/JV_OBJ children */
+    int count;
+    int cap;
+};
+
+typedef struct {
+    const char *s;
+    size_t len, pos;
+    int depth;
+    JValue *root;
+    int failed;
+} JParser;
+
+static JValue *jnew(JType t) {
+    JValue *v = (JValue *)calloc(1, sizeof(JValue));
+    v->type = t;
+    return v;
+}
+static void jfree(JValue *v) {
+    if (!v) return;
+    for (int i = 0; i < v->count; i++) jfree(v->items[i]);
+    free(v->items);
+    free(v->str);
+    free(v->key);
+    free(v);
+}
+static void jpush(JValue *arr, char *key, JValue *child) {
+    if (arr->count >= arr->cap) {
+        arr->cap = arr->cap ? arr->cap * 2 : 8;
+        arr->items = (JValue **)realloc(arr->items, sizeof(JValue *) * (size_t)arr->cap);
+    }
+    arr->items[arr->count] = child;
+    if (key) child->key = key;
+    arr->count++;
+}
+
+static void jskip_ws(JParser *p) {
+    while (p->pos < p->len) {
+        char c = p->s[p->pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') p->pos++;
+        else break;
+    }
+}
+static JValue *jparse_value(JParser *p);
+
+static char *jparse_string_raw(JParser *p) {
+    if (p->pos >= p->len || p->s[p->pos] != '"') { p->failed = 1; return NULL; }
+    p->pos++;
+    size_t cap = 32, n = 0;
+    char *out = (char *)malloc(cap);
+    while (p->pos < p->len && p->s[p->pos] != '"') {
+        char c = p->s[p->pos++];
+        if (c == '\\' && p->pos < p->len) {
+            char e = p->s[p->pos++];
+            switch (e) {
+            case 'n': c = '\n'; break;
+            case 't': c = '\t'; break;
+            case 'r': c = '\r'; break;
+            case 'b': c = '\b'; break;
+            case 'f': c = '\f'; break;
+            case '/': c = '/';  break;
+            case '"': c = '"';  break;
+            case '\\': c = '\\'; break;
+            case 'u': {
+                if (p->pos + 4 > p->len) { p->failed = 1; free(out); return NULL; }
+                unsigned cp = 0;
+                for (int i = 0; i < 4; i++) {
+                    char h = p->s[p->pos++];
+                    cp <<= 4;
+                    if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
+                    else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
+                    else { p->failed = 1; free(out); return NULL; }
+                }
+                /* encode UTF-8 (surrogates: keep raw — glTF/camdat are ASCII) */
+                if (n + 4 >= cap) { cap = cap * 2 + 4; out = (char *)realloc(out, cap); }
+                if (cp < 0x80) out[n++] = (char)cp;
+                else if (cp < 0x800) {
+                    out[n++] = (char)(0xC0 | (cp >> 6));
+                    out[n++] = (char)(0x80 | (cp & 0x3F));
+                } else {
+                    out[n++] = (char)(0xE0 | (cp >> 12));
+                    out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                    out[n++] = (char)(0x80 | (cp & 0x3F));
+                }
+                continue;
+            }
+            default: p->failed = 1; free(out); return NULL;
+            }
+        }
+        if (n + 1 >= cap) { cap *= 2; out = (char *)realloc(out, cap); }
+        out[n++] = c;
+    }
+    if (p->pos >= p->len) { p->failed = 1; free(out); return NULL; }
+    p->pos++;  /* closing quote */
+    out[n] = 0;
+    return out;
+}
+
+static JValue *jparse_value(JParser *p) {
+    if (p->failed || p->depth > 64) { p->failed = 1; return NULL; }
+    jskip_ws(p);
+    if (p->pos >= p->len) { p->failed = 1; return NULL; }
+    char c = p->s[p->pos];
+    if (c == '{') {
+        p->pos++; p->depth++;
+        JValue *o = jnew(JV_OBJ);
+        jskip_ws(p);
+        if (p->pos < p->len && p->s[p->pos] == '}') { p->pos++; p->depth--; return o; }
+        for (;;) {
+            jskip_ws(p);
+            char *key = jparse_string_raw(p);
+            if (p->failed) { jfree(o); return NULL; }
+            jskip_ws(p);
+            if (p->pos >= p->len || p->s[p->pos] != ':') { free(key); jfree(o); p->failed = 1; return NULL; }
+            p->pos++;
+            JValue *child = jparse_value(p);
+            if (p->failed) { free(key); jfree(o); return NULL; }
+            jpush(o, key, child);
+            jskip_ws(p);
+            if (p->pos < p->len && p->s[p->pos] == ',') { p->pos++; continue; }
+            if (p->pos < p->len && p->s[p->pos] == '}') { p->pos++; p->depth--; return o; }
+            p->failed = 1; jfree(o); return NULL;
+        }
+    }
+    if (c == '[') {
+        p->pos++; p->depth++;
+        JValue *a = jnew(JV_ARR);
+        jskip_ws(p);
+        if (p->pos < p->len && p->s[p->pos] == ']') { p->pos++; p->depth--; return a; }
+        for (;;) {
+            JValue *child = jparse_value(p);
+            if (p->failed) { jfree(a); return NULL; }
+            jpush(a, NULL, child);
+            jskip_ws(p);
+            if (p->pos < p->len && p->s[p->pos] == ',') { p->pos++; continue; }
+            if (p->pos < p->len && p->s[p->pos] == ']') { p->pos++; p->depth--; return a; }
+            p->failed = 1; jfree(a); return NULL;
+        }
+    }
+    if (c == '"') {
+        char *s = jparse_string_raw(p);
+        if (p->failed) return NULL;
+        JValue *v = jnew(JV_STR);
+        v->str = s;
+        return v;
+    }
+    if (c == 't' && p->pos + 4 <= p->len && !strncmp(p->s + p->pos, "true", 4)) {
+        p->pos += 4;
+        JValue *v = jnew(JV_BOOL); v->boolean = 1; v->num = 1; return v;
+    }
+    if (c == 'f' && p->pos + 5 <= p->len && !strncmp(p->s + p->pos, "false", 5)) {
+        p->pos += 5;
+        JValue *v = jnew(JV_BOOL); v->boolean = 0; return v;
+    }
+    if (c == 'n' && p->pos + 4 <= p->len && !strncmp(p->s + p->pos, "null", 4)) {
+        p->pos += 4;
+        return jnew(JV_NULL);
+    }
+    /* number */
+    {
+        char buf[64]; size_t n = 0;
+        while (p->pos < p->len && n + 1 < sizeof buf) {
+            char d = p->s[p->pos];
+            if ((d >= '0' && d <= '9') || d == '-' || d == '+' || d == '.' ||
+                d == 'e' || d == 'E') {
+                buf[n++] = d; p->pos++;
+            } else break;
+        }
+        if (n == 0) { p->failed = 1; return NULL; }
+        buf[n] = 0;
+        JValue *v = jnew(JV_NUM);
+        v->num = strtod(buf, NULL);
+        return v;
+    }
+}
+
+static JValue *json_parse(const char *text, size_t len) {
+    JParser p;
+    p.s = text; p.len = len; p.pos = 0; p.depth = 0; p.failed = 0;
+    JValue *v = jparse_value(&p);
+    if (p.failed) { jfree(v); return NULL; }
+    return v;
+}
+
+/* accessors */
+static const JValue *jget(const JValue *obj, const char *key) {
+    if (!obj || obj->type != JV_OBJ) return NULL;
+    for (int i = 0; i < obj->count; i++)
+        if (obj->items[i]->key && !strcmp(obj->items[i]->key, key))
+            return obj->items[i];
+    return NULL;
+}
+static const JValue *jarr(const JValue *obj, const char *key) {
+    const JValue *v = jget(obj, key);
+    return (v && v->type == JV_ARR) ? v : NULL;
+}
+static const JValue *jat(const JValue *arr, int i) {
+    if (!arr || arr->type != JV_ARR || i < 0 || i >= arr->count) return NULL;
+    return arr->items[i];
+}
+static int jcount(const JValue *arr) {
+    return (arr && arr->type == JV_ARR) ? arr->count : 0;
+}
+static double jnum(const JValue *obj, const char *key, double def) {
+    const JValue *v = jget(obj, key);
+    return (v && v->type == JV_NUM) ? v->num : def;
+}
+/* v6 (W63): defined double->int32 for JSON fields — (int) of an
+ * out-of-range/NaN double is UB (C11 6.3.1.4; the same class juint's
+ * v31.4 note below documents), and a hostile GLB JSON chunk can carry
+ * 1e999 (strtod -> inf; the mini parser's charset keeps e/E). Every
+ * jint/jintb field (SH1X chunkX/minX/env field16-17, waterZones enabled,
+ * tv clut, glTF bufferView/byteLength/indices, ...) is engine-internal
+ * host-side data — no console ground truth exists for JSON parsing, so
+ * the defined behavior replicates the practical x86-64 cvttsd2si result
+ * EXACTLY (the "integer indefinite" INT_MIN for EVERY non-fitting
+ * value; trunc toward zero in range): byte-identical to every validated
+ * build for all inputs, on any conformant host. */
+static int jd2i(double d) {
+    if (!(d > -2147483649.0 && d < 2147483648.0)) return INT_MIN;
+    return (int)d;   /* in range: truncate toward zero (defined) */
+}
+static int jint(const JValue *obj, const char *key, int def) {
+    const JValue *v = jget(obj, key);
+    return (v && v->type == JV_NUM) ? jd2i(v->num) : def;
+}
+static unsigned juint(const JValue *obj, const char *key, unsigned def) {
+    /* v31.4 (17-FIX1): UNSIGNED JSON fields — the tvNoise LCG constants
+     * exceed INT_MAX (0xA547B39E = 2772939678, 0x892D719C, 0xC65A4B97);
+     * jint's `(int)v->num` is an out-of-range double->int conversion
+     * (UB — this build yields INT_MIN 0x80000000 for ALL THREE), which
+     * degenerated the whole LCG into the fixed point 70000000/80000000:
+     * every TV noise draw returned 0, so all state-2/3 durations used
+     * the SAME (0>>5)+base and the (LCG%17)*10 jumps never varied. The
+     * double->long long->unsigned chain is defined for the full u32
+     * range (and negatives wrap modulo 2^32 like the engine).
+     * w64-s2: the v31.4 chain still had the i64 hole (w3's PR #286
+     * residual): a hostile GLB JSON field outside the i64 range
+     * (1e999 -> strtod inf; |d| >= 2^63) makes `(long long)d` UB
+     * (C11 6.3.1.4 — UBSAN float-cast-overflow on the juint cast,
+     * reproduced on SPU0401 with lcgA=1e999). jd2i's doctrine applies: no console
+     * ground truth exists for host-side JSON parsing — replicate the
+     * practical x86-64 cvttsd2si result EXACTLY: the i64 "integer
+     * indefinite" 0x8000000000000000, whose low-32 (the (unsigned)
+     * truncation) is 0. In-range values (incl. negative wrap) are
+     * unchanged — byte-identical on every validated build.           */
+    const JValue *v = jget(obj, key);
+    if (!(v && v->type == JV_NUM)) return def;
+    double d = v->num;
+    if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0))
+        return 0;               /* out of i64 / NaN -> the x86 low-32 = 0 */
+    return (unsigned)(long long)d;
+}
+static int jintb(const JValue *obj, const char *key, int def) {
+    /* v27: SH1X fields accept JSON booleans too (isExterior/enabled/
+     * alternate are emitted as true/false by the ripper; jint's strict
+     * JV_NUM test silently took the default for them) */
+    const JValue *v = jget(obj, key);
+    return (v && (v->type == JV_NUM || v->type == JV_BOOL)) ? jd2i(v->num) : def;
+}
+/* w63 (f2, ex-W62-B "camdat env clamping"): JS ToInt32 — the `v | 0` of
+ * the camtrack editor's sanitizeEnv/sanitizeTrack clamps (camtrack.html:
+ * 6880/6920-6930: Math.max(0, Math.min(20, raw.pair[0] | 0)) etc). The C
+ * mirror used to feed the raw JV_NUM double to `(int)`: a JSON 1e999
+ * parses via strtod to inf (the mini parser's charset keeps e/E —
+ * jparse_value), and (int)inf is OUT OF RANGE for the cast — UBSAN
+ * float-cast-overflow (fog_poc.c:3870 pair cast, :580 jint), and where
+ * the x86-64 cvttsd2si yields INT_MIN the -1..8/-1..6 clamps landed on
+ * -1 where the editor's ToInt32(inf)=0 lands on 0 — the same hand-edited
+ * file booted different weather in the editor preview and the engine
+ * (probed: pair [1e999,0] wt 1e999 -> engine {-1,-1... -1} vs editor
+ * {0,0... 0}). This is the defined ECMA-262 conversion: non-finite -> 0;
+ * finite in int32 -> trunc; finite out of int32 -> wrap mod 2^32 — then
+ * the field clamps behave exactly like the editor for EVERY number. */
+static int js_toint32(double v) {
+    double t;
+    if (!isfinite(v)) return 0;                 /* ToInt32(NaN/Inf) = 0 */
+    t = trunc(v);
+    if (t >= -2147483648.0 && t <= 2147483647.0) return (int)t;
+    t = fmod(t, 4294967296.0);                   /* wrap into [0, 2^32) */
+    if (t < 0) t += 4294967296.0;
+    if (t >= 2147483648.0) t -= 4294967296.0;    /* ...then to int32    */
+    return (int)t;
+}
+/* jint's editor-parity twin: JV_NUM-gated js_toint32 — the sanitizeEnv/
+ * sanitizeTrack-mirror fields only (the ordinary jint stays raw for the
+ * engine-internal GLB fields, whose out-of-domain contract is "ignore"). */
+static int jint32(const JValue *obj, const char *key, int def) {
+    const JValue *v = jget(obj, key);
+    return (v && v->type == JV_NUM) ? js_toint32(v->num) : def;
+}
+static const char *jstr(const JValue *obj, const char *key, const char *def) {
+    const JValue *v = jget(obj, key);
+    return (v && v->type == JV_STR) ? v->str : def;
+}
+static int jbool(const JValue *obj, const char *key, int def) {
+    const JValue *v = jget(obj, key);
+    return (v && v->type == JV_BOOL) ? v->boolean : def;
+}
+/* vec3 array-of-numbers reader -> v3 {x,y,z} */
+static int jvec3(const JValue *obj, const char *key, float out[3]) {
+    const JValue *a = jarr(obj, key);
+    if (jcount(a) < 3) return 0;
+    out[0] = (float)jat(a, 0)->num;
+    out[1] = (float)jat(a, 1)->num;
+    out[2] = (float)jat(a, 2)->num;
+    return 1;
+}
+

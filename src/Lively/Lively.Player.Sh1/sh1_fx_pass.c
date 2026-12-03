@@ -1,0 +1,287 @@
+/* ==================================================================== */
+/* v26 fx_pass — the SH1X v3 FX paint (flare + shimmer + anims).        */
+/* Engine references (VERBATIM, silent-hill-decomp):
+ *  shLensFlareExec/Draw/SetLightSeed/Effect_Draw/LightCenterIsVisible/
+ *  MakeEffectTargetRate/SpriteXYSet/GreySet + func_8008E5B4/E794/EA68 +
+ *  LensFlare_WaterZoneGet — src/bodyprog/gfx/lens_flare.c.
+ *  WorldEnvRender_LightScreenInfoGet/AngleGet/PositionGet — src/bodyprog/
+ *  world/lighting.c:203-292. Prop drivers — map overlay scripts (see
+ *  docs/SH1X_EXTRAS_V3_FX.md). Screen geometry: engine 320x224 NTSC.    */
+/* -------------------------------------------------------------------- */
+static void fx_pass(Frame *fb, const Renderer *R, const CamPose *cam) {
+    const ShEnv *env = R->env;
+    (void)R->sc;
+    if (!env) return;
+
+    /* v43: the exec half (the light anchor + the screen projection +
+     * Gate 2 + the target rate + the water shimmer prim collect) moved
+     * to fx_lens_exec/fx_water_zone_collect — called BEFORE the OT walk
+     * exactly like the engine (shLensFlareExec runs INSIDE WorldGfx_
+     * 2dEffectsDraw, draw.c:431-446, before the GPU walk). fx_pass now
+     * paints only the POST-WALK half: the fb->z occlusion probe, the
+     * rate easing and shLensFlareDraw's sprites (the FRONT OT slots —
+     * drawn LAST over everything). */
+    const int scale = fb->w / 320 > 0 ? fb->w / 320 : 1;
+    /* V43 E-14-3: the vertical factor is fb->h/224 — the flare-sprite
+     * screen Ys are ENGINE 224-row px (shLensFlareEffect_Draw's
+     * scr_l_pos->vy ± r; the glint's scaleY), NOT 320-column px. The
+     * old FX_TO_PY scaled Y by fb->w/320: ×1.244 too tall at 640x360,
+     * ×0.933 at 640x480; exact only when fb->w/320 == fb->h/224
+     * (320x224, 640x448, 960x672...). X keeps `scale' (fb->w/320).   */
+    const float scaleYQ = (float)fb->h / 224.0f;
+    /* ---- shLensFlareDraw (lens_flare.c:176-223) ---------------------- */
+    if (!g_flaresys.syncDrawExecF) return;
+    g_flaresys.syncDrawExecF = 0;
+    if (g_flaresys.flareInhibit) return;
+
+    /* occlusion probe: the engine reads back the 1x1 white TILE pixel at
+     * the light's screen center (pixels[0] & 0x7FFF) == 0x7FFF). PoC:
+     * probe the depth buffer — visible iff NO opaque geometry closer
+     * than the light depth at that pixel (fb->z < light depth = covered).
+     *
+     * V41 C-5: the engine draws the white TILE only when
+     * check_screen_bounds passes (lens_flare.c:99-104):
+     *   return ... && scr_l_pos->vz >= 0 &&
+     *          scr_l_ang_z >= Q12_ANGLE(75.0f);
+     * ang_z < 75deg -> NO tile is drawn -> the DR_MOVE at org[5] copies
+     * STALE VRAM scratch (rect 784,113, lens_flare.c:151-155) -> the
+     * readback is not 0x7FFF -> shLensFlareLightCenterIsVisible (:204-
+     * 222) reports NOT visible -> add_rate = -now -> the rate decays to
+     * 0 -> NO flare, at any distance/occlusion. The engine's vz >= 0
+     * term is subsumed by Gate 2 (vz > 112 Q8). MODELED: the PoC gate
+     * additionally requires scrLAngZ >= Q12_ANGLE(75deg) — the SAME
+     * bound shLensFlareMakeEffectTargetRate's ang_z_rate table starts at
+     * (Q12(75deg) = 853, fx_q12_angle truncation = the engine's
+     * Q12_ANGLE). Combined with C-1's view-space ang_z this makes the
+     * shipped sewer/TV ahead-light (engine-true 27.07deg < 75deg) show
+     * NO flare — engine-true (the tile is never drawn there).      */
+    {
+        /* V42 A-3 (PR #54, gate re-derived): the probe must sample the
+         * pixel the light-center sprite actually paints — the FX_TO_PX/
+         * FX_TO_PY map (engine px * scale + center), not the raw engine
+         * coordinate. The unscaled form read a DIFFERENT pixel at every
+         * --res != 320x224 (at 640x448 the same scene reported nowRate
+         * 0 vs 275: a phantom occlusion flip). scale == 1 at 320x224:
+         * bit-identical. */
+        int px = g_flaresys.scrLPos[0] * scale + (int)(fb->w / 2);
+        int py = g_flaresys.scrLPos[1] * scaleYQ + (int)(fb->h / 2);
+        int visible = 0;
+        if (px >= 0 && px < (int)fb->w && py >= 0 && py < (int)fb->h) {
+            /* V43 E-14-4: the engine OT-sorts the 1x1 white TILE at
+             * bucket B = (scr_l_pos->vz + 2) >> 3 (lens_flare.c:117) and
+             * it is covered by ANY opaque mesh in a NEARER bucket AND by
+             * same-bucket meshes (AddPrim'd before it, drawn after it —
+             * draw.c order objects -> chunks -> 2dEffects). Engine-true
+             * visible <=> the nearest opaque occluder at that pixel is
+             * at depth >= the bucket's FAR EDGE 8*(B+1) Q8 — the same
+             * principle merged #35 (V41 C-3) applied to the fixed
+             * 641/639 water gates (20.0625 = 642*8/256 below). The old
+             * raw-light-depth gate accepted occluders in [vz, 8*(B+1)) —
+             * a window of up to 10 Q8 (3.9 cm; vz in [8B-2, 8B+6) =>
+             * window (2,10]) in which the engine decays the flare but
+             * the PoC brightened it. (Residual: per-pixel fb->z cannot
+             * model the per-quad MAX-corner OT rule — finder Uncertain
+             * #1; this closes only the looser direction.)              */
+            float gateDepth =
+                (float)((((g_flaresys.scrLPos[2] + 2) >> 3) + 1) * 8) / 256.0f;
+            visible = fb->z[(size_t)py * fb->w + px] >= gateDepth &&
+                      g_flaresys.scrLAngZ >= fx_q12_angle(75.0f);
+        }
+        g_flaresys.centerVisible = visible;
+        /* rate easing (lens_flare.c:182-192): now += (tgt-now)/2 or ->0 */
+        int add = visible ? g_flaresys.tgtEffRate - g_flaresys.nowEffRate
+                          : -g_flaresys.nowEffRate;
+        g_flaresys.nowEffRate += fx_div_fast(add, 2);
+        /* PoC is never the engine's VC_MV_CHASE cam (camera-track modes
+         * are the equivalent of the engine's road cams); chase-kill N/A  */
+    }
+
+    /* ---- shLensFlareEffect_Draw (lens_flare.c:296-487) — sprites ----- */
+    int nowRate = g_flaresys.nowEffRate;
+    int scrX = g_flaresys.scrLPos[0];
+    int scrY = g_flaresys.scrLPos[1];
+    int angXY = g_flaresys.scrLAngXY;
+    int angZ = g_flaresys.scrLAngZ;
+    int visF = g_flaresys.centerVisible;
+
+    /* super-cull (lens_flare.c:311-316): ±512 engine px beyond screen  */
+    if (scrX < -160 - 512 || scrX > 160 + 512 ||
+        scrY < -112 - 512 || scrY > 112 + 512) return;
+
+    int hensinX = fx_q12_mul(sh_math_sin(angZ), sh_math_cos(angXY));
+    int hensinY = fx_q12_mul(sh_math_sin(angZ), sh_math_sin(angXY));
+
+    /* V53 (the always-on flare-ball fix): core quads 1-2 draw ONLY in
+     * the visible branch. The engine's occluded branch (V42 C-2: the
+     * quads AddPrim'd at depth_ot = org[vz>>3], or +7 buckets for
+     * ang_z <= 90deg, lens_flare.c:338-349/364-375) exists to keep the
+     * dim glow BEHIND THE LIGHT'S OWN CARRIER: Game_FlashlightAttribsSet
+     * (effects.c:204-218) pins the light at playerBoneCoords[HarryBone_
+     * Torso] + (-0.08, -0.28, 0.12) — INSIDE Harry's model — so in-game
+     * the occluded quads land behind Harry's own front surfaces and are
+     * NEVER visible when the light faces away (the owner's rule: the
+     * flare happens only when a light FACES the camera). The PoC's
+     * light (the user light / the camdat light) has NO carrier body:
+     * the V42 form left the dim quads (grey 30, 45px + 0x10, 22px)
+     * floating unoccluded in open air — the "ball in the camera's face
+     * at all times" report. The branch maps to a NO-OP: the engine's
+     * own in-game behavior for the emulated object (Harry's flashlight:
+     * the flare only when center_visible — the >=75deg seed +
+     * readback chain) is preserved exactly. Quad 3 + the ghosts +
+     * streaks are rate-scaled (0 when not visible) — unaffected. */
+    float flareGate = -1.0f;               /* visible: paint in front  */
+    if (!visF) {
+        /* V53: the occluded branch does not draw (see above); quad 3 +
+         * the ghosts/streaks below stay rate-scaled (front_ot through
+         * the decay window, lens_flare.c:394/442/459/474/489) — the
+         * engine's fade-out is preserved.                            */
+    } else {
+
+    /* sprite blits in PoC px (engine px * scale, screen-centered)      */
+    #define FX_TO_PX(v) ((int)((v) * scale) + (int)(fb->w / 2))
+    #define FX_TO_PY(v) ((int)((v) * scaleYQ) + (int)(fb->h / 2))
+
+    /* core quad 1 (lens_flare.c:326-336): grey ((rate+3)>>2)*40, half-
+     * size ((rate+3)>>2)*30, offset hensin*5; UV 0..63 clut+6          */
+    {
+        int rate3 = (nowRate + 3 * 4096) >> 2;
+        int prim = fx_q12_mul(rate3, 40);
+        int half = fx_q12_mul(rate3, 30);
+        int ox = fx_q12_mul(hensinX, 5), oy = fx_q12_mul(hensinY, 5);
+        fx_blit_sprite_quad(fb,
+            FX_TO_PX(scrX + ox - half), FX_TO_PY(scrY + oy - half),
+            FX_TO_PX(scrX + ox + half), FX_TO_PY(scrY + oy - half),
+            FX_TO_PX(scrX + ox - half), FX_TO_PY(scrY + oy + half),
+            FX_TO_PX(scrX + ox + half), FX_TO_PY(scrY + oy + half),
+            (const unsigned char *)kFlareCore, 64, 64, kFlareClutCore,
+            prim, prim, prim, flareGate, 1);
+    }
+    /* core quad 2: fixed color 0x10, half-size 11 (lens_flare.c:338-365) */
+    fx_blit_sprite_quad(fb,
+        FX_TO_PX(scrX - 11), FX_TO_PY(scrY - 11),
+        FX_TO_PX(scrX + 11), FX_TO_PY(scrY - 11),
+        FX_TO_PX(scrX - 11), FX_TO_PY(scrY + 11),
+        FX_TO_PX(scrX + 11), FX_TO_PY(scrY + 11),
+        (const unsigned char *)kFlareCore, 64, 64, kFlareClutCore,
+        0x10, 0x10, 0x10, flareGate, 1);
+    }   /* V53: end of the visible-branch core quads                   */
+    /* core quad 3 (lens_flare.c:367-396): grey min(rate*2,1)*48, offset
+     * hensin*9/2? engine FP_MULTIPLY(hensin, 9, Q12_SHIFT-1) = h*9/2   */
+    {
+        int r2 = nowRate * 2; if (r2 > 4096) r2 = 4096;
+        int prim = fx_q12_mul(r2, 48);
+        int half = fx_q12_mul((nowRate + 3 * 4096) >> 2, 48);
+        int ox = (int)(((int64_t)hensinX * 9) >> (FX_Q12_SHIFT - 1));
+        int oy = (int)(((int64_t)hensinY * 9) >> (FX_Q12_SHIFT - 1));
+        fx_blit_sprite_quad(fb,
+            FX_TO_PX(scrX + ox - half), FX_TO_PY(scrY + oy - half),
+            FX_TO_PX(scrX + ox + half), FX_TO_PY(scrY + oy - half),
+            FX_TO_PX(scrX + ox - half), FX_TO_PY(scrY + oy + half),
+            FX_TO_PX(scrX + ox + half), FX_TO_PY(scrY + oy + half),
+            (const unsigned char *)kFlareCore, 64, 64, kFlareClutCore,
+            prim, prim, prim, 0.0f, 1);
+    }
+
+    if (nowRate != 0) {
+        /* 16 streaks (lens_flare.c:398-431) — VERBATIM angles + rate    */
+        static const int ang_dat[16] = {
+            -175, -168, -130, -115, -60, -50, -15, -2,
+            5, 35, 40, 60, 110, 142, 147, 155
+        };                                   /* degrees -> Q12 below     */
+        /* streak quad corners (DVECTOR pos[]), rotated per angle        */
+        const int posx[4] = { -4, 43, 43, 90 };
+        const int posy[4] = { 0, -47, 47, 0 };
+        int addFlareAng = ((-angZ >> 1) + ((scrX + scrY) * 4)) +
+                          fx_q12_angle(60.0f);
+        int addMaskAng = (g_flaresys.scrLPos[2] * 4) + ((scrX + scrY) * 16);
+        for (int i = 0; i < 16; i++) {
+            int ang = fx_q12_angle((float)ang_dat[i]) + addFlareAng;
+            /* C4: Q12(1.7f) = 6963 (lens_flare.c:413 — the v30 constant
+             * 1741 = Q12(0.425) made the streaks ~4x too dim AND the
+             * factor went NEGATIVE for cos < -0.425 where the engine is
+             * always >= +2867 — negative prims fed garbage colors).    */
+            int rate16 = fx_q12_mul(
+                (sh_math_cos(ang - angXY) + 6963 /* Q12(1.7f) */),
+                (sh_math_cos((ang * 12) + addMaskAng) + 4096) >> 1);
+            if (rate16 > 6144) rate16 = 6144;          /* MIN 1.5       */
+            int prim = (int)(((int64_t)nowRate * rate16) >> 18);
+            int sv = sh_math_sin(ang), cv = sh_math_cos(ang);
+            /* rotated corners: (x*cos - y*sin, x*sin + y*cos) in Q12->px */
+            int cxp[4], cyp[4];
+            for (int k = 0; k < 4; k++) {
+                /* engine FP_FROM(pos*cos - pos*sin, 12): fixed->int px  */
+                int rx = (int)(((int64_t)posx[k] * cv -
+                                (int64_t)posy[k] * sv) >> 12);
+                int ry = (int)(((int64_t)posx[k] * sv +
+                                (int64_t)posy[k] * cv) >> 12);
+                cxp[k] = FX_TO_PX(scrX + rx);
+                cyp[k] = FX_TO_PY(scrY + ry);
+            }
+            fx_blit_sprite_quad(fb, cxp[0], cyp[0], cxp[1], cyp[1],
+                                cxp[2], cyp[2], cxp[3], cyp[3],
+                                (const unsigned char *)kFlareStreak, 32, 32,
+                                kFlareClutStreak, prim, prim, prim, 0.0f, 1);
+        }
+
+        /* ghost 1 (lens_flare.c:447-459): RGB Q12_MULT(now,32/48/32) —
+         * M1: the v30 code had an extra >>4 on ALL THREE channels
+         * (max 3 vs the engine's max 48/72/48 = 16x too dark).         */
+        {
+            int half = fx_q12_mul((nowRate + 3 * 4096) >> 2, 16);
+            int px = fx_q12_mul(scrX, 819 /* Q12(0.2) */);
+            int py = fx_q12_mul(scrY, 819);
+            fx_blit_sprite_quad(fb,
+                FX_TO_PX(px - half), FX_TO_PY(py - half),
+                FX_TO_PX(px + half), FX_TO_PY(py - half),
+                FX_TO_PX(px - half), FX_TO_PY(py + half),
+                FX_TO_PX(px + half), FX_TO_PY(py + half),
+                (const unsigned char *)kFlareGhost, 64, 64, kFlareClutGhost,
+                fx_q12_mul(nowRate, 32), fx_q12_mul(nowRate, 48),
+                fx_q12_mul(nowRate, 32), 0.0f, 1);
+        }
+        /* ghost 2 (lens_flare.c:462-475): RGB ((u32)now*7)>>9,
+         * ((u32)now*19)>>11, Q12_MULT(now,24) — M1: the v30 blue had the
+         * extra >>4; scale -Q12(0.3f) = -1228 (0.3f*4096 = 1228.8
+         * truncates — the v30 -1229 rounded), half ((rate+3)>>2)*28     */
+        {
+            int half = fx_q12_mul((nowRate + 3 * 4096) >> 2, 28);
+            int px = fx_q12_mul(scrX, -1228 /* -Q12(0.3f) */);
+            int py = fx_q12_mul(scrY, -1228);
+            unsigned urate = (unsigned)nowRate;
+            int r = (int)((urate * 7) >> 9);
+            int g = (int)((urate * 19) >> 11);
+            int b = fx_q12_mul(nowRate, 24);
+            fx_blit_sprite_quad(fb,
+                FX_TO_PX(px - half), FX_TO_PY(py - half),
+                FX_TO_PX(px + half), FX_TO_PY(py - half),
+                FX_TO_PX(px - half), FX_TO_PY(py + half),
+                FX_TO_PX(px + half), FX_TO_PY(py + half),
+                (const unsigned char *)kFlareGhost, 64, 64, kFlareClutGhost,
+                r, g, b, 0.0f, 1);
+        }
+        /* ghost 3 (lens_flare.c:477-487): RGB (u32)now>>6,
+         * Q12_MULT(now,24), ((u32)now*47)>>11 — M1: the v30 green had
+         * the extra >>4; tpage 76 window 0..63 clut+6 — tpage 76 =
+         * 0b1001100: ABR bits 5-6 = 2 = SUBTRACTIVE B-F (the only non-
+         * 44/45 tpage in the flare chain; lens_flare.c:481 + swanstation
+         * gpu_types.h:56-57) — V44 A-1: sprAbr 2                         */
+        {
+            unsigned urate = (unsigned)nowRate;
+            int r = (int)(urate >> 6);
+            int g = fx_q12_mul(nowRate, 24);
+            int b = (int)((urate * 47) >> 11);
+            fx_blit_sprite_quad(fb,
+                FX_TO_PX(scrX - 10), FX_TO_PY(scrY - 10),
+                FX_TO_PX(scrX + 10), FX_TO_PY(scrY - 10),
+                FX_TO_PX(scrX - 10), FX_TO_PY(scrY + 10),
+                FX_TO_PX(scrX + 10), FX_TO_PY(scrY + 10),
+                (const unsigned char *)kFlareGhost3, 64, 64, kFlareClutCore,
+                r, g, b, 0.0f, 2);
+        }
+    }
+    /* V42 C-2: visF now drives the occluded-branch depth gate above
+     * (the engine's 3-way core-quad placement) — no longer discarded. */
+    #undef FX_TO_PX
+    #undef FX_TO_PY
+}
+

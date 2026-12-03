@@ -1,0 +1,519 @@
+/* ==================================================================== */
+/* v24 — SH1X: the OT layer bases + the WorldMap_Draw painter window     */
+/* come from the GLB's scenes[0].extras.SH1X (the verbatim IPD payload   */
+/* emitted by tools/ipd2gltf.py v14+; docs/SH1X_EXTRAS_SCHEMA.md).        */
+/*                                                                      */
+/* func_80057090 (bodyprog_80056D8C.c:126-162): every model's quads are  */
+/* addPrim'd through `otTag = &arg1->org[func_800571D0(modelHdr->       */
+/* field_B_1)]` — i.e. the OT bucket index is  BASE + (zQ8 >> 3), with   */
+/* the per-model BASE from the s_ModelHeader::field_B_1 bits of the     */
+/* room's IPD (func_800571D0: 0->2, 1->0, 2->4, 3->33, 4->66, 5->99).   */
+/* Gfx_BillboardDraw adds at org[z>>3] with NO base (billboards + snow  */
+/* flakes ride the base-0 section).                                     */
+/* v16's IPD_MODEL_LAYERS was a THRF9FD-only hardcoded name table — it   */
+/* flattened every other room's models to the default base 2 (the       */
+/* HP0003 poster flicker). v24 reads the per-object ot_base the          */
+/* converter emits on every instance/mesh node extras, and the          */
+/* subcell/modelOrder/buffer/instance/billboard draw WINDOW from the     */
+/* scene-level SH1X container — WorldMap_Draw verbatim for ANY room.    */
+/* ==================================================================== */
+
+/* func_800571D0 — verbatim base table (kept: the extras fallback for
+ * pre-SH1X GLBs reconstructs base from field_B_1 when present) */
+static int sh_ot_base_of_field(int fieldB1) {
+    switch (fieldB1) {
+        default: case 0: return 2;
+        case 1: return 0;
+        case 2: return 4;
+        case 3: return 33;
+        case 4: return 66;
+        case 5: return 99;
+    }
+}
+
+/* v24: the node's own extras carry the engine ot_base (converter v14+:
+ * {"ot_base": N, "field_B_1": b, "SH1X": {...}} on every instance/mesh
+ * node; billboards {"ot_base": 0, "billboard": true}). Legacy GLBs
+ * (v11-v13 extras {ot_base, field_B_1} on some nodes) still resolve; the
+ * old NAME TABLE is gone — the fallback is base 2 (field_B_1=0), exactly
+ * the engine default for an un-tabled model name. */
+static int sh_node_ot_base(const JValue *node) {
+    const JValue *ex = jget(node, "extras");
+    if (ex) {
+        int ob = jint(ex, "ot_base", -1);
+        if (ob >= 0) return ob;
+        int fb = jint(ex, "field_B_1", -1);
+        if (fb >= 0) return sh_ot_base_of_field(fb);
+    }
+    return 2;   /* engine default: field_B_1 = 0 -> base 2 */
+}
+
+
+/* walk a mesh node (recursive; composes transforms) */
+static void glb_walk_node(Glb *g, const JValue *nodes, int nodeIdx, mat4 parent,
+                          SceneBuild *sb, const JValue *meshes, int depth,
+                          int *path, int pathLen) {
+    const JValue *node = jat(nodes, nodeIdx);
+    if (!node) return;
+    /* W55 (a1q-F1): the glTF 2.0 node hierarchy MUST be acyclic (spec §5.24
+     * nodes; the official glTF validator's NODE_CYCLIC) — a malformed
+     * <room>.glb whose children indices close a cycle (A a child of B, B a
+     * child of A) recursed here until the stack exhausted (SEGV), reachable
+     * through BOTH the main --glb load AND the silent mapLink neighbor
+     * probe (sh1x_load_neighbors loads every <room>.glb next to the active
+     * room — the same crafted-neighbor-GLB class as V42 D-5 / v27.2 C-D2,
+     * both fixed for ASan-proven SEGVs). Depth-cap the walk at the same 64
+     * the file's JSON parser uses (jparse_value); every legit rip tree is
+     * <= 4 deep (root -> instance -> mesh), so nothing real is clipped. */
+    if (depth > 64) return;
+    /* W65 (hostile battery): the depth cap alone does NOT terminate a
+     * cycle's PATH EXPLOSION — a mutual A<->B cycle keeps every original
+     * child list intact, so the walk re-emits the whole subtree on every
+     * path down to depth 64 (branch^64 appends — observed as unbounded
+     * memory growth / OOM-SIGKILL on the cyclic hostile mutants, identical
+     * pre- and post-W63). Per-path ANCESTOR membership now cuts the cycle:
+     * a node is skipped only when it is its OWN ANCESTOR on this path, so a
+     * legit multi-parent DAG (a node shared by several parents — legal in
+     * glTF 2.0) still renders on every path, and any true cycle (every
+     * cycle revisits an ancestor) terminates. The residual hostile class
+     * (an ACYCLIC wide DAG of depth 64) stays depth-capped exactly as W55
+     * accepted it. path[] holds <= 65 indices (depth 0..64). */
+    for (int i = 0; i < pathLen; i++)
+        if (path[i] == nodeIdx) return;
+    path[pathLen] = nodeIdx;
+    mat4 local = node_matrix(node);
+    mat4 world = mat4_mul(&parent, &local);
+    int meshIdx = jint(node, "mesh", -1);
+    const JValue *mesh = jat(meshes, meshIdx);
+    const char *nodeName = jstr(node, "name", "");
+    int nodeOtBase = sh_node_ot_base(node);   /* v24: extras ot_base     */
+    /* v24: the node extras also tag WHICH model buffer + engine add-slot
+     * this instance belongs to (converter emits SH1X.buffer/add_seq on
+     * every instance node) — used by the WorldMap_Draw window at render */
+    const JValue *ex = jget(node, "extras");
+    const JValue *sx = ex ? jget(ex, "SH1X") : NULL;
+    int nodeBuffer = sx ? jint(sx, "buffer", -1) : -1;
+    int nodeAddSeq = sx ? jint(sx, "add_seq", -1) : -1;
+    int nodeIsBillboard = ex ? jbool(ex, "billboard", 0) : 0;
+    /* v27.2: posed-node tags (the ripper's propAnimPosed emission): the
+     * AUTHORITATIVE per-instance index (the emission order — beats the
+     * distance-rank for tight clusters like the 16 beans) + the
+     * cutsceneOnly visibility contract. */
+    int nodePosedInst = ex ? jint(ex, "animInst", -1) : -1;
+    int nodeCutsceneOnly = ex ? jintb(ex, "cutsceneOnly", 0) : 0;
+    if (mesh) {
+        const JValue *prims = jarr(mesh, "primitives");
+        int np = jcount(prims);
+        for (int p = 0; p < np; p++) {
+            const JValue *prim = jat(prims, p);
+            const JValue *attrs = jget(prim, "attributes");
+            if (!attrs) continue;
+            int posAcc = jint(attrs, "POSITION", -1);
+            int uvAcc = jint(attrs, "TEXCOORD_0", -1);
+            int nrmAcc = jint(attrs, "NORMAL", -1);
+            if (posAcc < 0 || uvAcc < 0) continue;      /* need both */
+            AccView pos, uv, nrm;
+            if (!glb_accessor(g, posAcc, &pos) || !glb_accessor(g, uvAcc, &uv)) continue;
+            if (pos.count != uv.count || pos.comps != 3 || uv.comps != 2) continue;
+            int haveNrm = (nrmAcc >= 0 && glb_accessor(g, nrmAcc, &nrm) &&
+                           nrm.count == pos.count && nrm.comps == 3);
+            int matIdx = jint(prim, "material", -1);
+            int idxAcc = jint(prim, "indices", -1);
+            DrawItem item;
+            item.matIdx = matIdx;
+            item.model = world;
+            snprintf(item.name, sizeof(item.name), "%s", nodeName);
+            item.otBase = nodeOtBase;
+            item.buffer = nodeBuffer;      /* v24: SH1X.buffer (-1 = n/a)  */
+            item.addSeq = nodeAddSeq;      /* v24: engine add slot         */
+            item.isBillboard = nodeIsBillboard;
+            item.animIdx = -1;   /* v26.3: bound in sh1x_anims_bind */
+            item.posedInst = nodePosedInst;   /* v27.2                  */
+            item.cutsceneOnly = nodeCutsceneOnly; /* v27.2               */
+            item.nbMerged = 0;   /* v43 (E-03-1/E-03-2): native item      */
+            item.vbase = (int)(sb->n / 8);
+            item.ibase = (int)sb->in;
+            for (int i = 0; i < pos.count; i++) {
+                float nx = 0, ny = 0, nz = 0;
+                if (haveNrm) {
+                    nx = (float)acc_get(&nrm, i, 0);
+                    ny = (float)acc_get(&nrm, i, 1);
+                    nz = (float)acc_get(&nrm, i, 2);
+                }
+                sb_push_vert(sb,
+                    (float)acc_get(&pos, i, 0), (float)acc_get(&pos, i, 1),
+                    (float)acc_get(&pos, i, 2),
+                    (float)acc_get(&uv, i, 0), (float)acc_get(&uv, i, 1),
+                    nx, ny, nz);
+            }
+            item.vcount = pos.count;
+            if (idxAcc >= 0) {
+                AccView idx;
+                if (glb_accessor(g, idxAcc, &idx) && idx.comps == 1) {
+                    for (int i = 0; i < idx.count; i++)
+                        sb_push_idx(sb, (uint32_t)acc_get(&idx, i, 0));
+                }
+            } else {
+                for (int i = 0; i < pos.count; i++)
+                    sb_push_idx(sb, (uint32_t)i);       /* non-indexed */
+            }
+            item.icount = (int)(sb->in - (size_t)item.ibase);
+            sb_push_item(sb, item);
+        }
+    }
+    const JValue *children = jarr(node, "children");
+    int nc = jcount(children);
+    for (int c = 0; c < nc; c++)
+        glb_walk_node(g, nodes, (int)jat(children, c)->num, world, sb, meshes,
+                      depth + 1, path, pathLen + 1);
+}
+
+/* full GLB -> Scene load. Returns 1 on success. */
+static int scene_load_glb_q(Scene *s, const char *path, int quiet);
+static int scene_load_glb(Scene *s, const char *path) {
+    return scene_load_glb_q(s, path, 0);
+}
+
+/* v27.2 (C-D3): the quiet variant — the mapLink neighbor probe contract
+ * is a SILENT no-op for present-but-invalid files (absent files were
+ * already silent); parse errors go to stderr only for the MAIN load. */
+static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
+    memset(s, 0, sizeof(*s));
+    snprintf(s->srcFile, sizeof(s->srcFile), "%s", path);
+    Glb g;
+    if (!glb_open(&g, path)) {
+        if (!quiet)
+            fprintf(stderr, "cannot open GLB %s (not a glTF 2.0 binary?)\n", path);
+        return 0;
+    }
+    const JValue *meshes = jarr(g.json, "meshes");
+    const JValue *materials = jarr(g.json, "materials");
+    const JValue *textures = jarr(g.json, "textures");
+    const JValue *images = jarr(g.json, "images");
+
+    /* ---- geometry: walk the default scene's node graph ---- */
+    SceneBuild sb;
+    memset(&sb, 0, sizeof(sb));
+    const JValue *nodes = jarr(g.json, "nodes");
+    int sceneIdx = jint(g.json, "scene", 0);
+    const JValue *sceneDef = jat(jarr(g.json, "scenes"), sceneIdx);
+    const JValue *roots = jarr(sceneDef, "nodes");
+    int nRoots = jcount(roots);
+    if (nRoots == 0) {
+        /* v43 (E-03-3): present-but-invalid neighbor GLBs are a SILENT
+         * no-op (the scene_load_glb_q contract) — gate like 2731-2734    */
+        if (!quiet) fprintf(stderr, "GLB has no scene nodes\n");
+        glb_close(&g); return 0;
+    }
+    mat4 ident = mat4_identity();
+    int walkPath[65];
+    for (int i = 0; i < nRoots; i++)
+        glb_walk_node(&g, nodes, (int)jat(roots, i)->num, ident, &sb, meshes, 0,
+                      walkPath, 0);
+
+    if (sb.itn == 0) {
+        /* v43 (E-03-3): same quiet contract as above                  */
+        if (!quiet) fprintf(stderr, "GLB has no drawable meshes\n");
+        free(sb.v); free(sb.i); free(sb.it); glb_close(&g); return 0;
+    }
+
+    /* ---- materials ---- */
+    int nMats = jcount(materials);
+    s->matCount = nMats ? nMats : 1;
+    s->mat = (MaterialInfo *)calloc((size_t)s->matCount, sizeof(MaterialInfo));
+    for (int i = 0; i < nMats; i++) {
+        const JValue *m = jat(materials, i);
+        s->mat[i].texIdx = -1;
+        const char *alpha = jstr(m, "alphaMode", "OPAQUE");
+        /* v14 engine-exact STP class split (decomp-verified; see
+         * MaterialInfo): MASK = Gfx_BillboardDraw leaves (ST clear,
+         * center-depth OT bucket), BLEND = Gfx_MeshDraw STP prims
+         * (ST clear + fog veil on top, MAX-vertex-SZ OT bucket).
+         * Both stay in the transparent pass (per-texel 0x0000 holes). */
+        s->mat[i].alphaMode = !strcmp(alpha, "MASK") ? 1 :
+                              !strcmp(alpha, "BLEND") ? 2 : 0;
+        const JValue *pm = jget(m, "pbrMetallicRoughness");
+        const JValue *bct = jget(pm, "baseColorTexture");
+        int texIdx = jint(bct, "index", -1);
+        const JValue *tex = jat(textures, texIdx);
+        int srcImg = jint(tex, "source", -1);
+        s->mat[i].texIdx = srcImg;
+        /* v33 (S20): SH1X.waterLive — the material the ENGINE redirects
+         * to the live animated tile at every chunk load
+         * (WorldMap_ChunkPropertiesSet -> func_8008E4EC matches the
+         * material by NAME — "DWAVE" in the sewer IPDs — and rewrites
+         * its tpage to 13 x=832, lens_flare.c:497-502 + map.c:1167-1186);
+         * func_8008E5B4 then rewrites the 32x32 window per frame.
+         * v45: the extras' "floor" spec (uvUnits) marks the TILE-relative
+         * UV form — the v45 ripper normalizes the MIZ floor prims' UVs on
+         * the 32x32 live tile (the v33..v44 GLBs carried the mangled
+         * sheet-normalized v 3.5..3.98). */
+        {
+            const JValue *ex = jget(m, "extras");
+            const JValue *sx = jget(ex, "SH1X");
+            s->mat[i].waterLive = jintb(sx, "waterLive", 0);
+            s->mat[i].waterLiveUvTile = jget(sx, "floor") != NULL;
+        }
+    }
+
+    /* ---- textures: decode every image (PNG in the BIN chunk) ---- */
+    int nImgs = jcount(images);
+    s->texCount = nImgs ? nImgs : 1;
+    s->tex = (TexInfo *)calloc((size_t)s->texCount, sizeof(TexInfo));
+    size_t blobCap = 0, blobN = 0;
+    for (int i = 0; i < nImgs; i++) {
+        const JValue *img = jat(images, i);
+        int bvIdx = jint(img, "bufferView", -1);
+        const JValue *bv = jat(jarr(g.json, "bufferViews"), bvIdx);
+        if (!bv) { s->tex[i].w = s->tex[i].h = -1; s->tex[i].off = 0; continue; }
+        int offI = jint(bv, "byteOffset", 0);          /* V42 D-5 (the   */
+        int lenI = jint(bv, "byteLength", 0);          /* gate extension:*/
+        if (offI < 0 || lenI < 0) { s->tex[i].w = s->tex[i].h = -1; continue; }
+        size_t off = (size_t)offI;                     /* the image path*/
+        size_t len = (size_t)lenI;                     /* had the SAME */
+        if (off + len > g.binLen) { s->tex[i].w = s->tex[i].h = -1; continue; }
+        int w = 0, h = 0;
+        uint8_t *rgba = png_decode_rgba(g.bin + off, len, &w, &h);
+        if (!rgba) {
+            /* v43 (E-03-3): image decode warnings go to stderr only for
+             * the MAIN load — a neighbor probe with one corrupt PNG is a
+             * silent no-op for that texture (tex w/h -1, skipped)       */
+            if (!quiet) fprintf(stderr, "warning: image %d failed to decode\n", i);
+            s->tex[i].w = s->tex[i].h = -1;
+            continue;
+        }
+        size_t sz = (size_t)w * h * 4;
+        while (blobN + sz > blobCap) { blobCap = blobCap ? blobCap * 2 : 1 << 20; s->texBlob = (uint8_t *)realloc(s->texBlob, blobCap); }
+        s->tex[i].w = w; s->tex[i].h = h; s->tex[i].off = (uint32_t)blobN;
+        memcpy(s->texBlob + blobN, rgba, sz);
+        blobN += sz;
+        free(rgba);
+    }
+    /* v31.2 (task 17-FIX1, SITAI proof enablement): UNTEXTURED materials —
+     * the ripper's MISSING_TEX_* placeholders for rooms whose TIM files
+     * are unavailable (the DRU sewer TIMs are not on the CDN) — get a 1x1
+     * FLAT texel from the material's own baseColorFactor so the room
+     * geometry still renders. The engine draws these prims flat-colored
+     * (Gfx_MeshDraw's untextured POLY_F/G path); the PoC previously
+     * SKIPPED texIdx<0 quads entirely, so untextured rooms painted NOTHING
+     * (only the fog background + snow). Fully-textured rooms are unchanged
+     * (every texIdx >= 0; this loop never runs). alpha 255 = no STP holes. */
+    {
+        int flatN = 0;
+        for (int i = 0; i < nMats; i++)
+            if (s->mat[i].texIdx < 0) flatN++;
+        if (flatN > 0) {
+            s->tex = (TexInfo *)realloc(s->tex,
+                sizeof(TexInfo) * (size_t)(s->texCount + flatN));
+            for (int i = 0; i < nMats; i++) {
+                if (s->mat[i].texIdx >= 0) continue;
+                const JValue *m = jat(materials, i);
+                const JValue *pm = jget(m, "pbrMetallicRoughness");
+                const JValue *bcf = jget(pm, "baseColorFactor");
+                float cr = 0.5f, cg = 0.5f, cb = 0.5f;
+                if (bcf && bcf->type == JV_ARR && bcf->count >= 3) {
+                    cr = (float)jat(bcf, 0)->num;
+                    cg = (float)jat(bcf, 1)->num;
+                    cb = (float)jat(bcf, 2)->num;
+                }
+                while (blobN + 4 > blobCap) {
+                    blobCap = blobCap ? blobCap * 2 : 1 << 20;
+                    s->texBlob = (uint8_t *)realloc(s->texBlob, blobCap);
+                }
+                s->texBlob[blobN + 0] = (uint8_t)(int)(cr * 255.0f + 0.5f);
+                s->texBlob[blobN + 1] = (uint8_t)(int)(cg * 255.0f + 0.5f);
+                s->texBlob[blobN + 2] = (uint8_t)(int)(cb * 255.0f + 0.5f);
+                s->texBlob[blobN + 3] = 255;
+                int ti = s->texCount++;
+                s->tex[ti].w = 1; s->tex[ti].h = 1; s->tex[ti].off = (uint32_t)blobN;
+                blobN += 4;
+                s->mat[i].texIdx = ti;
+            }
+        }
+    }
+    s->texBlobSize = blobN;
+
+    s->item = sb.it; s->itemCount = (int)sb.itn;
+    s->verts = sb.v; s->vertCount = (int)(sb.n / 8);
+    s->idxs = sb.i; s->idxCount = (int)sb.in;
+
+    /* ---- bounds + diag (camdat activeModelInfo: Box3.setFromObject) ---- */
+    v3 bmin = {1e30f, 1e30f, 1e30f}, bmax = {-1e30f, -1e30f, -1e30f};
+    for (int i = 0; i < s->itemCount; i++) {
+        const DrawItem *it = &s->item[i];
+        for (int k = 0; k < it->icount; k++) {
+            uint32_t vi = s->idxs[it->ibase + k];
+            if (vi >= (uint32_t)it->vcount) continue;
+            const float *V = s->verts + (size_t)(it->vbase + (int)vi) * 8;
+            float x = it->model.m[0]*V[0] + it->model.m[4]*V[1] + it->model.m[8]*V[2] + it->model.m[12];
+            float y = it->model.m[1]*V[0] + it->model.m[5]*V[1] + it->model.m[9]*V[2] + it->model.m[13];
+            float z = it->model.m[2]*V[0] + it->model.m[6]*V[1] + it->model.m[10]*V[2] + it->model.m[14];
+            if (x < bmin.x) bmin.x = x;
+            if (x > bmax.x) bmax.x = x;
+            if (y < bmin.y) bmin.y = y;
+            if (y > bmax.y) bmax.y = y;
+            if (z < bmin.z) bmin.z = z;
+            if (z > bmax.z) bmax.z = z;
+        }
+    }
+    s->bounds.bmin = bmin; s->bounds.bmax = bmax;
+    v3 szv = v3_sub(bmax, bmin);
+    s->bounds.diag = v3_len(szv);
+    if (s->bounds.diag <= 0.0f) s->bounds.diag = 10.0f;
+
+    /* v24: the SH1X container (before glb_close frees the JSON) */
+    sh1x_load(&s->sh1x, g.json, quiet);
+
+    glb_close(&g);
+    return 1;
+}
+
+static void scene_free(Scene *s) {
+    free(s->tex); free(s->mat); free(s->item);
+    free(s->verts); free(s->idxs); free(s->texBlob);
+    sh1x_free(&s->sh1x);
+    memset(s, 0, sizeof(*s));
+}
+
+/* ---- v27 mapLink: neighbor room merging (task 6) ------------------- */
+/* Engine ground (map.c, ANIMS_MAPLINK evidence): exterior maps stream
+ * their 8 grid neighbors into the active 3x3 chunk set (WorldMap_
+ * ChunkLoad) — a single-room consumer shows the map EDGE ("cliff") at
+ * the room bounds. When the neighbor GLB files sit next to the active
+ * room's GLB, they are loaded and MERGED (textures, materials, verts,
+ * items) so the camera looking toward the edge sees the continuation.
+ * A MISSING FILE IS A SILENT NO-OP — nothing renders, no error output:
+ * the room behaves exactly as before (the user's explicit contract).
+ * Neighbor items ride the legacy always-drawn path (buffer -1, the
+ * engine's active-chunk set) and render STATIC (their own propAnims
+ * are not driven — documented limitation for v27). */
+static int g_mapLinkLoad = 1;      /* --maplink 0 disables (regression A/B) */
+
+static int scene_merge(Scene *dst, Scene *src) {
+    if (!src || src->itemCount <= 0) return 0;
+    const int texOff = dst->texCount, matOff = dst->matCount;
+    const int vertOff = dst->vertCount, idxOff = dst->idxCount;
+    const size_t blobOff = dst->texBlobSize;
+    dst->tex = (TexInfo *)realloc(dst->tex,
+        (size_t)(dst->texCount + src->texCount) * sizeof(TexInfo));
+    for (int i = 0; i < src->texCount; i++) {
+        dst->tex[texOff + i] = src->tex[i];
+        if (dst->tex[texOff + i].w > 0)
+            dst->tex[texOff + i].off += (uint32_t)blobOff;
+    }
+    dst->mat = (MaterialInfo *)realloc(dst->mat,
+        (size_t)(dst->matCount + src->matCount) * sizeof(MaterialInfo));
+    for (int i = 0; i < src->matCount; i++) {
+        dst->mat[matOff + i] = src->mat[i];
+        if (dst->mat[matOff + i].texIdx >= 0)
+            dst->mat[matOff + i].texIdx += texOff;
+    }
+    dst->verts = (float *)realloc(dst->verts,
+        (size_t)(dst->vertCount + src->vertCount) * 8 * sizeof(float));
+    memcpy(dst->verts + (size_t)dst->vertCount * 8, src->verts,
+           (size_t)src->vertCount * 8 * sizeof(float));
+    dst->idxs = (uint32_t *)realloc(dst->idxs,
+        (size_t)(dst->idxCount + src->idxCount) * sizeof(uint32_t));
+    memcpy(dst->idxs + dst->idxCount, src->idxs,
+           (size_t)src->idxCount * sizeof(uint32_t));
+    if (src->texBlobSize) {
+        dst->texBlob = (uint8_t *)realloc(dst->texBlob,
+            dst->texBlobSize + src->texBlobSize);
+        memcpy(dst->texBlob + blobOff, src->texBlob, src->texBlobSize);
+    }
+    dst->item = (DrawItem *)realloc(dst->item,
+        (size_t)(dst->itemCount + src->itemCount) * sizeof(DrawItem));
+    for (int i = 0; i < src->itemCount; i++) {
+        DrawItem it = src->item[i];
+        /* v43 (E-03-4): the -1 "no material" sentinel must survive the
+         * merge — an unconditional += matOff turned it into matOff-1 >= 0
+         * (s->matCount = nMats ? nMats : 1 at load, so matOff >= 1), a
+         * VALID destination index, so the render-time skip (matIdx < 0 ||
+         * matIdx >= matCount) never fired and the quad drew with the
+         * destination map's last material. First-party GLBs always emit
+         * "material" on every primitive (ipd2gltf.py:4566/:5559) — this
+         * is the hand-edited/malformed-input class.                        */
+        it.matIdx = (it.matIdx >= 0) ? it.matIdx + matOff : -1;
+        it.vbase += vertOff;
+        it.ibase += idxOff;
+        it.buffer = -1;          /* legacy always-drawn (active chunk set) */
+        it.addSeq = dst->itemCount + i;
+        it.animIdx = -1;        /* neighbors render static (documented)    */
+        it.animInst = 0;
+        it.posedInst = -1;      /* v43 (E-03-2): posedInst was NOT reset —
+                                  the lazy bind (sh1x_anims_draw_apply)
+                                  runs AFTER this merge over the FULL item
+                                  list and its name-based candidate filter
+                                  + posedInst grouping could still bind a
+                                  merged neighbor item to a MAIN driver   */
+        it.nbMerged = 1;        /* v43 (E-03-1/E-03-2): merged neighbor
+                                  item — (a) do not resolve its billboard
+                                  buffer against the MAIN room's subcell
+                                  windows (map.c:1387-1446: a neighbor
+                                  chunk's billboards follow the NEIGHBOR's
+                                  own chunk; always-drawn is the merge
+                                  block's documented contract, see
+                                  2912-2914) and (b) non-bindable — checked
+                                  at the top of the bind candidate loop
+                                  (the "neighbors render static"
+                                  contract, see 2912-2914)               */
+        dst->item[dst->itemCount + i] = it;
+    }
+    dst->texCount += src->texCount;
+    dst->matCount += src->matCount;
+    dst->vertCount += src->vertCount;
+    dst->idxCount += src->idxCount;
+    dst->itemCount += src->itemCount;
+    dst->texBlobSize += src->texBlobSize;
+    /* union bounds */
+    if (src->bounds.bmin.x < dst->bounds.bmin.x) dst->bounds.bmin.x = src->bounds.bmin.x;
+    if (src->bounds.bmin.y < dst->bounds.bmin.y) dst->bounds.bmin.y = src->bounds.bmin.y;
+    if (src->bounds.bmin.z < dst->bounds.bmin.z) dst->bounds.bmin.z = src->bounds.bmin.z;
+    if (src->bounds.bmax.x > dst->bounds.bmax.x) dst->bounds.bmax.x = src->bounds.bmax.x;
+    if (src->bounds.bmax.y > dst->bounds.bmax.y) dst->bounds.bmax.y = src->bounds.bmax.y;
+    if (src->bounds.bmax.z > dst->bounds.bmax.z) dst->bounds.bmax.z = src->bounds.bmax.z;
+    v3 szv = v3_sub(dst->bounds.bmax, dst->bounds.bmin);
+    dst->bounds.diag = v3_len(szv);
+    scene_free(src);
+    return 1;
+}
+
+/* Load the mapLink neighbors of the room at glbPath into sc. Returns the
+ * number merged. Rooms without mapLink extras or without join-data
+ * neighbors are a no-op. W59: the old isExterior gate was RETIRED — the
+ * engine's own chunk streaming has no such split: WorldMap_MakeGrid
+ * (decomp world/map.c:386-419) attaches EVERY <tag><XX><ZZ>.IPD of the
+ * map into the chunks grid and Fs_QueueChunksLoad streams the joined
+ * neighbors for interior maps exactly like exterior ones (the Nowhere
+ * ER chain: e.g. ERFDFE <-> ERFDFF, activeChunks=2 — the elevator bay's
+ * authentic surroundings are the streamed neighbor chunk, not a door
+ * transition). isExterior stays in the extras as the unbiased MAP_INFOS
+ * flag (it feeds the env-pair drawCase, effects.c:221-268 — never the
+ * chunk load). */
+static int sh1x_load_neighbors(Scene *sc, const char *glbPath) {
+    if (!g_mapLinkLoad || !sc->sh1x.hasMapLink) return 0;
+    if (!sc->sh1x.mapLink.nNbs) return 0;
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s", glbPath);
+    char *slash = strrchr(dir, '/');
+    if (slash) *slash = 0;
+    else snprintf(dir, sizeof(dir), ".");
+    int loaded = 0;
+    for (int n = 0; n < sc->sh1x.mapLink.nNbs; n++) {
+        const Sh1xMapLinkNb *nb = &sc->sh1x.mapLink.nbs[n];
+        char p[1024];
+        snprintf(p, sizeof(p), "%s/%s.glb", dir, nb->room);
+        FILE *f = fopen(p, "rb");       /* silent no-op when absent */
+        if (!f) continue;
+        fclose(f);
+        Scene *ns = (Scene *)calloc(1, sizeof(Scene));
+        if (!scene_load_glb_q(ns, p, 1)) {  /* parse failure: silent skip */
+            free(ns);
+            continue;
+        }
+        if (scene_merge(sc, ns)) loaded++;
+        free(ns);                     /* scene_free freed the fields */
+    }
+    return loaded;
+}
+
