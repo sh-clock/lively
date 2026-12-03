@@ -56,9 +56,14 @@ if os.path.isfile(bundle):
     import zipfile
     # W62 (w62-E m1 correction): the bundle inventory is 45 camdat scenes
     # + 15 mapLink neighbor GLBs = 60 (the W59 elevator-surroundings wiring
-    # + the DR01FE water room — NOW a proper camdat scene with its own
-    # track, reachable from the dropdown; the engine streams joined
-    # neighbors from the same sh1/ dir — sh1x_load_neighbors,
+    # + the DR01FE water room — a proper camdat scene with its own track,
+    # camdat/CLI-reachable (`--glb DR01FE.glb --camdat ...` boots it) but
+    # NOT a dropdown entry: g_lp_scenes and LivelyProperties.json both
+    # list exactly 44 scenes, no DR01FE — the twin's IPC validates scene
+    # names against that 44-entry table. The Android wallpaper twin's
+    # picker, fed from its 60-model camdat, DOES expose all 60 — a
+    # cross-twin product gap. The engine streams joined neighbors from
+    # the same sh1/ dir — sh1x_load_neighbors,
     # WorldMap_MakeGrid). The E-7 freshness check below independently
     # enforces zip == source dir, so this count is the FULL bundle
     # inventory, not just the camdat registry.
