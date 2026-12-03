@@ -7430,7 +7430,8 @@ static void snow_movement_update(Snow *S, SnowPart *p, uint16_t *randv,
      * 3192-3200) — a FRESH Rng_Rand16 draw, no xz drift:
      *   mv.vy += (12 - prevPosY) - (prevPosY << 1)
      *            - (addedCount[0] >> 4) + GEN(rand, -2, 2)
-     *   limitRange(mv.vy, 5, 100)                                   */
+     *   limitRange(mv.vy, 5, 1000)  (particle.c:3215 — v100 in the old
+ *   comment was a typo; the code below is the verbatim [5, 1000])  */
     if (p->type == 0) {
         p->mv[0] += (int16_t)SNOW_GEN(*randv, -7, 7);
         *randv    = (uint16_t)snow_rand16(S);
@@ -9787,7 +9788,7 @@ typedef struct {
     int    sizePx;        /* sprite size in PoC px (engine size * scale)   */
     int    u0t;           /* sprite texel origin u (0 base, 3 near)        */
     int    clutRow;       /* VRAM clut row 96..103                         */
-    int    prim;          /* flat prim color 0..255 (engine u8 semantics)  */
+    int    primR, primG, primB; /* flat prim color (engine u8 semantics)   */
     float  depth;         /* view depth (m) for occlusion ordering         */
 } SnowFlakeDraw;
 
@@ -9814,10 +9815,12 @@ static void snow_blit_flake(Frame *fb, const SnowFlakeDraw *fd) {
             size_t pi = (size_t)py * fb->w + px;
             if (fd->depth >= fb->z[pi]) continue;    /* occluded by opaque  */
             uint8_t *bp = fb->rgb + pi * 3;
-            /* texel modulated by prim (PS1: F5 = min(31, texel5*prim>>7))  */
-            int fr = (t5r * fd->prim) >> 7; if (fr > 31) fr = 31;
-            int fg = (t5g * fd->prim) >> 7; if (fg > 31) fg = 31;
-            int fbb = (t5b * fd->prim) >> 7; if (fbb > 31) fbb = 31;
+            /* texel modulated by prim (PS1: F5 = min(31, texel5*prim>>7)) —
+             * per-channel (decomp particle.c:2590-2620: the else-branch
+             * colored path carries full SnowColor r/g/b into r0/g0/b0)  */
+            int fr = (t5r * fd->primR) >> 7; if (fr > 31) fr = 31;
+            int fg = (t5g * fd->primG) >> 7; if (fg > 31) fg = 31;
+            int fbb = (t5b * fd->primB) >> 7; if (fbb > 31) fbb = 31;
             if (stp) {
                 /* tpage 44 bits 5-6 = ABR 1: B + F, saturating in 5-bit    */
                 int or5 = (bp[0] >> 3) + fr; if (or5 > 31) or5 = 31;
@@ -15084,21 +15087,42 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
              * quads, the fog term one step farther, the cull/tier/clut
              * edges flipping one step early).                             */
             int otz = (int)floorf(depth * 64.0f);
-            /* D_800C39A0 == 1 branch: prim = snowBase - (fog(OTZ) >> 2).
-             * v4: snowBase = func_8003EDB8 = field_1C[isFlashlightOn].field_21.r
-             * (the slot by flashlight BOOLEAN — day 48, night-off 16,
-             * night-on 48; instant flip, NOT blended).
-             * Engine stores into u8 — the subtraction can wrap past ~13.7m;
-             * exact u8 semantics kept (1px additive far flakes — engine
-             * behaviour, see AUDIT.md).                                       */
-            int snowBase = R->env ? sh_env_snow_base(R->env)[0] : SNOW_PRIM_BASE;
-            int prim = (int)((unsigned)(snowBase -
+            /* The flake prim color — decomp particle.c:2590-2599, BOTH
+             * branches: D_800C39A0 == 1||4 grades ONE channel (SnowColor.r
+             * minus the fog term -> gray); every OTHER drawCase carries
+             * the FULL WorldEnv SnowColor r/g/b — the COLORED path (e.g.
+             * ER03FD {9,9} field_16=3 -> drawCase 3 -> {64,32,16} amber).
+             * v4: SnowColor = func_8003EDB8 = field_1C[isFlashlightOn]
+             * .field_21 (the slot by flashlight BOOLEAN — instant flip,
+             * NOT blended).
+             * Engine stores into u8 — the ==1||4 subtraction can wrap
+             * past ~13.7m; exact u8 semantics kept (1px additive far
+             * flakes — engine behaviour, see AUDIT.md).                    */
+            int primR, primG, primB;
+            if (S->drawCase == 1 || S->drawCase == 4) {
+                int snowBase = R->env ? sh_env_snow_base(R->env)[0]
+                                      : SNOW_PRIM_BASE;
+                int prim = (int)((unsigned)(snowBase -
                               (engine_fog_80055A50(R->fog, otz) >> 2)) & 0xFFu);
+                primG = primB = primR = prim;
+            } else {
+                /* particle.c:2594-2599 — the colored path verbatim: full
+                 * SnowColor r/g/b, no fog term. SNOW_PRIM_BASE fallback =
+                 * MAP_EFFECTS_INFOS[1].field_21 {48,48,48} (all-equal —
+                 * the no-env boot is gray either way).                    */
+                const uint8_t *snowCol = R->env ? sh_env_snow_base(R->env)
+                                               : NULL;
+                primR = snowCol ? snowCol[0] : SNOW_PRIM_BASE;
+                primG = snowCol ? snowCol[1] : SNOW_PRIM_BASE;
+                primB = snowCol ? snowCol[2] : SNOW_PRIM_BASE;
+            }
             int zHalf = otz >> 1;
             if (p->state >= 2) {
                 if (p->state < 31) {
-                    prim -= (prim * (int)p->state) >> 5;   /* resting fade  */
-                    prim &= 0xFF;                          /* engine u8     */
+                    primR -= (primR * (int)p->state) >> 5;  /* resting fade  */
+                    primG -= (primG * (int)p->state) >> 5;
+                    primB -= (primB * (int)p->state) >> 5;
+                    primR &= 0xFF; primG &= 0xFF; primB &= 0xFF; /* engine u8 */
                 } else {
                     continue;              /* engine resets state and returns */
                 }
@@ -15113,7 +15137,8 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
             pe.fd.sx = (int)sx; pe.fd.sy = (int)sy;
             pe.fd.sizePx = size * snowScale;
             pe.fd.u0t = u0t; pe.fd.clutRow = clutRow;
-            pe.fd.prim = prim; pe.fd.depth = depth;
+            pe.fd.primR = primR; pe.fd.primG = primG; pe.fd.primB = primB;
+            pe.fd.depth = depth;
             post[nPost++] = pe; nFlake++;
 
             /* FOGPOC_SNOWDUMP: debug — flake world/screen/occlusion state */
@@ -15123,9 +15148,9 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                           ? -1 : (fd_depth_ge_z(depth, fb, px, py) ? 1 : 0);
                 fprintf(R->snowDump,
                         "flake i=%d state=%d wx=%.3f wy=%.3f wz=%.3f sx=%d sy=%d "
-                        "depth=%.3f otz=%d clut=%d prim=%d occ=%d\n",
+                        "depth=%.3f otz=%d clut=%d prim=%d,%d,%d occ=%d\n",
                         i, p->state, wx, wy, wz, px, py, depth, otz, clutRow,
-                        prim, occ);
+                        primR, primG, primB, occ);
             }
         }
 
@@ -19723,8 +19748,8 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                      * switch skipped the whole arm when envField17==2
                      * (THRF9FD-class rooms) — a live cross-fade carried
                      * into the new room. The env-set recipe still runs
-                     * under the fresh-boot guard (field17>=0 && !=2, the
-                     * same guard boot's GLB arm uses at 19418-19421), but
+                     * under the fresh-boot guard (field17>=0 — the W65
+                     * port of PoC #283: unconditional, arg1=field_16), but
                      * the case-0 re-sync + snow_reset now run ALWAYS.     */
                     A->snow.weatherTick = 0;
                     A->snow.transitionLock = 1;
@@ -19734,9 +19759,9 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                         if (nc->hasEnv && nc->envPair0 >= 0) { a = nc->envPair0; b = nc->envPair1; }
                         else if (ns->sh1x.hasEnv) { a = ns->sh1x.envIdx0; b = ns->sh1x.envIdx1; }
                         if (a >= 0 && b >= 0) sh_env_set_pair(&A->env, a, b);
-                        if (ns->sh1x.hasEnv && ns->sh1x.envField17 >= 0 &&
-                            ns->sh1x.envField17 != 2) {
-                            particle_environment_set(&A->snow, ns->sh1x.envField17, 1);
+                        if (ns->sh1x.hasEnv && ns->sh1x.envField17 >= 0) {
+                            particle_environment_set(&A->snow, ns->sh1x.envField17,
+                                            ns->sh1x.envField16);   /* arg1 = field_16 verbatim (load_screen.c:36, W65 port of PoC #283) */
                             A->snow.snowTypeEnable = 1;
                         }
                         /* K_R parity: the case-0 arm's re-sync, always */
@@ -21829,14 +21854,27 @@ int main(int argc, char **argv) {
         snow_reset(&A.snow);
     } else if (bootWeather < 0 &&
                !(cd.hasEnv && !camdatAuto && cd.envBootWeather >= 0) &&
-               sc.sh1x.hasEnv && sc.sh1x.envField17 != 2 &&
-               sc.sh1x.envField17 >= 0) {
+               sc.sh1x.hasEnv && sc.sh1x.envField17 >= 0) {
         /* v33 (S20): the GLB's ROOM-ORIGINAL map-load weather — the map
          * overlay header's own field_17 (Particle_EnvironmentSet(field_17,
          * field_16), load_screen.c:36), e.g. 1/2 the street snow, 5 the
-         * sewer rain. The same recipe numbering as --weather. Recipe 2
-         * (snow+wind) stays the map0 default exactly like the v13 rule
-         * above; CLI/camdat boot weather keeps precedence. */
+         * sewer rain. The same recipe numbering as --weather; CLI/camdat
+         * boot weather keeps precedence.
+         * W63 (f1, field17 truth): the decomp applies this call
+         * UNCONDITIONALLY at every map load (game_boot.c:287 ->
+         * load_screen.c:35-36: particleEnviromentSet(field_17, field_16)
+         * with NO recipe gate). The old `envField17 != 2` skip ("recipe 2
+         * stays the map0 default") was weatherBits-neutral (snow_init's
+         * default IS recipe 2, see above) but dropped the arg1 DRAW-CASE
+         * side effect: decomp particle.c:3740-3750 arg1 (field_16) ->
+         * D_800C39A0 (2 maps to 3), packed into E0CB0 by
+         * sharedFunc_800D0A60 (particle.c:3823). The 28 rooms with
+         * field17==2 && field16!=1 (27 RSR* field16=2 + ER03FD field16=3
+         * -> decomp drawCase 3) kept the map0 default drawCase 1 instead.
+         * Verified no-op for every shipped demo: THRF9FD (field16=1,
+         * field17=2) boots identical bits; all other demo rooms
+         * (field17 0/1/5/6) never hit the old gate. (W65 twin port of
+         * PoC #283.) */
         particle_environment_set(&A.snow, sc.sh1x.envField17,
                        sc.sh1x.envField16);   /* arg1 = field_16 verbatim (load_screen.c:36) */
         A.snow.weatherSettings = (uint16_t)(A.snow.weatherBits >> 12);
