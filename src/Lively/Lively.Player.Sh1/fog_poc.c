@@ -603,10 +603,23 @@ static unsigned juint(const JValue *obj, const char *key, unsigned def) {
      * every TV noise draw returned 0, so all state-2/3 durations used
      * the SAME (0>>5)+base and the (LCG%17)*10 jumps never varied. The
      * double->long long->unsigned chain is defined for the full u32
-     * range (and negatives wrap modulo 2^32 like the engine).        */
+     * range (and negatives wrap modulo 2^32 like the engine).
+     * w64-s2: the v31.4 chain still had the i64 hole (w3's PR #286
+     * residual): a hostile GLB JSON field outside the i64 range
+     * (1e999 -> strtod inf; |d| >= 2^63) makes `(long long)d` UB
+     * (C11 6.3.1.4 — UBSAN float-cast-overflow on the juint cast,
+     * reproduced on SPU0401 with lcgA=1e999). jd2i's doctrine applies: no console
+     * ground truth exists for host-side JSON parsing — replicate the
+     * practical x86-64 cvttsd2si result EXACTLY: the i64 "integer
+     * indefinite" 0x8000000000000000, whose low-32 (the (unsigned)
+     * truncation) is 0. In-range values (incl. negative wrap) are
+     * unchanged — byte-identical on every validated build.           */
     const JValue *v = jget(obj, key);
-    return (v && v->type == JV_NUM)
-        ? (unsigned)(long long)v->num : def;
+    if (!(v && v->type == JV_NUM)) return def;
+    double d = v->num;
+    if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0))
+        return 0;               /* out of i64 / NaN -> the x86 low-32 = 0 */
+    return (unsigned)(long long)d;
 }
 static int jintb(const JValue *obj, const char *key, int def) {
     /* v27: SH1X fields accept JSON booleans too (isExterior/enabled/
@@ -6136,6 +6149,10 @@ static const int16_t SH_BB_NORMALS[4][3] = {
  * sqrt (snow_isqrt below is the PoC's established implementation; forward
  * declared here so the billboard path can use it) */
 static uint32_t snow_isqrt(uint32_t n);
+/* w64-s2: sh_f2i_sat likewise (defined with the depth-chain comment block
+ * above render_frame) — the GTE-SZ float->Q8 sites of this family (the
+ * cluster anchor t2q8 below) need the defined saturated conversion. */
+static int sh_f2i_sat(float v);
 static int sh_vec3_mag(int x, int y, int z) {
     int64_t s = (int64_t)x * x + (int64_t)y * y + (int64_t)z * z;
     if (s < 0) s = 0;
@@ -6226,7 +6243,11 @@ static void sh_billboard_colors(const ShEnv *env, const int anchorQ8[3],
      * follow-up, out of this change's scope.                            */
     int fogAlpha = 4096;
     if (fogOn) {
-        int t2q8 = (int)floorf(anchorDepth * 256.0f);
+        /* w64-s2: the defined saturated conversion — a hostile far MASK
+         * cluster anchor (UBSAN float-cast-overflow on the raw cast,
+         * reproduced THRF9FD w/ a far anchor) saturates like cvt.w.s;
+         * engine_fog_vertex bounds the index either way.            */
+        int t2q8 = sh_f2i_sat(floorf(anchorDepth * 256.0f));
         int ramp = engine_fog_vertex(&env->fog, t2q8);
         if (ramp > 4096) ramp = 4096;
         fogAlpha = 4096 - (ramp << 4);
@@ -6265,7 +6286,19 @@ static void sh_billboard_colors(const ShEnv *env, const int anchorQ8[3],
         int d[3], lp[3];
         for (int c = 0; c < 3; c++) {
             d[c]  = clamp16(L->dir[c]);
-            lp[c] = (L->pos[c] >> 4) - anchorQ8[c];
+            /* w64-s2: the anchorQ8 saturation completed the far-anchor
+             * family but left this downstream 32-bit subtrahend UB on the
+             * same hostiles (UBSAN signed-integer-overflow: L->pos>>4
+             * minus the saturated INT_MAX/INT_MIN anchor — reproduced on
+             * the far-anchor GLB). The engine's own func_80057658 stores
+             * mat->m[2][*] = pos.vx - light.vx as a plain 32-bit sub (the
+             * MIPS integer pipeline has no signed-overflow trap; x86-64
+             * wraps identically), so the two's-complement wrap is the
+             * engine-true result EXACTLY — the unsigned-multiply/subtract
+             * idiom (the W62-B F1 R2_ANGNORM precedent). In-range anchors
+             * (every ripped GLB: room-scale Q8 deltas) never wrap — the
+             * defined and raw forms agree bit-for-bit.                    */
+            lp[c] = (int)((unsigned)(L->pos[c] >> 4) - (unsigned)anchorQ8[c]);
         }
         for (int c = 0; c < 3; c++) {
             int64_t v28 = (int64_t)rq[c][0] * d[0] + (int64_t)rq[c][1] * d[1] +
@@ -7246,8 +7279,22 @@ static void snow_ground_build(Snow *S, const CamTrack *trk) {
     minx -= SNOW_GND_MARGIN; maxx += SNOW_GND_MARGIN;
     minz -= SNOW_GND_MARGIN; maxz += SNOW_GND_MARGIN;
     S->gox = minx; S->goz = minz;
-    S->gnx = (int)floorf((maxx - minx) / SNOW_GND_CELL) + 1;
-    S->gnz = (int)floorf((maxz - minz) / SNOW_GND_CELL) + 1;
+    /* w64-s2: the raw (int)floorf is UB on a hostile far-span GLB (the
+     * span/0.25 past INT_MAX — UBSAN float-cast-overflow on the gnx/gnz
+     * casts, reproduced on the snow-span GLB) and on a NaN-vertex span
+     * (the (int) of -8e9). Clamp into the sampler's own domain BEFORE
+     * the cast (the w10 len guard above): every span that could pass
+     * the 4M-cell sanity check below is < 2^31 cells, so in-range
+     * behavior is identical; the hostile/NaN span takes the same early
+     * return the practical x86 INT_MIN path always took (gnx < 1 ->
+     * return).                                                          */
+    float spanX = (maxx - minx) / SNOW_GND_CELL;
+    float spanZ = (maxz - minz) / SNOW_GND_CELL;
+    if (!(spanX >= 0.0f && spanX < 2147483648.0f) ||
+        !(spanZ >= 0.0f && spanZ < 2147483648.0f))
+        return;
+    S->gnx = (int)floorf(spanX) + 1;
+    S->gnz = (int)floorf(spanZ) + 1;
     if (S->gnx < 1 || S->gnz < 1 || (long)S->gnx * S->gnz > 4l * 1024 * 1024)
         return;                                             /* sanity     */
     S->gh = (int16_t *)malloc(sizeof(int16_t) * (size_t)S->gnx * S->gnz);
@@ -9572,9 +9619,12 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
         float wy2 = M->m[1]*awx + M->m[5]*awy + M->m[9]*awz  + M->m[13];
         float wz2 = M->m[2]*awx + M->m[6]*awy + M->m[10]*awz + M->m[14];
         int anchorQ8[3];
-        anchorQ8[0] = (int)floorf(wx2 * 256.0f + 0.5f);
-        anchorQ8[1] = (int)floorf(wy2 * 256.0f + 0.5f);
-        anchorQ8[2] = (int)floorf(wz2 * 256.0f + 0.5f);
+        /* w64-s2: the defined saturated conversion (cvt.w.s) — a hostile
+         * far cluster anchor overflowed the raw casts (UBSAN, reproduced);
+         * the round-to-nearest grid reconstruction itself is kept.       */
+        anchorQ8[0] = sh_f2i_sat(floorf(wx2 * 256.0f + 0.5f));
+        anchorQ8[1] = sh_f2i_sat(floorf(wy2 * 256.0f + 0.5f));
+        anchorQ8[2] = sh_f2i_sat(floorf(wz2 * 256.0f + 0.5f));
         /* the anchor's forward view depth (worldToScreenMat.t[2]) */
         float dvz = view->m[2]*wx2 + view->m[6]*wy2 + view->m[10]*wz2
                   + view->m[14];
@@ -9594,7 +9644,7 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
                 float qz = M->m[2]*bq[0] + M->m[6]*bq[1] + M->m[10]*bq[2] + M->m[14];
                 float qd = -(view->m[2]*qx + view->m[6]*qy + view->m[10]*qz
                              + view->m[14]);
-                int zq8 = (int)floorf(qd * 256.0f);   /* V44 D-3: SZ truncates */
+                int zq8 = sh_f2i_sat(floorf(qd * 256.0f));   /* V44 D-3: SZ truncates; w64-s2: the defined saturated conversion (a hostile far MASK quad corner overflowed the raw cast — UBSAN, reproduced) */
                 int ramp = engine_fog_vertex(R->fog, zq8);
                 int fq12 = ramp * 16 + R->fog->fogIntensity;
                 if (fq12 > 4096) fq12 = 4096;
@@ -9663,7 +9713,7 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
                 /* GTE SZ is Q8 (256/m) view depth — engine value for fogRamp
                  * (V44 D-3: truncates — the engine indexes fogRamp with the
                  * raw shifted SZ integer, bodyprog_80056D8C.c:564-578)      */
-                int zq8 = (int)floorf(o->z * 256.0f);
+                int zq8 = sh_f2i_sat(floorf(o->z * 256.0f));  /* w64-s2: the defined saturated conversion — a hostile far-front vertex (o->z*256 past INT_MAX) overflowed the raw cast (UBSAN, reproduced on the far-vertex GLB) */
                 ramp = engine_fog_vertex(R->fog, zq8);            /* 0..255 */
                 fq12 = ramp * 16 + R->fog->fogIntensity;           /* Q12    */
                 if (fq12 > 4096) fq12 = 4096;
@@ -9682,9 +9732,17 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
                 float nx = M->m[0]*src[5] + M->m[4]*src[6] + M->m[8]*src[7];
                 float ny = M->m[1]*src[5] + M->m[5]*src[6] + M->m[9]*src[7];
                 float nz = M->m[2]*src[5] + M->m[6]*src[6] + M->m[10]*src[7];
-                int dx = (int16_t)((int)((wx * 256.0f) - (env->light.pos[0] >> 4)));
-                int dy = (int16_t)((int)((wy * 256.0f) - (env->light.pos[1] >> 4)));
-                int dz = (int16_t)((int)((wz * 256.0f) - (env->light.pos[2] >> 4)));
+                /* w64-s2: the inner (int) is the defined saturated
+                 * conversion (cvt.w.s) — a hostile far world vertex
+                 * (wx*256 past INT_MAX) overflowed the raw cast (UBSAN,
+                 * reproduced on the far-vertex GLB, DR01FE night lit).
+                 * The OUTER (int16_t) is the engine's own s16 store of
+                 * the Q8 world delta (mat->m[2][*] = pos.vx - light.vx,
+                 * func_80057658 :384-386/:396-398) — the s16 wrap is
+                 * engine-true and stays.                              */
+                int dx = (int16_t)sh_f2i_sat((wx * 256.0f) - (env->light.pos[0] >> 4));
+                int dy = (int16_t)sh_f2i_sat((wy * 256.0f) - (env->light.pos[1] >> 4));
+                int dz = (int16_t)sh_f2i_sat((wz * 256.0f) - (env->light.pos[2] >> 4));
                 int nx5 = (int)(-(int)lrintf(nx * 127.0f)) * 32;
                 int ny5 = (int)(-(int)lrintf(ny * 127.0f)) * 32;
                 int nz5 = (int)(-(int)lrintf(nz * 127.0f)) * 32;
@@ -14753,7 +14811,13 @@ static int sh_tvpaint_collect(const Sh1x *sx, const mat4 *viewProj,
                          * V44 (D-3): truncates, no +0.5. */
                         float zm = fmaxf(fmaxf(q->v[0].z, q->v[1].z),
                                          fmaxf(q->v[2].z, q->v[3].z));
-                        int bucket = (int)floorf(zm * 256.0f) >> 3;
+                        /* w64-s2: the defined saturated conversion — a hostile
+                         * tvPaint corner table (cA/cB Q8) puts the screen
+                         * ~8.4e6 m out and zm*256 past INT_MAX (UBSAN,
+                         * reproduced on the hostile-tvPaint GLB); saturated
+                         * INT_MAX>>3 = 268435455 fails `bucket < 2047`
+                         * exactly like the practical x86 INT_MIN drop.    */
+                        int bucket = sh_f2i_sat(floorf(zm * 256.0f)) >> 3;
                         if (!(bucket > 0 && bucket < 2047)) continue;
                         PostEnt pe;
                         memset(&pe, 0, sizeof(pe));
@@ -14786,7 +14850,9 @@ static int sh_tvpaint_collect(const Sh1x *sx, const mat4 *viewProj,
                  * non-negative SZ (the &~3 truncation can never cross
                  * the 8-wide bucket floor) — the W55 block at the
                  * big-screen site above. */
-                int bucket = (int)floorf(zm * 256.0f) >> 3;
+                /* w64-s2: the defined saturated conversion (the same
+                 * hostile-tvPaint class as the big-screen site above). */
+                int bucket = sh_f2i_sat(floorf(zm * 256.0f)) >> 3;
                 if (!(bucket > 0 && bucket < 2047)) {
                     (*nTvq)--;               /* the engine drops this quad */
                     continue;
@@ -14878,7 +14944,20 @@ static inline float sh_particle_pos_q8_snap(float pos_q12) {
  * was ABSORBED by the max() (quad kept on its other corners — UB luck)
  * while the saturated INT_MAX fails `mz <= farCullQ8' (quad dropped) —
  * a hostile-class divergence TOWARD the PS1 truth, not a regression
- * (pre 3ce1d8f9 vs post bb5de3ec). */
+ * (pre 3ce1d8f9 vs post bb5de3ec).
+ * w64-s2 (backlog triage): the class was COMPLETED — the same far-vertex
+ * hostile family also overflowed the remaining raw float->int casts of
+ * the documented GTE-SZ family (the V44 family head at sh_billboard_
+ * colors): the cluster anchor t2q8 + anchorQ8[] and the per-quad MASK
+ * veil zq8 (sh_billboard_colors / transform_item2), the per-vertex mesh
+ * fog zq8 and the func_80057658 vertex-light dx/dy/dz inner casts
+ * (transform_item2), and the STP-tri far-cull guard (render_frame — a
+ * MASK quad passing the CENTER-depth entry cull with cancelling
+ * far-front/-sentinel corner depths). All now go through sh_f2i_sat —
+ * the same saturate-INT_MAX-drops verdicts the PS1 PushSZ chain would
+ * produce. (The snow ground-grid gnx/gnz casts and the chunkX*10240
+ * multiply are the same hostile class but took their own minimal
+ * domain/wrap guards — see those sites.) */
 static int sh_f2i_sat(float v) {
     if (v != v) return INT_MAX;              /* NaN -> 0x7FFFFFFF (MIPS FPU) */
     if (v >= 2147483648.0f) return INT_MAX;  /* cvt.w.s saturates, no UB */
@@ -15419,8 +15498,17 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
          * engine units as stored.                                      */
         int curPosX = (int)floorf(cam->pos.x * 256.0f + 0.5f);
         int curPosZ = (int)floorf(-cam->pos.z * 256.0f + 0.5f);
-        int chunkEdgeX = sx->chunkX * 10240;   /* Q8(CHUNK_SIZE 40) */
-        int chunkEdgeZ = sx->chunkZ * 10240;
+        /* w64-s2: the plain signed multiply is UB on a hostile out-of-s8
+         * chunkX (300000*10240 > INT_MAX — UBSAN signed-integer-overflow,
+         * reproduced on the chunkX GLB). The unsigned-multiply idiom (the
+         * W62-B F1 R2_ANGNORM precedent) keeps the exact two's-complement
+         * wrap the practical binary always produced. The IPD field is s8
+         * (ipd.h chunkX @2) — every ripped GLB is far in-range; a hostile
+         * JSON chunkX only selects a wrong-but-defined subcell window
+         * (subX/subZ clamp [0,4] downstream; the corner-depth cast below
+         * stays in range: |edge| < 2^31 Q8 -> |d| < 2^31/256 m).        */
+        int chunkEdgeX = (int)((unsigned)sx->chunkX * 10240u); /* Q8(CHUNK_SIZE 40) */
+        int chunkEdgeZ = (int)((unsigned)sx->chunkZ * 10240u);
         int subX = curPosX - chunkEdgeX, subZ = curPosZ - chunkEdgeZ;
         /* FLOOR_TO_STEP(x, 2048): x>=0 ? x/2048 : (x-2047)/2048 (int C
          * division truncates toward zero, matching the macro's intent) */
@@ -15492,7 +15580,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                     /* V44 (D-3): the engine corner depth is the GTE
                      * RotTransPers OTZ (integer, truncating — vw_calc.c:478
                      * uses it as screenDepth-1); no +0.5                   */
-                    int szQ8 = (int)floorf(d * 256.0f);
+                    int szQ8 = sh_f2i_sat(floorf(d * 256.0f));  /* w64-s2: the defined saturated conversion — a hostile chunkX+subchunkRange corner reaches d*256 past INT_MAX (UBSAN, reproduced on the hostile-chunk GLB); saturated INT_MAX counts nOutNear (the PS1 PushSZ far verdict), the raw x86 INT_MIN counted nOutFar — either way the buffer is culled invisible */
                     /* Engine units (vw_calc.c:619-623, cross-calibrated with
                      * the sibling Vw_AabbVisibleInScreenCheck's 0x3FFE depth
                      * guard = 63 m at Q8): transformedZ = RotTransPers*4 =
@@ -15932,7 +16020,15 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                  * bodyprog_80056D8C.c:712-733 + :855-874). Truncate here
                  * too, keeping the guard consistent with the family.      */
                 float zm = fmaxf(a->z, fmaxf(b->z, c->z));
-                if ((int)floorf(zm * 256.0f) > farCullQ8) continue;
+                /* w64-s2: the defined saturated conversion — a MASK quad
+                 * whose entry passed the CENTER-depth far cull with
+                 * cancelling far-front/-sentinel corner depths reaches
+                 * this guard with zm*256 past INT_MAX (UBSAN, reproduced
+                 * on the mask-cancel GLB); saturated INT_MAX > farCullQ8
+                 * drops the tri — exactly the PS1 SZ3-saturation verdict
+                 * (PushSZ clamps [0,0xFFFF] -> OTZ 0x3FFF -> far-cull
+                 * drop).                                              */
+                if (sh_f2i_sat(floorf(zm * 256.0f)) > farCullQ8) continue;
             }
             /* STP textured prim: per-texel 0x0000 holes only (v14); fogged
              * with the SAME engine formula as opaque prims (see raster_tri)
