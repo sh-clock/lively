@@ -14787,10 +14787,15 @@ static inline float sh_particle_pos_q8_snap(float pos_q12) {
  * behind-camera vertices (cw <= 1e-6f) with the SENTINEL z = -1e9f, MASK
  * (ams==1) quads are never nclip-culled (the sx < -1e8f check rides
  * `ams != 1`) and MESH quads only sx-check 3 of the 4 corners, so an
- * all-behind MASK quad (THRF9FD t=10.5, shipped camdat) or a
- * 3-front+1-behind MESH quad (SU0203 t=5.5) reaches the Q8 conversion
- * with floorf(z*256) = -2.56e11 — UBSAN float-cast-overflow at both
- * sites (verified on the shipped corpus). PS1 truth: every equivalent
+ * 3-front+1-behind MESH quad (SU0203 t=2.0/5.5, THRF9FD t 0.5-18.5,
+ * DRU0100, fan SU0203, user3map APU00FF, SU00FF — the shipped corpus;
+ * UBSAN float-cast-overflow at the per-vertex MESH site) or an
+ * all-behind MASK billboard quad (the same -1e9 sentinel class; no
+ * nclip cull at `ams != 1') reaches the Q8 conversion with
+ * floorf(z*256) = -2.56e11. (w3 verify note: the first pass's MASK-site
+ * THR t=10.5 trip was NOT reproducible on fresh builds — all
+ * shipped-corpus trips are the per-vertex site; both sites get the
+ * defined conversion regardless.) PS1 truth: every equivalent
  * console conversion is DEFINED-saturating — the GTE PushSZ clamps the
  * raw depth into the u16 SZ3 register [0,0xFFFF] (swanstation gte.cpp:
  * 382-399; RTPS :659 PushSZ(z>>12)), so RotTransPers's OTZ = SZ3>>2 is
@@ -14804,10 +14809,14 @@ static inline float sh_particle_pos_q8_snap(float pos_q12) {
  * for the negative overflow that actually occurs (the -1e9 sentinel); for
  * a positive overflow (only possible on a hostile far-away GLB vertex —
  * room bounds are ~130 m diag and the camera is domain-capped |v| <= 1e5,
- * W62-B F3) the old INT_MIN and the saturated INT_MAX fail the SAME
- * `cq6 > 32' / `mz <= farCullQ8' gates, so the quad is dropped either way.
- * Buckets are only ever ASSIGNED from in-range depths (cq8/mz <=
- * farCullQ8 <= 0x3CE0), so the render is byte-identical on every input. */
+ * W62-B F3) the render is byte-identical on every VALIDATED/shipped
+ * input (buckets are only ever ASSIGNED from in-range depths, cq8/mz
+ * <= farCullQ8 <= 0x3CE0). EXCEPTION (w3, verified on a hostile
+ * far-vertex GLB): on the MESH MAX-vertex cull the pre-fix x86 INT_MIN
+ * was ABSORBED by the max() (quad kept on its other corners — UB luck)
+ * while the saturated INT_MAX fails `mz <= farCullQ8' (quad dropped) —
+ * a hostile-class divergence TOWARD the PS1 truth, not a regression
+ * (pre 3ce1d8f9 vs post bb5de3ec). */
 static int sh_f2i_sat(float v) {
     if (v != v) return INT_MAX;              /* NaN -> 0x7FFFFFFF (MIPS FPU) */
     if (v >= 2147483648.0f) return INT_MAX;  /* cvt.w.s saturates, no UB */
