@@ -1,0 +1,643 @@
+/* ==================================================================== */
+/* CAMDAT — the CamTrack Editor camera-track format (camdat.json)         */
+/* verbatim model of camdat.html's trackToJSON()/sanitizeTrack() fields   */
+/* ==================================================================== */
+enum { TRK_LINE = 0, TRK_CIRCLE = 1, TRK_CURVE = 2, TRK_FIXED = 3,
+       TRK_POLYLINE = 4, TRK_SPIRAL = 5, TRK_ZIGZAG = 6, TRK_FIGURE8 = 7 };
+enum { LOOP_ONCE = 0, LOOP_LOOP = 1, LOOP_PINGPONG = 2 };
+enum { LOOK_PATH = 0, LOOK_POINT = 1, LOOK_FIXED = 2, LOOK_NORMAL = 3,
+       LOOK_CENTER = 4, LOOK_LAZY = 5 };
+
+typedef struct {
+    int type;
+    int enabled;
+    float fovDeg;
+    int loopMode;
+    int lookMode;
+    int normalDirection;         /* 0 forward, 1 backward */
+    /* v21: lookMode 'lazy' (the camtrack v9+ merged path-following +
+     * hold-direction mode): the playback orientation approaches the path
+     * tangent at <= lazyRateDegS deg/s and HOLDS when aligned.          */
+    float lazyRateDegS;
+    /* line / curve */
+    v3 start, end;
+    float speedMS;
+    /* circle */
+    v3 center;
+    float radiusX, radiusZ, startAngleDeg;
+    int direction;               /* 0 cw, 1 ccw */
+    float speedDegS;
+    int arcBounds;
+    float arcMinDeg, arcMaxDeg;
+    /* curve / polyline (shared points[] store) */
+    int nPoints;
+    v3 points[64];
+    /* spiral */
+    float radiusStart, radiusEnd;
+    float yStart, yEnd;
+    float turns;
+    /* zigzag */
+    float sizeX, sizeZ;
+    int lanes;
+    /* figure8 */
+    float semiX, semiZ;
+    /* fixed */
+    v3 position;
+    float yawDeg, pitchDeg;
+    float yawSpeedDegS, pitchSpeedDegS;
+    int yawBounds, pitchBounds;
+    float yawMinDeg, yawMaxDeg, pitchMinDeg, pitchMaxDeg;
+    /* lookMode point */
+    v3 lookAt;
+    /* v31 (audit D-2): the PER-TRACK weatherTarget the camtrack editor
+     * writes (trackToJSON camtrack.html:5536-5540) — the engine ignored
+     * it entirely. -1 = absent (no weather change); else 0..8, applied
+     * through the SAME sharedFunc_800D0B18 sine cross-fade transition
+     * the model-level env.weatherTarget boots, when this track becomes
+     * the active one.                                                */
+    int weatherTarget;
+    char name[64];
+} CamTrack;
+
+typedef struct {
+    CamTrack *tracks;
+    int trackCount;
+    int activeTrack;             /* first enabled track (play target) */
+    int fogon;                   /* per-model flags riding with the GLB entry */
+    int nighton;                 /* (camtrack.html: strict booleans, consumer-defined) */
+    int flashlighton;
+    char modelFile[256];
+    /* ---- v13: the v2 camdat per-model env object (models[].env) --------
+     * The camtrack_v2 editor's World & Weather panel writes the full world
+     * selection alongside the legacy flags (which it DERIVES from it).
+     * Present-field semantics mirror the editor's sanitizeEnv whitelist
+     * EXACTLY (camtrack_v2 docToJSON -> sanitizeEnv):
+     *   pair:[A,B]        both clamped 0..20, absent -> -1,-1
+     *   weatherTarget     clamped 0..8, absent -> -1
+     *   bootWeather       clamped -1..6, absent -> -1 (-1 = map0 default)
+     *   lensFlare         clamped 0..5, absent -> -1
+     *   flashlightOn      STRICT boolean (JV_BOOL), absent -> -1
+     *   psxWobble/dither/particles/engine: STRICT booleans, absent -> -1
+     * Priority at boot: CLI flags > camdat env > camdat legacy flags >
+     * engine defaults (the same precedence the editor documents: URL/CLI
+     * overrides the saved selection).                                                */
+    int hasEnv;                 /* models[].env object present (JV_OBJ) */
+    int envPair0, envPair1;     /* -1,-1 absent; else 0..20              */
+    int envWeatherTarget;       /* -1 absent; else 0..8 (D0B18 arg)      */
+    int envBootWeather;         /* -1 absent/map0; else 0..6 recipe      */
+    int envLensFlare;           /* -1 absent; else 0..5                  */
+    int envFlashlightOn;        /* -1 absent; else 0/1                   */
+    int envPsxWobble;           /* -1 absent; else 0/1 (0 = --modern)    */
+    int envDither;              /* -1 absent; else 0/1                   */
+    int envParticles;           /* -1 absent; else 0/1 (0 = --nosnow)    */
+    int envEngine;              /* -1 absent; else 0/1 (0 = --nofog)     */
+    int envAnimsDemo;           /* -1 absent; else 0/1 (1 = --anims-demo) */
+    /* ---- T7 (v35): the USER PROGRAMMABLE LIGHT (models[].light) --------
+     * The camtrack editor's LIGHT panel block — the authored 6-DOF light
+     * that emulates Harry's flashlight (position AND aim independent of
+     * the camera; disable-able; never fires in day modes — the verbatim
+     * Spot-mode/unavailable gates):
+     *   on: strict boolean (absent -> -1, the env flashlightOn/camdat
+     *       flashlighton resolution stands)
+     *   follow: "camera" (the Harry anchor: offset/rot in the camera
+     *       frame) | "world" (a free-world pose: pos + a world-fixed rot)
+     *   pos[3]: meters, world space (follow "world")
+     *   rot[3]: pitch,yaw,roll DEGREES (the aim — the angle distinction;
+     *       the verbatim default -15,0,0; roll carries no engine term)
+     *   offset[3]: camera-local meters (follow "camera")
+     *   ahead: meters forward along the beam                                   */
+    int hasLight;               /* the light block present (JV_OBJ) */
+    int lightOn;                /* -1 absent; else 0/1 */
+    int lightFollow;            /* 0 = camera (default), 1 = world */
+    float lightPos[3];          /* world meters */
+    float lightRot[3];          /* pitch,yaw,roll degs */
+    int hasLightRot;            /* rot authored in the camdat */
+    float lightOffset[3];       /* camera-local meters (glTF axes) */
+    int hasLightOffset;         /* offset authored in the camdat */
+    float lightAhead;           /* meters along the beam (>= 0) */
+    /* v49 (task 3): the LINE light — the camtrack editor twin's travel
+     * surface (models[].light mode "line": start->end at speedMS with
+     * loopMode; the camtrack lightWorldPos math mirrored 1:1)          */
+    int   lightLine;            /* 1 = mode line (or start/end/speedMS auto) */
+    float lightLineStart[3];     /* world meters */
+    float lightLineEnd[3];      /* world meters */
+    float lightLineSpeedMS;     /* m/s (speedMS; >0 arms the travel) */
+    int   lightLineLoop;        /* 0 loop, 1 once, 2 pingPong */
+} Camdat;
+
+static int camdat_parse_loop(const char *s, int def) {
+    if (s && !strcmp(s, "loop")) return LOOP_LOOP;
+    if (s && !strcmp(s, "once")) return LOOP_ONCE;
+    if (s && !strcmp(s, "pingPong")) return LOOP_PINGPONG;
+    return def;
+}
+static int camdat_parse_type(const char *s) {
+    if (s && !strcmp(s, "line")) return TRK_LINE;
+    if (s && !strcmp(s, "circle")) return TRK_CIRCLE;
+    if (s && !strcmp(s, "curve")) return TRK_CURVE;
+    if (s && !strcmp(s, "fixed")) return TRK_FIXED;
+    if (s && !strcmp(s, "polyline")) return TRK_POLYLINE;
+    if (s && !strcmp(s, "spiral")) return TRK_SPIRAL;
+    if (s && !strcmp(s, "zigzag")) return TRK_ZIGZAG;
+    if (s && !strcmp(s, "figure8")) return TRK_FIGURE8;
+    return -1;
+}
+
+/* camtrack.html sanitizeTrack: lookMode = pick(raw.lookMode, [per-type list], def)
+ * — a value NOT in the type's list falls back to the type default.         */
+static int camdat_parse_look_typed(const char *s, int type) {
+    int def;
+    int allowCenter;
+    switch (type) {
+    case TRK_LINE:      def = LOOK_PATH;   allowCenter = 0; break; /* [path,lazy,point,fixed,normal] */
+    case TRK_CIRCLE:    def = LOOK_CENTER; allowCenter = 1; break; /* [center,point,path,lazy,fixed,normal] */
+    case TRK_CURVE:     def = LOOK_PATH;   allowCenter = 0; break; /* [path,lazy,point,fixed,normal] */
+    case TRK_POLYLINE:  def = LOOK_PATH;   allowCenter = 0; break; /* [path,lazy,point,fixed,normal] */
+    case TRK_SPIRAL:    def = LOOK_CENTER; allowCenter = 1; break; /* [center,point,path,lazy,fixed,normal] */
+    case TRK_ZIGZAG:    def = LOOK_PATH;   allowCenter = 1; break; /* [path,lazy,center,point,fixed,normal] */
+    case TRK_FIGURE8:   def = LOOK_CENTER; allowCenter = 1; break; /* [center,point,path,lazy,fixed,normal] */
+    default:            def = LOOK_PATH;   allowCenter = 0; break; /* fixed: no lookMode */
+    }
+    if (s) {
+        if (!strcmp(s, "path")) return LOOK_PATH;
+        if (!strcmp(s, "lazy")) return LOOK_LAZY;   /* v21: camtrack v9+ merged mode */
+        if (!strcmp(s, "point")) return LOOK_POINT;
+        if (!strcmp(s, "fixed")) return LOOK_FIXED;
+        if (!strcmp(s, "normal")) return LOOK_NORMAL;
+        if (allowCenter && !strcmp(s, "center")) return LOOK_CENTER;
+    }
+    return def;
+}
+
+/* camtrack.html: loopMode default =
+ * (line|polyline|spiral|zigzag) ? 'pingPong' : 'loop'                      */
+static int camdat_loop_default(int type) {
+    return (type == TRK_LINE || type == TRK_POLYLINE ||
+            type == TRK_SPIRAL || type == TRK_ZIGZAG) ? LOOP_PINGPONG : LOOP_LOOP;
+}
+
+/* track type name (camtrack.html type strings) */
+static const char *camtrack_type_name(int type) {
+    switch (type) {
+    case TRK_LINE: return "line";
+    case TRK_CIRCLE: return "circle";
+    case TRK_CURVE: return "curve";
+    case TRK_FIXED: return "fixed";
+    case TRK_POLYLINE: return "polyline";
+    case TRK_SPIRAL: return "spiral";
+    case TRK_ZIGZAG: return "zigzag";
+    case TRK_FIGURE8: return "figure8";
+    default: return "?";
+    }
+}
+static const char *camtrack_look_name(int look) {
+    switch (look) {
+    case LOOK_PATH: return "path";
+    case LOOK_LAZY: return "lazy";   /* v21: the camtrack v9+ merged look mode */
+    case LOOK_POINT: return "point";
+    case LOOK_FIXED: return "fixed";
+    case LOOK_NORMAL: return "normal";
+    case LOOK_CENTER: return "center";
+    default: return "?";
+    }
+}
+
+/* sanitizeTrack() defaults from camdat.html */
+static int camdat_load_track(const JValue *raw, CamTrack *t) {
+    int type = camdat_parse_type(jstr(raw, "type", NULL));
+    if (type < 0) return 0;
+    memset(t, 0, sizeof(*t));
+    t->type = type;
+    t->enabled = jbool(raw, "enabled", 1);
+    t->fovDeg = (float)jnum(raw, "fovDeg", 60.0);
+    if (t->fovDeg < 5) t->fovDeg = 5;
+    if (t->fovDeg > 140) t->fovDeg = 140;
+    t->loopMode = camdat_parse_loop(jstr(raw, "loopMode", NULL),
+                                    camdat_loop_default(type));
+    t->lookMode = camdat_parse_look_typed(jstr(raw, "lookMode", NULL), type);
+    /* v21: lazyRateDegS — camtrack v9/v10 sanitizeTrack clamps to [1,720]
+     * with default 25 (makeTrack's v9.1 default fix).                    */
+    t->lazyRateDegS = (float)jnum(raw, "lazyRateDegS", 25.0);
+    if (t->lazyRateDegS < 1.0f) t->lazyRateDegS = 1.0f;
+    if (t->lazyRateDegS > 720.0f) t->lazyRateDegS = 720.0f;
+    t->normalDirection = !strcmp(jstr(raw, "normalDirection", "forward"), "backward") ? 1 : 0;
+    /* name cap divergence (V45 B-4/F-9): name[64] keeps up to 63 chars;
+     * the camtrack editor twin clips at 60 (sanitizeTrack
+     * raw.name.slice(0, 60), camtrack.html:6128; input maxLength 60) —
+     * a hand-edited 61-63-char name survives this parse but truncates
+     * on any editor import/re-export. Display-only: --track N selection
+     * is index-based (the --track parse below), never by name. */
+    snprintf(t->name, sizeof(t->name), "%s", jstr(raw, "name", ""));
+    /* v31 (audit D-2): the per-track weatherTarget (the camtrack editor's
+     * trackToJSON writes it; sanitizeTrack clamps 0..8 like the model-level
+     * env one). Absent (or non-number) -> -1: no weather transition.  */
+    t->weatherTarget = -1;
+    if (jget(raw, "weatherTarget") &&
+        jget(raw, "weatherTarget")->type == JV_NUM) {
+        int v = jint32(raw, "weatherTarget", -1);
+        /* V53: -1 = no transition (the absent semantics, kept for a
+         * present -1 too — the same rule as the env-level field)     */
+        if (v < -1) v = -1;
+        if (v > 8) v = 8;                          /* clamp -1..8 */
+        t->weatherTarget = v;
+    }
+
+    float def3[3] = {0, 1, 0};
+    if (type == TRK_LINE) {
+        float st[3], en[3];
+        if (!jvec3(raw, "start", st)) memcpy(st, def3, sizeof(st));
+        if (!jvec3(raw, "end", en)) { en[0] = 1; en[1] = 1; en[2] = 0; }
+        t->start = (v3){st[0], st[1], st[2]};
+        t->end = (v3){en[0], en[1], en[2]};
+        t->speedMS = (float)jnum(raw, "speedMS", 1.0);
+        if (t->speedMS < 0.001f) t->speedMS = 0.001f;
+        if (!jvec3(raw, "lookAt", st)) memcpy(st, def3, sizeof(st));
+        t->lookAt = (v3){st[0], st[1], st[2]};
+        t->yawDeg = (float)jnum(raw, "yawDeg", 0.0);
+        t->pitchDeg = (float)jnum(raw, "pitchDeg", 0.0);
+    } else if (type == TRK_CIRCLE) {
+        float c[3];
+        if (!jvec3(raw, "center", c)) memcpy(c, def3, sizeof(c));
+        t->center = (v3){c[0], c[1], c[2]};
+        t->radiusX = (float)jnum(raw, "radiusX", 1.0);
+        t->radiusZ = (float)jnum(raw, "radiusZ", t->radiusX);
+        if (t->radiusX < 0.01f) t->radiusX = 0.01f;
+        if (t->radiusZ < 0.01f) t->radiusZ = 0.01f;
+        t->startAngleDeg = (float)jnum(raw, "startAngleDeg", 0.0);
+        t->direction = !strcmp(jstr(raw, "direction", "cw"), "ccw") ? 1 : 0;
+        t->speedDegS = (float)jnum(raw, "speedDegS", 6.0);
+        /* v41 audit (B-1): camtrack.html sanitizeTrack clamps the circle
+         * speedDegS to >= 0.001 (Math.max(num(raw.speedDegS, 6), 0.001),
+         * camtrack.html:5874) — the spiral/figure8 parses below already
+         * mirror their editor clamps; the missing circle clamp made a
+         * hand-authored -6 spin 6 deg/s here but near-freeze in the editor
+         * preview (and the editor's export silently rewrote -6 -> 0.001).
+         * Same one-line normalization as the siblings = lockstep on both
+         * sides of the import. */
+        if (t->speedDegS < 0.001f) t->speedDegS = 0.001f;
+        /* camtrack.html sanitizeTrack RECONSTRUCTS the bounds flag (the JSON
+         * format itself stores only arcMinDeg/arcMaxDeg — trackToJSON never
+         * writes an "arcBounds" field):
+         *   arcBounds = raw.arcMinDeg != null && raw.arcMaxDeg != null &&
+         *               num(raw.arcMaxDeg, 1) > num(raw.arcMinDeg, 0)
+         * v48 audit (A18-1): the JS `!= null` gate rejects an EXPLICIT JSON
+         * null too (camtrack.html:6855; the Java twin CamtrackDoc.java:1504-1505
+         * `if (mn == null || mx == null) return false;` likewise), but the C
+         * presence gate jget()!=NULL passes a JV_NULL node through — so
+         * {"arcMinDeg": null, "arcMaxDeg": null} parsed as arcBounds=TRUE
+         * with the -90/90 defaults (bounded/ricochet) here while the editor
+         * and the Java twin give false (free rotation). A key must be present
+         * AND non-null to count. */
+        t->arcBounds = jget(raw, "arcMinDeg") != NULL && jget(raw, "arcMinDeg")->type != JV_NULL &&
+                       jget(raw, "arcMaxDeg") != NULL && jget(raw, "arcMaxDeg")->type != JV_NULL &&
+                       jnum(raw, "arcMaxDeg", 1.0) > jnum(raw, "arcMinDeg", 0.0);
+        t->arcMinDeg = (float)jnum(raw, "arcMinDeg", -90.0);
+        t->arcMaxDeg = (float)jnum(raw, "arcMaxDeg", 90.0);
+        /* makeTrack default: circle lookAt = center */
+        if (!jvec3(raw, "lookAt", c)) t->lookAt = t->center;
+        else t->lookAt = (v3){c[0], c[1], c[2]};
+        t->yawDeg = (float)jnum(raw, "yawDeg", 0.0);
+        t->pitchDeg = (float)jnum(raw, "pitchDeg", 0.0);
+    } else if (type == TRK_CURVE || type == TRK_POLYLINE) {
+        const JValue *pts = jarr(raw, "points");
+        int n = jcount(pts);
+        if (n < 2) return 0;             /* both need at least 2 anchors */
+        if (n > 64) n = 64;
+        t->nPoints = n;
+        for (int i = 0; i < n; i++) {
+            const JValue *pt = jat(pts, i);   /* each point is a [x,y,z] array */
+            float p[3] = {0, 1, 0};
+            if (pt && pt->type == JV_ARR && pt->count >= 3) {
+                p[0] = (float)pt->items[0]->num;
+                p[1] = (float)pt->items[1]->num;
+                p[2] = (float)pt->items[2]->num;
+            }
+            t->points[i] = (v3){p[0], p[1], p[2]};
+        }
+        t->speedMS = (float)jnum(raw, "speedMS", 1.0);
+        if (t->speedMS < 0.001f) t->speedMS = 0.001f;
+        /* sanitizeTrack default: lookAt = [0,1,0] (curve/polyline default) */
+        if (!jvec3(raw, "lookAt", def3)) {}
+        t->lookAt = (v3){def3[0], def3[1], def3[2]};
+        t->yawDeg = (float)jnum(raw, "yawDeg", 0.0);
+        t->pitchDeg = (float)jnum(raw, "pitchDeg", 0.0);
+    } else if (type == TRK_SPIRAL) {
+        float c[3];
+        if (!jvec3(raw, "center", c)) memcpy(c, def3, sizeof(c));
+        t->center = (v3){c[0], c[1], c[2]};
+        t->radiusStart = (float)jnum(raw, "radiusStart", 2.5);
+        if (t->radiusStart < 0.02f) t->radiusStart = 0.02f;
+        t->radiusEnd = (float)jnum(raw, "radiusEnd", 1.0);
+        if (t->radiusEnd < 0.02f) t->radiusEnd = 0.02f;
+        t->yStart = (float)jnum(raw, "yStart", 0.0);
+        t->yEnd = (float)jnum(raw, "yEnd", 0.0);
+        t->startAngleDeg = (float)jnum(raw, "startAngleDeg", 0.0);
+        t->direction = !strcmp(jstr(raw, "direction", "cw"), "ccw") ? 1 : 0;
+        t->turns = (float)jnum(raw, "turns", 1.25);
+        if (t->turns < 0.05f) t->turns = 0.05f;    /* clamp(num,0.05,20) */
+        if (t->turns > 20.0f) t->turns = 20.0f;
+        t->speedDegS = (float)jnum(raw, "speedDegS", 15.0);
+        if (t->speedDegS < 0.001f) t->speedDegS = 0.001f;
+        /* lookAt default = center (like circle) */
+        if (!jvec3(raw, "lookAt", c)) t->lookAt = t->center;
+        else t->lookAt = (v3){c[0], c[1], c[2]};
+        t->yawDeg = (float)jnum(raw, "yawDeg", 0.0);
+        t->pitchDeg = (float)jnum(raw, "pitchDeg", 0.0);
+    } else if (type == TRK_ZIGZAG) {
+        float c[3];
+        if (!jvec3(raw, "center", c)) memcpy(c, def3, sizeof(c));
+        t->center = (v3){c[0], c[1], c[2]};
+        t->sizeX = (float)jnum(raw, "sizeX", 4.0);
+        if (t->sizeX < 0.05f) t->sizeX = 0.05f;
+        t->sizeZ = (float)jnum(raw, "sizeZ", 3.0);
+        if (t->sizeZ < 0.05f) t->sizeZ = 0.05f;
+        {   /* lanes = clamp(Math.round(num(raw.lanes,3)) || 2, 2, 64) */
+            double lv = jnum(raw, "lanes", 3.0);
+            int lanes = (int)(lv >= 0 ? lv + 0.5 : lv - 0.5);  /* Math.round */
+            if (lanes == 0) lanes = 2;                          /* || 2 */
+            if (lanes < 2) lanes = 2;
+            if (lanes > 64) lanes = 64;
+            t->lanes = lanes;
+        }
+        t->speedMS = (float)jnum(raw, "speedMS", 1.0);
+        if (t->speedMS < 0.001f) t->speedMS = 0.001f;
+        if (!jvec3(raw, "lookAt", def3)) {}
+        t->lookAt = (v3){def3[0], def3[1], def3[2]};
+        t->yawDeg = (float)jnum(raw, "yawDeg", 0.0);
+        t->pitchDeg = (float)jnum(raw, "pitchDeg", 0.0);
+    } else if (type == TRK_FIGURE8) {
+        float c[3];
+        if (!jvec3(raw, "center", c)) memcpy(c, def3, sizeof(c));
+        t->center = (v3){c[0], c[1], c[2]};
+        t->semiX = (float)jnum(raw, "semiX", 2.0);
+        if (t->semiX < 0.02f) t->semiX = 0.02f;
+        t->semiZ = (float)jnum(raw, "semiZ", 1.5);
+        if (t->semiZ < 0.02f) t->semiZ = 0.02f;
+        t->startAngleDeg = (float)jnum(raw, "startAngleDeg", 0.0);
+        t->direction = !strcmp(jstr(raw, "direction", "cw"), "ccw") ? 1 : 0;
+        t->speedDegS = (float)jnum(raw, "speedDegS", 12.0);
+        if (t->speedDegS < 0.001f) t->speedDegS = 0.001f;
+        if (!jvec3(raw, "lookAt", c)) t->lookAt = t->center;
+        else t->lookAt = (v3){c[0], c[1], c[2]};
+        t->yawDeg = (float)jnum(raw, "yawDeg", 0.0);
+        t->pitchDeg = (float)jnum(raw, "pitchDeg", 0.0);
+    } else { /* fixed */
+        float p[3];
+        if (!jvec3(raw, "position", p)) { p[0] = 1; p[1] = 1; p[2] = 0; }
+        t->position = (v3){p[0], p[1], p[2]};
+        t->yawDeg = (float)jnum(raw, "yawDeg", 0.0);
+        t->pitchDeg = (float)jnum(raw, "pitchDeg", 0.0);
+        t->yawSpeedDegS = (float)jnum(raw, "yawSpeedDegS", 0.0);
+        t->pitchSpeedDegS = (float)jnum(raw, "pitchSpeedDegS", 0.0);
+        /* sanitizeTrack reconstruction (same rule as the circle arc):
+         *   yawBounds = raw.yawMinDeg != null && raw.yawMaxDeg != null &&
+         *               num(raw.yawMaxDeg, 1) > num(raw.yawMinDeg, 0)
+         * v48 audit (A18-1): the JS `!= null` gate (camtrack.html:7001) also
+         * rejects an explicit JSON null — see the arcBounds note above. */
+        t->yawBounds = jget(raw, "yawMinDeg") != NULL && jget(raw, "yawMinDeg")->type != JV_NULL &&
+                       jget(raw, "yawMaxDeg") != NULL && jget(raw, "yawMaxDeg")->type != JV_NULL &&
+                       jnum(raw, "yawMaxDeg", 1.0) > jnum(raw, "yawMinDeg", 0.0);
+        /* camtrack.html:7003 — same `!= null` semantics for the pitch pair. */
+        t->pitchBounds = jget(raw, "pitchMinDeg") != NULL && jget(raw, "pitchMinDeg")->type != JV_NULL &&
+                         jget(raw, "pitchMaxDeg") != NULL && jget(raw, "pitchMaxDeg")->type != JV_NULL &&
+                         jnum(raw, "pitchMaxDeg", 1.0) > jnum(raw, "pitchMinDeg", 0.0);
+        t->yawMinDeg = (float)jnum(raw, "yawMinDeg", -45.0);
+        t->yawMaxDeg = (float)jnum(raw, "yawMaxDeg", 45.0);
+        t->pitchMinDeg = (float)jnum(raw, "pitchMinDeg", -10.0);
+        t->pitchMaxDeg = (float)jnum(raw, "pitchMaxDeg", 10.0);
+    }
+    return 1;
+}
+
+static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
+    memset(cd, 0, sizeof(*cd));
+    cd->activeTrack = -1;
+    cd->envPair0 = cd->envPair1 = -1;
+    cd->envWeatherTarget = -1;
+    cd->envBootWeather = -1;
+    cd->envLensFlare = -1;
+    cd->envFlashlightOn = -1;
+    cd->envPsxWobble = -1;
+    cd->envDither = -1;
+    cd->envParticles = -1;
+    cd->envEngine = -1;
+    cd->envAnimsDemo = -1;
+    long len = 0;
+    uint8_t *data = read_whole_file(path, &len);
+    if (!data) {
+        fprintf(stderr, "cannot open camdat %s\n", path);
+        return 0;
+    }
+    JValue *root = json_parse((const char *)data, (size_t)len);
+    free(data);
+    if (!root) {
+        fprintf(stderr, "camdat %s: JSON parse error\n", path);
+        return 0;
+    }
+    const char *baseName = glbName;
+    const char *slash = strrchr(glbName ? glbName : "", '/');
+#ifdef _WIN32
+    { const char *bs = strrchr(glbName ? glbName : "", '\\'); if (bs && (!slash || bs > slash)) slash = bs; }
+#endif
+    if (slash) baseName = slash + 1;
+
+    const JValue *models = jarr(root, "models");
+    int nModels = jcount(models);
+    const JValue *model = NULL;
+    for (int i = 0; i < nModels; i++) {
+        const JValue *m = jat(models, i);
+        const char *f = jstr(m, "file", "");
+        const char *fb = strrchr(f, '/');
+        if (!fb) fb = f; else fb++;
+        if (!strcmp(fb, baseName)) { model = m; break; }
+        if (!model) model = m;                     /* fallback: first model */
+    }
+    if (!model) { jfree(root); return 0; }
+    cd->fogon = jbool(model, "fogon", 0);
+    /* camtrack.html per-model strict booleans (consumer-defined semantics) */
+    cd->nighton = jbool(model, "nighton", 0);
+    cd->flashlighton = jbool(model, "flashlighton", 0);
+    snprintf(cd->modelFile, sizeof(cd->modelFile), "%s", jstr(model, "file", ""));
+
+    /* ---- v13: the v2 per-model env object (models[].env) — parsed with
+     * the camtrack_v2 editor's sanitizeEnv() semantics verbatim (strict
+     * booleans, per-field clamps, per-field presence). The editor writes
+     * it via docToJSON -> sanitizeEnv; see camtrack_v2's export code.     */
+    {
+        const JValue *env = jget(model, "env");
+        if (env && env->type == JV_OBJ) {
+            cd->hasEnv = 1;
+            const JValue *pair = jarr(env, "pair");
+            /* v43 (audit E-04-1): camtrack.html sanitizeEnv is STRICT
+             * length===2 (camtrack.html:6044-6045: Array.isArray(raw.pair)
+             * && raw.pair.length === 2) — a 3+-element pair is DROPPED
+             * (falls back to the consumer default) by the editor; the old
+             * >= 2 KEPT the first two and the two sides booted different
+             * env presets for the same hand-edited file. */
+            if (pair && pair->count == 2 &&
+                jat(pair, 0) && jat(pair, 0)->type == JV_NUM &&
+                jat(pair, 1) && jat(pair, 1)->type == JV_NUM) {
+                int p0 = js_toint32(jat(pair, 0)->num);
+                int p1 = js_toint32(jat(pair, 1)->num);
+                /* sanitizeEnv: Math.max(0, Math.min(20, v | 0)) */
+                if (p0 < 0) p0 = 0;
+                if (p0 > 20) p0 = 20;
+                if (p1 < 0) p1 = 0;
+                if (p1 > 20) p1 = 20;
+                cd->envPair0 = p0;
+                cd->envPair1 = p1;
+            }
+            if (jget(env, "weatherTarget") && jget(env, "weatherTarget")->type == JV_NUM) {
+                int v = jint32(env, "weatherTarget", -1);
+                /* V53: -1 stays -1 — "nothing authored" (no runtime
+                 * D0B18 transition armed at boot; the camtrack editor's
+                 * v53 sh1xEnvDefaults now exports -1 for un-authored
+                 * weather, and the room's ORIGINAL recipe rides in
+                 * bootWeather). The old coerce-to-0 armed a spurious
+                 * transition-to-none on every env-bearing camdat. */
+                if (v < -1) v = -1;
+                if (v > 8) v = 8;                          /* clamp -1..8 */
+                cd->envWeatherTarget = v;
+            }
+            if (jget(env, "bootWeather") && jget(env, "bootWeather")->type == JV_NUM) {
+                int v = jint32(env, "bootWeather", -1);
+                if (v < -1) v = -1;
+                if (v > 6) v = 6;                          /* clamp -1..6 */
+                cd->envBootWeather = v;
+            }
+            if (jget(env, "lensFlare") && jget(env, "lensFlare")->type == JV_NUM) {
+                int v = jint32(env, "lensFlare", -1);
+                if (v < 0) v = 0;
+                if (v > 5) v = 5;                          /* clamp 0..5 */
+                cd->envLensFlare = v;
+            }
+            /* strict booleans — jbool() returns def when not JV_BOOL */
+            cd->envFlashlightOn = jbool(env, "flashlightOn", -1);
+            cd->envPsxWobble    = jbool(env, "psxWobble", -1);
+            cd->envDither       = jbool(env, "dither", -1);
+            cd->envParticles    = jbool(env, "particles", -1);
+            cd->envEngine       = jbool(env, "engine", -1);
+            /* v32.2: animsDemo — the demo-gated drivers (cutscene/event-
+             * driven: carousel, elevators, stone, bin, belt, door swing,
+             * waterfall, fence) play per scene. STRICT boolean; absent
+             * leaves the CLI default (0). The wallpaper's special-case
+             * scenes set it; the PoC CLI keeps --anims-demo precedence. */
+            cd->envAnimsDemo    = jbool(env, "animsDemo", -1);
+        }
+    }
+
+    /* ---- T7 (v35): models[].light — the USER PROGRAMMABLE LIGHT ----
+     * (the camtrack editor's LIGHT panel: the 6-DOF authored flashlight —
+     * position AND aim independent of the camera, disable-able, never
+     * firing in day modes via the verbatim Spot gates). Strict types and
+     * per-field presence, matching the editor's sanitizeLight whitelist:
+     * every field optional; "follow" defaults to the camera anchor.    */
+    {
+        const JValue *lt = jget(model, "light");
+        if (lt && lt->type == JV_OBJ) {
+            cd->hasLight = 1;
+            cd->lightOn = jbool(lt, "on", -1);
+            const char *follow = jstr(lt, "follow", "camera");
+            cd->lightFollow = (follow && !strcmp(follow, "world")) ? 1 : 0;
+            const JValue *lp = jarr(lt, "pos");
+            if (lp && lp->count >= 3 &&
+                jat(lp, 0)->type == JV_NUM && jat(lp, 1)->type == JV_NUM &&
+                jat(lp, 2)->type == JV_NUM) {
+                cd->lightPos[0] = (float)jat(lp, 0)->num;
+                cd->lightPos[1] = (float)jat(lp, 1)->num;
+                cd->lightPos[2] = (float)jat(lp, 2)->num;
+            }
+            const JValue *lr = jarr(lt, "rot");
+            if (lr && lr->count >= 3 &&
+                jat(lr, 0)->type == JV_NUM && jat(lr, 1)->type == JV_NUM &&
+                jat(lr, 2)->type == JV_NUM) {
+                cd->hasLightRot = 1;
+                cd->lightRot[0] = (float)jat(lr, 0)->num;
+                cd->lightRot[1] = (float)jat(lr, 1)->num;
+                cd->lightRot[2] = (float)jat(lr, 2)->num;
+            }
+            const JValue *lo = jarr(lt, "offset");
+            if (lo && lo->count >= 3 &&
+                jat(lo, 0)->type == JV_NUM && jat(lo, 1)->type == JV_NUM &&
+                jat(lo, 2)->type == JV_NUM) {
+                cd->hasLightOffset = 1;
+                cd->lightOffset[0] = (float)jat(lo, 0)->num;
+                cd->lightOffset[1] = (float)jat(lo, 1)->num;
+                cd->lightOffset[2] = (float)jat(lo, 2)->num;
+            }
+            cd->lightAhead = (float)jnum(lt, "ahead", 0.0);
+            if (cd->lightAhead < 0.0f) cd->lightAhead = 0.0f;
+            /* v49 (task 3): the LINE light — the camtrack editor twin's
+             * travel surface (mode "line", or the start/end/speedMS>0
+             * auto-detect exactly like camtrack.html:5717/:11472). The
+             * camtrack lightWorldPos math (dur = len/speedMS; loop /
+             * once / pingPong) is mirrored by sh_user_light_world_pos.  */
+            {
+                const JValue *lst = jarr(lt, "start");
+                const JValue *len2 = jarr(lt, "end");
+                int hasStart = (lst && lst->count >= 3 &&
+                    jat(lst, 0)->type == JV_NUM && jat(lst, 1)->type == JV_NUM &&
+                    jat(lst, 2)->type == JV_NUM);
+                int hasEnd = (len2 && len2->count >= 3 &&
+                    jat(len2, 0)->type == JV_NUM && jat(len2, 1)->type == JV_NUM &&
+                    jat(len2, 2)->type == JV_NUM);
+                cd->lightLineSpeedMS = (float)jnum(lt, "speedMS", 0.0);
+                if (hasStart) {
+                    cd->lightLineStart[0] = (float)jat(lst, 0)->num;
+                    cd->lightLineStart[1] = (float)jat(lst, 1)->num;
+                    cd->lightLineStart[2] = (float)jat(lst, 2)->num;
+                }
+                if (hasEnd) {
+                    cd->lightLineEnd[0] = (float)jat(len2, 0)->num;
+                    cd->lightLineEnd[1] = (float)jat(len2, 1)->num;
+                    cd->lightLineEnd[2] = (float)jat(len2, 2)->num;
+                }
+                const char *lm2 = jstr(lt, "mode", NULL);
+                /* v49-audit (A2-1): the twin arms the travel ONLY for
+                 * follow:'world' (camtrack lightModeOf :11470 — any
+                 * non-world follow is the legacy camera anchor; the JS
+                 * carrier's camera branch never calls lightWorldPos).
+                 * The ungated parse armed camera-follow lights too and
+                 * the boot fold then overrode the camera anchor. */
+                if (cd->lightFollow != 1) {
+                    cd->lightLine = 0;
+                } else if (lm2 && !strcmp(lm2, "line")) {
+                    cd->lightLine = 1;
+                } else if (hasStart && hasEnd && cd->lightLineSpeedMS > 0.0f) {
+                    cd->lightLine = 1;    /* the camtrack auto-detect twin */
+                }
+                if (cd->lightLine && hasStart && hasEnd) {
+                    const char *llm = jstr(lt, "loopMode", NULL);
+                    if (llm && !strcmp(llm, "once")) cd->lightLineLoop = 1;
+                    else if (llm && !strcmp(llm, "pingPong")) cd->lightLineLoop = 2;
+                    else cd->lightLineLoop = 0;   /* loop (the twin default) */
+                } else {
+                    cd->lightLine = 0;    /* incomplete line data: not a line */
+                }
+            }
+        }
+    }
+
+    const JValue *tracks = jarr(model, "tracks");
+    int n = jcount(tracks);
+    if (n <= 0) { jfree(root); return 0; }
+    cd->tracks = (CamTrack *)calloc((size_t)n, sizeof(CamTrack));
+    for (int i = 0; i < n; i++) {
+        CamTrack t;
+        if (!camdat_load_track(jat(tracks, i), &t)) continue;
+        cd->tracks[cd->trackCount++] = t;
+    }
+    jfree(root);
+    /* playTarget(): the first enabled track (editor: the selected one) */
+    for (int i = 0; i < cd->trackCount; i++) {
+        if (cd->tracks[i].enabled) { cd->activeTrack = i; break; }
+    }
+    if (cd->activeTrack < 0 && cd->trackCount > 0) cd->activeTrack = 0;
+    return cd->activeTrack >= 0;
+}
+
+static void camdat_free(Camdat *cd) {
+    free(cd->tracks);
+    memset(cd, 0, sizeof(*cd));
+}
+

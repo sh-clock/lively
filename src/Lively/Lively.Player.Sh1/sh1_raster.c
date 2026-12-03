@@ -1,0 +1,636 @@
+/* ==================================================================== */
+/* RASTERIZER — PS1-style software GPU                                   */
+/* ==================================================================== */
+typedef struct {
+    int w, h;
+    uint8_t *rgb;      /* w*h*3 */
+    float   *z;        /* w*h, view depth (or 1e30 sentinel) */
+} Frame;
+
+static void frame_alloc(Frame *fb, int w, int h) {
+    fb->w = w; fb->h = h;
+    fb->rgb = (uint8_t *)malloc((size_t)w * h * 3);
+    fb->z   = (float *)malloc((size_t)w * h * 4);
+}
+
+typedef struct {
+    int ps1;            /* GTE integer snap + affine UV + 15-bit   */
+    int dither;         /* ordered dither when quantizing     */
+    int linear;         /* perspective-correct UV + no snap   */
+} RenderOpts;
+
+/* transformed vertex carrying the engine's per-vertex fog outputs */
+typedef struct {
+    float sx, sy;          /* screen px                       */
+    float z;               /* view depth (m, positive fwd)   */
+    float u, v;
+    /* engine per-vertex fog outputs (Gfx_MeshDraw path B) */
+    int   vcol[3];         /* tintEff * T     -> GT4 v.color  */
+    int   ocol[3];         /* fogColor * (1-T)-> overlay col */
+} RVert;
+
+static const int DITHER4[4][4] = {
+    { -4,  0, -3,  1 },
+    {  2, -2,  3, -1 },
+    { -3,  1, -4,  0 },
+    {  3, -1,  2, -2 },
+};
+
+static inline int quantize8(int c, int dither, int x, int y) {
+    c = clampi(c, 0, 255);
+    if (!dither) return c;
+    int d = DITHER4[y & 3][x & 3];
+    return clampi(c + d, 0, 255);
+}
+
+static inline uint8_t rgb_to_15bit_expand(int c) {
+    /* 8 -> 5 -> 8 bit replication (PS1 15-bit framebuffer readback) */
+    int v = c >> 3;
+    return (uint8_t)((v << 3) | (v >> 2));
+}
+
+static inline void fb_put(Frame *fb, int x, int y, int r, int g, int b,
+                          int quantize, int dither) {
+    if (quantize) {
+        r = rgb_to_15bit_expand(quantize8(r, dither, x, y));
+        g = rgb_to_15bit_expand(quantize8(g, dither, x, y));
+        b = rgb_to_15bit_expand(quantize8(b, dither, x, y));
+    } else {
+        r = clampi(r, 0, 255); g = clampi(g, 0, 255); b = clampi(b, 0, 255);
+    }
+    uint8_t *p = fb->rgb + ((size_t)y * fb->w + x) * 3;
+    p[0] = (uint8_t)r; p[1] = (uint8_t)g; p[2] = (uint8_t)b;
+}
+
+typedef enum { RP_OPAQUE, RP_BLEND_TEX, RP_ADD_TEX, RP_MASK_TEX, RP_SUB_TEX } PassMode;
+
+/* texture sample: nearest, wrap (glTF sampler wrapS/T = REPEAT; the PS1
+ * GPU has no linear filtering — engine-identical sampling).                 */
+static inline const uint8_t *tex_sample(const uint8_t *tex, int tw, int th, float u, float v) {
+    int iu = (int)floorf(u * (float)tw);
+    int iv = (int)floorf(v * (float)th);
+    iu %= tw; if (iu < 0) iu += tw;
+    iv %= th; if (iv < 0) iv += th;
+    return tex + ((size_t)iv * tw + iu) * 4;
+}
+
+/* v21 — GPU-VERBATIM TEXEL SAMPLING (DuckStation gpu_sw_rasterizer.inl):
+ * the PSX GPU evaluates texture coordinates with an INTEGER-position DDA
+ * in fixed point — NOT float barycentric at pixel centers. DuckStation:
+ *   UVStepper::Init(u,v)   = ((u << ATTRIB_SHIFT) + (1 << (ATTRIB_SHIFT-1)))
+ *                            << ATTRIB_POST_SHIFT          — a +0.5-TEXEL
+ *                            constant bias in Q12 attribute space;
+ *   ATTRIB_STEP(x,y)       = (u32)(det_attr * (1<<ATTRIB_SHIFT) / det)
+ *                            << ATTRIB_POST_SHIFT           — TRUNCATING
+ *                            s32 division, negatives wrap through u32;
+ *   accumulation           = exact u32 adds (wrapping) per integer pixel;
+ *   GetU()                 = Truncate8(u >> (ATTRIB_SHIFT+POST_SHIFT)) —
+ *                            the GPU's u8 texcoord wrap at 256;
+ * then the texture-window mask (and_x/or_x) folds the coordinate into the
+ * texture's own region — for the converter's standalone textures that is
+ * the modulo-tw wrap this PoC already used. ATTRIB_SHIFT=12,
+ * ATTRIB_POST_SHIFT=12 (gpu_sw_rasterizer.inl:896/897), so the readout is
+ * u >> 24 and the init bias is +2048 in Q12 texel units.
+ * This matters exactly for HIGH-FREQUENCY binary-alpha textures (the
+ * fence wire/hole pattern): a half-texel shift or float-rounding at pixel
+ * centers flips wire<->hole texels at ~2x the engine's rate (v20 measured
+ * 41.6% sustained fence toggling vs the reference pair's ~21.6%). The
+ * DDA reproduces the engine's own crawl. The evaluation position is the
+ * PIXEL'S integer coordinate (DuckStation DrawSpan steps current_x and
+ * reads the accumulator AT current_x — the cell's left/top edge, no
+ * +0.5 center): at native 320x224 (scale 1.0) that is exactly (x, y).     */
+static inline const uint8_t *tex_sample_engine(const uint8_t *tex, int tw, int th,
+                                               uint32_t uq24, uint32_t vq24) {
+    int iu = (int)((uq24 >> 24) & 0xFFu);  /* Truncate8 — the u8 texcoord   */
+    int iv = (int)((vq24 >> 24) & 0xFFu);
+    iu %= tw; if (iu < 0) iu += tw;        /* TWIN-mask wrap equivalent     */
+    iv %= th; if (iv < 0) iv += th;
+    return tex + ((size_t)iv * tw + iu) * 4;
+}
+
+static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert *vC,
+                       const uint8_t *tex, int tw, int th,
+                       PassMode pass, const RenderOpts *opts, int quantize, int dither,
+                       float engScaleX, float engScaleY) {
+    /* accept BOTH windings (the glTF converter emits either order, matching
+     * the engine's dual gte_nclip test which accepts a quad either way)     */
+    RVert V0 = *vA, V1 = *vB, V2 = *vC;
+    float area = (V1.sx - V0.sx) * (V2.sy - V0.sy) - (V2.sx - V0.sx) * (V1.sy - V0.sy);
+    if (area == 0.0f) return;
+    if (area < 0.0f) {                     /* canonicalize to CCW in screen space */
+        RVert t = V1; V1 = V2; V2 = t;
+        area = -area;
+    }
+    float x0 = V0.sx, y0 = V0.sy, x1 = V1.sx, y1 = V1.sy, x2 = V2.sx, y2 = V2.sy;
+    float inv = 1.0f / area;
+
+    int minx = (int)floorf(fminf(x0, fminf(x1, x2)));
+    int maxx = (int)ceilf (fmaxf(x0, fmaxf(x1, x2)));
+    int miny = (int)floorf(fminf(y0, fminf(y1, y2)));
+    int maxy = (int)ceilf (fmaxf(y0, fmaxf(y1, y2)));
+    if (minx < 0) minx = 0;
+    if (miny < 0) miny = 0;
+    if (maxx >= fb->w) maxx = fb->w - 1;
+    if (maxy >= fb->h) maxy = fb->h - 1;
+    if (minx > maxx || miny > maxy) return;
+
+    float z0 = V0.z, z1 = V1.z, z2 = V2.z;
+    int persp = opts->linear; /* perspective-correct in modern mode */
+
+    /* ---- v21: the DuckStation UV DDA (affine/ps1 path only) -------------- */
+    uint32_t ddaU0 = 0, ddaV0 = 0, ddaDudx = 0, ddaDudy = 0,
+             ddaDvdx = 0, ddaDvdy = 0;
+    int64_t ddaX0 = 0, ddaY0 = 0;
+    double ddaKX = 0.0, ddaKY = 0.0;
+    int ddaValid = 0;
+    if (!persp && tex && tw > 0 && th > 0 && tw <= 256 && th <= 256 &&
+        engScaleX > 0.5f && engScaleY > 0.5f) {
+        /* engine-space integer vertex coords: the PoC's sx/sy are the GTE
+         * screen coords scaled onto the output lattice (gte_snap_screen
+         * floors to exact multiples), so sx/engScaleX recovers DuckStation's
+         * integer GPU vertex position (lrintf kills the float round-trip). */
+        int32_t ex[3], ey[3], iu[3], iv[3];
+        for (int k = 0; k < 3; k++) {
+            const RVert *V = (k == 0) ? &V0 : (k == 1) ? &V1 : &V2;
+            ex[k] = (int32_t)lrintf(V->sx / engScaleX);
+            ey[k] = (int32_t)lrintf(V->sy / engScaleY);
+            /* the packet's integer texel UVs (the converter wrote u_norm =
+             * u_texel / tex_w, so u_norm * tw round-trips the integer)      */
+            iu[k] = (int32_t)lrintf(V->u * (float)tw);
+            iv[k] = (int32_t)lrintf(V->v * (float)th);
+        }
+        /* ATTRIB_DETERMINANT on the sorted-triangle basis — sort-invariant
+         * (numerator and denominator flip together), so anchoring at V0 is
+         * exact. det==0 cannot happen for a triangle that passed the area
+         * test (output area = scaleX*scaleY*engine det), guarded anyway.   */
+        int32_t det = (ex[1]-ex[0])*(ey[2]-ey[1]) - (ex[2]-ex[1])*(ey[1]-ey[0]);
+        if (det != 0) {
+            int32_t det_ux = (ex[1]-ex[0])*(iu[2]-iu[1]) - (ex[2]-ex[1])*(iu[1]-iu[0]); /* det(x,u) = du/dy num */
+            int32_t det_uy = (iu[1]-iu[0])*(ey[2]-ey[1]) - (iu[2]-iu[1])*(ey[1]-ey[0]); /* det(u,y) = du/dx num */
+            int32_t det_vx = (ex[1]-ex[0])*(iv[2]-iv[1]) - (ex[2]-ex[1])*(iv[1]-iv[0]); /* det(x,v) = dv/dy num */
+            int32_t det_vy = (iv[1]-iv[0])*(ey[2]-ey[1]) - (iv[2]-iv[1])*(ey[1]-ey[0]); /* det(v,y) = dv/dx num */
+            /* ATTRIB_STEP: (u32)(det_attr * 4096 / det) << 12 — truncating
+             * division toward zero (C s32/s64 semantics), the negative
+             * gradients wrap through u32 exactly like the hardware.
+             * DuckStation's axis assignment (gpu_sw_rasterizer.inl:
+             * dudx = ATTRIB_STEP(u, y); dudy = ATTRIB_STEP(x, u)) — the
+             * along-SPAN step uses det(attr, y), the along-EDGE step uses
+             * det(x, attr). Verified by solving the attribute plane
+             * directly: du/dx = det(u,y)/det, du/dy = det(x,u)/det.       */
+            ddaDudx = (uint32_t)(int32_t)((int64_t)det_uy * 4096 / det) << 12;
+            ddaDudy = (uint32_t)(int32_t)((int64_t)det_ux * 4096 / det) << 12;
+            ddaDvdx = (uint32_t)(int32_t)((int64_t)det_vy * 4096 / det) << 12;
+            ddaDvdy = (uint32_t)(int32_t)((int64_t)det_vx * 4096 / det) << 12;
+            /* UVStepper::Init: (u << 12) + (1 << 11), all << 12 -> Q24 texel */
+            ddaU0 = ((uint32_t)(uint8_t)iu[0] << 24) + (2048u << 12);
+            ddaV0 = ((uint32_t)(uint8_t)iv[0] << 24) + (2048u << 12);
+            ddaX0 = (int64_t)ex[0] * 4096;   /* anchor pos, Q12 engine px   */
+            ddaY0 = (int64_t)ey[0] * 4096;
+            ddaKX = 4096.0 / (double)engScaleX; /* output px -> Q12 engine px */
+            ddaKY = 4096.0 / (double)engScaleY;
+            ddaValid = 1;
+        }
+    }
+
+    for (int y = miny; y <= maxy; y++) {
+        for (int x = minx; x <= maxx; x++) {
+            /* v43 E-10-1: GPU-verbatim sample position — the PS1 GPU walks
+             * INTEGER pixel coordinates (swanstation gpu_sw_backend.cpp
+             * DrawSpan: x from x_start to x_bound at row y — no +0.5 center
+             * offset anywhere; the UV DDA below already used this lattice).
+             * The old +0.5f center sampling overfilled every near-horizontal
+             * edge by ~0.5*(dx/dy) px per row (the (0,10),(100,11),(45,30)
+             * wedge: +49 px on row 10 alone, GPU row 10 = 0 px).           */
+            float px = (float)x, py = (float)y;
+            /* barycentric — w2 from its own edge cross product (NOT
+             * 1-w0-w1): the on-edge test below needs w_i == 0 EXACTLY,
+             * and 1-w0-w1 carries an ulp of rounding (area*fl(1/area)
+             * != 1 exactly) that would blur the fill rule.            */
+            float w0 = ((x1 - px) * (y2 - py) - (x2 - px) * (y1 - py)) * inv;
+            float w1 = ((x2 - px) * (y0 - py) - (x0 - px) * (y2 - py)) * inv;
+            float w2 = ((x0 - px) * (y1 - py) - (x1 - px) * (y0 - py)) * inv;
+            /* v43 E-10-1: the GPU fill rule — top-left INCLUSIVE,
+             * right/bottom EXCLUSIVE (the Mednafen convention swanstation
+             * implements). gpu_sw_backend.cpp:260-263 MakePolyXFP(x) =
+             * (x<<32) + (1 - 2^-21) biases every span boundary, :281-284
+             * GetPolyXFP_Int reads back via >>32, :360-402 DrawSpan draws
+             * x in [x_start, x_bound) over rows [y_top, y_bottom)
+             * (:544-595): an integer point exactly ON the left/top boundary
+             * is drawn, exactly ON the right/bottom boundary is not. In
+             * edge-function terms for the canonicalized positive-area
+             * order (w_i == 0 <-> P on edge V_i->V_j, interior w > 0,
+             * dE/dx = -dy so dy < 0 is the left boundary): accept w == 0
+             * only on TOP (dy == 0 && dx > 0) and LEFT (dy < 0) edges;
+             * reject on RIGHT (dy > 0) and BOTTOM (dy == 0 && dx < 0).
+             * The old all-inclusive test double-drew every shared diagonal
+             * (10 centers on a 10x10 quad split engine-style) — additive
+             * RP_ADD_TEX water double-brightened each one.                    */
+            if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
+            if (w0 == 0.0f && (y2 > y1 || (y2 == y1 && x2 < x1))) continue;
+            if (w1 == 0.0f && (y0 > y2 || (y0 == y2 && x0 < x2))) continue;
+            if (w2 == 0.0f && (y1 > y0 || (y1 == y0 && x1 < x0))) continue;
+
+            float z = w0 * z0 + w1 * z1 + w2 * z2;
+            size_t pi = (size_t)y * fb->w + x;
+
+            /* v15 — THE Z-FIGHTING FIX (engine-verbatim): the PSX GPU has NO
+             * depth buffer (DuckStation gpu_sw_rasterizer.inl rasterizes in
+             * pure GP0 command order — no per-pixel depth anywhere), and the
+             * engine resolves quad-vs-quad visibility ENTIRELY by the
+             * Ordering Table: every prim of Gfx_MeshDraw — STP or not — is
+             * addPrim'd into tag[(MAX_vertex_SZ_Q8 >> otShift) >> 2]
+             * (bodyprog_80056D8C.c:854-873, all fog/enum branches), and
+             * GsDrawOt walks the buckets far -> near with addPrim head-
+             * insertion LIFO within a bucket. The v11-v14 per-pixel float
+             * depth comparison (`z >= fb->z[pi]`) between two overlapping
+             * quads whose interpolated z crossed under the GTE vertex snap
+             * was the reported texture/model flickering: the per-pixel
+             * winner flipped frame to frame (measured: clean two-state
+             * 24<->107 alternation on the road seams and thin overhead
+             * features — see worklog v15-1). The quads now draw in the
+             * engine's per-quad OT order (render_frame); the depth WRITE
+             * below stays ONLY as the snow/rain occlusion reference (the
+             * v4-era documented PoC refinement — the engine has no such
+             * test; flakes there ride the OT buckets alone): the painter
+             * walk leaves fb->z holding the nearest-bucket covering quad's
+             * depth at each pixel, a stable deterministic value. */
+
+            /* interpolate attributes */
+            float u, v;
+            if (persp) {
+                float iw0 = w0 / z0, iw1 = w1 / z1, iw2 = w2 / z2;
+                float iw = iw0 + iw1 + iw2;
+                u = (iw0 * V0.u + iw1 * V1.u + iw2 * V2.u) / iw;
+                v = (iw0 * V0.v + iw1 * V1.v + iw2 * V2.v) / iw;
+            } else {
+                u = w0 * V0.u + w1 * V1.u + w2 * V2.u;
+                v = w0 * V0.v + w1 * V1.v + w2 * V2.v;
+            }
+            /* v43 E-10-3: the GPU gouraud DDA evaluates the color plane at
+             * the span's INTEGER position — gpu_sw_backend.cpp DrawSpan:
+             * x_ig_adjust = x_start; AddIDeltas_DX(ig, idl, x_ig_adjust);
+             * AddIDeltas_DY(ig, idl, y) (:366/384-385), initialized at the
+             * core vertex with the +2048 Q12 (+0.5-unit) rounding bias
+             * (:495-497 — the +0.5f below) and stepped per integer x
+             * (:389-391) — the SAME integer lattice the UV DDA below
+             * already evaluates at, NOT the pixel center (x+0.5, y+0.5).
+             * All six gouraud interpolations (vcol + the folded veil
+             * ocol) move to the integer-position weights; the +0.5f
+             * rounding bias stays (it is the GPU's own init bias).
+             * Coverage keeps the pixel-center test here; E-10-1's
+             * fill-rule fix lands the integer sample position for
+             * coverage and then shares these same weights.             */
+            float gx = (float)x, gy = (float)y;
+            float gw0 = ((x1 - gx) * (y2 - gy) - (x2 - gx) * (y1 - gy)) * inv;
+            float gw1 = ((x2 - gx) * (y0 - gy) - (x0 - gx) * (y2 - gy)) * inv;
+            float gw2 = 1.0f - gw0 - gw1;
+            int vr = (int)(gw0 * V0.vcol[0] + gw1 * V1.vcol[0] + gw2 * V2.vcol[0] + 0.5f);
+            int vg = (int)(gw0 * V0.vcol[1] + gw1 * V1.vcol[1] + gw2 * V2.vcol[1] + 0.5f);
+            int vb = (int)(gw0 * V0.vcol[2] + gw1 * V1.vcol[2] + gw2 * V2.vcol[2] + 0.5f);
+            int orr = (int)(gw0 * V0.ocol[0] + gw1 * V1.ocol[0] + gw2 * V2.ocol[0] + 0.5f);
+            int og = (int)(gw0 * V0.ocol[1] + gw1 * V1.ocol[1] + gw2 * V2.ocol[1] + 0.5f);
+            int ob = (int)(gw0 * V0.ocol[2] + gw1 * V1.ocol[2] + gw2 * V2.ocol[2] + 0.5f);
+
+            const uint8_t *tp;
+            if (ddaValid) {
+                /* v21 GPU-verbatim UV: evaluate the Q24 accumulator at the
+                 * PIXEL'S OWN coordinate (cell start — DuckStation's integer
+                 * current_x/current_y; exactly (x, y) at native scale 1.0).
+                 * displacement in Q12 engine px; each gradient term is
+                 * (Q24-texel/px * Q12-px) >> 12 = Q24 texel — identical to
+                 * DuckStation's integer-pixel accumulation when the output
+                 * lattice IS the engine grid, its natural extension when
+                 * the presentation supersamples it. All adds wrap in u32
+                 * exactly like the hardware stepper.                            */
+                int64_t dxq = (int64_t)(x * ddaKX) - ddaX0;
+                int64_t dyq = (int64_t)(y * ddaKY) - ddaY0;
+                /* (int32_t) re-widens the u32-wrapped gradients with their
+                 * TWO'S-COMPLEMENT SIGN — DuckStation accumulates them in
+                 * u32 modular arithmetic, where the wrapped bit pattern of a
+                 * negative step ADDS as negative; a plain (int64_t)u32
+                 * widening would read it as a huge positive and race the
+                 * accumulator through the whole texture page (the v21-blob
+                 * bug). The final (uint32_t) cast restores the mod-2^32 wrap
+                 * of the u32 stepper exactly.                                   */
+                int64_t usum = (int64_t)ddaU0
+                             + (((int64_t)(int32_t)ddaDudx * dxq) >> 12)
+                             + (((int64_t)(int32_t)ddaDudy * dyq) >> 12);
+                int64_t vsum = (int64_t)ddaV0
+                             + (((int64_t)(int32_t)ddaDvdx * dxq) >> 12)
+                             + (((int64_t)(int32_t)ddaDvdy * dyq) >> 12);
+                tp = tex_sample_engine(tex, tw, th,
+                                       (uint32_t)usum, (uint32_t)vsum);
+            } else {
+                tp = tex_sample(tex, tw, th, u, v);
+            }
+            int tr = tp[0], tg = tp[1], tb = tp[2], ta = tp[3];
+
+            /* engine two-layer fog, identical formula for OPAQUE and STP
+             * quads (Gfx_MeshDraw path B computes the same per-vertex
+             * vcolor/overlay colors for both; only the per-texel STP alpha
+             * differs):
+             *   textured GT4: dst = (texel * vcolor) >> 7   (PS1 modulate,
+             *                   128 = neutral — tintEff is in color units)
+             *   fog overlay : dst += fogColor * f   (additive veil; the
+             *                   only blend consistent with full-fog =
+             *                   fogColor = the background quad color)
+             * BLEND/MASK (STP) prims: per-texel punch-through (v14
+             * engine-exact): the engine draws BOTH classes' textured quads
+             * with the ST bit CLEAR (Gfx_MeshDraw STP branch adds no
+             * setSemiTrans to poly3 — the semi-trans prim is the fog G4
+             * veil; Gfx_BillboardDraw leaf GT4s are ST clear by design;
+             * func_8005AC50's code 0x3C|isTransparent*2 ST-bit path is
+             * only reached from field_B_0 models, and THRF9FD.IPD has
+             * field_B_0=0 for all 32 objects). DuckStation
+             * gpu_sw_rasterizer.inl: `texture_color == 0 -> return` is the
+             * ONLY per-texel skip — a 0x0000 (black, STP=0) texel is not
+             * drawn; every OTHER texel (STP bit set or not) writes OPAQUE
+             * because transparency_enable is false for ST-clear prims.
+             * The converter encodes exactly that hole set: alpha 0 = CLUT
+             * 0x0000. So: ta == 0 -> skip (see-through hole); ta > 0 ->
+             * the full fogged color (this includes converter alpha-127
+             * STP-flag texels, which the ST-clear engine quad also draws
+             * opaque — v13's `ta < 128` wrongly vanished them).
+             * Visible texels take the full fogged color, so STP objects
+             * fade to exactly fogColor at the fog distance like the game.
+             *
+             * v12 AUDIT NOTE (D2 — analyzed, deliberately NOT changed):
+             * A literal reading of Gfx_MeshDraw's STP branch
+             * (bodyprog_80056D8C.c:1157-1174: OPAQUE textured GT4 + the
+             * semi-trans fog G4 added LAST = drawn ON TOP over the whole
+             * quad, and DuckStation's untextured semi-trans blend applying
+             * to every pixel) suggests STP holes should also receive the
+             * additive veil (dst += fogColor*f). Implemented and tested:
+             * the change brightened the verified day street by +33/255
+             * mean RGB (VLM: "noticeably brighter and washed-out ... breaks
+             * the atmospheric immersion") — a direct contradiction of the
+             * user-verified v3 WORKING FOG ground truth (byte-compared:
+             * v11 == v3 within ~1 unit). The premise of the literal
+             * reading (which room prims carry bits1.flags & 0x8000) is NOT
+             * verifiable from the GLB — the glTF alpha channel is the
+             * converter's encoding, and the v3-verified composite matches
+             * the game. Per the v12 ZERO-REGRESSION mandate and the task
+             * book's own designation of v3 as the fog ground truth, the
+             * v11/v3 hole treatment is KEPT. See worklog v12-2. */
+            if (ta == 0) continue;   /* PSX 0x0000 hole (DuckStation: `texture_color == 0 -> return`) */
+            /* v15: painter's algorithm — the opaque depth write is now
+             * UNCONDITIONAL (last-drawn covering quad wins, exactly like
+             * the engine's OT paint-over); it never gates visibility.
+             * V41 C-5: MASK (ST-clear punch-through leaf) prims write the
+             * depth reference TOO — the engine's leaf GT4s are OPAQUE
+             * (Gfx_BillboardDraw billboard.c:283 setPolyGT4, no
+             * setSemiTrans; only their 0x0000 texels are holes), so a
+             * ta>0 leaf texel COVERS the flare probe's 1x1 white TILE
+             * (shLensFlareLightCenterIsVisible reads it back non-white).
+             * BLEND semi-trans prims still write nothing (white + F
+             * saturates at 0x7FFF — they never cover the tile).        */
+            if (pass == RP_OPAQUE || pass == RP_MASK_TEX)
+                fb->z[pi] = z;   /* flake-occlusion ref */
+            if (pass == RP_ADD_TEX && ta < 128) {
+                /* v37: the STP-CLEAR texel of a semi-trans prim — the PS1
+                 * rule (DuckStation gpu_sw_rasterizer): the ABR blend
+                 * applies ONLY to texels whose STP bit is SET; STP-clear
+                 * texels write OPAQUE. Reachable only through a texture
+                 * that mixes STP classes (the V44 direct-color water tile
+                 * is uniformly STP-set — every DR_WAVE CLUT entry has bit
+                 * 15 — so this branch never fires for it); kept for the
+                 * rule's sake.
+                 *
+                 * V45 (audit C2-1): the fog/veil composite here is the
+                 * engine's TWO-PRIM form — see the fall-through below
+                 * (the opaque texel write + the veil G4, each separately
+                 * 5-bit-quantized through the dither LUT, then
+                 * sat31(F5+V5)).                                            */
+                if (quantize) {
+                    int f5r = quantize8(((tr >> 3) * vr) >> 4, dither, x, y) >> 3;
+                    int f5g = quantize8(((tg >> 3) * vg) >> 4, dither, x, y) >> 3;
+                    int f5b = quantize8(((tb >> 3) * vb) >> 4, dither, x, y) >> 3;
+                    int v5r = quantize8(orr, dither, x, y) >> 3;
+                    int v5g = quantize8(og, dither, x, y) >> 3;
+                    int v5b = quantize8(ob, dither, x, y) >> 3;
+                    int or5 = f5r + v5r; if (or5 > 31) or5 = 31;
+                    int og5 = f5g + v5g; if (og5 > 31) og5 = 31;
+                    int ob5 = f5b + v5b; if (ob5 > 31) ob5 = 31;
+                    uint8_t *dp = fb->rgb + pi * 3;
+                    dp[0] = (uint8_t)((or5 << 3) | (or5 >> 2));
+                    dp[1] = (uint8_t)((og5 << 3) | (og5 >> 2));
+                    dp[2] = (uint8_t)((ob5 << 3) | (ob5 >> 2));
+                } else {
+                    /* modern (non-15-bit-framebuffer) mode: unchanged fused
+                     * 8-bit composite — no GPU counterpart to be faithful
+                     * to.                                                     */
+                    int r = (((tr >> 3) * vr) >> 4) + orr;
+                    int g = (((tg >> 3) * vg) >> 4) + og;
+                    int b = (((tb >> 3) * vb) >> 4) + ob;
+                    fb_put(fb, x, y, r, g, b, quantize, dither);
+                }
+                continue;
+            }
+            if (pass == RP_ADD_TEX) {
+                /* v34 WATER: the runtime DWAVE material rewrite (func_8008E4EC
+                 * -> Lm_MaterialFsImageApply1(..., blendMode=1) ->
+                 * Material_FsImageApply: field_E = (tPage[0]&3)<<7 |
+                 * (1<<5) | tPage[1]&0xF = 45 with img0 {tPage{0,13}}) makes
+                 * the water-floor prims SEMI-TRANSPARENT ABR-1 ADDITIVE:
+                 *   dst5 = B5 + F5, F5 = modulate(texel, vcolor) — clamp 31.
+                 * (V44: this ADD branch now serves the school-water ABR-1
+                 * surfaces only — the DR floor quads moved to RP_SUB_TEX,
+                 * see the subtractive branch below.)
+                 *
+                 * The blend is additive with the BACKGROUND (the fog color
+                 * under it), so the floor adds its animated texels over the
+                 * scene instead of replacing them (the DR street reference:
+                 * near-black water that only brightens where the flashlight
+                 * vcolor lights it — level 4 gray base + green/warm streaks
+                 * near the light, never a flat lit surface). The per-texel
+                 * STP 0x0000 hole is preserved (F=0 -> B+0, a no-op). The
+                 * fog veil (orr) still applies additively BELOW the floor
+                 * texels exactly like the engine's veil-quad-then-GT4 OT
+                 * order in the STP branch. No depth write (semi-trans
+                 * prims never occlude later flakes — engine-true).
+                 *
+                 * v43 E-10-2: the add is the GPU's TWO-STEP 5-bit form —
+                 * swanstation ShadePixel quantizes the modulated foreground
+                 * to 5-bit THROUGH THE DITHER LUT FIRST
+                 * (s_dither_lut[y&3][x&3][(texture_color.r * color_r) >> 4]
+                 * = clamp5((F8 + D) >> 3), gpu_sw_backend.cpp:69-70/136-139),
+                 * THEN does blargg's per-5-bit-channel saturating add (mode 1
+                 * BackgroundPlusForeground, :170-178) = min(31, B5 + F5).
+                 * The old one-step 8-bit sum folded expand(B5) = 8*B5 +
+                 * floor(B5/4) (and the veil) into the pre->>3 domain, leaking
+                 * the background's low bits through the single truncation:
+                 * +1-channel errors on 6.7% of the (F8, B5) product space,
+                 * all +1, never -1 (the v34 comment's "B5 + F5 saturating,
+                 * engine-exact" claim was arithmetically false). Same two-
+                 * step form as the engine's own sprite/gouraud blitters
+                 * (fx_blit_sprite_quad / fx_blit_gouraud_tri / rain paths);
+                 * expand(B5) >> 3 == B5 losslessly, so the readback is
+                 * exact. quantize8(+DITHER4)+>>3 is the SAME dither chain
+                 * the opaque path runs through fb_put.                             */
+                const uint8_t *bg = fb->rgb + pi * 3;
+                if (quantize) {
+                    /* v48 (A-3): the V45 C2-1 per-prim dither form — the
+                     * engine draws the veil quad and the textured GT4 as
+                     * TWO prims, each through its own dither LUT pass
+                     * (gpu_sw_backend.cpp:136-139 textured, :148-150 flat
+                     * G4), THEN the ABR-1 saturating 5-bit add
+                     * (:170-178). The old form fused F8+V8 through ONE
+                     * quantize8 — the dither counted once instead of
+                     * twice and the 8-bit pre->>3 sum leaked low bits
+                     * (+1/31 on 43.75% of residue pairs) — the exact
+                     * class V45 fixed in the STP-clear sub-branch and
+                     * the opaque fall-through (the two-step pattern at
+                     * 8449-8460). Saturation is monotone, so
+                     * min(31, B5+V5+F5) == the engine's two-prim
+                     * min(31, min(31, B5+V5) + F5).                        */
+                    int f5r = quantize8(((tr >> 3) * vr) >> 4, dither, x, y) >> 3;
+                    int f5g = quantize8(((tg >> 3) * vg) >> 4, dither, x, y) >> 3;
+                    int f5b = quantize8(((tb >> 3) * vb) >> 4, dither, x, y) >> 3;
+                    int v5r = quantize8(orr, dither, x, y) >> 3;
+                    int v5g = quantize8(og, dither, x, y) >> 3;
+                    int v5b = quantize8(ob, dither, x, y) >> 3;
+                    int or5 = (bg[0] >> 3) + f5r + v5r; if (or5 > 31) or5 = 31;
+                    int og5 = (bg[1] >> 3) + f5g + v5g; if (og5 > 31) og5 = 31;
+                    int ob5 = (bg[2] >> 3) + f5b + v5b; if (ob5 > 31) ob5 = 31;
+                    uint8_t *dp = fb->rgb + pi * 3;
+                    dp[0] = (uint8_t)((or5 << 3) | (or5 >> 2));
+                    dp[1] = (uint8_t)((og5 << 3) | (og5 >> 2));
+                    dp[2] = (uint8_t)((ob5 << 3) | (ob5 >> 2));
+                } else {
+                    /* modern (non-15-bit-framebuffer) mode: unchanged 8-bit
+                     * one-step add — no GPU counterpart to be faithful to */
+                    int r = (((tr >> 3) * vr) >> 4) + orr + (int)bg[0];
+                    int g = (((tg >> 3) * vg) >> 4) + og + (int)bg[1];
+                    int b = (((tb >> 3) * vb) >> 4) + ob + (int)bg[2];
+                    fb_put(fb, x, y, r, g, b, quantize, dither);
+                }
+                continue;
+            }
+            if (pass == RP_SUB_TEX) {
+                /* V44 (the VIN water-CLUT research): the MIZ water-floor
+                 * quads — func_80059E34(1) forces the tpage to
+                 * (prim->u1 & 0x1FFFFF) | (0x140<<16) = 0x14D
+                 * (bodyprog_80056D8C.c:1546): bits 0-3 = 0xD (x 832),
+                 * bit 4 = 0 (y 0), bits 5-6 = 2 = ABR-2 B-F SUBTRACTIVE
+                 * (swanstation GPUTransparencyMode::
+                 * BackgroundMinusForeground, gpu_sw_backend.cpp:182-189:
+                 * the blargg per-channel B5-F5 saturating at 0), bits 7-8
+                 * = 2 = 15-bit DIRECT COLOR. F = modulate(liveTile T5,
+                 * flat 56) — F8 = (T5*56)>>4 (the LUT INDEX is exact:
+                 * ((tr>>3)*vr)>>4 == (T5*C8)>>4 bit-for-bit).
+                 * All live-tile texels are STP-set -> every texel blends
+                 * (subtracts). No veil, no depth write (semi-trans prims
+                 * never occlude the flakes).
+                 *
+                 * V45 (audit A-F1): the subtract is the GPU's TWO-STEP
+                 * 5-bit form — swanstation ShadePixel quantizes the
+                 * modulated foreground to 5-bit THROUGH THE DITHER LUT
+                 * FIRST (s_dither_lut[dy][dx][(texture_color.r *
+                 * color_r) >> 4] = clamp5((F8 + D) >> 3),
+                 * gpu_sw_backend.cpp:69-70/136-139 — the dither-off
+                 * entry [2][3] = 0), THEN does the ABR-2 per-5-bit-
+                 * channel saturating subtract (BackgroundMinusForeground,
+                 * :181-189) = max(0, B5 - F5). The old one-step 8-bit
+                 * form subtracted F8 from expand(B5) = 8*B5 + B5>>2
+                 * BEFORE the single >>3, so the background's replication
+                 * low bits leaked through the truncation: one 5-bit level
+                 * too dark whenever (B5>>2) < (F8&7) while B5 > F8>>3
+                 * (e.g. T5=31 -> F8=108, f5=13: B5=14 gives PoC 0 vs
+                 * engine 1); never brighter than the hardware. Same
+                 * two-step pattern as PR #107's RP_ADD_TEX fix;
+                 * expand(B5) >> 3 == B5 losslessly, so the readback is
+                 * exact, and quantize8(+DITHER4)+>>3 is the SAME dither
+                 * chain the opaque path runs through fb_put (with
+                 * --dither the engine dithers the fg LUT only, never the
+                 * subtracted result — the old form did the latter).     */
+                const uint8_t *bg = fb->rgb + pi * 3;
+                if (quantize) {
+                    int f5r = quantize8(((tr >> 3) * vr) >> 4, dither, x, y) >> 3;
+                    int f5g = quantize8(((tg >> 3) * vg) >> 4, dither, x, y) >> 3;
+                    int f5b = quantize8(((tb >> 3) * vb) >> 4, dither, x, y) >> 3;
+                    int or5 = (bg[0] >> 3) - f5r; if (or5 < 0) or5 = 0;
+                    int og5 = (bg[1] >> 3) - f5g; if (og5 < 0) og5 = 0;
+                    int ob5 = (bg[2] >> 3) - f5b; if (ob5 < 0) ob5 = 0;
+                    uint8_t *dp = fb->rgb + pi * 3;
+                    dp[0] = (uint8_t)((or5 << 3) | (or5 >> 2));
+                    dp[1] = (uint8_t)((og5 << 3) | (og5 >> 2));
+                    dp[2] = (uint8_t)((ob5 << 3) | (ob5 >> 2));
+                } else {
+                    /* modern (non-15-bit-framebuffer) mode: unchanged 8-bit
+                     * one-step subtract — no GPU counterpart to be
+                     * faithful to.                                             */
+                    int r = (int)bg[0] - (((tr >> 3) * vr) >> 4);
+                    int g = (int)bg[1] - (((tg >> 3) * vg) >> 4);
+                    int b = (int)bg[2] - (((tb >> 3) * vb) >> 4);
+                    fb_put(fb, x, y, r, g, b, quantize, dither);
+                }
+                continue;
+            }
+            /* v28.1 (audit C-M1, unified with the wallpaper engine):
+             * VERBATIM swanstation modulate — gpu_sw_backend.cpp
+             * ShadePixel:
+             *   s_dither_lut[dy][dx][(texture_color.r * color_r) >> 4]
+             * texture_color.r is the VRAM 5-bit texel T5; color_r the
+             * 8-bit vertex color. The GLB textures are pure
+             * expand(T5) = (v<<3)|(v>>2) (top 5 bits == T5), so
+             * (tr >> 3) recovers T5 EXACTLY and
+             * ((tr >> 3) * vr) >> 4 == (T5 * C8) >> 4 bit-for-bit.
+             * The old v3 formula ((tr * vr) >> 7) used the expanded
+             * 8-bit texel directly — a provable positive bias up to
+             * +2/31 per channel on bright texels. The wallpaper engine
+             * already used this exact formula (its v4 audit fix) — the
+             * two engines are bit-identical here again.
+             *
+             * V45 (audit C2-1): the fog/veil COMPOSITE is the engine's
+             * TWO-PRIM form, not a fused truncation. Gfx_MeshDraw emits
+             * per fogged quad (fog branch, fogColor != 0) a PAIR of
+             * prims — the textured GT4 (poly3) + the fog G4 (poly1)
+             * (bodyprog_80056D8C.c:871-874: setSemiTrans(poly3,1);
+             * addPrim(poly3); addPrim(poly1); the STP branch mirrors it
+             * with the G4 semi-trans at :1159-1174) — and EACH prim is
+             * separately quantized to 5-bit through the dither LUT in
+             * swanstation ShadePixel:
+             *   F5 = s_dither_lut[dy][dx][(T5*C8)>>4]   (textured, :136-138)
+             *   V5 = s_dither_lut[dy][dx][color_r]      (the G4's u8
+             *        veil color, the same LUT, :148-150)
+             * then composited with the ABR-1 per-channel saturating add
+             * (BackgroundPlusForeground, blargg carry = sat31(B'+F5),
+             * :170-178; B' = the veil G4's own write below/above the
+             * textured quad — same sum either order): the veiled texel
+             * = min(31, F5 + V5). The old fused form ran ONE >>3 over
+             * (F8 + V8 + D) — a systematic +1/31 brightening whenever
+             * (F8&7)+(V8&7) >= 8 (28/64 = 43.75% of the residue pairs;
+             * e.g. F8=100, V8=100: fused 25 vs engine 24; never
+             * darker), and with --dither it counted the dither offset
+             * ONCE where the engine applies it to EACH prim's LUT
+             * (twice). quantize8(+DITHER4)+>>3 per prim IS that LUT
+             * chain (the same chain the opaque path runs through
+             * fb_put); the two-step pattern follows PR #107's
+             * RP_ADD_TEX fix.                                        */
+            if (quantize) {
+                int f5r = quantize8(((tr >> 3) * vr) >> 4, dither, x, y) >> 3;
+                int f5g = quantize8(((tg >> 3) * vg) >> 4, dither, x, y) >> 3;
+                int f5b = quantize8(((tb >> 3) * vb) >> 4, dither, x, y) >> 3;
+                int v5r = quantize8(orr, dither, x, y) >> 3;
+                int v5g = quantize8(og, dither, x, y) >> 3;
+                int v5b = quantize8(ob, dither, x, y) >> 3;
+                int or5 = f5r + v5r; if (or5 > 31) or5 = 31;
+                int og5 = f5g + v5g; if (og5 > 31) og5 = 31;
+                int ob5 = f5b + v5b; if (ob5 > 31) ob5 = 31;
+                uint8_t *dp = fb->rgb + pi * 3;
+                dp[0] = (uint8_t)((or5 << 3) | (or5 >> 2));
+                dp[1] = (uint8_t)((og5 << 3) | (og5 >> 2));
+                dp[2] = (uint8_t)((ob5 << 3) | (ob5 >> 2));
+            } else {
+                /* modern (non-15-bit-framebuffer) mode: unchanged fused
+                 * 8-bit composite — no GPU counterpart to be faithful
+                 * to.                                                     */
+                int r = (((tr >> 3) * vr) >> 4) + orr;
+                int g = (((tg >> 3) * vg) >> 4) + og;
+                int b = (((tb >> 3) * vb) >> 4) + ob;
+                fb_put(fb, x, y, r, g, b, quantize, dither);
+            }
+        }
+    }
+}
+

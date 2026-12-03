@@ -1,0 +1,1742 @@
+/* ==================================================================== */
+/* SCENE MODEL — GLTF-native (loaded straight from the GLB at runtime)    */
+/* ==================================================================== */
+typedef struct {
+    int w, h;
+    uint32_t off;             /* RGBA8 blob in Scene.texBlob */
+} TexInfo;
+
+typedef struct {
+    int texIdx;
+    /* v14: three engine-exact STP classes (derived from the decomp draw
+     * paths + the converter's material encoding, v10ipd2gltf.py):
+     *   0 = OPAQUE — engine non-STP prims (Gfx_MeshDraw else-branch:
+     *        setSemiTrans(poly3,1) textured quad over the opaque fog G4
+     *        base). Converter guarantees no alpha<255 texels.
+     *   1 = MASK   — engine Gfx_BillboardDraw leaf quads: ST CLEAR
+     *        (opaque punch-through; texel index 0 / 0x0000 only hole),
+     *        doubleSided, ordered per quad by the CENTER depth bucket.
+     *   2 = BLEND  — engine STP prims (pack byte7 bit7 -> prim
+     *        bits1.flags & 0x8000, Gfx_MeshDraw STP branch): textured GT4
+     *        drawn ST CLEAR (holes only) + the semi-trans fog G4 veil on
+     *        top, both inserted at the per-quad OTZ bucket = MAX vertex
+     *        SZ (Q8) >> (otShift+2). NOT an ABE/semi-transparent-textured
+     *        draw: func_8005AC50 (code 0x3C|isTransparent*2, the true
+     *        ST-bit path) is only reached via field_B_0 models — this
+     *        room's IPD has field_B_0=0 for ALL 32 objects (verified by
+     *        parsing THRF9FD.IPD), so every STP quad renders opaque
+     *        texels + holes + veil, exactly like v13's composite. */
+    int alphaMode;            /* 0 = OPAQUE, 1 = MASK (billboard), 2 = BLEND (STP) */
+    int waterLive;            /* v33: SH1X.waterLive — the DWAVE material the
+                               * engine redirects to the animated tile   */
+    int waterLiveUvTile;       /* v45: 1 = the GLB's TEXCOORD_0 is TILE-relative
+                               * (u/32, (v-224)/32 — the floor.uvUnits extras
+                               * present); 0 = the v33..v44 legacy form
+                               * (sheet-normalized u/128, v/64 — the render
+                               * path still un-mangles those) */
+} MaterialInfo;
+
+typedef struct {
+    int matIdx, vbase, vcount, ibase, icount;
+    mat4 model;               /* composed node transform (glTF column-major) */
+    char name[64];            /* GLTF node name (model instance + mesh idx)  */
+    int otBase;               /* per-model OT section base (engine
+                                func_80057090 -> func_800571D0, read from
+                                the node extras — v24, was the v16 table)  */
+    int buffer;               /* v24: SH1X model-buffer index of this
+                                instance (-1 = not tagged: legacy GLB)      */
+    int addSeq;               /* v24: engine add slot (WorldMap_Draw order)  */
+    int isBillboard;          /* v24: node tagged as billboard anchor mesh    */
+    int animIdx;              /* v26.3: index into Sh1x.anims driving this
+                                 item's rotation (by node name = engine
+                                 WorldObject model name), -1 = none      */
+    int animInst;             /* v27: instance index within the anim (the
+                                 engine's per-copy phase/index i)          */
+    int posedInst;            /* v27.2: the posed node extras' authoritative
+                                 animInst (rip emission order)             */
+    int cutsceneOnly;          /* v27.2: node extras cutsceneOnly — hidden at
+                                 engine-fresh (map7_s02 beans)             */
+    int nbMerged;              /* v43 (E-03-1 + E-03-2): item merged from a
+                                 mapLink neighbor GLB — (a) its billboard
+                                 anchors must NOT inherit the MAIN room's
+                                 buffer verdict (engine: a neighbor chunk's
+                                 billboards ride the NEIGHBOR's own chunk
+                                 windows, map.c:1387-1446; merged items
+                                 ride the legacy always-drawn path per the
+                                 merge contract) and (b) NON-BINDABLE: the
+                                 merge's documented contract is "neighbors
+                                 render static" — the lazy post-merge bind
+                                 must not bind them to the MAIN room's
+                                 drivers                                 */
+} DrawItem;
+
+typedef struct {
+    v3 bmin, bmax;
+    float diag;               /* bbox diagonal — camdat turn-filter jump threshold */
+} SceneBounds;
+
+/* ---- the scene-level SH1X container (parsed once at load) ---------- */
+typedef struct {
+    int off[3], idx;                        /* billboard anchor (Q8 s16)   */
+} Sh1xBillboard;
+typedef struct {
+    int minX, maxX, minZ, maxZ;             /* Q7.8 subchunk range         */
+} Sh1xSubchunkRange;
+typedef struct {
+    int modelInstanceCount, billboardInstanceCount, subchunkCount;
+    int minX, maxX, minZ, maxZ;             /* Q7.8 raw s16                */
+    Sh1xBillboard *billboards;
+    Sh1xSubchunkRange *subchunkRanges;
+} Sh1xBuffer;
+/* ---- v3 engine FX blocks (docs/SH1X_EXTRAS_V3_FX.md; absent = off) ---- */
+typedef struct {
+    int enabled;
+    float illumination;             /* water plane height, ENGINE meters
+                                     * (raw Q4/16 at parse; glTF y-up use
+                                     * = NEGATED — engine frame is y-down)  */
+    float minX, maxX, minZ, maxZ;    /* zone box, meters                    */
+} Sh1xWaterZone;
+typedef struct {
+    int dx, dz;                     /* grid delta to this neighbor         */
+    char room[16];                  /* neighbor room name (probe file)      */
+} Sh1xMapLinkNb;
+/* v39: one waterfall stream segment — the s_MapOverlayHdr_94 emitter
+ * table VERBATIM (include/bodyprog/map/map.h:341-360; the values from
+ * map1_s02.c:1488-1522 Map_WorldObjectsInit). All raw Q12 (game y-down
+ * frame); heading = raw Q12 angle (4096/rev; 0=+Z, 90=+X). Fields follow
+ * the decomp struct (field_0/10/18/28/30/34/3C/44/4C/5C/64/6c). */
+typedef struct {
+    int x, y, z;          /* field_0/field_10/field_18 (seg start)      */
+    int len;              /* field_28 (segment length; 0 = terminator)  */
+    int horiz;            /* field_30: 1 = horizontal, else vertical     */
+    int heading;          /* field_34 (flow heading, Q12 angle)          */
+    int width;            /* field_3C (surface strip width)             */
+    int tileLen;          /* field_44 (strip tile length = scroll wrap)  */
+    int scrollSpd;        /* field_4C (scroll speed, Q12/s)              */
+    int spread;           /* field_5C (droplet lateral spread)          */
+    int rampHalf;         /* field_64 (sprite ramp half-distance)       */
+    int flowBase;         /* field_6c (droplet flow speed base)         */
+} Sh1xWaterSeg;
+typedef struct {
+    int driver;                     /* 0 spin 1 fanArray 2 tvNoise 3 translate */
+    char object[16];
+    float pos[3];                   /* engine meters (y-down)               */
+    float rot0[3];
+    float rate;                     /* spin rngBase deg | fan 90 | transl .14*/
+    float rngBase; int rngMask;     /* spin verbatim rng params             */
+    int bladeCount, alternate;      /* fanArray                              */
+    unsigned lcgA, lcgXorA, lcgB, lcgXorB;   /* tvNoise LCG constants       */
+    int durationShift, durationBase;
+    int chunkGate[2];               /* PLAYER_IN_MAP_CHUNK gate (x, z)      */
+    int chunkGateAlt[2];            /* v27: OR-form '5|6' second alternative */
+    int hasChunkGate;
+    /* v31.4 (17-FIX1): manifest-level entry — the ripper attaches entries
+     * with a NON-NUMERIC pos ("table:D_*" refs, None) to EVERY room of
+     * the overlay's area tag as overlay-level manifests (ipd2gltf.py
+     * _room_prop_anims: "consumers render the driver effects regardless
+     * of room cell — the engine updates them per overlay, not per room").
+     * The room-cell chunk gate (the engine's PLAYER_IN_MAP_CHUNK,
+     * func_800DA3E0:1783-1786 for the TVs) is a PLAYER-position gate a
+     * single-room viewer cannot express — for manifest entries the
+     * gate does not apply; the event gate still does. */
+    int manifestLevel;
+    int eventGate;                  /* v27: Savegame event gate (0=none)    */
+    int axis;                       /* 0 x 1 y 2 z                           */
+    float cur[3];                   /* live driver state (rot/pos meters)    */
+    unsigned lcgS1, lcgS2;          /* tvNoise live LCG state (D_800DB914/918) */
+    int tvChannel;                  /* tvNoise MASTER state D_800E0698.field_0
+                                     * (0 off / 1 attract / 2 channel-change /
+                                     * 3 on) — ONE per overlay, all 10 screens */
+    /* ---- v36 tvNoise ALL-TEN-SCREEN state (the engine s_800E06A0 x 10,
+     * func_800D7718's loop map4_s03.c:554-558; the SCREEN QUAD PAINT is
+     * now LIVE — the corner tables D_800DB7D4/D_800DB7E4[3][3] + the
+     * TIM-slot window table D_800DB874[16] decoded from VIN/
+     * MAP4_S03.BIN at overlay base 0x800C9578 — see sh_tv_paint):
+     *   tvTimer[i] field_24 | tvDur[i] field_28 latched duration
+     *   tvSub[i]   field_22 sub-state | tvSlot[i] field_30 paint style
+     *   tvU[i]/tvV[i] field_34/field_36 paint UV offsets
+     *   tvPat[i]   field_23 pattern walk | tvPatT[i] field_2C countdown
+     *   tvDone[i]  field_21 screen-completed flag                  */
+    int tvTimer[10];
+    int tvSub[10], tvDur[10], tvSlot[10], tvU[10], tvV[10];
+    int tvPat[10], tvPatT[10], tvDone[10];
+    int tvR1[10], tvR2[10], tvR3[10]; /* v36: the paint's 3 LCG draws —
+                                     * temp_s6/spB0/temp_s4's rnd terms */
+    char timNames[3][12];           /* the TV1/2/3.TIM slot list (catalog)   */
+    int nTims;
+    /* ---- v31 rngWalk (map6_s03.c:375-444 VERBATIM — SITAI_NE, the only
+     * rngWalk in the game; UNGATED ambient in chunk (1,0)):
+     *   rwVy D_800DFEF0 rot offset (raw Q12 angle) + rwRotBase 0x800
+     *   rwVz D_800DFEF2 vz offset (raw Q12 m) + rwVzBaseQ12 Q12(19.7)
+     *   rwVelVy D_800DFEF4 | rwVelVz D_800DFEF5 velocities
+     *   rwMask/rwBias the (Rng&mask)+bias walker threshold params      */
+    int rwVy, rwVelVy, rwVz, rwVelVz, rwRotBase, rwVzBaseQ12, rwMask, rwBias;
+    float rattleD;                  /* doorRattle angular velocity          */
+    float kick, restAngle, angVelMax;/* dampedSwing / choreo params          */
+    /* ---- v27: RAW-UNIT swing family (engine Q12 angle ints, 4096=360deg) */
+    int rawVy;                      /* live rotation, raw units              */
+    int rawVel;                     /* doorRattle D | kickSwing vel | damped angVel */
+    int rawVyFloor, rawAngAccel, rawAngVelFloor;  /* dampedSwing verbatim  */
+    int rawKickVel, rawOpenLimit, rawBounceHi;
+    int rawSettle, rawRebound;      /* kickSwing verbatim (map1_s03)         */
+    int kickPhase;                  /* kickSwing: 0 armed 1 kick 2 flag-set 3 settled */
+    int gated;                      /* v27: driver currently gated OFF       */
+    int sharedLeader;               /* v27: index of the sharedRot leader anim */
+    int jsonIdx;                    /* v43 (E-02-2): the SOURCE propAnims JSON
+                                     * entry index — the anims array is
+                                     * COMPACTED (null/unknown-driver entries
+                                     * skip without nAnims++), so the
+                                     * sharedRot re-walk must index the JSON
+                                     * by this, not by the compacted k      */
+    int count;                      /* v27: multi-instance count             */
+    /* lightFlicker (map1_s05.c:371-396 verbatim, raw Q12 state) */
+    int flT0, flT1, flPer0, flPer1, flAmp;
+    float flBase, flAmpA, flAmpB;
+    int flRampThresh;
+    /* movement drivers (raw Q12 meters / Q12 angle accumulators) */
+    int mvMaster, mvMaster2, mvWrap, mvWrapCount;
+    int mvPend[4], mvPendVel[4];    /* ferrisWheel cabin pendulum states    */
+    int mvVel;                      /* gravityScatter fall velocity          */
+    int mvState;                    /* stoneChoreo state / cutscene sub-state */
+    float mvTimer;                  /* the discrete-step accumulator (v43:
+                                     * was INT. The v43 commit's numeric
+                                     * story was FALSE (V45 A-F3): with
+                                     * dt=1/30 the addend (float)(dt*30.0)
+                                     * is EXACTLY 1.0f, so the INT already
+                                     * stepped +1 per tick — the while
+                                     * (mvTimer >= 1.0f) loops of doorRattle/
+                                     * kickSwing/gravityScatter DID run.
+                                     * The genuinely dead accumulator was
+                                     * case 18 fallOnce's seconds-domain
+                                     * += (float)dt (addend 0.0333 -> INT
+                                     * stuck at 0, freezing the engine's
+                                     * varA0 = MAX(0, Q12(1)-timer*2) ramp
+                                     * at 4096, map4_s03.c:1693-1731). FLOAT
+                                     * steps identically at integral rates,
+                                     * strictly more correct at fractional
+                                     * ones (e.g. the wallpaper twin's
+                                     * per-display-frame ticks).          */
+    int posPerInstN;                /* fanArray posed positions (glTF m)     */
+    float posPerInst[16][3];
+    int rotY180From;                /* fanArray: i>=this gets +180 deg y     */
+    /* ---- v27.2 (audit fleet fixes) ---- */
+    int eventGateAlt;               /* 'clear-or' second flag (map1_s03 102) */
+    int eventGatePol;               /* 0=set 1=clear 2=clear-or (rip field)  */
+    int cutsceneOnly;               /* engine-fresh: NOT drawn (map7_s02 beans) */
+    /* ---- v40: the STATIC WorldObjects catalog (R5) ----
+     * eventGate "a|b|c" OR-strings (map3_s03's colorsPos flags 265-268)
+     * and the AND second flag eventGate2 (+ its polarity) — e.g.
+     * map1_s02 KEY_HIDE 114-clear AND 113-set, map1_s01 HAKO_HID
+     * 76-set AND 77-clear. Semantics at engine-fresh (all flags CLEAR):
+     * pol clear = live, pol set = hidden, OR-list = any-flag(polarity),
+     * gate2 = AND. driver 23 ("static") = the posed node holds rot0/
+     * pos, no tick; gated statics are NOT drawn (the add never fired). */
+    int eventGateOr[4];             /* the OR-list flags (<=4)              */
+    int eventGateOrN;               /* 0 = plain eventGate, else the list   */
+    int eventGate2;                 /* the AND second flag (0=none)         */
+    int eventGate2Pol;              /* 0=set 1=clear                       */
+    int hasRng;                     /* rngBase/rngMask authored (not defaults) */
+    int fanAng[16];                 /* fanArray per-instance raw Q12 angles  */
+    int fanSplit;                   /* fanArray: i<split subtracts (map4_s02) */
+    int scatterAng[16], scatterAmp[16];  /* gravityScatter per-inst state    */
+    int liveVy[16], liveVz[16];     /* gravityScatter live pos (raw Q12 m)   */
+    int seeded;                     /* gravityScatter: per-inst state seeded  */
+    int isCabin;                    /* ferrisWheel cabin (FWBOX parity set)   */
+    int instBase;                   /* v36: sineBob's instRange base — the
+                                     * GLOBAL horse index (UMA1_HID's 4 horses
+                                     * are engine-loop indices 6..9, the i>=6
+                                     * phase branch; map6_s04_2.c:3622-3633) */
+    float rot0PerInst[16][3];      /* v36: per-instance authored rot0 (the
+                                     * carousel horses' D_800EBAFC yaws) */
+    int rot0PerInstN;
+    float rotStepDeg;               /* V44 (C-2): the per-instance yaw step
+                                     * (deg) — the ripper's rotStepDeg: 45.0
+                                     * for the SAK_POL_ fence sectors (count
+                                     * 7), 90.0 for the MGR_DRL_/DRL2_ILI
+                                     * dolls (count 4). The ripper writes NO
+                                     * node rotation for posed emissions
+                                     * (the driver owns the full rotation),
+                                     * so this is the ONLY per-instance
+                                     * carrier for those families. */
+    int pendSlot[5];                /* ferris arm i pendulum slot (4 aliased) */
+    /* ---- v44 (C-6): the driveGate proximity rects (ferris/lissajous) ----
+     * map6_s04_2.c:3493-3508 gates the WHOLE ride update on
+     * !Get(452/453) (the eventGate half, modeled above) AND two
+     * PLAYER_NEAR_POS rects (game.h:67-69: |pos - Q12(base)| < Q12(tol),
+     * strict <). Engine literals: ferris (vx,8.0,20.0)/(vz,-28.0,22.0)
+     * (:3494), lissajous (vx,-16.0,20.0)/(vz,-64.0,20.0) (:3501); the
+     * ripper emits them in the ferris entries' driveGate doc string
+     * (ipd2gltf.py:1441-1443). Stored as engine Q12 raw counts (the
+     * rects' decimal bases/tols are exact 1/4096 multiples). */
+    int dgNear;                     /* 1 = both PLAYER_NEAR_POS rects parsed */
+    int dgBaseXQ12, dgTolXQ12;      /* |vx - base| < tol (raw Q12)           */
+    int dgBaseZQ12, dgTolZQ12;      /* |vz - base| < tol (raw Q12)           */
+    /* ---- v32 (S18): the deferred driver families (A_SWEEP §4b) ---- */
+    int slideIdx;                   /* slideDoor: g_WorldObject_Dr[i] index  */
+    int slideVelRaw;                /* slideDoor live vel (raw Q12 m/s)      */
+    int fallArmed;                  /* fallOnce: the D_800E05A8 timer armed  */
+    int fallTorque;                 /* fallOnce D_800E05AC (raw q3.12)       */
+    int fallVel;                    /* fallOnce D_800E05AE (raw Q12 m/s)     */
+    int stoneStep;                  /* stoneChoreo: sysStateSteps[1] state   */
+    int stoneData;                  /* stoneChoreo: sysStateStepData[0] raw   */
+    int stoneVel;                   /* stoneChoreo D_800E168E (raw Q12)       */
+    int binAng;                     /* binSpin D_800F482C (raw q3.12)         */
+    /* waterRipple particles (map5_s00.c:20-48 VERBATIM): x/z raw Q12,
+     * t 0..4095 (field_C.s_2.field_0), sel 0..2 (field_C.s_1.field_2)  */
+    int wrT[16], wrSel[16];
+    int wrX[16], wrZ[16];
+    /* waterfall droplets (water.c:20-107 logic): alive, x/y/z raw Q12,
+     * vy velocity, emitter idx 0..1 (map1_s02.c:1488-1526 VERBATIM)     */
+    int wfAlive[16], wfX[16], wfY[16], wfZ[16], wfVy[16], wfEm[16];
+    /* v39: the VERBATIM school waterfall (water.c:20-107 + 109-444 +
+     * 446-711). The stream table (s_MapOverlayHdr_94, map1_s02.c:1488-
+     * 1522) parsed from the GLB's propAnims[].stream block (the v39
+     * ripper) — wfSegCount/wfDrops default to the SAME verbatim values
+     * so pre-v39 GLBs render identically. All positions/lengths raw Q12
+     * (game y-down frame); headings raw Q12 angles (4096/rev).       */
+    Sh1xWaterSeg wfSeg[4];
+    int wfSegCount;                /* field_78 (2)                            */
+    int wfDrops;                   /* field_74 (10)                           */
+    int wfHasStream;               /* 1 = parsed/initialized                  */
+    int wfSurfaceOn;               /* D_800C4414 bit 3 (the surface enabled)  */
+    int wfScroll[4];               /* field_54 per-seg scroll phase (raw Q12) */
+    int wfSel[16];                 /* field_C.s_1.field_0 (seg<<2 | sprite)    */
+    int wfAlong[16];               /* field_10.s_0.field_0 (pos along, Q12)   */
+    int wfVyAcc[16];               /* field_C.s_2.field_2 (the vertical fall's
+                                    * gravity-accelerated velocity, raw Q12) */
+    double wfLastT;                /* the tick's own session-clock dt base   */
+} Sh1xPropAnim;
+
+typedef struct {
+    char tag[8];
+    int chunkX, chunkZ, activeChunks, isExterior;
+    Sh1xMapLinkNb nbs[8];
+    int nNbs;
+
+} Sh1xMapLink;
+
+/* ==================================================================== */
+/* v36: THE TV SCREEN PAINT — func_800D88C8 (map4_s03.c:1252-1409),      */
+/* the data UNBLOCKED: the corner tables D_800DB7D4 / D_800DB7E4[3][3]  */
+/* + the TIM-slot window table D_800DB874[16] + the anchor constants    */
+/* decoded VERBATIM from VIN/MAP4_S03.BIN (the compiled map overlay,     */
+/* load base g_OvlDynamic 0x800C9578, main.c:26):                        */
+/*   D_800DB7C8  = (Q12(164), Q12(0), Q12(52))    the REF_NEAR worldobj */
+/*   anchor      = (Q12(160), Q12(0), Q12(40))    func_800D7718:535     */
+/*   D_800DB7D4  = {1847,-728,3423 | 1440,-295,3016} Q8 (the near big)  */
+/*   D_800DB7E4[3][3] (Q8 pairs) + D_800DB874[16] (see the ripper's      */
+/*   tvPaint emission). The corner cross-wiring is func_800D761C        */
+/*   VERBATIM (c1 takes (B.x, A.y, B.z), c2 (A.x, B.y, A.z)).           */
+/* The 3 TV TIMs (TV1/TV2/TV3) upload via func_800D7450 +              */
+/* Fs_QueuePostLoadTim: TV1 pixels (832..895, 256..511) CLUT rows 0..2; */
+/* TV2 pixels (800..863, 0..255) CLUT rows 5..6; TV3 pixels             */
+/* (768..831, 384..511) CLUT rows 10..11 — the CLUT bank at x 448.      */
+/* Sampling is SwanStation's Palette4Bit path VERBATIM (gpu_sw_backend.  */
+/* cpp ShadePixel): texel(u,v) -> halfword(tpX + u/4, tpY + v) -> the    */
+/* nibble -> palette VRAM (448 + idx, clutRow). The engine draws the     */
+/* paint quads 4bpp: tpage (field_0 & 0x1F) | 0x20 leaves mode bits      */
+/* 7-8 = 0 (the 0x20 is ABR-1 additive, INERT — func_800D88C8 never      */
+/* setSemiTrans's the paint prims, they composite opaque; 8bpp would     */
+/* be 0x80), and the TV TIMs are 4bpp files (flag 0x08, 16-entry         */
+/* CLUTs). The palette STRIP rows 0..11 span x 448..703: entry 0..15 =   */
+/* the TV's own CLUT row; 16..255 = DEAD DATA under 4bpp (the nibble     */
+/* idx <= 15 -> VRAM x 448..463 only; the room's streamed texture slots  */
+/* at tpages 8..10 x 512..703, map.c:152-167, are kept for GLB compat —  */
+/* the ripper emits the reconstructed strip from the room's own first    */
+/* three TIMs; the runtime LRU stream content VARIES in-game; the        */
+/* approximation is documented in the EXTRAs src).                      */
+/* ==================================================================== */
+#define TV_SCREENS 10
+#define TV_STYLES  16
+typedef struct {
+    int tp;                 /* tpage bits (field_0 & 0x1F; |0x20 = ABR-1 */
+                            /* additive, INERT (prims opaque); mode bits */
+                            /* 7-8 = 0 -> 4bpp (8bpp would be 0x80)      */
+    int clutWord;           /* the RAW clut id (field_2): x=(w&0x3F)<<4=448, row=w>>6 */
+    int u0, v0;             /* field_4 / field_5 (the UV window base)   */
+    int du, dv;             /* field_6 / field_7 (the window size)      */
+    int ru, rv;             /* field_8 / field_9 (the LCG rnd ranges)   */
+} TvStyle;
+typedef struct {
+    int hasTv;                          /* the tvPaint EXTRAs parsed      */
+    int big[TV_SCREENS];               /* field_20 (the near screen)     */
+    int cA[TV_SCREENS][3], cB[TV_SCREENS][3];  /* the raw Q8 table pairs  */
+    TvStyle style[TV_STYLES];          /* D_800DB874[16] verbatim        */
+    int bright, dim, flickMask;        /* 188 / 164 / pad & 0xB          */
+    unsigned short strip[12][256];     /* the CLUT bank rows 0..11       */
+    unsigned char *plane[TV_STYLES];   /* lazy RGBA planes per style     */
+} TvPaint;
+
+static void sh_tvpaint_free(TvPaint *tvp) {
+    for (int i = 0; i < TV_STYLES; i++) {
+        free(tvp->plane[i]);
+        tvp->plane[i] = NULL;
+    }
+}
+
+/* the modeled VRAM halfwords the paint's UV windows can touch — the TV
+ * TIM uploads (everything else = 0: fresh-boot stale VRAM) */
+static unsigned short sh_tvpaint_vram(int x, int y) {
+    /* TV1: tpage 29 -> x = ((29 & 0xF) << 6) = 832, y = ((29 << 4) & 0x100)
+     * = 256 (fs_queue.c:657); the TIM's pixel rect is 64 halfwords wide
+     * -> the upload spans x 832..895 (the FULL row — g_tv1Idx[256][128]
+     * already carries it; only the clip was halved). */
+    if (x >= 832 && x < 896 && y >= 256 && y < 512) {
+        int k = (x - 832) * 2;
+        return (unsigned short)(g_tv1Idx[y - 256][k] |
+                                (g_tv1Idx[y - 256][k + 1] << 8));
+    }
+    if (x >= 800 && x < 864 && y >= 0 && y < 256) {
+        int k = (x - 800) * 2;
+        return (unsigned short)(g_tv2Idx[y][k] |
+                                (g_tv2Idx[y][k + 1] << 8));
+    }
+    if (x >= 768 && x < 832 && y >= 384 && y < 512) {
+        int k = (x - 768) * 2;
+        return (unsigned short)(g_tv3Idx[y - 384][k] |
+                                (g_tv3Idx[y - 384][k + 1] << 8));
+    }
+    return 0;
+}
+
+/* build the style's RGBA plane (256x256 texels) lazily */
+static const unsigned char *sh_tvpaint_plane(TvPaint *tvp, int st) {
+    if (st < 0 || st >= TV_STYLES) return NULL;
+    if (tvp->plane[st]) return tvp->plane[st];
+    const TvStyle *s = &tvp->style[st];
+    int row = s->clutWord >> 6;
+    if (row < 0 || row > 11) row = 0;
+    int bx = (s->tp & 0xF) << 6;
+    int by = (s->tp & 0x10) ? 256 : 0;
+    unsigned char *p = (unsigned char *)malloc((size_t)256 * 256 * 4);
+    if (!p) return NULL;
+    for (int v = 0; v < 256; v++) {
+        int y = by + v;
+        for (int u = 0; u < 256; u++) {
+            int x = bx + (u >> 2);
+            unsigned short hw = sh_tvpaint_vram(x, y);
+            int idx = (hw >> ((u & 3) * 4)) & 0xF;
+            unsigned short c15 = tvp->strip[row][idx];
+            unsigned char *px = p + ((size_t)v * 256 + u) * 4;
+            if (c15 == 0) {           /* the 0x0000 texel hole (engine)   */
+                px[0] = px[1] = px[2] = px[3] = 0;
+            } else {
+                int r = c15 & 0x1F, g = (c15 >> 5) & 0x1F, b = (c15 >> 10) & 0x1F;
+                px[0] = (unsigned char)((r << 3) | (r >> 2));
+                px[1] = (unsigned char)((g << 3) | (g >> 2));
+                px[2] = (unsigned char)((b << 3) | (b >> 2));
+                px[3] = 255;
+            }
+        }
+    }
+    tvp->plane[st] = p;
+    return p;
+}
+typedef struct {
+    int chunkX, chunkZ;            /* s_IpdHeader s8 @2/@3 (fixed s8!)     */
+    int subcell[5][5][2];          /* [z][x] = (start, count) into order   */
+    int modelOrderSize;
+    uint8_t *modelOrder;           /* u8 buffer indices                   */
+    int nBuffers;
+    Sh1xBuffer *bufs;
+    int hasExtras;                 /* 0 = no SH1X in the GLB (old GLB)     */
+    /* v3 FX (all optional — zeroed = feature off, v2 behavior) */
+    int hasEnvEffects;             /* 1 = effectTexFlag present            */
+    int envFlagIsWaterRefract;      /* DR/DRU shimmer flag                  */
+    int hasDrWave;                 /* v45: the waterRefract payload loaded */
+    Sh1xWaterZone waterZones[4];    /* s_WaterZone, max 4 (decomp has <=2)  */
+    int nWaterZones;
+    Sh1xMapLink mapLink;
+    int hasMapLink;
+    Sh1xPropAnim anims[64];          /* v26.2: full catalog (see ripper) */
+    int nAnims;
+    /* ---- v38: the live-path driver tick discipline ----
+     * v26.2's sh1x_anims_sync derived dt from the camtrack PHASE via a
+     * FUNCTION-STATIC lastT. Two defects: (1) the realtime window /
+     * benchmark loops never called it AT ALL (only --shot/--r2shot did) —
+     * RUN_SU0203.bat's 'no fan spin'; (2) the phase WRAPS at the cycle
+     * boundary and restarts/scrubs jump it, so phase-derived dt went
+     * negative (one held tick per wrap — a 33 ms anim hitch each cycle).
+     * The dt now keys on the SESSION clock (monotonic — the engine's own
+     * g_DeltaTime game counter analog, never wraps) stored per-Scene, and
+     * the R-restart restores this engine-fresh snapshot. */
+    double animsLastSessionT;
+    Sh1xPropAnim animsFresh[64];   /* engine-fresh (restart restore point) */
+    float userLightOffset[3];       /* Game_FlashlightAttribsSet local      */
+    float userLightRot[3];          /* degrees (pitch, yaw, roll)           */
+    int hasUserLight;
+    /* v33 (S20): the room's ORIGINAL environment — SH1X.env emitted at
+     * RIP time (the map overlay's field_16/field_17 + the WorldEnv pair
+     * via WorldEnv_MapPresetSet + D_800A9F80..A98). The players boot it
+     * by default; camdat env / CLI flags keep precedence. */
+    int hasEnv;
+    int envIdx0, envIdx1;           /* preset pair (flashlight off/on)     */
+    int envField16, envField17;     /* the map header's own fields          */
+    int envIsDark;                  /* idx1 Spot && idx0 != idx1: the game's
+                                     * dark-room flashlight-ON signature    */
+    char envSrc[80];
+    TvPaint tvp;                     /* v36: the tvPaint EXTRAs (map4_s03)  */
+    /* v37: SH1X.waterFloor — the ROOM's first fullPage texture slot's CLUT
+     * row 0 (16 entries, raw 15-bit). V44 (the VIN water-CLUT research):
+     * RECORD-ONLY — the shipped DR rooms' water-floor models are all
+     * field_B=0x10 -> func_80059E34(1) = 15-bit DIRECT color (no CLUT);
+     * this palette belongs to the UNUSED arg0==2 variant. Parsed for the
+     * SH1X extras contract; the renderer never reads it. */
+    int hasWaterFloorClut;
+    unsigned short waterFloorClut[16];
+    /* v39: SH1X.waterTex parsed (the school Water rooms — the sheet is
+     * global; this flag is the boot-print/audit marker) */
+    int hasWaterTex;
+} Sh1x;
+
+static void sh1x_free(Sh1x *sx) {
+    sh_tvpaint_free(&sx->tvp);
+    for (int i = 0; sx->bufs && i < sx->nBuffers; i++) {
+        free(sx->bufs[i].billboards);
+        free(sx->bufs[i].subchunkRanges);
+    }
+    free(sx->bufs);
+    free(sx->modelOrder);
+    memset(sx, 0, sizeof(*sx));
+}
+
+/* Parse scenes[0].extras.SH1X into sx (all counts bounds-checked; on any
+ * structural problem the room falls back to the legacy all-items path
+ * with extras ot_base where present, which is still engine-correct for
+ * layering — only the subcell window degenerates to "everything").     */
+/* v27: prop-anim runtime globals ------------------------------------- */
+/* v33 (S20): animations play BY DEFAULT (the user-facing contract — the
+ * GLB embeds the special animations; the players play them). --no-anims
+ * opts out (the engine-fresh state: event-gated drivers idle at their
+ * authored rot0 pose — the old default). */
+static int   g_animsDemo = 1;          /* default ON since v33          */
+static int   g_animsForced = -1;       /* CLI: --anims-demo / --no-anims */
+static float g_sh1xLightFlicker = 1.0f;/* lightFlicker live multiplier   */
+static int g_sh1xBeltScroll;      /* v32: scrollBelt D_800F48A4 (raw Q12) */
+static unsigned char g_waterTileRGB[32][32][3]; /* v32: the live DR_WAVE tile */
+static unsigned short g_waterTile15[32][32];  /* v37: the same composite as RAW
+                                          * 15-bit VRAM halfwords (STP<<15=0) —
+                                          * the source the ENGINE floor reads
+                                          * as 4bpp nibbles (Material_FsImage
+                                          * Apply field_10=0 CLUT (0,0)) */
+static void fx_water_tile_update(int ctr);   /* fwd: called by fx_pass   */
+static int g_waterTileEverUpdated;             /* fwd: first-composite gate */
+
+/* v39: the SCHOOL water sheet (WATER.TIM — the school Water effect,
+ * Map_EffectTexturesLoad env_effects.c:137-139/205-207). The compiled-in
+ * water_tim_data.h carries the VERBATIM sheet; the GLB's SH1X.waterTex
+ * EXTRAs (the v39 ripper block) OVERRIDE it at load (the unbiased
+ * EXTRAs contract — the same default/override pattern as waterFloor).
+ * g_waterTexIdx[v][u] = the 4bpp nibble index per texel; clut rows 0/1
+ * = the (224,0)/(224,1) banks (droplets/spray row 0, strip row 1). */
+static unsigned char g_waterTexIdx[128][128];
+static unsigned short g_waterTexClut[2][16];
+static int g_waterTexInit = 0;   /* 0 = not yet; 1 = defaults; 2 = EXTRAs */
+
+static void sh_watertex_default(void) {
+    if (g_waterTexInit) return;
+    memcpy(g_waterTexIdx, g_waterTimIdx, sizeof(g_waterTexIdx));
+    memcpy(g_waterTexClut, g_waterTimClut, sizeof(g_waterTexClut));
+    g_waterTexInit = 1;
+}
+
+/* standard base64 decode (RFC 4648) — the waterTex EXTRAs carry the
+ * 8192-byte 4bpp sheet base64-encoded (the compact verbatim form). */
+static int sh_b64_decode(const char *s, unsigned char *out, int outMax) {
+    static const char tbl[64] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    int vals[4], nv = 0, n = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == '=') break;      /* padding: the pending vals process below */
+        int v = -1;
+        for (int k = 0; k < 64; k++) if (tbl[k] == *p) { v = k; break; }
+        if (v < 0) continue;          /* whitespace/unknown skipped        */
+        vals[nv++] = v;
+        if (nv == 4) {
+            if (n + 3 > outMax) return -1;
+            out[n++] = (unsigned char)((vals[0] << 2) | (vals[1] >> 4));
+            out[n++] = (unsigned char)((vals[1] << 4) | (vals[2] >> 2));
+            out[n++] = (unsigned char)((vals[2] << 6) | vals[3]);
+            nv = 0;
+        }
+    }
+    if (nv == 2) {
+        if (n + 1 > outMax) return -1;
+        out[n++] = (unsigned char)((vals[0] << 2) | (vals[1] >> 4));
+    } else if (nv == 3) {
+        if (n + 2 > outMax) return -1;
+        out[n++] = (unsigned char)((vals[0] << 2) | (vals[1] >> 4));
+        out[n++] = (unsigned char)((vals[1] << 4) | (vals[2] >> 2));
+    }
+    return n;
+}
+
+static int sh_sin_q12(int angle) {
+    /* v27.2 (B-13): the ENGINE's own LUT — kSineTable is the verbatim
+     * g_SineTable extracted from libkmath.s (Math_Sin = table[a&0xFFF]).
+     * The float sinf() approximation differed by up to 1 count. */
+    return kSineTable[angle & 0xFFF];
+}
+
+static int sh_cos_q12(int angle) {
+    /* engine Math_Cos: table[(a & 0xFFF) + 0x400] (the no-wrap window) */
+    return kSineTable[(angle & 0xFFF) + 0x400];
+}
+
+static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
+    memset(sx, 0, sizeof(*sx));
+    const JValue *scenes = jarr(json, "scenes");
+    const JValue *sceneDef = jat(scenes, jint(json, "scene", 0));
+    if (!sceneDef) return;
+    const JValue *ex = jget(sceneDef, "extras");
+    if (!ex) return;
+    const JValue *sh = jget(ex, "SH1X");
+    if (!sh || sh->type != JV_OBJ) return;
+    const JValue *hdr = jget(sh, "header");
+    if (!hdr) return;
+    sx->chunkX = jint(hdr, "chunkX", 0);         /* s8 (converter v14.1+) */
+    sx->chunkZ = jint(hdr, "chunkZ", 0);
+    const JValue *tbl = jarr(hdr, "subcellTable");
+    /* subcellTable entries are [start, count] pairs of NUMBERS, not objects.
+     * V45 audit (B-1 + B-6): this loop REPLACED an older first pass that
+     * stored `ent ? jint(ent, 0, -1) : -1` — jint's 2nd parameter is a KEY
+     * string (const char*), so the literal 0 passed a NULL key and jget()
+     * reached `strcmp(obj->items[i]->key, NULL)` on the first child of any
+     * OBJECT-form entry (the natural hand-edited {"start":s,"count":c}
+     * spelling of the pair) — a segfault, ASan-proven, reachable through
+     * scene_load_glb_q on ANY GLB including the silent mapLink neighbor
+     * probe (sh1x_load_neighbors loads every <room>.glb next to the active
+     * room). The old loop was also vestigial: the converter emits every
+     * entry as a 2-element array (ipd2gltf.py `subcellTable` emitter), and
+     * THIS loop fully overwrites both fields for exactly those entries;
+     * for anything else it stored a broken pair ([0]=-1 sentinel + [1]=
+     * element 1) that no shipped file exercises. Deleted — non-array /
+     * absent entries now keep the memset-0 {start=0, count=0} defaults
+     * (the consumer's "draw nothing" empty cell) instead.                  */
+    for (int z = 0; z < 5; z++) {
+        const JValue *row = jat(tbl, z);
+        for (int x = 0; x < 5; x++) {
+            const JValue *ent = jat(row, x);
+            if (ent && ent->type == JV_ARR && ent->count == 2) {
+                sx->subcell[z][x][0] = (int)jat(ent, 0)->num;
+                sx->subcell[z][x][1] = (int)jat(ent, 1)->num;
+            }
+        }
+    }
+    const JValue *order = jarr(sh, "modelOrder");
+    sx->modelOrderSize = jcount(order);
+    if (sx->modelOrderSize > 0) {
+        sx->modelOrder = (uint8_t *)calloc((size_t)sx->modelOrderSize, 1);
+        for (int i = 0; i < sx->modelOrderSize; i++) {
+            const JValue *v = jat(order, i);
+            if (!v || v->type != JV_NUM) { sx->modelOrderSize = 0; break; }
+            sx->modelOrder[i] = (uint8_t)(int)v->num;
+        }
+    }
+    const JValue *bufs = jarr(sh, "modelBuffers");
+    sx->nBuffers = jcount(bufs);
+    if (sx->nBuffers > 0 && sx->modelOrderSize > 0) {
+        sx->bufs = (Sh1xBuffer *)calloc((size_t)sx->nBuffers, sizeof(Sh1xBuffer));
+        for (int b = 0; b < sx->nBuffers; b++) {
+            const JValue *mb = jat(bufs, b);
+            if (!mb) continue;
+            sx->bufs[b].modelInstanceCount = jint(mb, "modelInstanceCount", 0);
+            sx->bufs[b].billboardInstanceCount = jint(mb, "billboardInstanceCount", 0);
+            sx->bufs[b].subchunkCount = jint(mb, "subchunkCount", 0);
+            sx->bufs[b].minX = jint(mb, "minX", -1);
+            sx->bufs[b].maxX = jint(mb, "maxX", -1);
+            sx->bufs[b].minZ = jint(mb, "minZ", -1);
+            sx->bufs[b].maxZ = jint(mb, "maxZ", -1);
+            const JValue *bb = jarr(mb, "billboards");
+            int nb = jcount(bb);
+            if (nb > 0) {
+                sx->bufs[b].billboards =
+                    (Sh1xBillboard *)calloc((size_t)nb, sizeof(Sh1xBillboard));
+                for (int k = 0; k < nb; k++) {
+                    const JValue *e = jat(bb, k);
+                    const JValue *off = e ? jarr(e, "offset") : NULL;
+                    if (off && off->count == 3) {
+                        sx->bufs[b].billboards[k].off[0] = (int)jat(off, 0)->num;
+                        sx->bufs[b].billboards[k].off[1] = (int)jat(off, 1)->num;
+                        sx->bufs[b].billboards[k].off[2] = (int)jat(off, 2)->num;
+                        sx->bufs[b].billboards[k].idx = jint(e, "idx", -1);
+                    }
+                }
+            }
+            const JValue *sr = jarr(mb, "subchunkRanges");
+            int ns = jcount(sr);
+            if (ns > 0) {
+                sx->bufs[b].subchunkRanges =
+                    (Sh1xSubchunkRange *)calloc((size_t)ns, sizeof(Sh1xSubchunkRange));
+                for (int k = 0; k < ns; k++) {
+                    const JValue *e = jat(sr, k);
+                    if (!e) continue;
+                    sx->bufs[b].subchunkRanges[k].minX = jint(e, "minX", -1);
+                    sx->bufs[b].subchunkRanges[k].maxX = jint(e, "maxX", -1);
+                    sx->bufs[b].subchunkRanges[k].minZ = jint(e, "minZ", -1);
+                    sx->bufs[b].subchunkRanges[k].maxZ = jint(e, "maxZ", -1);
+                }
+            }
+
+            /* v24.1 FIX (audit #6): JSON 'subchunkCount' field and the parsed
+             * array length are independent — clamp to the parsed length. */
+            if (sx->bufs[b].subchunkCount > ns)
+                sx->bufs[b].subchunkCount = ns;
+        }
+        sx->hasExtras = 1;
+    }
+
+    /* ---- v3 FX blocks (SH1X version 3; all optional; absent = off) ---- */
+    const JValue *ee = jget(sh, "envEffects");
+    if (ee && ee->type == JV_OBJ) {
+        sx->hasEnvEffects = 1;
+        const char *fl = jstr(ee, "effectTexFlag", "");
+        sx->envFlagIsWaterRefract = !strcmp(fl, "WaterRefract");
+    }
+    /* v33 (S20): SH1X.env — the room-original WorldEnv pair (the ripper
+     * resolves it from the decomp map overlay headers: field_16/field_17
+     * + MAP_INFOS flags + the D_800A9F80 table + WorldEnv_MapPresetSet
+     * switch, effects.c:220-267). presetIdx0/1 are DECOMP indices that
+     * index the engine's own verbatim 21-preset table. */
+    const JValue *envarr = jget(sh, "env");
+    if (envarr && envarr->type == JV_OBJ) {
+        /* w63 (f2): a hostile GLB's presetIdx can be a JSON 1e999 -> strtod
+         * inf — out of int32 range at jint's `(int)` cast (UBSAN
+         * float-cast-overflow, the :580 body). Keep the observable outcome
+         * it had by platform luck (INT_MIN -> the absent -1 branch below)
+         * but DEFINED: out-of-domain doubles are absent. In-range values
+         * (the ripper's 0..20) are byte-identical. */
+        double dp0 = jnum(envarr, "presetIdx0", -1.0);
+        double dp1 = jnum(envarr, "presetIdx1", -1.0);
+        int p0 = (isfinite(dp0) && dp0 > -2147483649.0 && dp0 < 2147483648.0)
+                     ? (int)dp0 : -1;
+        int p1 = (isfinite(dp1) && dp1 > -2147483649.0 && dp1 < 2147483648.0)
+                     ? (int)dp1 : -1;
+        /* audit C-1: BOUND-CHECK both indices — every other preset source
+         * (CLI --envpair/--nightpair, the camdat env pair) validates 0..20;
+         * the GLB path must too (SH_MAP_EFFECTS_INFOS is a fixed 21). */
+        if (p0 >= 0 && p1 >= 0) {
+            if (p0 > 20 || p1 > 20) {
+                /* W55 (a1q-F2): the mapLink neighbor probe contract is
+                 * SILENT for present-but-invalid files (v27.2 C-D3:
+                 * "parse errors go to stderr only for the MAIN load";
+                 * v43 E-03-3 gated scene_load_glb_q's own messages for
+                 * exactly this reason) — these three sh1x_load warnings
+                 * were the remaining ungated stderr sites on the quiet
+                 * path (a neighbor GLB with out-of-range env presets or a
+                 * short waterTex/waterRefract pixels blob printed during
+                 * the NEIGHBOR load). */
+                if (!quiet)
+                    fprintf(stderr, "[sh1x] env presetIdx {%d,%d} out of range"
+                            " (0..20) — ignored\n", p0, p1);
+                p0 = p1 = -1;
+            }
+        }
+        if (p0 >= 0 && p1 >= 0) {
+            sx->hasEnv = 1;
+            sx->envIdx0 = p0;
+            sx->envIdx1 = p1;
+            sx->envField16 = jint(envarr, "field16", 1);   /* w10: the drawCase arg
+                                                 * (field_16) — 1 the map0
+                                                 * form when the env omits
+                                                 * it (the camtrack twin's
+                                                 * r16 fallback)          */
+            sx->envField17 = jint(envarr, "field17", 0);
+            /* envIsDark resolved at boot (needs the preset table defined
+             * below): idx1 Spot && idx0 != idx1 = the dark-room
+             * flashlight-ON signature. */
+            sx->envIsDark = 0;
+            snprintf(sx->envSrc, sizeof(sx->envSrc), "%s",
+                     jstr(envarr, "src", ""));
+        }
+    }
+    const JValue *wz = jarr(sh, "waterZones");
+    int nwz = jcount(wz);
+    for (int k = 0; k < nwz && k < 4; k++) {
+        const JValue *z = jat(wz, k);
+        if (!z) continue;
+        sx->waterZones[sx->nWaterZones].enabled = jintb(z, "enabled", 0);
+        /* C3: the GLB emits the RAW q11_4 illumination (s_WaterZone map.h:
+         * q11_4, map_info.c:389-401 raw 8) — convert Q4 -> ENGINE meters
+         * here (Q4_TO_Q12 = <<8, so 4096 Q12 = 1 m => illum/16; the
+         * engine posY = Q4_TO_Q12(waterZone->illumination), lens_flare.c:
+         * 88). The glTF use site NEGATES it (the engine frame is y-down).
+         * The v30 code consumed the RAW 8 as glTF meters = a 16x plane. */
+        sx->waterZones[sx->nWaterZones].illumination =
+            (float)jnum(z, "illumination", 0.0) / 16.0f;
+        sx->waterZones[sx->nWaterZones].minX = (float)jnum(z, "minX", 0.0);
+        sx->waterZones[sx->nWaterZones].maxX = (float)jnum(z, "maxX", 0.0);
+        sx->waterZones[sx->nWaterZones].minZ = (float)jnum(z, "minZ", 0.0);
+        sx->waterZones[sx->nWaterZones].maxZ = (float)jnum(z, "maxZ", 0.0);
+        sx->nWaterZones++;
+    }
+    /* v37: SH1X.waterFloor — see the Sh1x struct comment. clut15 = the
+     * 16 RAW u16 5:5:5 entries of the room's slot-0 CLUT row 0 (the
+     * emitter's rip-side derivation is cited there). V44: record-only —
+     * the waterLive floor ALWAYS renders the 32x32 direct-color tile
+     * (the engine's func_80059E34(1) path) whatever this block says. */
+    const JValue *wfl = jget(sh, "waterFloor");
+    if (wfl && wfl->type == JV_OBJ) {
+        const JValue *cl = jarr(wfl, "clut15");
+        if (jcount(cl) >= 16) {
+            sx->hasWaterFloorClut = 1;
+            for (int k = 0; k < 16; k++) {
+                const JValue *cv = jat(cl, k);
+                /* v40 audit (D-F2): keep the FULL 16 bits — the ripper
+                 * emits the CLUT entry VERBATIM (& 0xFFFF). V44: the
+                 * waterFloor extras are RECORD-ONLY now (the renderer's
+                 * direct-color path never reads them) — the full-width
+                 * parse stays for contract/audit tooling. */
+                if (cv) sx->waterFloorClut[k] = (unsigned short)((int)cv->num & 0xFFFF);
+            }
+        }
+    }
+    /* v39: SH1X.waterTex — the WATER.TIM school sheet (128x128 4bpp +
+     * 2 CLUT rows), the UNBIASED verbatim effect texture. It OVERRIDES
+     * the compiled-in default (water_tim_data.h — the same bytes for
+     * the authentic TIM). Absent (older GLBs / non-Water rooms) = the
+     * compiled-in defaults (sh_watertex_default at first use). */
+    const JValue *wtx = jget(sh, "waterTex");
+    if (wtx && wtx->type == JV_OBJ) {
+        const char *b64 = jstr(wtx, "pixels", "");
+        unsigned char sheet[8192];
+        int nb = sh_b64_decode(b64, sheet, sizeof(sheet));
+        const JValue *cl = jarr(wtx, "clut");
+        int clRows = jcount(cl);
+        if (nb == 8192 && clRows >= 2) {
+            /* 4bpp: 2 texels/byte, low nibble = even u (TimFile layout) */
+            for (int v = 0; v < 128; v++) {
+                const unsigned char *row = sheet + (size_t)v * 64;
+                for (int ub = 0; ub < 64; ub++) {
+                    g_waterTexIdx[v][ub * 2]     = row[ub] & 0xF;
+                    g_waterTexIdx[v][ub * 2 + 1] = row[ub] >> 4;
+                }
+            }
+            for (int r = 0; r < 2; r++) {
+                const JValue *cr = jat(cl, r);
+                for (int k = 0; k < 16 && cr; k++) {
+                    const JValue *cv = jat(cr, k);
+                    if (cv)
+                        g_waterTexClut[r][k] =
+                            (unsigned short)((int)cv->num & 0xFFFF);
+                }
+            }
+            g_waterTexInit = 2;
+            sx->hasWaterTex = 1;
+        } else if (nb >= 0) {
+            if (!quiet)
+                fprintf(stderr, "sh1x: waterTex: decoded %d bytes (expect "
+                                "8192) — using the compiled-in default sheet\n",
+                        nb);
+        }
+    }
+    /* v45: SH1X.envEffects.waterRefract — the DR_WAVE payload (the sewer
+     * water). The ripper emits the verbatim TIM: "pixels" = the 4096
+     * img_data bytes (4bpp, LOW nibble = even u), "clut" = the 2 rows
+     * (16 u16 each). It OVERRIDES the compiled-in defaults
+     * (dr_wave_data.h — the same bytes for the authentic TIM), the SAME
+     * contract as waterTex/water_tim_data.h. Absent (older GLBs /
+     * non-water rooms) = the compiled-in defaults stand. The liveTile
+     * block (vramRect, the two layer windows, the ctr rule) is the
+     * engine's func_8008E5B4 spec — already implemented verbatim in
+     * fx_water_tile_update; the block is record/audit material for this
+     * consumer (the formulas below cite it). */
+    if (ee && ee->type == JV_OBJ && sx->envFlagIsWaterRefract) {
+        const JValue *wr = jget(ee, "waterRefract");
+        if (wr && wr->type == JV_OBJ) {
+            const char *b64 = jstr(wr, "pixels", "");
+            unsigned char sheet[4096];
+            int nb = sh_b64_decode(b64, sheet, sizeof(sheet));
+            const JValue *cl = jarr(wr, "clut");
+            int clRows = jcount(cl);
+            if (nb == 4096 && clRows >= 2) {
+                /* 4bpp: 2 texels/byte, low nibble = even u (the same
+                 * TimFile layout the waterTex path decodes) */
+                for (int v = 0; v < 64; v++) {
+                    const unsigned char *row = sheet + (size_t)v * 64;
+                    for (int ub = 0; ub < 64; ub++) {
+                        g_drWaveIdx[v][ub * 2]     = row[ub] & 0xF;
+                        g_drWaveIdx[v][ub * 2 + 1] = row[ub] >> 4;
+                    }
+                }
+                for (int r = 0; r < 2; r++) {
+                    const JValue *cr = jat(cl, r);
+                    for (int k = 0; k < 16 && cr; k++) {
+                        const JValue *cv = jat(cr, k);
+                        if (cv)
+                            g_drWaveClut[r][k] =
+                                (unsigned short)((int)cv->num & 0xFFFF);
+                    }
+                }
+                sx->hasDrWave = 1;
+                g_waterTileEverUpdated = 0;  /* re-seed the live tile from
+                                                the new sheet (see
+                                                fx_water_live_rgba) */
+            } else if (nb >= 0) {
+                if (!quiet)
+                    fprintf(stderr, "sh1x: waterRefract: decoded %d bytes "
+                                    "(expect 4096) — the compiled-in DR_WAVE "
+                                    "default stands\n",
+                            nb);
+            }
+        }
+    }
+    const JValue *ml = jget(sh, "mapLink");
+    if (ml && ml->type == JV_OBJ) {
+        sx->hasMapLink = 1;
+        snprintf(sx->mapLink.tag, sizeof(sx->mapLink.tag), "%s",
+                 jstr(ml, "tag", ""));
+        sx->mapLink.chunkX = jint(ml, "chunkX", 0);
+        sx->mapLink.chunkZ = jint(ml, "chunkZ", 0);
+        sx->mapLink.activeChunks = jint(ml, "activeChunks", 4);
+        sx->mapLink.isExterior = jintb(ml, "isExterior", 0);
+        const JValue *nbs = jarr(ml, "neighbors");
+        int nnb = jcount(nbs);
+        for (int k = 0; k < nnb && k < 8; k++) {
+            const JValue *n = jat(nbs, k);
+            if (!n) continue;
+            sx->mapLink.nbs[sx->mapLink.nNbs].dx = jint(n, "dx", 0);
+            sx->mapLink.nbs[sx->mapLink.nNbs].dz = jint(n, "dz", 0);
+            snprintf(sx->mapLink.nbs[sx->mapLink.nNbs].room, 16, "%s",
+                     jstr(n, "room", ""));
+            sx->mapLink.nNbs++;
+        }
+    }
+    /* ---- v36: the tvPaint tables (map4_s03 func_800D88C8's data, the
+     * VIN/MAP4_S03.BIN decode; see the TvPaint block comment) -------- */
+    memset(&sx->tvp, 0, sizeof(sx->tvp));
+    {
+        const JValue *tvp = jget(sh, "tvPaint");
+        if (tvp) {
+            sx->tvp.hasTv = 1;
+            const JValue *scr = jarr(tvp, "screens");
+            int nscr = jcount(scr);
+            for (int k = 0; k < nscr && k < TV_SCREENS; k++) {
+                const JValue *s = jat(scr, k);
+                if (!s) continue;
+                sx->tvp.big[k] = jintb(s, "big", 0);
+                const JValue *ca = jarr(s, "cA"), *cb = jarr(s, "cB");
+                if (jcount(ca) >= 3) {
+                    sx->tvp.cA[k][0] = (int)jat(ca, 0)->num;
+                    sx->tvp.cA[k][1] = (int)jat(ca, 1)->num;
+                    sx->tvp.cA[k][2] = (int)jat(ca, 2)->num;
+                }
+                if (jcount(cb) >= 3) {
+                    sx->tvp.cB[k][0] = (int)jat(cb, 0)->num;
+                    sx->tvp.cB[k][1] = (int)jat(cb, 1)->num;
+                    sx->tvp.cB[k][2] = (int)jat(cb, 2)->num;
+                }
+            }
+            const JValue *sty = jarr(tvp, "styles");
+            int nsty = jcount(sty);
+            for (int k = 0; k < nsty && k < TV_STYLES; k++) {
+                const JValue *s = jat(sty, k);
+                if (!s) continue;
+                TvStyle *t = &sx->tvp.style[k];
+                t->tp = jint(s, "tp", 0);
+                t->clutWord = jint(s, "clut", 0);
+                t->u0 = jint(s, "u0", 0);
+                t->v0 = jint(s, "v0", 0);
+                t->du = jint(s, "du", 0);
+                t->dv = jint(s, "dv", 0);
+                t->ru = jint(s, "ru", 0);
+                t->rv = jint(s, "rv", 0);
+            }
+            sx->tvp.bright = jint(tvp, "flickBright", 188);
+            sx->tvp.dim = jint(tvp, "flickDim", 164);
+            sx->tvp.flickMask = jint(tvp, "flickMask", 0xB);
+            const JValue *ps = jarr(tvp, "paletteStrip");
+            int nps = jcount(ps);
+            for (int r = 0; r < nps && r < 12; r++) {
+                const JValue *row = jat(ps, r);
+                int nc = jcount(row);
+                for (int c = 0; c < nc && c < 256; c++) {
+                    const JValue *v = jat(row, c);
+                    sx->tvp.strip[r][c] = v ? (unsigned short)(int)v->num : 0;
+                }
+            }
+        }
+    }
+    const JValue *pa = jarr(sh, "propAnims");
+    int npa = jcount(pa);
+    for (int k = 0; k < npa && k < 64; k++) {
+        const JValue *e = jat(pa, k);
+        if (!e) continue;
+        Sh1xPropAnim *a = &sx->anims[sx->nAnims];
+        memset(a, 0, sizeof(*a));
+        snprintf(a->object, sizeof(a->object), "%s", jstr(e, "object", ""));
+        const char *drv = jstr(e, "driver", "");
+        if (!strcmp(drv, "spin") || !strcmp(drv, "spinRng") ||
+            !strcmp(drv, "spinConst"))   a->driver = 0;
+        else if (!strcmp(drv, "fanArray")) a->driver = 1;
+        else if (!strcmp(drv, "tvNoise"))  a->driver = 2;   /* LCG core ticks;
+                                                            paint deferred */
+        else if (!strcmp(drv, "translate")) a->driver = 3;
+        else if (!strcmp(drv, "doorRattle")) a->driver = 4;
+        else if (!strcmp(drv, "dampedSwing")) a->driver = 5;
+        else if (!strcmp(drv, "kickSwing")) a->driver = 8;
+        else if (!strcmp(drv, "gravityScatter")) a->driver = 9;
+        else if (!strcmp(drv, "stoneChoreo")) a->driver = 10;
+        else if (!strcmp(drv, "lightFlicker")) a->driver = 11;
+        else if (!strcmp(drv, "sineBob")) a->driver = 12;
+        else if (!strcmp(drv, "carouselSpin")) a->driver = 13;
+        else if (!strcmp(drv, "ferrisWheel")) a->driver = 14;
+        else if (!strcmp(drv, "lissajousOrbit")) a->driver = 15;
+        else if (!strcmp(drv, "slideDoor")) a->driver = 16;
+        else if (!strcmp(drv, "rngWalk")) a->driver = 17;
+        else if (!strcmp(drv, "fallOnce")) a->driver = 18;
+        else if (!strcmp(drv, "binSpin")) a->driver = 19;
+        else if (!strcmp(drv, "scrollBelt")) a->driver = 20;
+        else if (!strcmp(drv, "waterRipple")) a->driver = 21; /* map5_s00 */
+        else if (!strcmp(drv, "particles")) a->driver = 22;  /* waterfall */
+        else if (!strcmp(drv, "cutscene"))  a->driver = 7;  /* idle default */
+        else if (!strcmp(drv, "static"))   a->driver = 23; /* v40: the static
+                    WorldObjects catalog — pose at rot0/pos (the pose fn's
+                    default), no tick; the gate hides un-added objects. */
+        else continue;                    /* unknown driver: not played */
+        a->jsonIdx = k;      /* v43 (E-02-2): the source JSON entry index */
+        const JValue *p = jarr(e, "pos");
+        if (p && p->count >= 3) {
+            a->pos[0] = (float)jat(p, 0)->num;
+            a->pos[1] = (float)jat(p, 1)->num;
+            a->pos[2] = (float)jat(p, 2)->num;
+        }
+        /* v31.4: manifest-level entry = the pos is NOT a numeric 3-array
+         * ("table:D_*" / None) — the ripper attaches these to every room
+         * of the area tag; the room-cell chunk gate must not apply (see
+         * the struct comment). Numeric-pos entries stay cell-gated. */
+        a->manifestLevel = !(p && p->count >= 3);
+        const JValue *r0 = jarr(e, "rot0");
+        if (r0 && r0->count >= 3) {
+            a->rot0[0] = (float)jat(r0, 0)->num;
+            a->rot0[1] = (float)jat(r0, 1)->num;
+            a->rot0[2] = (float)jat(r0, 2)->num;
+        }
+        /* v39: the particles/<waterfall> stream block — the VERBATIM
+         * s_MapOverlayHdr_94 emitter table (the v39 ripper's
+         * propAnims[].stream; map1_s02.c:1488-1522). The DEFAULTS below
+         * are the SAME verbatim raw Q12 values (the C Q12() truncation
+         * toward zero: -16.4f->-67174, 0.1f->409, -51.2f->-209715,
+         * 1.6f->6553, 0.4f->1638, 0.5f->2048, 0.05f->204; Q12_ANGLE
+         * 90deg->1024, 270deg->3072) so pre-v39 GLBs (no stream block)
+         * render identically. The terminator slot 2 carries ONLY the
+         * fields map1_s02.c:1516-1521 sets (len 0, y 409, width 1638,
+         * spread 1638, rampHalf 2048); the rest stay BSS-zero. */
+        if (a->driver == 22) {
+            static const int defSeg[3][12] = {
+                /* x, y, z, len, horiz, heading, width, tileLen, scroll,
+                 * spread, rampHalf, flowBase                                */
+                {-67174, 409, -209715, 6553, 1, 1024, 1638, 2048, 204,
+                 1638, 2048, 204},
+                {-60620, 409, -209715, 6553, 1, 3072, 1638, 2048, 204,
+                 1638, 2048, 204},
+                {0, 409, 0, 0, 1, 0, 1638, 0, 0, 1638, 2048, 0},
+                /* ^horiz=1 (audit A6): field_30==0 IS the horizontal
+                 * branch — BSS-zero reads as horizontal, not vertical */
+            };
+            for (int sg = 0; sg < 4; sg++) {
+                Sh1xWaterSeg *w = &a->wfSeg[sg];
+                const int *d = defSeg[sg < 3 ? sg : 3 - 1];
+                w->x = d[0]; w->y = d[1]; w->z = d[2]; w->len = d[3];
+                w->horiz = d[4]; w->heading = d[5]; w->width = d[6];
+                w->tileLen = d[7]; w->scrollSpd = d[8]; w->spread = d[9];
+                w->rampHalf = d[10]; w->flowBase = d[11];
+            }
+            a->wfSegCount = 2;
+            a->wfDrops = 10;
+            const JValue *st = jget(e, "stream");
+            if (st && st->type == JV_OBJ) {
+                const JValue *segs = jarr(st, "segments");
+                int nsg = jcount(segs);
+                if (nsg > 4) nsg = 4;
+                for (int sg = 0; sg < nsg; sg++) {
+                    const JValue *s = jat(segs, sg);
+                    if (!s) continue;
+                    Sh1xWaterSeg *w = &a->wfSeg[sg];
+                    w->x = (int)(jnum(s, "x", w->x / 4096.0) * 4096.0);
+                    w->y = (int)(jnum(s, "y", w->y / 4096.0) * 4096.0);
+                    w->z = (int)(jnum(s, "z", w->z / 4096.0) * 4096.0);
+                    w->len = (int)(jnum(s, "len", w->len / 4096.0) * 4096.0);
+                    w->horiz = jintb(s, "horizontal", w->horiz);
+                    w->heading = (int)(jnum(s, "heading",
+                                            w->heading * 360.0 / 4096.0)
+                                       * 4096.0 / 360.0);
+                    w->width = (int)(jnum(s, "width",
+                                           w->width / 4096.0) * 4096.0);
+                    w->tileLen = (int)(jnum(s, "tileLen",
+                                             w->tileLen / 4096.0) * 4096.0);
+                    /* v40 audit (B-B9): an authored 0 hangs the surface
+                     * scroll `while (wfScroll >= tileLen) -=` loop (the
+                     * v39-A5 segmentCount clamp's adjacent zero — the
+                     * engine's own field_44 is never 0 in real data,
+                     * water.c:704-707). Clamp at parse, the A5 pattern. */
+                    if (w->tileLen < 1) w->tileLen = 1;
+                    w->scrollSpd = (int)(jnum(s, "scrollSpeed",
+                                              w->scrollSpd / 4096.0)
+                                         * 4096.0);
+                    w->spread = (int)(jnum(s, "spread",
+                                           w->spread / 4096.0) * 4096.0);
+                    w->rampHalf = (int)(jnum(s, "rampHalf",
+                                              w->rampHalf / 4096.0) * 4096.0);
+                    w->flowBase = (int)(jnum(s, "flowBase",
+                                              w->flowBase / 4096.0) * 4096.0);
+                }
+                a->wfSegCount = jint(st, "segmentCount", a->wfSegCount);
+                a->wfDrops = jint(st, "droplets", a->wfDrops);
+                if (a->wfDrops > 16) a->wfDrops = 16;
+                if (a->wfSegCount > 3) a->wfSegCount = 3;
+                if (a->wfSegCount < 1) a->wfSegCount = 1;  /* audit A5: an
+                                             authored 0 would hit Rng%0
+                                             (SIGFPE) and OOB wfSeg reads */
+            }
+            a->wfHasStream = 1;
+        }
+        a->rate = (float)jnum(e, "rate", jnum(e, "rngBase", 0.0));
+        a->rngBase = (float)jnum(e, "rngBase", -180.0);
+        a->rngMask = jint(e, "rngMask", 0x1FF);
+        /* v27.2 (B-2): spinConst entries carry ONLY rate — the parse
+         * defaults (-180/0x1FF) poisoned them (SU00FF run: SPHERE_H at
+         * -400.9deg/2s vs the engine's -180; WHEEL_HI -395.6 vs +30).
+         * Apply the RNG form ONLY when the fields are AUTHORED. */
+        a->hasRng = (jget(e, "rngBase") != NULL) || (jget(e, "rngMask") != NULL);
+        a->rattleD = 0;                   /* doorRattle kick state          */
+        a->kick = (float)jnum(e, "kick", 0.0);
+        a->restAngle = (float)jnum(e, "rest", jnum(e, "restAngle", 0.0));
+        a->angVelMax = (float)jnum(e, "angVelMax", 0.0);
+        /* v27 raw-unit swing params (engine Q12 angle ints, 4096=360deg) */
+        a->rawVyFloor  = jint(e, "vyFloorRaw", -91);
+        a->rawAngAccel = jint(e, "angAccelRaw", -113);
+        a->rawAngVelFloor = jint(e, "angVelFloorRaw", -56);
+        a->rawKickVel  = jint(e, "kickVelRaw", -128);
+        a->rawOpenLimit = jint(e, "openLimitRaw", -1920);
+        a->rawBounceHi = jint(e, "bounceHiRaw", -1791);
+        a->rawSettle  = jint(e, "settleRaw", -1790);
+        a->rawRebound = jint(e, "reboundVelRaw", 32);
+        a->kickPhase = 0;
+        a->sharedLeader = -1;
+        a->count = jint(e, "count", jint(e, "arms", jint(e, "bladeCount", 1)));
+        /* lightFlicker verbatim (map1_s05.c:319-341 init, 371-396 update):
+         * periods D_800D86FC[0..1] = 0x40 = 64, amplitude D_800D86FE = 48;
+         * v27.2 (B-3): the v27 parse zeroed both periods (never flickered)
+         * and mis-rounded the Q12 constants (5534/2458 vs the engine's
+         * truncating Q12(1.35)=5529 / Q12(0.6)=2457 / Q12(0.9)=3686). */
+        a->flBase = (float)jnum(e, "base", 1.35);
+        a->flAmpA = (float)jnum(e, "ampA", 0.9);
+        a->flAmpB = (float)jnum(e, "ampB", 0.6);
+        a->flRampThresh = jint(e, "rampThreshRaw", 262144);
+        a->flPer0 = jint(e, "per0", 64);
+        a->flPer1 = jint(e, "per1", 64);
+        a->flAmp  = jint(e, "amp", 48);
+        /* movement driver params */
+        a->mvMaster = 0; a->mvMaster2 = 0; a->mvWrap = 0; a->mvWrapCount = 0;
+        a->mvVel = 0; a->mvState = 0; a->mvTimer = 0;
+        for (int q = 0; q < 4; q++) { a->mvPend[q] = 0; a->mvPendVel[q] = 0; }
+        a->posPerInstN = 0;
+        a->rotY180From = jint(e, "rotY180From", 7);
+        /* v27.2: fanArray per-instance split — map4_s02.c:140-149: i<7
+         * angle -= dt*Q12_ANGLE(90), i>=7 angle += (per-fan state
+         * D_800ED8B0[i], NOT one shared master) */
+        a->fanSplit = jint(e, "spinSplit", 7);
+        for (int q = 0; q < 16; q++) a->fanAng[q] = 0;
+        /* v32 (S18): slideDoor verbatim params (catalog "speed"/"accel"
+         * — sharedFunc_800D15F0_3_s01.h:341-353 / map7_s01_2.c:2081-2105) */
+        if (a->driver == 16) {
+            a->rate = (float)jnum(e, "speed", 0.35);
+            a->kick = (float)jnum(e, "accel", 0.8);
+        }
+        /* v32 (S18): slideDoor per-door index (g_WorldObject_Dr order,
+         * sharedFunc_800D15F0_3_s01.h:341-353: vz += dt*(i&1 ? +v : -v)) */
+        a->slideIdx = jint(e, "slideIdx", 0);
+        a->slideVelRaw = 0; a->fallArmed = 0; a->fallTorque = 0;
+        a->fallVel = 0; a->stoneStep = 0; a->stoneData = 0;
+        a->stoneVel = 0; a->binAng = 0;
+        for (int q = 0; q < 16; q++) {
+            a->wrT[q] = 0; a->wrSel[q] = 0; a->wrX[q] = 0; a->wrZ[q] = 0;
+            a->wfAlive[q] = 0; a->wfX[q] = 0; a->wfY[q] = 0;
+            a->wfZ[q] = 0; a->wfVy[q] = 0; a->wfEm[q] = 0;
+        }
+        /* v27.2: gate polarity + cutscene-only (audit D1/C-D4) */
+        a->eventGateAlt = jint(e, "eventGateAlt", 0);
+        a->cutsceneOnly = jintb(e, "cutsceneOnly", 0);
+        {
+            const char *pol = jstr(e, "eventGatePolarity", "set");
+            a->eventGatePol = !strcmp(pol, "clear") ? 1 :
+                              !strcmp(pol, "clear-or") ? 2 : 0;
+            /* v31: the tvNoise family is LIVE-WHILE-CLEAR in the engine —
+             * Map_WorldObjectsInit inits the TV system only while flag
+             * 324 is CLEAR (map4_s03.c:1630 !Get(324) -> func_800D7408)
+             * and the tick runs ambient while in chunk (3|4,1)
+             * (func_800DA3E0:1783-1786). The catalog entry omits the
+             * polarity field (a ripper data gap — it writes plain
+             * "eventGate": 324); default driver-2 to CLEAR so the state
+             * machine is live at engine-fresh exactly like the engine.
+             * An explicit polarity field still wins.                      */
+            if (a->driver == 2 && jget(e, "eventGatePolarity") == NULL)
+                a->eventGatePol = 1;
+        }
+        /* v31 rngWalk params (catalog: rotBase 0x800, vzBase 19.7,
+         * dirMask 0x1F, dirBias 0x20 — map6_s03.c:375-444 verbatim).
+         * v45 (audit D-2): the vz base is the ENGINE runtime constant
+         * Q12(19.7f) = 80691 — float32(19.7) = 19.700000762939453125,
+         * *4096 = 80691.203125 -> (s32) = 80691 (TO_FIXED truncation).
+         * map6_s03.c:334 overwrites position.vz = D_800DFEF2 + Q12(19.7f)
+         * EVERY in-chunk frame, so the authored WorldObject_Init pose
+         * (itself Q12(19.7f) = 80691, map6_s03.c:202) is never what the
+         * engine renders. The old v31.4 code preferred the AUTHORED pose
+         * and its comment claimed "DRU0100 pos[2] 19.69921875 = 80690
+         * raw, the binary value of Q12(19.7f)" — BOTH FALSE:
+         * 19.69921875*4096 = 80688 (the ripper's Q8-grid quantization
+         * floorf(19.7*4096)>>4<<4 = 80688, i.e. 3 Q12 / 0.73 mm LOW),
+         * and the binary value of Q12(19.7f) is 80691. The catalog's
+         * "vzBase" 19.7 is the decomp literal itself: *4096 = 80691.  */
+        a->rwRotBase = jint(e, "rotBase", 0x800);
+        a->rwVzBaseQ12 = (int)(jnum(e, "vzBase", 19.7) * 4096.0);
+        a->rwMask = jint(e, "dirMask", 0x1F);
+        a->rwBias = jint(e, "dirBias", 0x20);
+        /* v31 tvNoise TIM slot list (TV1/2/3.TIM — func_800D7450 loads
+         * all three; the slot->TIM binding needs the extern-only
+         * D_800DB874 table: data-blocked, kept for the paint fix) */
+        a->nTims = 0;
+        { const JValue *tims = jarr(e, "tim");
+            int nt = jcount(tims);
+            for (int q = 0; q < nt && q < 3; q++) {
+                const JValue *tv = jat(tims, q);
+                if (tv && tv->type == JV_STR)
+                    snprintf(a->timNames[q], sizeof(a->timNames[q]), "%s",
+                             tv->str);
+                else a->timNames[q][0] = 0;
+                a->nTims++;
+            }
+        }
+        a->isCabin = jintb(e, "cabin", 0);
+        /* v43 (rot0 fix): the per-instance init moved HERE, pre-parse —
+         * the v36 commit 6a9e8c1 put `rot0PerInstN = 0; instBase = 0;`
+         * in the POST-parse init block (next to tvChannel), which KILLED
+         * the instRange/rot0PerInst parse just above: the carousel's
+         * D_800EBAFC per-horse yaws (map6_s04_2.c:3636) and the UMA1_HID
+         * global indices 6..9 (the i>=6 phase branch) never fired — all
+         * horses rendered at the family base rot0. Same pattern as
+         * posPerInstN's pre-parse init further up. */
+        a->rot0PerInstN = 0; a->instBase = 0;   /* v36: sineBob instRange[0] */
+        { const JValue *ir = jarr(e, "instRange");
+            if (jcount(ir) >= 1)
+                a->instBase = (int)jat(ir, 0)->num;
+        }
+        { const JValue *rpi = jarr(e, "rot0PerInst");
+            int nr = jcount(rpi);
+            for (int q = 0; q < nr && q < 16; q++) {
+                const JValue *rp = jat(rpi, q);
+                if (rp && rp->count >= 3) {
+                    a->rot0PerInst[q][0] = (float)jat(rp, 0)->num;
+                    a->rot0PerInst[q][1] = (float)jat(rp, 1)->num;
+                    a->rot0PerInst[q][2] = (float)jat(rp, 2)->num;
+                    a->rot0PerInstN++;
+                }
+            }
+        }
+        /* V44 (C-2): rotStepDeg — the per-instance yaw step (deg): 45.0
+         * SAK_POL_ (fence sectors, count 7) / 90.0 MGR_DRL_ + DRL2_ILI
+         * (dolls, count 4); the ripper writes NO node rotation for posed
+         * emissions, so it is the ONLY per-instance carrier. The default
+         * reset sits PRE-parse (NOT beside the post-parse defaults reset
+         * at the rot0PerInstN/instBase zeroing below): that spot is the
+         * post-parse clobber PR #95 fixes — a reset there would zero
+         * this parse the same way 6a9e8c1 killed instBase/rot0PerInstN. */
+        a->rotStepDeg = 0.0f;
+        a->rotStepDeg = (float)jnum(e, "rotStepDeg", 0.0f);
+        { const JValue *ppi = jarr(e, "posPerInst");
+            int n = jcount(ppi);
+            for (int q = 0; q < n && q < 16; q++) {
+                const JValue *pp = jat(ppi, q);
+                if (pp && pp->count >= 3) {
+                    a->posPerInst[q][0] = (float)jat(pp, 0)->num;
+                    a->posPerInst[q][1] = (float)jat(pp, 1)->num;
+                    a->posPerInst[q][2] = (float)jat(pp, 2)->num;
+                    a->posPerInstN++;
+                }
+            }
+            if (a->driver == 1 && !a->posPerInstN && n > 0)
+                a->driver = 7;   /* fanArray w/o per-inst pos: no draw */
+        }
+        a->bladeCount = jint(e, "bladeCount", 16);
+        a->alternate = jintb(e, "alternate", 0);
+        a->lcgA = juint(e, "lcgA", 0x7169AC35u);
+        a->lcgXorA = juint(e, "lcgXorA", 0xA547B39Eu);
+        a->lcgB = juint(e, "lcgB", 0x892D719Cu);
+        a->lcgXorB = juint(e, "lcgXorB", 0xC65A4B97u);
+        a->durationShift = jint(e, "durationShift", 5);
+        a->durationBase = jint(e, "durationBase", 0x555);
+        a->eventGate = jint(e, "eventGate", 0);
+        /* v40: the statics' eventGate "a|b|c" OR-string (map3_s03's
+         * colorsPos flags 265-268) + the AND second flag eventGate2. */
+        {
+            const JValue *egv = jget(e, "eventGate");
+            a->eventGateOrN = 0;
+            if (egv && egv->type == JV_STR) {
+                const char *s = egv->str;
+                const char *p = s;
+                for (int q = 0; q < 4; q++) {
+                    char *end = NULL;
+                    long v = strtol(p, &end, 10);
+                    if (end == p) break;
+                    a->eventGateOr[q] = (int)v;
+                    a->eventGateOrN = q + 1;
+                    p = (*end == '|') ? end + 1 : end;
+                    if (!*p) break;
+                }
+                if (a->eventGateOrN) a->eventGate = a->eventGateOr[0];
+            }
+            a->eventGate2 = jint(e, "eventGate2", 0);
+            if (a->eventGate2) {
+                const char *p2 = jstr(e, "eventGate2Polarity", "set");
+                a->eventGate2Pol = !strcmp(p2, "clear") ? 1 : 0;
+            }
+        }
+        /* v44 (C-6): the driveGate PLAYER_NEAR_POS rects — the ripper
+         * emits the engine literals verbatim in the driveGate doc string
+         * ("!Get(452) && PLAYER_NEAR_POS(vx,8.0,20.0) &&
+         * PLAYER_NEAR_POS(vz,-28.0,22.0) && AABB visible", ipd2gltf.py:
+         * 1441-1443 — the exact map6_s04_2.c:3493-3495 literals). The
+         * !Get(452/453) half is the eventGate (parsed above); the AABB
+         * screen test is a camera-frustum check (not ported); the RECTS
+         * gate the ride tick (sh1x_anims_tick). Bases/tols quantized to
+         * engine Q12 raw counts — the C TO_FIXED(x,12) truncation. */
+        a->dgNear = 0;
+        {
+            const char *dg = jstr(e, "driveGate", "");
+            const char *px = strstr(dg, "PLAYER_NEAR_POS(vx,");
+            const char *pz = strstr(dg, "PLAYER_NEAR_POS(vz,");
+            float bx = 0.0f, tx = 0.0f, bz = 0.0f, tz = 0.0f;
+            if (px && pz &&
+                sscanf(px, "PLAYER_NEAR_POS(vx,%f,%f", &bx, &tx) == 2 &&
+                sscanf(pz, "PLAYER_NEAR_POS(vz,%f,%f", &bz, &tz) == 2) {
+                a->dgBaseXQ12 = (int)(bx * 4096.0f);
+                a->dgTolXQ12  = (int)(tx * 4096.0f);
+                a->dgBaseZQ12 = (int)(bz * 4096.0f);
+                a->dgTolZQ12  = (int)(tz * 4096.0f);
+                a->dgNear = 1;
+            }
+        }
+        /* The ripper catalog carries the driveGate field ONLY on the five
+         * FERRIS entries (FW1/FW2/FW3WIR/FWBOX1/FWBOX2, ipd2gltf.py:1441/
+         * 1452/1464/1488/1511) — the lissajous WHEEL_BA entry (:1515-1525)
+         * was never given one, and pre-field GLBs would lack it entirely.
+         * Default BOTH ride families to their ENGINE literals (verbatim,
+         * map6_s04_2.c:3494 ferris / :3501 lissajous); an explicit
+         * driveGate field always wins (the !dgNear guard above). */
+        if (!a->dgNear && (a->driver == 14 || a->driver == 15)) {
+            if (a->driver == 14) {          /* ferris: (vx,8.0,20.0)/
+                                             * (vz,-28.0,22.0), :3494     */
+                a->dgBaseXQ12 = (int)(8.0f * 4096.0f);
+                a->dgTolXQ12  = (int)(20.0f * 4096.0f);
+                a->dgBaseZQ12 = (int)(-28.0f * 4096.0f);
+                a->dgTolZQ12  = (int)(22.0f * 4096.0f);
+            } else {                        /* lissajous: (vx,-16.0,20.0)/
+                                             * (vz,-64.0,20.0), :3501     */
+                a->dgBaseXQ12 = (int)(-16.0f * 4096.0f);
+                a->dgTolXQ12  = (int)(20.0f * 4096.0f);
+                a->dgBaseZQ12 = (int)(-64.0f * 4096.0f);
+                a->dgTolZQ12  = (int)(20.0f * 4096.0f);
+            }
+            a->dgNear = 1;
+        }
+        const JValue *cg = jarr(e, "chunkGate");
+        a->hasChunkGate = 0;
+        if (cg && cg->count >= 2) {
+            /* v27: elements are ints OR 'N|M' strings (the engine's
+             * PLAYER_IN_MAP_CHUNK_Z(5)||PLAYER_IN_MAP_CHUNK_Z(6) forms —
+             * e.g. map0_s00_2.c:1259-1262). A JV_STR ->num is 0 (the
+             * v26 defect: '5|6' parsed to 0). */
+            for (int q = 0; q < 2; q++) {
+                const JValue *v = jat(cg, q);
+                if (!v) continue;
+                if (v->type == JV_STR) {
+                    const char *s = v->str ? v->str : "";
+                    int v0 = 0, v1 = 0;
+                    if (sscanf(s, "%d|%d", &v0, &v1) >= 1) {
+                        a->chunkGate[q] = v0;
+                        a->chunkGateAlt[q] = v1;
+                        a->hasChunkGate = 1;
+                    }
+                } else {
+                    a->chunkGate[q] = (int)v->num;
+                    a->hasChunkGate = 1;
+                }
+            }
+            if (!a->hasChunkGate) { a->chunkGate[0] = -9999; a->chunkGate[1] = -9999; }
+        } else { a->chunkGate[0] = -9999; a->chunkGate[1] = -9999; }
+        const char *ax = jstr(e, "axis", "z");
+        a->axis = !strcmp(ax, "x") ? 0 : !strcmp(ax, "y") ? 1 : 2;
+        /* live state init (verbatim drivers start at rot0/pos) */
+        a->cur[0] = a->rot0[0];
+        a->cur[1] = a->rot0[1];
+        a->cur[2] = a->rot0[2];
+        /* V44 C-7: driver 0's accumulator is the RAW Q12 angle count
+         * (the engine's D_800E3AAC.vz / g_ObjRotC[i].vz /
+         * g_WorldObject[i].rotation.vy start at the WorldObject
+         * placement rot — Q12_ANGLE of the authored degrees; every
+         * shipped entry has rot0[axis]=0 = the engine's 0). The
+         * raw counts are exact in the float slot (|counts| < 2^24).
+         * Q12_ANGLE(deg) = (int)(deg/360*4096) trunc — fx_q12_angle's
+         * body, inlined here (the helper is declared further down). */
+        if (a->driver == 0)
+            a->cur[a->axis] =
+                (float)(int)(a->rot0[a->axis] / 360.0f * 4096.0f);
+        /* v27.2 (B-4): translate/MOVACHES cur[2] starts at the authored
+         * PLACEMENT z (60.0667) — the shelf sits static at engine-fresh. */
+        if (a->driver == 3) a->cur[2] = a->pos[2];
+        /* v32 (S18): the movement drivers start at the authored pose —
+         * slideDoor z = resetZ (sharedFunc_800D15F0_3_s01.h:385-391),
+         * fallOnce vy = the fence base, stoneChoreo y/z = the ledge pose
+         * (map7_s01_2.c:2192 STONE1_H -139.5,-1.35,-140.6 rot (0,90,0))
+         * + rotZ slot cur[0] = rot0[2], binSpin vx = rot0[0], the belt
+         * base z = pos[2] (g_WorldObject_UnkPos (100,0,-140)). */
+        if (a->driver == 16) a->cur[2] = a->pos[2];
+        if (a->driver == 18) a->cur[1] = a->pos[1];
+        if (a->driver == 10) { a->cur[0] = a->rot0[2];
+                               a->cur[1] = a->pos[1];
+                               a->cur[2] = a->pos[2]; }
+        if (a->driver == 19) a->cur[0] = a->rot0[0];
+        if (a->driver == 20) a->cur[2] = a->pos[2];
+        a->rawVy = (int)(a->rot0[1] * 4096.0f / 360.0f);
+        a->rawVel = 0;
+        /* v27: the dampedSwing demo start = the post-event pose (the
+         * engine's vy=91 raw is set when EventFlag_168 fires; fresh
+         * saves start at 0 and the driver is cutscene-gated). */
+        if (a->driver == 5 && g_animsDemo)
+            a->rawVy = jint(e, "postEventVyRaw", 91);
+        a->lcgS1 = 0; a->lcgS2 = 0;      /* engine seeds D_800DB918 static 0 */
+        a->tvChannel = 0;
+        /* v31.4 (17-FIX1): --anims-demo = the engine state AFTER the story
+         * events — with flag 332 set, the engine's chunk-entry hook does
+         * func_800D76BC(3) (map4_s03.c:1787-1795), i.e. the town-center
+         * TVs run master state 3 (the ON program walk). Precedent: the
+         * dampedSwing postEventVyRaw demo seed below. Engine-fresh
+         * (no --anims-demo) stays master 0 (off — pre-intro), engine-true. */
+        if (g_animsDemo && a->driver == 2)
+            a->tvChannel = 3;
+        /* v36 tvNoise ALL-TEN-SCREEN state init (func_800D7548 ->
+         * func_800D761C per screen: field_21/22/23/24/2C all zero) */
+        for (int si = 0; si < 10; si++) {
+            a->tvTimer[si] = 0; a->tvSub[si] = 0; a->tvDur[si] = 0;
+            a->tvSlot[si] = 0; a->tvU[si] = 0; a->tvV[si] = 0;
+            a->tvPat[si] = 0; a->tvPatT[si] = 0; a->tvDone[si] = 0;
+        }
+        /* v31 rngWalk live state init (Map_WorldObjectsInit:296-299 —
+         * D_800DFEF0/2/4/5 all start 0; the base rot/pos come from the
+         * authored WorldObject_Init pose ("SITAI_NE", 75, 0.5, 19.7,
+         * rot (0,180,0)) = rotBase 0x800 + the walker offset)       */
+        a->rwVy = 0; a->rwVelVy = 0; a->rwVz = 0; a->rwVelVz = 0;
+        sx->nAnims++;
+    }
+    /* v27: sharedRot leader resolution — followers use the leader's live
+     * state verbatim (the engine adds WHEEL2_H/AXIS2_BA with the SAME
+     * rotation vector as the leader; map0_s00_2.c:52-53). MUTUAL pairs
+     * (DOOR1_BA<->CHAIN2_1 both name each other — the engine's ONE shared
+     * rot vector D_800F538C) are broken: both entries tick their own
+     * identical deterministic state (no leader), which is exactly the
+     * shared-vector behavior for deterministic drivers. */
+    for (int k = 0; k < sx->nAnims; k++) {
+        const char *sh_name = NULL;
+        /* re-walk the JSON to find sharedRot of entry k — by its SOURCE
+         * JSON index (v43 E-02-2: sx->anims[] is COMPACTED, the null and
+         * unknown-driver entries at 1959/1991 skip without nAnims++, so
+         * indexing the JSON by the compacted k desynced by the number of
+         * skipped predecessors and read the WRONG entry's sharedRot) */
+        const JValue *pa2 = jarr(sh, "propAnims");
+        int npa2 = jcount(pa2);
+        int jk = sx->anims[k].jsonIdx;
+        if (jk >= 0 && jk < npa2 && jk < 64) {
+            const JValue *e2 = jat(pa2, jk);
+            sh_name = e2 ? jstr(e2, "sharedRot", "") : NULL;
+        }
+        if (sh_name && *sh_name) {
+            /* v43 (E-02-1): sharedRot targets may carry the ripper's '#N'
+             * duplicate suffix (ipd2gltf.py MAP2_S00 drawbridge pair 2
+             * emits "AXIS2_BA#2" — the SECOND same-name catalog entry; the
+             * same '#' convention the item binder's name match honors).
+             * Parse the trailing '#N' into stem + copy index, compare the
+             * stem and skip the first N-1 same-stem matches; if the Nth
+             * match does not exist, fall back to the FIRST same-stem entry
+             * (THRFE08's in-room anims are the pair-2 set only, so the
+             * fallback yields AXIS1_HI <-> AXIS2_BA mutual -> the cycle
+             * break below gives the engine's one-shared-vector semantics
+             * for deterministic drivers, exactly as pair 1 behaves). */
+            char stem[64];
+            int copyN = 1;
+            const char *hash = strrchr(sh_name, '#');
+            if (hash) {
+                char *end = NULL;
+                long n = strtol(hash + 1, &end, 10);
+                if (n >= 1 && end && *end == '\0') {
+                    size_t sl = (size_t)(hash - sh_name);
+                    if (sl >= sizeof(stem)) sl = sizeof(stem) - 1;
+                    memcpy(stem, sh_name, sl);
+                    stem[sl] = '\0';
+                    sh_name = stem;
+                    copyN = (int)n;
+                }
+            }
+            int leader = -1, seen = 0;
+            for (int m = 0; m < sx->nAnims; m++) {
+                if (m != k && !strcmp(sx->anims[m].object, sh_name)) {
+                    if (leader < 0) leader = m;   /* fallback: first stem */
+                    if (++seen == copyN) { leader = m; break; }
+                }
+            }
+            if (leader >= 0)
+                sx->anims[k].sharedLeader = leader;
+        }
+    }
+    /* cycle break: A->B and B->A would infinitely recurse in the pose fn
+     * and double-skip in the tick — clear both links (independent equal
+     * ticks, engine-shared-state semantics for deterministic drivers). */
+    for (int k = 0; k < sx->nAnims; k++) {
+        int m = sx->anims[k].sharedLeader;
+        if (m >= 0 && m < sx->nAnims && sx->anims[m].sharedLeader == k) {
+            sx->anims[k].sharedLeader = -1;
+            sx->anims[m].sharedLeader = -1;
+        }
+    }
+    const JValue *ul = jget(sh, "userLight");
+    if (ul && ul->type == JV_OBJ) {
+        sx->hasUserLight = 1;
+        const JValue *lo = jarr(ul, "localOffset");
+        if (lo && lo->count >= 3) {
+            sx->userLightOffset[0] = (float)jat(lo, 0)->num;
+            sx->userLightOffset[1] = (float)jat(lo, 1)->num;
+            sx->userLightOffset[2] = (float)jat(lo, 2)->num;
+        }
+        const JValue *lr = jarr(ul, "rotation");
+        if (lr && lr->count >= 3) {
+            sx->userLightRot[0] = (float)jat(lr, 0)->num;
+            sx->userLightRot[1] = (float)jat(lr, 1)->num;
+            sx->userLightRot[2] = (float)jat(lr, 2)->num;
+        }
+    }
+    /* v38: the engine-fresh driver snapshot (the R-restart restore point)
+     * + the session-tick clock zero — taken AFTER every parse-time live
+     * state init (the dampedSwing demo seeds, the tv/rngWalk zero init). */
+    sx->animsLastSessionT = 0.0;
+    memcpy(sx->animsFresh, sx->anims,
+           sizeof(Sh1xPropAnim) * (size_t)sx->nAnims);
+}
+
+typedef struct {
+    int texCount, matCount, itemCount, vertCount, idxCount;
+    TexInfo *tex;
+    MaterialInfo *mat;
+    DrawItem *item;
+    float *verts;             /* 8 floats per vertex: x y z u v nx ny nz */
+    uint32_t *idxs;
+    uint8_t *texBlob;         /* concatenated RGBA8 texture data */
+    size_t texBlobSize;
+    SceneBounds bounds;
+    char srcFile[512];
+    Sh1x sh1x;                /* v24: WorldMap_Draw window data (may be empty) */
+} Scene;
+
+/* ---- GLB container --------------------------------------------------- */
+typedef struct {
+    uint8_t *fileData;        /* whole GLB (owned) */
+    JValue *json;             /* parsed JSON chunk (owned) */
+    const uint8_t *bin;       /* BIN chunk view into fileData */
+    size_t binLen;
+} Glb;
+
+static int glb_open(Glb *g, const char *path) {
+    memset(g, 0, sizeof(*g));
+    long len = 0;
+    g->fileData = read_whole_file(path, &len);
+    if (!g->fileData || (size_t)len < 20) goto fail;
+    const uint8_t *d = g->fileData;
+    if (memcmp(d, "glTF", 4) != 0) goto fail;      /* magic */
+    uint32_t ver = d[4] | (d[5] << 8) | (d[6] << 16) | ((uint32_t)d[7] << 24);
+    if (ver != 2) goto fail;                        /* glTF 2.0 */
+    /* chunk 0 = JSON */
+    uint32_t jlen = d[12] | (d[13] << 8) | (d[14] << 16) | ((uint32_t)d[15] << 24);
+    /* v27.2 (audit C-D2): validate the JSON chunk fits the FILE before
+     * parsing — a truncated/corrupt <room>.glb next to the active GLB
+     * (the mapLink probe path) previously read out of bounds (ASAN
+     * heap-buffer-overflow via json_parse). */
+    if ((size_t)jlen == 0 || (size_t)jlen > (size_t)len - 20) goto fail;
+    if (memcmp(d + 16, "JSON", 4) != 0) goto fail;
+    g->json = json_parse((const char *)d + 20, jlen);
+    if (!g->json) goto fail;
+    size_t p = 20 + jlen;
+    if (p & 3) p += 4 - (p & 3);                       /* chunk padding */
+    if (p + 8 <= (size_t)len) {
+        uint32_t blen = d[p] | (d[p+1] << 8) | (d[p+2] << 16) | ((uint32_t)d[p+3] << 24);
+        if (!memcmp(d + p + 4, "BIN\0", 4)) {
+            g->bin = d + p + 8;
+            g->binLen = blen;
+            if (p + 8 + (size_t)blen > (size_t)len) g->binLen = (size_t)len - p - 8;
+        }
+    }
+    return 1;
+fail:
+    /* v27.2 (C-D3): self-clean — early failures free what they allocated
+     * (the mapLink neighbor probe used to LEAK fileData on
+     * present-but-invalid files). */
+    jfree(g->json);
+    free(g->fileData);
+    memset(g, 0, sizeof(*g));
+    return 0;
+}
+static void glb_close(Glb *g) {
+    jfree(g->json);
+    free(g->fileData);
+    memset(g, 0, sizeof(*g));
+}
+
+/* ---- accessor decoding ------------------------------------------------ */
+#define GL_FLOAT 5126
+#define GL_UNSIGNED_INT 5125
+#define GL_UNSIGNED_SHORT 5123
+
+typedef struct {
+    const uint8_t *ptr;
+    int compType, comps, count;
+    int byteStride;             /* 0 = tightly packed */
+} AccView;
+
+static int glb_accessor(Glb *g, int accIdx, AccView *out) {
+    const JValue *acc = jat(jarr(g->json, "accessors"), accIdx);
+    if (!acc) return 0;
+    int bvIdx = jint(acc, "bufferView", -1);
+    const JValue *bvs = jarr(g->json, "bufferViews");
+    const JValue *bv = jat(bvs, bvIdx);
+    if (!bv) return 0;
+    int bufIdx = jint(bv, "buffer", -1);
+    if (bufIdx != 0) return 0;                          /* GLB: buffer 0 = BIN */
+    /* V42 D-5 (PR #64, gate EXTENDED): negative JSON integers cast to
+     * size_t WRAP to huge values and the sums below can overflow past
+     * the bound (a crafted accessor byteOffset -1200000 read 1.2 MB
+     * before the BIN — SEGV, ASan-proven). Reject the negatives at the
+     * source. The gate re-review found the IDENTICAL wrap hole in the
+     * image-decode path (still SEGV on the PR's own build) — the same
+     * guards land there too. */
+    int bvOffI = jint(bv, "byteOffset", 0);
+    int bvLenI = jint(bv, "byteLength", 0);
+    int strideI = jint(bv, "byteStride", 0);
+    if (bvOffI < 0 || bvLenI < 0 || strideI < 0) return 0;
+    size_t bvOff = (size_t)bvOffI;
+    size_t bvLen = (size_t)bvLenI;
+    if (bvOff + bvLen > g->binLen) return 0;
+    out->ptr = g->bin + bvOff;
+    out->compType = jint(acc, "componentType", 0);
+    const char *ty = jstr(acc, "type", "");
+    out->comps = !strcmp(ty, "SCALAR") ? 1 : !strcmp(ty, "VEC2") ? 2 :
+                 !strcmp(ty, "VEC3") ? 3 : !strcmp(ty, "VEC4") ? 4 : 0;
+    out->count = jint(acc, "count", 0);
+    int accOffI = jint(acc, "byteOffset", 0);
+    int stride = strideI;
+    if (accOffI < 0 || out->count < 0) return 0;        /* V42 D-5 */
+    size_t accOff = (size_t)accOffI;
+    int compSize = out->compType == GL_FLOAT ? 4 : out->compType == GL_UNSIGNED_SHORT ? 2 :
+                   out->compType == GL_UNSIGNED_INT ? 4 : 0;
+    if (!out->comps || !compSize) return 0;
+    out->byteStride = stride ? stride : out->comps * compSize;
+    out->ptr += accOff;
+    /* V45 audit (B-2): the glTF 2.0 spec bound (§5.24.2 + the official
+     * validator rule) — an accessor fits iff
+     *   byteOffset + (count - 1) * byteStride + components*componentSize
+     * fits the bufferView/buffer ("the offset of the element at index i is
+     * byteOffset + i * byteStride" — only the LAST element's DATA, not a
+     * full final stride, must fit). The old count*byteStride form was
+     * over-strict by (stride - elementSize) bytes for every INTERLEAVED
+     * accessor (byteStride > elementSize): a conformant
+     * VEC3-float/count-105/byteStride-16 accessor whose last element ends
+     * exactly at the buffer end (1676 = 104*16+12 bytes) was rejected ->
+     * the primitive was silently skipped -> the mesh dropped. Tightly
+     * packed accessors (byteStride 0 -> elementSize) are UNCHANGED:
+     * (count-1)*elem + elem == count*elem, so every shipped GLB
+     * (all byteStride 0, re-verified) parses identically. count==0 spans
+     * zero bytes. The V42 D-5 negative guards above are untouched.       */
+    {
+        size_t accSpan = out->count > 0
+            ? (size_t)(out->count - 1) * (size_t)out->byteStride +
+              (size_t)out->comps * (size_t)compSize
+            : 0;
+        if (bvOff + accOff + accSpan > g->binLen) return 0;
+    }
+    return 1;
+}
+static double acc_get(const AccView *a, int i, int comp) {
+    const uint8_t *p = a->ptr + (size_t)i * (size_t)a->byteStride + (size_t)comp *
+                       (size_t)(a->compType == GL_FLOAT ? 4 : a->compType == GL_UNSIGNED_SHORT ? 2 : 4);
+    if (a->compType == GL_FLOAT) {
+        float f;
+        memcpy(&f, p, 4);
+        return (double)f;
+    }
+    if (a->compType == GL_UNSIGNED_SHORT) {
+        uint16_t v;
+        memcpy(&v, p, 2);
+        return (double)v;
+    }
+    if (a->compType == GL_UNSIGNED_INT) {
+        uint32_t v;
+        memcpy(&v, p, 4);
+        return (double)v;
+    }
+    return 0;
+}
+
+/* ---- node transform composition --------------------------------------- */
+static mat4 node_matrix(const JValue *node) {
+    const JValue *mx = jarr(node, "matrix");
+    if (mx && jcount(mx) >= 16) {
+        mat4 r;
+        for (int i = 0; i < 16; i++) r.m[i] = (float)jat(mx, i)->num;
+        return r;                                       /* glTF column-major */
+    }
+    /* TRS */
+    float t[3] = {0, 0, 0}, s[3] = {1, 1, 1}, q[4] = {0, 0, 0, 1};
+    jvec3(node, "translation", t);
+    jvec3(node, "scale", s);
+    const JValue *qr = jarr(node, "rotation");
+    if (jcount(qr) >= 4) {
+        q[0] = (float)jat(qr, 0)->num; q[1] = (float)jat(qr, 1)->num;
+        q[2] = (float)jat(qr, 2)->num; q[3] = (float)jat(qr, 3)->num;
+    }
+    /* quat -> 3x3 */
+    float x = q[0], y = q[1], z = q[2], w = q[3];
+    mat4 r; memset(&r, 0, sizeof(r));
+    r.m[0]  = (1 - 2 * (y * y + z * z)) * s[0];
+    r.m[1]  = 2 * (x * y + w * z) * s[0];
+    r.m[2]  = 2 * (x * z - w * y) * s[0];
+    r.m[4]  = 2 * (x * y - w * z) * s[1];
+    r.m[5]  = (1 - 2 * (x * x + z * z)) * s[1];
+    r.m[6]  = 2 * (y * z + w * x) * s[1];
+    r.m[8]  = 2 * (x * z + w * y) * s[2];
+    r.m[9]  = 2 * (y * z - w * x) * s[2];
+    r.m[10] = (1 - 2 * (x * x + y * y)) * s[2];
+    r.m[12] = t[0]; r.m[13] = t[1]; r.m[14] = t[2];
+    r.m[15] = 1.0f;
+    return r;
+}
+
+/* growable buffers for scene assembly */
+typedef struct {
+    float *v;    size_t n, cap;        /* verts, 8 floats each: xyz uv nxyz */
+    uint32_t *i; size_t in, icap;      /* indices */
+    DrawItem *it; size_t itn, itcap;
+} SceneBuild;
+
+static void sb_push_vert(SceneBuild *b, float x, float y, float z,
+                         float u, float v, float nx, float ny, float nz) {
+    if (b->n + 8 > b->cap) { b->cap = b->cap ? b->cap * 2 : 4096 * 8; b->v = (float *)realloc(b->v, b->cap * sizeof(float)); }
+    b->v[b->n++] = x; b->v[b->n++] = y; b->v[b->n++] = z;
+    b->v[b->n++] = u; b->v[b->n++] = v;
+    b->v[b->n++] = nx; b->v[b->n++] = ny; b->v[b->n++] = nz;
+}
+static void sb_push_idx(SceneBuild *b, uint32_t idx) {
+    if (b->in >= b->icap) { b->icap = b->icap ? b->icap * 2 : 8192; b->i = (uint32_t *)realloc(b->i, b->icap * sizeof(uint32_t)); }
+    b->i[b->in++] = idx;
+}
+static void sb_push_item(SceneBuild *b, DrawItem it) {
+    if (b->itn >= b->itcap) { b->itcap = b->itcap ? b->itcap * 2 : 128; b->it = (DrawItem *)realloc(b->it, b->itcap * sizeof(DrawItem)); }
+    b->it[b->itn++] = it;
+}
+

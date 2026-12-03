@@ -1,0 +1,480 @@
+/* ==================================================================== */
+/* v9: WORLD-MODE SELECTION — HUD + on-screen browser                    */
+/*                                                                      */
+/* UI chrome ONLY. Every mode change routes through the UNTOUCHED v8     */
+/* verbatim port sh_env_set_pair() == Gfx_MapEnvSet(idx0, idx1)          */
+/* (world_effects.c:277 — Gfx_MapEnvUpdate + Gfx_EffectsUpdate). No      */
+/* engine math, blend, fog, snow, rain, lightning, camera or GTE code    */
+/* is modified. The overlay is drawn into the framebuffer AFTER          */
+/* render_frame() in the interactive window loops ONLY — the             */
+/* deterministic --shot/--benchmark paths never call it, so every        */
+/* pinned golden render stays byte-identical (verify.sh re-run).         */
+/* ==================================================================== */
+
+/* short preset names (fact-derived; shared by --listmodes and the menu).
+ * Each name states only what map_info.c/world_effects.c provably do.   */
+static const char *SH_MODE_NAMES[21] = {
+    "fog-off ambient room",            /* wLI 1.15, no fog, 100m        */
+    "THR day street",                  /* fog 13.5m {108,100,116}       */
+    "interior day, ENUM-2 dir. light", /* fog 14m                       */
+    "night street + FLASHLIGHT",       /* spot 1.3, fog off             */
+    "nightmare flashlight",            /* spot 0.7, fog off             */
+    "interior flashlight, DYNAMIC fog",/* field_E=3 + overlap           */
+    "night street",                    /* fog 14m black, wLI 0.44       */
+    "night THICK",                     /* fog 9.29987m black            */
+    "LIGHTNING flash env",             /* maxB 0x50, fog 40m            */
+    "nowheres rust",                   /* map7_s03, tint 1.0/0.7/0.6    */
+    "lighter-equipped env",            /* UseLighter, maxB 0x92         */
+    "red darkness",                    /* tint 1.3/0.4/0.2              */
+    "interior flashlight",             /* wLI 0.1                       */
+    "dusk street",                     /* fog 13.5m {92,84,100}         */
+    "rust/brown flashlight",           /* maxB 0x38, tint 1.1/0.6/0.65  */
+    "dark red flashlight",             /* maxB 0xC4                     */
+    "dim flashlight",                  /* spot 1.4, tint 0.85/0.6/0.6   */
+    "THICK fog room",                  /* fog 6.5m {108,100,100}        */
+    "bright spotlight",                /* spot 2.5                      */
+    "blue night",                      /* fog 15m, tint 0.5/0.88/1.25   */
+    "map1_s06 flashlight"             /* spot 0.8                      */
+};
+
+/* The engine's authentic env PAIRS — every one is a real call site in
+ * the decompilation (world_effects.c D_800A9F80..A4 map-default table +
+ * every Gfx_MapEnvSet / Gfx_MapEnvUpdate(PrimitiveType_S32,...) across
+ * the src/maps sources). kind: 0 = map-default pair, 1 = direct event
+ * Gfx_MapEnvSet, 2 = load-screen blend TARGET (Gfx_MapEnvUpdate with
+ * PrimitiveType_S32 — the engine ramps into it via func_8003F6F0).     */
+typedef struct { int p0, p1; const char *name; const char *cite; int kind; } ShPairInfo;
+static const ShPairInfo SH_PAIR_LIST[] = {
+    { 1,  1, "day street",              "D_800A9F80 WorldEnv default",   0 },
+    { 2,  2, "interior day (enum-2)",   "D_800A9F84; map3_s01.c:401",    0 },
+    { 6,  3, "night street",            "D_800A9F88; map0_s01_ev:920",   0 },
+    { 7,  4, "nightmare street",        "D_800A9F8C; map0_s02_ev:102",   0 },
+    { 6, 10, "night + lighter",         "D_800A9F90",                    0 },
+    { 6,  5, "night + dynamic fog",     "D_800A9F94 (field_E=3)",        0 },
+    { 9,  9, "nowheres rust",           "D_800A9F98; map7_s03_3.c:3109", 0 },
+    { 6,  6, "pure night",              "D_800A9F9C; map2_s00.c:1352",   0 },
+    { 3,  3, "flashlight pair",         "D_800A9FA0",                    0 },
+    { 5,  5, "dynamic-fog pair",        "D_800A9FA4",                    0 },
+    { 18, 18, "bright spotlight pair",  "map7_s03_3.c:953",              1 },
+    { 4,  4, "nightmare flashlight",    "map6_s02_2.c:1061 map3_s01:412",1 },
+    { 16, 16, "dim flashlight pair",     "map3_s02_2:267 map6_s01_2:190",1 },
+    { 13, 13, "dusk street",            "map0_s02_ev:173 map2_s00:2337", 1 },
+    { 6, 12, "night + interior fl",     "map4_s05.c:511",                1 },
+    { 15, 15, "dark red flashlight",    "map4_s04_2.c:262",              1 },
+    { 19,  4, "blue night + nightmare fl","map1_s06.c:68",                 1 },
+    { 6, 20, "night + s06 flashlight",  "map4_s03.c:1830",               1 },
+    { 14, 14, "rust/brown flashlight",  "map4_s01_2.c:1077",             1 },
+    { 11, 11, "red darkness",           "map4_s01_2.c:744 (blend)",      2 },
+    { 17, 17, "THICK fog room",         "map7_s03_3.c:3083 (blend)",     2 },
+    { 10, 10, "lighter-equipped",       "map0_s00_2.c:1022 (blend)",     2 },
+    { 7,  9,  "thick -> rust mix",      "map3_s05.c:414 (blend)",        2 },
+    { 7,  7, "night THICK pair",        "map3_s02_2.c:309 (blend)",      2 },
+};
+#define SH_PAIR_COUNT ((int)(sizeof(SH_PAIR_LIST) / sizeof(SH_PAIR_LIST[0])))
+
+/* ---- tiny 8x8 text blitter (clipped, no allocation) ----------------- */
+static void hud_glyph(Frame *fb, int x, int y, int ch,
+                      unsigned fr, unsigned fg, unsigned fbv) {
+    if (ch < SH_FONT8_FIRST || ch >= SH_FONT8_FIRST + SH_FONT8_COUNT) ch = '?';
+    const unsigned char *g = SH_FONT8[ch - SH_FONT8_FIRST];
+    for (int gy = 0; gy < 8; gy++) {
+        int py = y + gy;
+        if (py < 0 || py >= fb->h) continue;
+        unsigned bits = g[gy];
+        if (!bits) continue;
+        unsigned char *row = fb->rgb + ((size_t)py * fb->w) * 3;
+        for (int gx = 0; gx < 8; gx++) {
+            int px = x + gx;
+            if (px < 0 || px >= fb->w) continue;
+            if (bits & (1u << (7 - gx))) {
+                row[px * 3 + 0] = (unsigned char)fr;
+                row[px * 3 + 1] = (unsigned char)fg;
+                row[px * 3 + 2] = (unsigned char)fbv;
+            }
+        }
+    }
+}
+
+static void hud_text(Frame *fb, int x, int y, const char *s,
+                     unsigned fr, unsigned fg, unsigned fbv) {
+    for (; *s; s++, x += 8) hud_glyph(fb, x, y, (unsigned char)*s, fr, fg, fbv);
+}
+
+/* translucent panel: alpha-blend a dark rect (vintage debug look) */
+static void hud_panel(Frame *fb, int x, int y, int w, int h) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > fb->w) w = fb->w - x;
+    if (y + h > fb->h) h = fb->h - y;
+    if (w <= 0 || h <= 0) return;
+    for (int py = y; py < y + h; py++) {
+        unsigned char *row = fb->rgb + ((size_t)py * fb->w) * 3;
+        for (int px = x; px < x + w; px++) {
+            unsigned char *p = row + px * 3;
+            p[0] = (unsigned char)((p[0] * 3 + 12) >> 2);   /* 25% black */
+            p[1] = (unsigned char)((p[1] * 3 + 16) >> 2);
+            p[2] = (unsigned char)((p[2] * 3 + 20) >> 2);
+        }
+    }
+    /* 1px border */
+    for (int px = x; px < x + w; px++) {
+        if (y >= 0 && y < fb->h) {
+            unsigned char *p = fb->rgb + ((size_t)y * fb->w + px) * 3;
+            p[0] = 160; p[1] = 160; p[2] = 168;
+        }
+        if (y + h - 1 >= 0 && y + h - 1 < fb->h) {
+            unsigned char *p = fb->rgb + ((size_t)(y + h - 1) * fb->w + px) * 3;
+            p[0] = 160; p[1] = 160; p[2] = 168;
+        }
+    }
+    for (int py = y; py < y + h; py++) {
+        if (x >= 0 && x < fb->w) {
+            unsigned char *p = fb->rgb + ((size_t)py * fb->w + x) * 3;
+            p[0] = 160; p[1] = 160; p[2] = 168;
+        }
+        if (x + w - 1 >= 0 && x + w - 1 < fb->w) {
+            unsigned char *p = fb->rgb + ((size_t)py * fb->w + x + w - 1) * 3;
+            p[0] = 160; p[1] = 160; p[2] = 168;
+        }
+    }
+}
+
+/* ---- mode application (routes ONLY through the verbatim v8 path) ---- */
+
+/* apply Gfx_MapEnvSet(idx, idx) — the single-preset view; the engine
+ * itself boots identical pairs this way ({16,16}, {13,13}, ...). The
+ * isFlashlightUnavailable auto-off rule stays engine-exact.           */
+static void live_apply_preset(LiveApp *A, int idx, const char *why) {
+    if (idx < 0 || idx >= SH_PRESET_COUNT) return;
+    A->modeCursor = idx;
+    sh_env_set_pair(&A->env, idx, idx);
+    const ShEffectsInfo *p = &SH_MAP_EFFECTS_INFOS[idx];
+    printf("[env] Gfx_MapEnvSet(%d,%d) via %s — %s\n"
+           "      spot %d/4096  wLI %d/4096  tint %d/%d/%d  fog %s %d (%d,%d,%d)"
+           "  maxB 0x%02X  enum-%d%s\n",
+           idx, idx, why, SH_MODE_NAMES[idx],
+           p->spotLightIntensity, p->worldLightIntensity,
+           p->worldTintQ12[0], p->worldTintQ12[1], p->worldTintQ12[2],
+           p->field_E ? (p->field_E == 3 ? "DYN" : "ON ") : "OFF",
+           p->fogDistance, p->fogColor[0], p->fogColor[1], p->fogColor[2],
+           p->flags[1], p->flags[2],
+           A->env.isFlashlightUnavailable ?
+               "  [flashlight unavailable — engine auto-off]" : "");
+}
+
+/* apply an authentic pair from SH_PAIR_LIST */
+static void live_apply_pair(LiveApp *A, int entry, const char *why) {
+    if (entry < 0 || entry >= SH_PAIR_COUNT) return;
+    const ShPairInfo *pr = &SH_PAIR_LIST[entry];
+    A->pairCursor = entry;
+    A->modeCursor = pr->p0;
+    sh_env_set_pair(&A->env, pr->p0, pr->p1);
+    printf("[env] Gfx_MapEnvSet(%d,%d) via %s — %s (%s)%s%s\n",
+           pr->p0, pr->p1, why, pr->name, pr->cite,
+           pr->kind == 2 ? "  [load-screen blend target in the engine]" : "",
+           A->env.isFlashlightUnavailable ?
+               "  [flashlight unavailable — engine auto-off]" : "");
+}
+
+/* find the SH_PAIR_LIST entry matching a pair (or -1) */
+static int live_pair_entry_of(int p0, int p1) {
+    for (int i = 0; i < SH_PAIR_COUNT; i++)
+        if (SH_PAIR_LIST[i].p0 == p0 && SH_PAIR_LIST[i].p1 == p1) return i;
+    return -1;
+}
+
+/* ---- the overlay itself (called AFTER render_frame, window loops) --- */
+static void live_draw_overlay(LiveApp *A) {
+    Frame *fb = &A->fb;
+    /* v23: the native 320x224 text grid is 40 columns of 8x8 glyphs —
+     * the engine's own screens never exceed it (the options/save screens
+     * wrap within 40 cols at 320 wide). The v22 HUD lines (up to 66
+     * chars) OVERFLOWED the native framebuffer and ran off the right
+     * edge. The compact layout re-formats every line to <= 39 cols; the
+     * 640x360 non-engine presentation keeps the full v22 layout.        */
+    int native = fb->w <= 400;
+    A->nativeHud = native;
+    if (A->menuOpen) {
+        /* title */
+        hud_panel(fb, 4, 4, fb->w - 8, fb->h - 8);
+        char line[160];
+        int y = 10;
+        if (native) {
+            hud_text(fb, 12, y, "SH1 WORLD MODES (map_info.c)",
+                     255, 224, 128);
+        } else {
+            hud_text(fb, 12, y, "SH1 WORLD MODE BROWSER — MAP_EFFECTS_INFOS[21] (map_info.c, verbatim)",
+                     255, 224, 128);
+        }
+        y += 12;
+        if (native) {
+            snprintf(line, sizeof(line), "Up/Dn sel Enter apply 0-9 jump Tab/Esc close");
+            hud_text(fb, 12, y, line, 168, 168, 176);
+        } else {
+            snprintf(line, sizeof(line), "Gfx_MapEnvSet pairs — Up/Down select  Enter apply  0-9 jump  Tab/Esc close"
+                     "  (rows %d+%d)", 21, SH_PAIR_COUNT);
+            hud_text(fb, 12, y, line, 168, 168, 176);
+        }
+        y += 14;
+
+        /* rows: 21 presets then 24 pairs (+2 section headers) */
+        #define SH_MENU_ROWS (21 + SH_PAIR_COUNT + 2)
+        int rowH = 10;
+        int visRows = (fb->h - 8 - 12 - 14 - 10 - 14) / rowH;
+        if (visRows < 8) visRows = 8;
+        if (visRows > SH_MENU_ROWS) visRows = SH_MENU_ROWS;
+        int sel = clampi(A->menuSel, 0, SH_MENU_ROWS - 1);
+        if (sel < A->menuScroll) A->menuScroll = sel;
+        if (sel >= A->menuScroll + visRows) A->menuScroll = sel - visRows + 1;
+        A->menuScroll = clampi(A->menuScroll, 0, SH_MENU_ROWS - visRows);
+        int top = A->menuScroll;
+        int rowCols = native ? 37 : 68;    /* highlight bar width      */
+
+        for (int r = top; r < top + visRows && r < SH_MENU_ROWS; r++) {
+            int ry = y + (r - top) * rowH;
+            int isSel = (r == sel);
+            if (r == 0 || r == 21 + 1) {   /* section headers */
+                const char *s = (r == 0)
+                    ? (native ? "-- PRESETS 0..20 Gfx_MapEnvSet(k,k) --"
+                              : "-- PRESETS 0..20 (single-pair Gfx_MapEnvSet(k,k)) ----")
+                    : (native ? "-- AUTHENTIC PAIRS (call sites) --------"
+                              : "-- AUTHENTIC PAIRS (decomp call sites) ----------------");
+                hud_text(fb, 12, ry, s, 128, 176, 255);
+                continue;
+            }
+            if (r < 21 + 1) {
+                int k = r - 1;
+                const ShEffectsInfo *p = &SH_MAP_EFFECTS_INFOS[k];
+                if (native) {
+                    /* <= 37 cols: idx + name + the two key numbers    */
+                    snprintf(line, sizeof(line), "%s%2d %-13s %5.1fm %4.2f",
+                             isSel ? ">" : " ", k, SH_MODE_NAMES[k],
+                             p->fogDistance / 4096.0,
+                             p->spotLightIntensity / 4096.0);
+                } else {
+                    snprintf(line, sizeof(line), "%s%2d %-27s sp%5.2f wL%5.2f f%s%6.1fm m%02X e%d",
+                             isSel ? ">" : " ", k, SH_MODE_NAMES[k],
+                             p->spotLightIntensity / 4096.0,
+                             p->worldLightIntensity / 4096.0,
+                             p->field_E ? (p->field_E == 3 ? "D" : "ON ") : "OFF",
+                             p->fogDistance / 4096.0,
+                             p->flags[1], p->flags[2]);
+                }
+                hud_text(fb, 12, ry, line,
+                         isSel ? 0 : 224, isSel ? 0 : 224, isSel ? 0 : 232);
+                if (isSel) {   /* inverse-video highlight bar */
+                    for (int px = 12; px < 12 + 8 * rowCols && px < fb->w - 12; px++)
+                        for (int gy = 0; gy < 8; gy++) {
+                            int py = ry + gy;
+                            unsigned char *q = fb->rgb + ((size_t)py * fb->w + px) * 3;
+                            /* invert ALL pixels of the glyph row — the
+                             * intentional inverse-video (the black glyph
+                             * reads white on the inverted bar) */
+                            if (py < 0 || py >= fb->h || px < 0 || px >= fb->w) continue;
+                            q[0] = (unsigned char)(255 - q[0]);
+                            q[1] = (unsigned char)(255 - q[1]);
+                            q[2] = (unsigned char)(255 - q[2]);
+                        }
+                }
+            } else {
+                int e = r - 21 - 2;
+                const ShPairInfo *pr = &SH_PAIR_LIST[e];
+                if (native) {
+                    snprintf(line, sizeof(line), "%s{%2d,%2d} %-22s",
+                             isSel ? ">" : " ", pr->p0, pr->p1, pr->name);
+                } else {
+                    snprintf(line, sizeof(line), "%s{%2d,%2d} %-24s %-27s",
+                             isSel ? ">" : " ", pr->p0, pr->p1, pr->name, pr->cite);
+                }
+                hud_text(fb, 12, ry, line,
+                         isSel ? 0 : 200, isSel ? 0 : 224, isSel ? 0 : 255);
+                if (isSel) {
+                    for (int px = 12; px < 12 + 8 * rowCols && px < fb->w - 12; px++)
+                        for (int gy = 0; gy < 8; gy++) {
+                            int py = ry + gy;
+                            if (py < 0 || py >= fb->h || px < 0 || px >= fb->w) continue;
+                            unsigned char *q = fb->rgb + ((size_t)py * fb->w + px) * 3;
+                            q[0] = (unsigned char)(255 - q[0]);
+                            q[1] = (unsigned char)(255 - q[1]);
+                            q[2] = (unsigned char)(255 - q[2]);
+                        }
+                }
+            }
+        }
+        y += visRows * rowH + 2;
+        hud_text(fb, 12, y, native
+                 ? "f=ON/OFF/DYN field_E  m=maxB(flags1)"
+                 : "fog: ON/OFF/DYN = field_E · m = maxBrightness(flags[1]) · e = UnkGfxEnum light path",
+                 150, 150, 158);
+        return;
+    }
+
+    if (!A->hudOn) return;
+
+    /* status HUD: live env state, straight from the verbatim env port.
+     * env84 holds the CURRENT pair targets (set by the last verbatim
+     * sh_env_set_pair); identify the preset indexes by comparing the
+     * embedded preset table, then name the pair.                        */
+    char l1[96], l2[160];
+    const ShEffectsInfo *cur = &A->env.cur.effectsInfo;
+    /* comparator: all fields EXCEPT fogDistance — the field_E=3 dynamic-fog
+     * tick legitimately rewrites env84[slot].fogDistance (= 491), and the
+     * live distance is printed from cur anyway (see l2).                    */
+    int a = -1, b = -1;
+    for (int k = 0; k < SH_PRESET_COUNT; k++) {
+        const ShEffectsInfo *p = &SH_MAP_EFFECTS_INFOS[k];
+        if (a < 0 &&
+            p->flags[0] == A->env.env84[0].effectsInfo.flags[0] &&
+            p->flags[1] == A->env.env84[0].effectsInfo.flags[1] &&
+            p->flags[2] == A->env.env84[0].effectsInfo.flags[2] &&
+            p->spotLightIntensity == A->env.env84[0].effectsInfo.spotLightIntensity &&
+            p->worldLightIntensity == A->env.env84[0].effectsInfo.worldLightIntensity &&
+            p->worldTintQ12[0] == A->env.env84[0].effectsInfo.worldTintQ12[0] &&
+            p->worldTintQ12[1] == A->env.env84[0].effectsInfo.worldTintQ12[1] &&
+            p->worldTintQ12[2] == A->env.env84[0].effectsInfo.worldTintQ12[2] &&
+            p->field_E == A->env.env84[0].effectsInfo.field_E &&
+            p->fogColor[0] == A->env.env84[0].effectsInfo.fogColor[0] &&
+            p->fogColor[1] == A->env.env84[0].effectsInfo.fogColor[1] &&
+            p->fogColor[2] == A->env.env84[0].effectsInfo.fogColor[2])
+            a = k;
+        if (b < 0 &&
+            p->flags[0] == A->env.env84[1].effectsInfo.flags[0] &&
+            p->flags[1] == A->env.env84[1].effectsInfo.flags[1] &&
+            p->flags[2] == A->env.env84[1].effectsInfo.flags[2] &&
+            p->spotLightIntensity == A->env.env84[1].effectsInfo.spotLightIntensity &&
+            p->worldLightIntensity == A->env.env84[1].effectsInfo.worldLightIntensity &&
+            p->worldTintQ12[0] == A->env.env84[1].effectsInfo.worldTintQ12[0] &&
+            p->worldTintQ12[1] == A->env.env84[1].effectsInfo.worldTintQ12[1] &&
+            p->worldTintQ12[2] == A->env.env84[1].effectsInfo.worldTintQ12[2] &&
+            p->field_E == A->env.env84[1].effectsInfo.field_E &&
+            p->fogColor[0] == A->env.env84[1].effectsInfo.fogColor[0] &&
+            p->fogColor[1] == A->env.env84[1].effectsInfo.fogColor[1] &&
+            p->fogColor[2] == A->env.env84[1].effectsInfo.fogColor[2])
+            b = k;
+    }
+    int e0 = (a >= 0 && b >= 0) ? live_pair_entry_of(a, b) : -1;
+    if (native) {
+        /* ---- compact 40-column layout (native 320x224): every line
+         * <= 39 chars, the engine's own on-screen text density. The
+         * panel holds 6 lines (62px = 28% of 224 — the options screen
+         * uses a comparable share when its panels are open).         */
+        char c1[48], c2[48], c3[48], c4[48], c5[48];
+        const char *nm = (a >= 0 && b >= 0) ?
+            (a == b ? SH_MODE_NAMES[a] :
+             (e0 >= 0 ? SH_PAIR_LIST[e0].name : "mixed")) : "?";
+        /* truncate the preset/pair name to fit the 40-col grid       */
+        char nmT[15];
+        snprintf(nmT, sizeof(nmT), "%.14s", nm);
+        snprintf(c1, sizeof(c1), "ENV{%d,%d} %s", a, b, nmT);
+        snprintf(c2, sizeof(c2), "FOG %s %4.1fm (%d,%d,%d)",
+                 cur->field_E ? (cur->field_E == 3 ? "DYN" : "ON ") : "OFF",
+                 cur->fogDistance / 4096.0,
+                 cur->fogColor[0], cur->fogColor[1], cur->fogColor[2]);
+        snprintf(c3, sizeof(c3), "LI %4.2f SP %4.2f E%d FL%s%s",
+                 cur->worldLightIntensity / 4096.0,
+                 cur->spotLightIntensity / 4096.0,
+                 (int)cur->flags[2],
+                 A->env.flashlightIntensity ? " ON" : " OFF",
+                 A->env.flashlightIntensity &&
+                     !A->env.isFlashlightOn ? "*" : "");
+        /* the R2 (self) view status: state, the current head offsets
+         * and the DATA-DERIVED limits (HB_BASE.ANM LookAround)      */
+        {
+            double hy = (double)A->r2.headYaw * 360.0 / 4096.0;
+            double hp = (double)A->r2.headPitch * 360.0 / 4096.0;
+            const char *st = A->r2.active ? "ON " :
+                             (A->r2.returning ? "RET" :
+                              (A->r2.restricted ? "ZONE" : "OFF"));
+            snprintf(c4, sizeof(c4), "R2 %s Y%+05.1f P%+04.1f L82/7",
+                     st, hy, hp);
+        }
+        snprintf(c5, sizeof(c5), "TAB menu H hud Y r2 %c + arrows",
+                 A->r2.viewKey);
+        int wMax = 0;
+        const char *ls[5] = { c1, c2, c3, c4, c5 };
+        for (int i = 0; i < 5; i++) {
+            int w = 8 * (int)strlen(ls[i]);
+            if (w > wMax) wMax = w;
+        }
+        int panelW = wMax + 16;
+        if (panelW > fb->w - 8) panelW = fb->w - 8;
+        hud_panel(fb, 4, 4, panelW, 62);
+        hud_text(fb, 12, 9,  c1, 255, 224, 128);
+        hud_text(fb, 12, 20, c2, 224, 224, 232);
+        hud_text(fb, 12, 31, c3, 224, 224, 232);
+        hud_text(fb, 12, 42, c4, 200, 255, 200);
+        hud_text(fb, 12, 53, c5, 150, 150, 158);
+        return;
+    }
+
+    snprintf(l1, sizeof(l1), "ENV pair {%d,%d} %s", a, b,
+             (a >= 0 && b >= 0) ? (a == b ? SH_MODE_NAMES[a] :
+             (e0 >= 0 ? SH_PAIR_LIST[e0].name : "mixed pair")) : "?");
+    snprintf(l2, sizeof(l2), "fog %s %.2fm (%d,%d,%d)  wLI %.2f  spot %.2f  e%d  fl %d/4096%s  |  R2 %s Y%+05.1f P%+04.1f",
+             cur->field_E ? (cur->field_E == 3 ? "DYN" : "ON") : "OFF",
+             cur->fogDistance / 4096.0,
+             cur->fogColor[0], cur->fogColor[1], cur->fogColor[2],
+             cur->worldLightIntensity / 4096.0,
+             cur->spotLightIntensity / 4096.0,
+             (int)cur->flags[2], A->env.flashlightIntensity,
+             A->env.isFlashlightOn ? " ON" : "",
+             A->r2.active ? "VIEW" : (A->r2.returning ? "RET " : "off "),
+             (double)A->r2.headYaw * 360.0 / 4096.0,
+             (double)A->r2.headPitch * 360.0 / 4096.0);
+    int w1 = 8 * (int)strlen(l1), w2 = 8 * (int)strlen(l2);
+    int panelW = (w1 > w2 ? w1 : w2) + 16;
+    if (panelW > fb->w - 8) panelW = fb->w - 8;
+    hud_panel(fb, 4, 4, panelW, 38);
+    hud_text(fb, 12, 9,  l1, 255, 224, 128);
+    hud_text(fb, 12, 20, l2, 224, 224, 232);
+    hud_text(fb, 12, 31, "Tab mode-browser   [ ] presets   , . pairs   H hide   Y r2 view",
+             150, 150, 158);
+}
+
+
+/* returns 1 when the app should quit. v23: `down` carries the key state
+ * (1 = key-down event, 0 = key-up). Everything except the R2-view held
+ * keys acts on the DOWN edge only — identical behavior to v22.          */
+/* v49 (task 3 — the USER PROGRAMMABLE LIGHT): the runtime camera-like
+ * movement. The light moves in ALL the ways the camera can — I/K fwd/
+ * back, J/O left/right, U/C up/down — in the CAMERA frame (the anchor's
+ * own frame); T/G aim the pitch, A/E the yaw (the ANGLE DISTINCTION).
+ * The first nudge converts the current anchor into a free-world light
+ * (engine mode 1) AT the anchor's own position — the light then holds a
+ * world pose while the camera keeps moving, exactly like the authored
+ * follow:'world' surface (a later nudge keeps nudging the world pose).
+ * F toggles the flashlight (Game_FlashlightToggle); day modes stay
+ * inert (the verbatim Spot gates).                                       */
+static void user_light_nudge(LiveApp *A, int axis, float dir) {
+    CamPose cp = playback_current_pose(&A->play, A->track, &A->ovr);
+    /* v49-audit (A3-2): while the R2 self view is engaged the render and
+     * the light anchor ride r2view_pose — the nudge must freeze from the
+     * SAME pose or the first press teleports the light (live_render's
+     * discipline at the r2view_tick sites). */
+    if (A->r2.active || A->r2.returning)
+        cp = r2view_pose(&A->r2, &cp);
+    v3 X, Y, Z;
+    quat_axes(cp.q, &X, &Y, &Z);
+    float wp[3];
+    sh_user_light_world_pos(cp.pos, cp.q, wp);
+    const float st = 0.25f * dir;   /* 0.25 m per press (OS key-repeat = held) */
+    if (axis == 0) { wp[0] += X.x * st; wp[1] += X.y * st; wp[2] += X.z * st; }
+    else if (axis == 1) { wp[0] += Y.x * st; wp[1] += Y.y * st; wp[2] += Y.z * st; }
+    else { wp[0] -= Z.x * st; wp[1] -= Z.y * st; wp[2] -= Z.z * st; }  /* fwd = -Z */
+    g_userLightMode = 1;             /* engine mode 1: the free-world light  */
+    g_userLightLine = 0;             /* a nudge overrides the LINE travel    */
+    g_userLightWorld[0] = wp[0];
+    g_userLightWorld[1] = wp[1];
+    g_userLightWorld[2] = wp[2];
+    printf("[userlight] world pos now %.2f, %.2f, %.2f (mode 1)\n",
+           wp[0], wp[1], wp[2]);
+    /* v49-audit (A3-4): while PAUSED no tick fires, so the FX anchor
+     * (recomputed per output frame) would move but the mesh light stays
+     * latched at the pre-nudge pose until unpause — refresh the pose
+     * once now (the boot-frame precedent calls sh_env_update_pose
+     * outside the tick grid when ticksDone == 0). */
+    if (A->play.paused) {
+        sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
+        sh_env_update_pose(&A->env, cp.pos, cp.q);
+    }
+}
