@@ -575,9 +575,24 @@ static double jnum(const JValue *obj, const char *key, double def) {
     const JValue *v = jget(obj, key);
     return (v && v->type == JV_NUM) ? v->num : def;
 }
+/* v6 (W63): defined double->int32 for JSON fields — (int) of an
+ * out-of-range/NaN double is UB (C11 6.3.1.4; the same class juint's
+ * v31.4 note below documents), and a hostile GLB JSON chunk can carry
+ * 1e999 (strtod -> inf; the mini parser's charset keeps e/E). Every
+ * jint/jintb field (SH1X chunkX/minX/env field16-17, waterZones enabled,
+ * tv clut, glTF bufferView/byteLength/indices, ...) is engine-internal
+ * host-side data — no console ground truth exists for JSON parsing, so
+ * the defined behavior replicates the practical x86-64 cvttsd2si result
+ * EXACTLY (the "integer indefinite" INT_MIN for EVERY non-fitting
+ * value; trunc toward zero in range): byte-identical to every validated
+ * build for all inputs, on any conformant host. */
+static int jd2i(double d) {
+    if (!(d > -2147483649.0 && d < 2147483648.0)) return INT_MIN;
+    return (int)d;   /* in range: truncate toward zero (defined) */
+}
 static int jint(const JValue *obj, const char *key, int def) {
     const JValue *v = jget(obj, key);
-    return (v && v->type == JV_NUM) ? (int)v->num : def;
+    return (v && v->type == JV_NUM) ? jd2i(v->num) : def;
 }
 static unsigned juint(const JValue *obj, const char *key, unsigned def) {
     /* v31.4 (17-FIX1): UNSIGNED JSON fields — the tvNoise LCG constants
@@ -598,7 +613,7 @@ static int jintb(const JValue *obj, const char *key, int def) {
      * alternate are emitted as true/false by the ripper; jint's strict
      * JV_NUM test silently took the default for them) */
     const JValue *v = jget(obj, key);
-    return (v && (v->type == JV_NUM || v->type == JV_BOOL)) ? (int)v->num : def;
+    return (v && (v->type == JV_NUM || v->type == JV_BOOL)) ? jd2i(v->num) : def;
 }
 /* w63 (f2, ex-W62-B "camdat env clamping"): JS ToInt32 — the `v | 0` of
  * the camtrack editor's sanitizeEnv/sanitizeTrack clamps (camtrack.html:
@@ -4638,8 +4653,7 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
         ev.pos = tr->position;
         int yb = tr->yawBounds && tr->yawMaxDeg > tr->yawMinDeg;
         int pb = tr->pitchBounds && tr->pitchMaxDeg > tr->pitchMinDeg;
-        double ydir = tr->yawSpeedDegS >= 0 ? (tr->yawSpeedDegS == 0 ? 1 : 1) : -1;
-        ydir = tr->yawSpeedDegS < 0 ? -1 : 1;              /* Math.sign(x||1) */
+        double ydir = tr->yawSpeedDegS < 0 ? -1 : 1;              /* Math.sign(x||1) */
         double pdir = tr->pitchSpeedDegS < 0 ? -1 : 1;
         ev.yaw = cam_angle_at(time, tr->yawDeg, fabs(tr->yawSpeedDegS), ydir, yb,
                               yb ? tr->yawMinDeg : 0, yb ? tr->yawMaxDeg : 0, tr->loopMode);
@@ -14486,8 +14500,8 @@ static int sh_tvpaint_project(const mat4 *viewProj, const mat4 *view,
 /* func_800D88C8 (map4_s03.c:1252-1409) — collect the screen quads into
  * the OT. Called AFTER the weather flakes, BEFORE the mesh quads (the
  * engine's map-update-before-WorldGfx_Draw order, game_sys_states.c:172
- * vs :189). nTvq/maxTvq: the side array; returns the number of PostEnts
- * pushed. */
+ * vs :189). nTvq/maxTvq: the side array; the return is always 0 — the
+ * pushed PostEnt count rides *nPost (the sole caller ignores it). */
 static int sh_tvpaint_collect(const Sh1x *sx, const mat4 *viewProj,
                               const mat4 *view, Frame *fb, const Renderer *R,
                               PostEnt *post, int *nPost, int *seq,
@@ -14806,6 +14820,49 @@ static void sh_tvpaint_draw_quad(Frame *fb, const Renderer *R,
  * sh_billboard_colors). Bit-exactness would need the integer MAC chain. */
 static inline float sh_particle_pos_q8_snap(float pos_q12) {
     return floorf(pos_q12 / 16.0f) * 16.0f;  /* Q12_TO_Q8, then back to Q12 */
+}
+
+/* ---- v6 (W63): the MIPS float->int32 conversion for the depth chain ----
+ * (int) of an out-of-range/NaN float is UB (C11 6.3.1.4), and the bucket
+ * chain below hits it on a NORMAL render: the transform loop marks
+ * behind-camera vertices (cw <= 1e-6f) with the SENTINEL z = -1e9f, MASK
+ * (ams==1) quads are never nclip-culled (the sx < -1e8f check rides
+ * `ams != 1`) and MESH quads only sx-check 3 of the 4 corners, so an
+ * 3-front+1-behind MESH quad (SU0203 t=2.0/5.5, THRF9FD t 0.5-18.5,
+ * DRU0100, fan SU0203, user3map APU00FF, SU00FF — the shipped corpus;
+ * UBSAN float-cast-overflow at the per-vertex MESH site) or an
+ * all-behind MASK billboard quad (the same -1e9 sentinel class; no
+ * nclip cull at `ams != 1') reaches the Q8 conversion with
+ * floorf(z*256) = -2.56e11. (w3 verify note: the first pass's MASK-site
+ * THR t=10.5 trip was NOT reproducible on fresh builds — all
+ * shipped-corpus trips are the per-vertex site; both sites get the
+ * defined conversion regardless.) PS1 truth: every equivalent
+ * console conversion is DEFINED-saturating — the GTE PushSZ clamps the
+ * raw depth into the u16 SZ3 register [0,0xFFFF] (swanstation gte.cpp:
+ * 382-399; RTPS :659 PushSZ(z>>12)), so RotTransPers's OTZ = SZ3>>2 is
+ * in [0,0x3FFF]: a negative depth saturates to OTZ 0 (fails Gfx_Billboard
+ * Draw's `temp_v0_2 > 32', billboard.c:263-266) and an enormous positive
+ * one to 0x3FFF (fails `(OTZ<<2) < sp494' — farCullQ8 <= 0x79C<<3 = 0x3CE0
+ * always); the R3000A FPU cvt.w.s saturates to INT_MIN/INT_MAX likewise.
+ * This helper emulates cvt.w.s — which is EXACTLY what the current x86-64
+ * build already produces for every REACHABLE value: gcc emits cvttss2si,
+ * whose out-of-range "integer indefinite" result is 0x80000000, identical
+ * for the negative overflow that actually occurs (the -1e9 sentinel); for
+ * a positive overflow (only possible on a hostile far-away GLB vertex —
+ * room bounds are ~130 m diag and the camera is domain-capped |v| <= 1e5,
+ * W62-B F3) the render is byte-identical on every VALIDATED/shipped
+ * input (buckets are only ever ASSIGNED from in-range depths, cq8/mz
+ * <= farCullQ8 <= 0x3CE0). EXCEPTION (w3, verified on a hostile
+ * far-vertex GLB): on the MESH MAX-vertex cull the pre-fix x86 INT_MIN
+ * was ABSORBED by the max() (quad kept on its other corners — UB luck)
+ * while the saturated INT_MAX fails `mz <= farCullQ8' (quad dropped) —
+ * a hostile-class divergence TOWARD the PS1 truth, not a regression
+ * (pre 3ce1d8f9 vs post bb5de3ec). */
+static int sh_f2i_sat(float v) {
+    if (v != v) return INT_MAX;              /* NaN -> 0x7FFFFFFF (MIPS FPU) */
+    if (v >= 2147483648.0f) return INT_MAX;  /* cvt.w.s saturates, no UB */
+    if (v < -2147483648.0f) return INT_MIN;
+    return (int)v;                           /* in range: truncate toward 0 */
 }
 
 static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
@@ -15300,7 +15357,9 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
      *                  subchunk corner — verbatim)
      *          then AABB (minX, Q8(-8), minZ)-(maxX, Q8(4), maxZ) vs the
      *          Vw_AabbVisibleInFrustumCheck(modelMat @ chunk edge, near
-     *          Q8(25), far SCREEN_GEOM_DIST=240): 8 corners -> visible iff
+     *          Q8(25), far SCREEN_GEOM_DIST=224 — the NTSC gsScreenHeight,
+     *          data.h:17/47-49; the operative v40 form is the site below):
+     *          8 corners -> visible iff
      *          NOT all outside near / all outside far / fully off-screen.
      *     instances in buffer order (modelInfo.modelHdr NULL -> skip;
      *       workm = rt,t; t += chunkEdge), then billboard anchors.
@@ -15631,7 +15690,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                     float cz = 0.0f;
                     for (int q = 0; q < nv; q++) cz += xv[it->vbase + vi[q]].z;
                     cz /= (float)nv;
-                    int cq8 = (int)floorf(cz * 256.0f);  /* V44 D-3: RotTransPers OTZ<<2 truncates (billboard.c:263-266) */
+                    int cq8 = sh_f2i_sat(floorf(cz * 256.0f));  /* V44 D-3: RotTransPers OTZ<<2 truncates (billboard.c:263-266); v6 (W63): the defined saturated conversion — an all-behind MASK quad's cz = -1e9 sentinel overflowed the raw cast (UBSAN float-cast-overflow on the SHIPPED THRF9FD t=10.5); saturated INT_MIN = the practical cvttss2si drop it always had */
                     int cq6 = cq8 >> 2;                 /* Q8 -> Q6 (Q6>>1 == Q8>>3) */
                     if (cq6 > 32 && (cq8 & ~3) < farCullQ8) /* engine: >32, STRICT far cull */
                         bucket = cq6 >> 1;
@@ -15643,7 +15702,13 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                         /* V44 (D-3): per-vertex SZ = gte_stsz3 raw FIFO
                          * (Q8, truncating — bodyprog_80056D8C.c:526-537,
                          * consumed at :706-730 as the MAX-vertex cull)     */
-                        int q8 = (int)floorf(xv[it->vbase + vi[q]].z * 256.0f);
+                        int q8 = sh_f2i_sat(floorf(xv[it->vbase + vi[q]].z * 256.0f));
+                        /* v6 (W63): defined saturated conversion — the
+                         * 4th corner's sx is never checked (only VA/VB/VC
+                         * above), so a behind-camera VD feeds its -1e9
+                         * sentinel here (SU0203 t=5.5 fired UBSAN on the
+                         * raw cast); the saturated INT_MIN keeps the
+                         * practical drop it always had. */
                         if (q8 > mz) mz = q8;
                     }
                     if (mz > 0 && mz <= farCullQ8) {    /* engine: <=0 skip; >field_1C skip */
@@ -17437,9 +17502,9 @@ static void live_draw_overlay(LiveApp *A) {
                         for (int gy = 0; gy < 8; gy++) {
                             int py = ry + gy;
                             unsigned char *q = fb->rgb + ((size_t)py * fb->w + px) * 3;
-                            /* invert non-ink pixels of the glyph row */
-                            unsigned bits = SH_FONT8[(int)' ' - SH_FONT8_FIRST][gy];
-                            (void)bits;
+                            /* invert ALL pixels of the glyph row — the
+                             * intentional inverse-video (the black glyph
+                             * reads white on the inverted bar) */
                             if (py < 0 || py >= fb->h || px < 0 || px >= fb->w) continue;
                             q[0] = (unsigned char)(255 - q[0]);
                             q[1] = (unsigned char)(255 - q[1]);
@@ -21111,7 +21176,13 @@ int main(int argc, char **argv) {
         char out[1024];
         ensure_dir_simple(outdir);
         snprintf(out, sizeof(out), "%s/tim_p%02d_%dx%d.png", outdir, timPalette, tim.w, tim.h);
-        if (!write_png_rgb(out, fb.rgb, fb.w, fb.h)) return 1;
+        if (!write_png_rgb(out, fb.rgb, fb.w, fb.h)) {
+            /* v6 (W63): the write used to fail SILENTLY (exit 1, no
+             * message) — same class as f2's --shot lead B; the file's
+             * own convention (the --shot/--r2shot writers): loud error */
+            fprintf(stderr, "failed to write %s\n", out);
+            return 1;
+        }
         printf("wrote %s\n", out);
         if (timView >= 0) { /* V45 E-5: DEAD — N parsed but never applied; NOT a palette selector (blit_tim used only timPalette) */ }
         tim_free(&tim);
