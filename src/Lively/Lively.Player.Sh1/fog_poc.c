@@ -600,6 +600,37 @@ static int jintb(const JValue *obj, const char *key, int def) {
     const JValue *v = jget(obj, key);
     return (v && (v->type == JV_NUM || v->type == JV_BOOL)) ? (int)v->num : def;
 }
+/* w63 (f2, ex-W62-B "camdat env clamping"): JS ToInt32 — the `v | 0` of
+ * the camtrack editor's sanitizeEnv/sanitizeTrack clamps (camtrack.html:
+ * 6880/6920-6930: Math.max(0, Math.min(20, raw.pair[0] | 0)) etc). The C
+ * mirror used to feed the raw JV_NUM double to `(int)`: a JSON 1e999
+ * parses via strtod to inf (the mini parser's charset keeps e/E —
+ * jparse_value), and (int)inf is OUT OF RANGE for the cast — UBSAN
+ * float-cast-overflow (fog_poc.c:3870 pair cast, :580 jint), and where
+ * the x86-64 cvttsd2si yields INT_MIN the -1..8/-1..6 clamps landed on
+ * -1 where the editor's ToInt32(inf)=0 lands on 0 — the same hand-edited
+ * file booted different weather in the editor preview and the engine
+ * (probed: pair [1e999,0] wt 1e999 -> engine {-1,-1... -1} vs editor
+ * {0,0... 0}). This is the defined ECMA-262 conversion: non-finite -> 0;
+ * finite in int32 -> trunc; finite out of int32 -> wrap mod 2^32 — then
+ * the field clamps behave exactly like the editor for EVERY number. */
+static int js_toint32(double v) {
+    double t;
+    if (!isfinite(v)) return 0;                 /* ToInt32(NaN/Inf) = 0 */
+    t = trunc(v);
+    if (t >= -2147483648.0 && t <= 2147483647.0) return (int)t;
+    t = fmod(t, 4294967296.0);                   /* wrap into [0, 2^32) */
+    if (t < 0) t += 4294967296.0;
+    if (t >= 2147483648.0) t -= 4294967296.0;    /* ...then to int32    */
+    return (int)t;
+}
+/* jint's editor-parity twin: JV_NUM-gated js_toint32 — the sanitizeEnv/
+ * sanitizeTrack-mirror fields only (the ordinary jint stays raw for the
+ * engine-internal GLB fields, whose out-of-domain contract is "ignore"). */
+static int jint32(const JValue *obj, const char *key, int def) {
+    const JValue *v = jget(obj, key);
+    return (v && v->type == JV_NUM) ? js_toint32(v->num) : def;
+}
 static const char *jstr(const JValue *obj, const char *key, const char *def) {
     const JValue *v = jget(obj, key);
     return (v && v->type == JV_STR) ? v->str : def;
@@ -1857,8 +1888,18 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
      * index the engine's own verbatim 21-preset table. */
     const JValue *envarr = jget(sh, "env");
     if (envarr && envarr->type == JV_OBJ) {
-        int p0 = jint(envarr, "presetIdx0", -1);
-        int p1 = jint(envarr, "presetIdx1", -1);
+        /* w63 (f2): a hostile GLB's presetIdx can be a JSON 1e999 -> strtod
+         * inf — out of int32 range at jint's `(int)` cast (UBSAN
+         * float-cast-overflow, the :580 body). Keep the observable outcome
+         * it had by platform luck (INT_MIN -> the absent -1 branch below)
+         * but DEFINED: out-of-domain doubles are absent. In-range values
+         * (the ripper's 0..20) are byte-identical. */
+        double dp0 = jnum(envarr, "presetIdx0", -1.0);
+        double dp1 = jnum(envarr, "presetIdx1", -1.0);
+        int p0 = (isfinite(dp0) && dp0 > -2147483649.0 && dp0 < 2147483648.0)
+                     ? (int)dp0 : -1;
+        int p1 = (isfinite(dp1) && dp1 > -2147483649.0 && dp1 < 2147483648.0)
+                     ? (int)dp1 : -1;
         /* audit C-1: BOUND-CHECK both indices — every other preset source
          * (CLI --envpair/--nightpair, the camdat env pair) validates 0..20;
          * the GLB path must too (SH_MAP_EFFECTS_INFOS is a fixed 21). */
@@ -3624,7 +3665,7 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
     t->weatherTarget = -1;
     if (jget(raw, "weatherTarget") &&
         jget(raw, "weatherTarget")->type == JV_NUM) {
-        int v = jint(raw, "weatherTarget", -1);
+        int v = jint32(raw, "weatherTarget", -1);
         /* V53: -1 = no transition (the absent semantics, kept for a
          * present -1 too — the same rule as the env-level field)     */
         if (v < -1) v = -1;
@@ -3867,8 +3908,8 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
             if (pair && pair->count == 2 &&
                 jat(pair, 0) && jat(pair, 0)->type == JV_NUM &&
                 jat(pair, 1) && jat(pair, 1)->type == JV_NUM) {
-                int p0 = (int)jat(pair, 0)->num;
-                int p1 = (int)jat(pair, 1)->num;
+                int p0 = js_toint32(jat(pair, 0)->num);
+                int p1 = js_toint32(jat(pair, 1)->num);
                 /* sanitizeEnv: Math.max(0, Math.min(20, v | 0)) */
                 if (p0 < 0) p0 = 0;
                 if (p0 > 20) p0 = 20;
@@ -3878,7 +3919,7 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
                 cd->envPair1 = p1;
             }
             if (jget(env, "weatherTarget") && jget(env, "weatherTarget")->type == JV_NUM) {
-                int v = jint(env, "weatherTarget", -1);
+                int v = jint32(env, "weatherTarget", -1);
                 /* V53: -1 stays -1 — "nothing authored" (no runtime
                  * D0B18 transition armed at boot; the camtrack editor's
                  * v53 sh1xEnvDefaults now exports -1 for un-authored
@@ -3890,13 +3931,13 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
                 cd->envWeatherTarget = v;
             }
             if (jget(env, "bootWeather") && jget(env, "bootWeather")->type == JV_NUM) {
-                int v = jint(env, "bootWeather", -1);
+                int v = jint32(env, "bootWeather", -1);
                 if (v < -1) v = -1;
                 if (v > 6) v = 6;                          /* clamp -1..6 */
                 cd->envBootWeather = v;
             }
             if (jget(env, "lensFlare") && jget(env, "lensFlare")->type == JV_NUM) {
-                int v = jint(env, "lensFlare", -1);
+                int v = jint32(env, "lensFlare", -1);
                 if (v < 0) v = 0;
                 if (v > 5) v = 5;                          /* clamp 0..5 */
                 cd->envLensFlare = v;
@@ -20426,6 +20467,13 @@ int main(int argc, char **argv) {
             const char *c1 = strstr(s, "t=");
             const char *c2 = strstr(s, "file=");
             const char *c3 = strstr(s, "pan=");
+            /* w63 (f2, ex-W62-B): same fieldless-argument hole as --shot —
+             * a bare path/name booted the R2 still at t=0 under the default
+             * r2shot_00000.00.png name, exit 0, the argument ignored. */
+            if (!c1 && !c2 && !c3) {
+                fprintf(stderr, "bad --r2shot '%s' (use t=SEC,pan=Y,P and/or file=NAME.png)\n", s);
+                return 1;
+            }
             if (c1 && !cli_time_kv(c1 + 2, &tt)) {   /* V41 (E-8/E-12) */
                 fprintf(stderr, "bad --r2shot t= (not a finite number)\n");
                 return 1;
@@ -20593,6 +20641,18 @@ int main(int argc, char **argv) {
             const char *s = argv[++i];
             const char *c1 = strstr(s, "t=");
             const char *c2 = strstr(s, "file=");
+            /* w63 (f2, ex-W62-B): an argument with NO recognized field (a
+             * bare `--shot /nonexistent-dir/foo.png`, or `--shot ""`) was
+             * SILENTLY IGNORED — the shot booted at t=0 under the default
+             * name and exited 0 printing "wrote shots/shot_00000.00.png"
+             * while the requested path was never written (probed). The
+             * documented syntax is key=value only (--help: "--shot
+             * t=S,file=F.png"; every package_release.sh self-test uses
+             * t=,file=) — reject like the V41 E-8/E-12 argument fixes. */
+            if (!c1 && !c2) {
+                fprintf(stderr, "bad --shot '%s' (use t=SEC and/or file=NAME.png)\n", s);
+                return 1;
+            }
             if (c1 && !cli_time_kv(c1 + 2, &tt)) {   /* V41 (E-8/E-12) */
                 fprintf(stderr, "bad --shot t= (not a finite number)\n");
                 return 1;
