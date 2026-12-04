@@ -3883,7 +3883,13 @@ int main(int argc, char **argv) {
      * specific than the model env — the track is what becomes live) >
      * the model-level env.weatherTarget. The value boots the SAME
      * sharedFunc_800D0B18 512-tick sine cross-fade (resolved below).   */
-    if (bootWeatherTarget < 0 && track->weatherTarget >= 0)
+    /* W74-a2 (F1): --no-camdat-env = the camera TRACK ONLY — the v31
+     * per-track weatherTarget also boots a weather change (the D0B18
+     * 512-tick cross-fade away from the room's own SH1X.env default),
+     * so the same auto/envOff gates apply (a NON-matching auto camdat's
+     * track is not authored for this room either). */
+    if (bootWeatherTarget < 0 && track->weatherTarget >= 0 &&
+        !camdatAuto && !camdatEnvOff)
         bootWeatherTarget = track->weatherTarget;
     if (cd.hasEnv && !camdatAuto && !camdatEnvOff) {
         if (psxForced < 0 && cd.envPsxWobble >= 0) {
