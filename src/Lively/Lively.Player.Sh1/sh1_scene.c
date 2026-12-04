@@ -29,6 +29,14 @@ typedef struct {
     int alphaMode;            /* 0 = OPAQUE, 1 = MASK (billboard), 2 = BLEND (STP) */
     int waterLive;            /* v33: SH1X.waterLive — the DWAVE material the
                                * engine redirects to the animated tile   */
+    int waterAdd;             /* v46-2/W71: SH1X.waterAdd — the field_B_4==2
+                               * additive-glow floor material (func_80059D50(2)
+                               * -> func_80059E34 case 2: flat UNITY
+                               * packedColor 0x2E808080, semi ALWAYS, tpage
+                               * own|0x20 = 4bpp CLUT ABR-1 ADDITIVE, z-sorted
+                               * bucket; per-texel gate = the CLUT STP bit).
+                               * Corpus: APU0002 DRL2_ILI, RSU01FF FLOOR4_I,
+                               * SC00FF G_HIDE_I/R_HIDE_I, SPU0401 REF_NEAR */
     int waterLiveUvTile;       /* v45: 1 = the GLB's TEXCOORD_0 is TILE-relative
                                * (u/32, (v-224)/32 — the floor.uvUnits extras
                                * present); 0 = the v33..v44 legacy form
@@ -495,8 +503,10 @@ typedef struct {
      * row 0 (16 entries, raw 15-bit). V44 (the VIN water-CLUT research):
      * RECORD-ONLY — the shipped DR rooms' water-floor models are all
      * field_B=0x10 -> func_80059E34(1) = 15-bit DIRECT color (no CLUT);
-     * this palette belongs to the UNUSED arg0==2 variant. Parsed for the
-     * SH1X extras contract; the renderer never reads it. */
+     * this palette would only feed the arg0==2 4bpp-CLUT variant, which
+     * the DR corpus never models (the class lives in APU/RSU/SC/SPU
+     * rooms — W71). Parsed for the SH1X extras contract; the renderer
+     * never reads it. */
     int hasWaterFloorClut;
     unsigned short waterFloorClut[16];
     /* v39: SH1X.waterTex parsed (the school Water rooms — the sheet is

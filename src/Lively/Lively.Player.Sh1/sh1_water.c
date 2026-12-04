@@ -33,12 +33,31 @@
  * because every DR_WAVE CLUT entry is STP-set -> every texel of the
  * composite blends. */
 static unsigned char g_waterLiveRGBA[32 * 32 * 4];
+
+/* v46-2/W71: the waterAdd (field_B_4==2) consumer — func_80059E34 case 2
+ * (bodyprog_80056D8C.c:1469-1471 via func_80059D50(2) dispatched by
+ * func_80057090:136-164): packedColor 0x2E808080 — SEMI ALWAYS (the
+ * pack's own stp bit is NOT consulted on this path), flat (128,128,128)
+ * = UNITY modulate, tpage = own bits 0..4 | (0x20<<16) (4bpp CLUT, ABR-1
+ * B+F ADDITIVE saturating, page Y=0), Z-SORTED OT bucket
+ * (tag[MAX vertex SZ >> (otShift+2)], :1552-1559 — NOT the arg0==1
+ * fixed org[640]). The per-texel gate is the CLUT entry's STP bit 15
+ * (gpu_sw_backend.cpp:139-156) — the _WADD texture's alpha marks it
+ * exactly (127 = STP-set = blend additively, 255 = STP-clear = opaque,
+ * 0 = the 0x0000 hole). The fog veil is NONE (the func_80059E34 packet
+ * replaces Gfx_MeshDraw's STP-branch veil draw); the depth fade is the
+ * water-family far cull alone (the loop's farCullQ8 = MIN(0x79C<<3,
+ * fog.far)). Corpus: APU0002 DRL2_ILI, RSU01FF FLOOR4_I, SC00FF
+ * G_HIDE_I/R_HIDE_I, SPU0401 REF_NEAR — 5 objects in 4 rooms. */
 static void fx_water_live_rgba(void) {
     /* the 32x32 composite as an RGB texture sampled 1:1. v37 had
      * superseded this with the 4bpp nibble-through-room-CLUT view —
-     * V44 reverted that: the nibble view is func_80059E34's UNUSED
-     * arg0==2 variant (no shipped DR room models it); the direct view
-     * is the engine path for every waterLive model. */
+     * V44 reverted that: the nibble view is func_80059E34's arg0==2
+     * variant, which NO shipped DR room models (every DR MIZ floor is
+     * field_B=0x10 -> arg0==1 15-bit DIRECT; the arg0==2 4bpp-CLUT class
+     * lives in the APU/RSU/SC/SPU rooms — the W71 waterAdd consumer,
+     * driven by the _WADD material extras, not by this tile); the direct
+     * view is the engine path for every waterLive model. */
     if (!g_waterTileEverUpdated)
         fx_water_tile_update(0);
     for (int y = 0; y < 32; y++)
@@ -2802,6 +2821,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
         const uint8_t *tex = sc->texBlob + t->off;
         int tw = t->w, th = t->h;
         int waterLiveEngine = 0;
+        int waterAddEngine = 0;
         if (m->waterLive) {
             /* v33 (S20): the LIVE DR_WAVE tile — the engine's material
              * redirect (func_8008E4EC rewrites the DWAVE material to
@@ -2836,6 +2856,27 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
             tw = th = 32;
             waterLiveEngine = 1;
         }
+        if (!waterLiveEngine && m->waterAdd) {
+            /* v46-2/W71: the field_B_4==2 additive class — see the
+             * g_waterLiveRGBA waterAdd contract comment above. The UVs
+             * are the STANDARD sheet normalization (u/tim_w, v/tim_h —
+             * floor.uvUnits), used AS-IS (no un-mangle); the flat UNITY
+             * modulate + the zero veil are applied at the call site
+             * below. */
+            waterAddEngine = 1;
+            if (getenv("FOGPOC_WADDDBG")) {
+                static int wacnt = 0;
+                const RVert *pv = xv + it->vbase;
+                fprintf(stderr, "WADDDBG[%d] item=%d name=%s tex=%dx%d ntri=%d "
+                        "v0(sx=%.1f sy=%.1f u=%.3f v=%.3f) "
+                        "v1(sx=%.1f sy=%.1f) v2(sx=%.1f sy=%.1f)\n",
+                        wacnt, post[bi].item, it->name, tw, th,
+                        post[bi].ntri,
+                        pv[0].sx, pv[0].sy, pv[0].u, pv[0].v,
+                        pv[1].sx, pv[1].sy, pv[2].sx, pv[2].sy);
+                wacnt++;
+            }
+        }
         /* V44: waterLive (the DR/DRU MIZ floor quads) = the forced
          * func_80059E34(1) packet path: 15-bit direct color + ABR-2
          * SUBTRACTIVE + flat (56,56,56) + fixed bucket 640 — RP_SUB_TEX.
@@ -2846,6 +2887,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
          * GT4s are opaque ST-clear punch-through — see raster_tri);
          * BLEND (alphaMode 2) stays RP_BLEND_TEX (no depth write). */
         const PassMode quadPass = m->waterLive ? RP_SUB_TEX
+            : m->waterAdd ? RP_ADD_TEX
             : ((m->alphaMode == 0) ? RP_OPAQUE
                : ((m->alphaMode == 1) ? RP_MASK_TEX : RP_BLEND_TEX));
         for (int ti = 0; ti < post[bi].ntri && post[bi].tri0 + ti * 3 + 2 < it->icount; ti++) {
@@ -2921,6 +2963,26 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                 ra.vcol[0] = ra.vcol[1] = ra.vcol[2] = 56;
                 rb.vcol[0] = rb.vcol[1] = rb.vcol[2] = 56;
                 rc.vcol[0] = rc.vcol[1] = rc.vcol[2] = 56;
+                ra.ocol[0] = ra.ocol[1] = ra.ocol[2] = 0;
+                rb.ocol[0] = rb.ocol[1] = rb.ocol[2] = 0;
+                rc.ocol[0] = rc.ocol[1] = rc.ocol[2] = 0;
+                raster_tri(fb, &ra, &rb, &rc, tex, tw, th, quadPass,
+                           &R->opts, R->opts.ps1, R->dither,
+                           R->enginePixScale, R->enginePixScaleY);
+            } else if (waterAddEngine) {
+                /* v46-2/W71: the func_80059E34 case-2 packet — flat
+                 * (128,128,128) UNITY modulate (packedColor 0x2E808080:
+                 * the LUT-index form (T5*128)>>4 reproduces T5 exactly)
+                 * and NO fog veil (the alternate draw replaces
+                 * Gfx_MeshDraw's STP-branch veil entirely). The z-sorted
+                 * bucket is the standard OT this loop already walks (the
+                 * arg0==2/3 shared branch, :1552-1559); the per-texel
+                 * STP gate + the ABR-1 B+F saturating add are the
+                 * RP_ADD_TEX raster branches. */
+                RVert ra = *a, rb = *b, rc = *c;
+                ra.vcol[0] = ra.vcol[1] = ra.vcol[2] = 128;
+                rb.vcol[0] = rb.vcol[1] = rb.vcol[2] = 128;
+                rc.vcol[0] = rc.vcol[1] = rc.vcol[2] = 128;
                 ra.ocol[0] = ra.ocol[1] = ra.ocol[2] = 0;
                 rb.ocol[0] = rb.ocol[1] = rb.ocol[2] = 0;
                 rc.ocol[0] = rc.ocol[1] = rc.ocol[2] = 0;

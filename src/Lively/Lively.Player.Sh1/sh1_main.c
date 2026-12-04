@@ -2973,13 +2973,88 @@ int main(int argc, char **argv) {
                 tStart = CLI_T_MAX_S;
             }
         }
-        else if (!strcmp(a, "--cam") && i + 6 < argc) {
-            ovr.useFixed = 1;
-            ovr.eye.x = (float)atof(argv[++i]); ovr.eye.y = (float)atof(argv[++i]);
-            ovr.eye.z = (float)atof(argv[++i]);
-            ovr.target.x = (float)atof(argv[++i]); ovr.target.y = (float)atof(argv[++i]);
-            ovr.target.z = (float)atof(argv[++i]);
-            if (i + 1 < argc && (isdigit((unsigned char)argv[i + 1][0]) || argv[i + 1][0] == '.')) ovr.fovDeg = (float)atof(argv[++i]);
+        else if (!strcmp(a, "--cam") && i + 1 < argc &&
+                 (i + 6 < argc || strpbrk(argv[i + 1], " ,\t"))) {
+            /* W70-a5 (the W69 "CLI trap"): --cam takes its 6-7 values in
+             * TWO forms — (a) 6-7 SEPARATE argv words (--cam px py pz
+             * tx ty tz [fov]; every in-repo consumer: animtests/RUN_ANIMS.*,
+             * tools/tests/special_case_gifs.py, the wallpaper twin's
+             * bench/anim_suite.py) — parsed exactly as before — or (b) ONE
+             * argv word carrying the same 6-7 values separated by spaces
+             * and/or commas (--cam 53.0,4.3,53.2,50.0,0.7,50.6,53.1301 —
+             * the tools/camera_roads.py print form). WHY: the old guard
+             * was `i + 6 < argc` alone, so a pasted single-word spec
+             * (--cam "px py pz tx ty tz fov") fell into the per-word atof
+             * chain — atof stops at the first space, eye.y ate the NEXT
+             * argv word ("--userlight" -> 0.0), the following args were
+             * silently swallowed as camera numbers, and the quoted word
+             * collapsed to atof(its leading number) — every pasted spec
+             * was the SAME broken camera (W69: the two renders that first
+             * "validated" the game cam were identical), or a trailing
+             * arg died as a bogus "unknown arg" (repro: --cam "53.000
+             * 4.300 53.200 50.019 0.700 50.574 53.1301" --userlight
+             * 49.2,1.3,50.0 --userlightrot -15,125 --shot t=0.8,file=f.png
+             * -> "unknown arg: t=..." with the light args gone). Form (b)
+             * counts its values FIRST (exactly 6 or 7, else a clean error)
+             * and flows into the same finite + domain gates below. */
+            if (strpbrk(argv[i + 1], " ,\t")) {
+                /* form (b): ONE word, 6-7 values, spaces and/or commas —
+                 * the --userlight x,y,z parsing precedent, strict: any
+                 * junk (not a number where one is expected, or trailing
+                 * garbage on a value) is a clean error, never a silent
+                 * partial acceptance (sscanf %f would silently ignore
+                 * trailing junk after 6 values — strtod gives the end). */
+                float cv[7];
+                int n = 0, junk = 0;
+                const char *s = argv[i + 1];
+                while (*s) {
+                    char *end;
+                    while (*s == ' ' || *s == ',' || *s == '\t') s++;
+                    if (!*s) break;
+                    if (n == 7) { n = 8; break; }   /* an 8th value */
+                    double d = strtod(s, &end);
+                    if (end == s || (*end && *end != ' ' && *end != ',' && *end != '\t'))
+                        { junk = 1; break; }
+                    cv[n++] = (float)d;
+                    s = end;
+                }
+                if (junk) {
+                    fprintf(stderr, "bad --cam (the single-word form needs 6 "
+                            "or 7 numbers separated by spaces and/or commas: '%s')\n",
+                            argv[i + 1]);
+                    return 1;
+                }
+                if (n < 6 || n > 7) {
+                    fprintf(stderr, "bad --cam (the single-word form needs "
+                            "exactly 6 or 7 values px,py,pz,tx,ty,tz[,fov] — "
+                            "got %d: '%s')\n", n, argv[i + 1]);
+                    return 1;
+                }
+                ovr.useFixed = 1;
+                ovr.eye.x = cv[0]; ovr.eye.y = cv[1]; ovr.eye.z = cv[2];
+                ovr.target.x = cv[3]; ovr.target.y = cv[4]; ovr.target.z = cv[5];
+                if (n == 7) ovr.fovDeg = cv[6];
+                /* form (a) never consumes a '-'-leading word as the fov
+                 * (the isdigit/'.' gate below) — such words die as
+                 * "unknown arg"s there; keep form (b) as strict. */
+                if (ovr.fovDeg < 0) {
+                    fprintf(stderr, "bad --cam (fov must be >= 0 degrees: '%s')\n",
+                            argv[i + 1]);
+                    return 1;
+                }
+                ++i;   /* consume the camera word (the loop's i++ then
+                        * moves PAST it, like form (a)'s six ++i) */
+            } else {
+                /* form (a): 6-7 SEPARATE argv words — parsed exactly as
+                 * before (backward compat: the guard above still requires
+                 * i + 6 < argc on this path) */
+                ovr.useFixed = 1;
+                ovr.eye.x = (float)atof(argv[++i]); ovr.eye.y = (float)atof(argv[++i]);
+                ovr.eye.z = (float)atof(argv[++i]);
+                ovr.target.x = (float)atof(argv[++i]); ovr.target.y = (float)atof(argv[++i]);
+                ovr.target.z = (float)atof(argv[++i]);
+                if (i + 1 < argc && (isdigit((unsigned char)argv[i + 1][0]) || argv[i + 1][0] == '.')) ovr.fovDeg = (float)atof(argv[++i]);
+            }
             /* v40 audit (E-F1): NaN/Inf coordinates cast to int are UB
              * (NaN->INT_MIN feeding the Q12 pipeline — 8 UBSAN reports,
              * the flat 730-byte frame presented as a valid render).
@@ -3187,6 +3262,10 @@ int main(int argc, char **argv) {
                    "  --snow-seed N    snow RNG seed (engine boot seed is unknown; default 1)\n"
                    "  --t SECONDS      start time on the camera track\n"
                    "  --cam x y z tx ty tz [fov]   fixed debug camera override\n"
+                   "                   (also ONE word, the same 6-7 values separated\n"
+                   "                    by spaces and/or commas — --cam 53.0,4.3,\n"
+                   "                    53.2,50.0,0.7,50.6,53.1301 — the copy-paste-\n"
+                   "                    safe camera_roads.py output form)\n"
                    "  --fixcam N         boot the game's own Nth fixed camera (SH1X.cameras)\n"
                    "  --shot t=S,file=F.png  deterministic still at track time S\n"
                    "                        (simulates a 60fps playback session from t=0,\n"

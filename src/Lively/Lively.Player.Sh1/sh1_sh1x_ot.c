@@ -252,7 +252,13 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
             const JValue *ex = jget(m, "extras");
             const JValue *sx = jget(ex, "SH1X");
             s->mat[i].waterLive = jintb(sx, "waterLive", 0);
-            s->mat[i].waterLiveUvTile = jget(sx, "floor") != NULL;
+            s->mat[i].waterAdd = jintb(sx, "waterAdd", 0);
+            /* v46-2/W71: the waterAdd floor extras carry the STANDARD UV
+             * normalization (floor.uvUnits: "u/tim_w, v/tim_h — the
+             * STANDARD normalization (NOT tile-relative)") — the TILE-
+             * relative flag stays a waterLive-only contract. */
+            s->mat[i].waterLiveUvTile = !s->mat[i].waterAdd &&
+                                        jget(sx, "floor") != NULL;
         }
     }
 

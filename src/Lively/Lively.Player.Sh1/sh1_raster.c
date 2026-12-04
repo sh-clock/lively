@@ -386,15 +386,20 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
              * saturates at 0x7FFF — they never cover the tile).        */
             if (pass == RP_OPAQUE || pass == RP_MASK_TEX)
                 fb->z[pi] = z;   /* flake-occlusion ref */
-            if (pass == RP_ADD_TEX && ta < 128) {
-                /* v37: the STP-CLEAR texel of a semi-trans prim — the PS1
-                 * rule (DuckStation gpu_sw_rasterizer): the ABR blend
+            if (pass == RP_ADD_TEX && ta >= 128) {
+                /* v37/W71: the STP-CLEAR texel of a semi-trans prim — the
+                 * PS1 rule (DuckStation gpu_sw_rasterizer): the ABR blend
                  * applies ONLY to texels whose STP bit is SET; STP-clear
-                 * texels write OPAQUE. Reachable only through a texture
-                 * that mixes STP classes (the V44 direct-color water tile
-                 * is uniformly STP-set — every DR_WAVE CLUT entry has bit
-                 * 15 — so this branch never fires for it); kept for the
-                 * rule's sake.
+                 * texels write OPAQUE. The converter's _STP alpha contract:
+                 * 127 = STP SET (the blend class), 255 = STP CLEAR (the
+                 * opaque class) — the v37 form keyed this branch on
+                 * `ta < 128`, which catches the STP-SET texels and writes
+                 * THEM opaque (inverted); it was DEAD CODE from V44 (the
+                 * DR water floors moved to RP_SUB_TEX; no caller passed
+                 * RP_ADD_TEX) so nothing regressed. W71 corrects the key
+                 * BEFORE the first live use (the waterAdd B4==2 class —
+                 * func_80059E34 case 2, the APU/SPU glow floors) and
+                 * verifies it against a mixed-STP _WADD texture.
                  *
                  * V45 (audit C2-1): the fog/veil composite here is the
                  * engine's TWO-PRIM form — see the fall-through below
