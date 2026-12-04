@@ -953,6 +953,15 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             sx->hasCameras = 1;
             sx->camZoneCount = jint(cams, "zoneCount", 0);
             sx->camFovDeg = (float)jnum(cams, "fovDeg", 53.1301);
+            if (!isfinite(sx->camFovDeg) || sx->camFovDeg <= 1e-3f ||
+                sx->camFovDeg > 175.0f)
+                sx->camFovDeg = 53.1301f;   /* W72: a hostile block
+                                              * default (0/neg/inf/175+)
+                                              * must not defeat the
+                                              * per-entry degenerate
+                                              * guard's fallback —
+                                              * the PS1 value stands
+                                              * (2*atan(112/224)) */
             sx->camFixCount = 0;
             int n = jcount(fa);
             for (int k = 0; k < n && sx->camFixCount < SH1X_MAX_FIXED_CAMS;
@@ -960,6 +969,22 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                 const JValue *c = jat(fa, k);
                 if (!c || c->type != JV_OBJ) continue;
                 Sh1xCam *fc = &sx->camFixed[sx->camFixCount];
+                /* W72: strict vec3 elements — the shared jvec3 only
+                 * checks the count, coercing non-numeric elements
+                 * (JV_NULL/JV_STR -> 0, true -> 1), so a hand-edited
+                 * [null,5,null] eye booted as (0,5,0) instead of being
+                 * skipped. The ripper always emits numbers; hostile /
+                 * hand-edited GLBs are the audience of "malformed
+                 * entries are SKIPPED" (the block comment above). */
+                const JValue *gev = jarr(c, "eye");
+                const JValue *gwv = jarr(c, "watch");
+                if (!gev || !gwv) continue;
+                if (jcount(gev) < 3 || jcount(gwv) < 3) continue;
+                int okv = 1;
+                for (int a = 0; a < 3; a++)
+                    if (jat(gev, a)->type != JV_NUM ||
+                        jat(gwv, a)->type != JV_NUM) { okv = 0; break; }
+                if (!okv) continue;
                 if (!jvec3(c, "eye", fc->eye)) continue;
                 if (!jvec3(c, "watch", fc->watch)) continue;
                 int ok = 1;
