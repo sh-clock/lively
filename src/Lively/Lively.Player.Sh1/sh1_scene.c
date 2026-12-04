@@ -96,6 +96,21 @@ typedef struct {
                                      * = NEGATED — engine frame is y-down)  */
     float minX, maxX, minZ, maxZ;    /* zone box, meters                    */
 } Sh1xWaterZone;
+/* v50 (W70): one derived fixed-angle camera — SH1X.cameras.fixedAngles
+ * (the game's own settled FIX_ANG camera, computed by the ripper with
+ * the verbatim vc_main.c port — docs/CAMERA_SYSTEM.md). eye/watch are
+ * GLB space (meters), the fov the PS1-exact 53.1301 (SetGeomScreen 240)
+ * unless a DMS projection overrides it. lensFlareIdx is e_LensFlareType
+ * (include/bodyprog/view/enums.h:7-12: Default=0..Preset4=5).           */
+typedef struct {
+    float eye[3];                   /* camera position, GLB meters         */
+    float watch[3];                 /* the look target, GLB meters         */
+    float fovDeg;                   /* vertical fov (three.js convention)  */
+    int lensFlareIdx;               /* e_LensFlareType 0..5                */
+    int zone;                       /* the overlay's camera_paths index    */
+    int isolated;                   /* shadowed zone — derived isolated   */
+} Sh1xCam;
+#define SH1X_MAX_FIXED_CAMS 32      /* largest overlay table: 28 (map0_s00) */
 typedef struct {
     int dx, dz;                     /* grid delta to this neighbor         */
     char room[16];                  /* neighbor room name (probe file)      */
@@ -487,6 +502,16 @@ typedef struct {
     /* v39: SH1X.waterTex parsed (the school Water rooms — the sheet is
      * global; this flag is the boot-print/audit marker) */
     int hasWaterTex;
+    /* v50 (W70): SH1X.cameras — the game's own fixed-camera system (the
+     * decomp g_MapOverlayHdr.cameraPaths tables: 43 overlays, 2358 zone
+     * records, 593 FIX_ANG). The verbatim zones ride the GLB for audit /
+     * re-derivation (counts kept here); the derived fixedAngles are the
+     * player-facing cameras: --fixcam N (the PoC CLI), the camdat fixCam
+     * track reference, the camtrack editor's suggestions.               */
+    int hasCameras;
+    int camZoneCount, camFixCount;
+    float camFovDeg;                /* the block default (53.1301)        */
+    Sh1xCam camFixed[SH1X_MAX_FIXED_CAMS];
 } Sh1x;
 
 static void sh1x_free(Sh1x *sx) {
@@ -900,6 +925,48 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             snprintf(sx->mapLink.nbs[sx->mapLink.nNbs].room, 16, "%s",
                      jstr(n, "room", ""));
             sx->mapLink.nNbs++;
+        }
+    }
+    /* ---- v50 (W70): SH1X.cameras — the game's own fixed cameras (the
+     * decomp g_MapOverlayHdr.cameraPaths tables; 43 overlays / 2358 zone
+     * records / 593 FIX_ANG; tools/gen_camera_table.py + the verbatim
+     * vc_main.c settled port — docs/CAMERA_SYSTEM.md). The verbatim zone
+     * table rides the GLB for audit/re-derivation (the engine keeps the
+     * counts); the derived fixedAngles load as player-facing cameras
+     * (--fixcam N / the camdat fixCam resolution / camtrack suggestions).
+     * Malformed entries are SKIPPED (finite + the engine domain |v|<=1e5,
+     * the same guard as --cam); a truncated list keeps the valid prefix. */
+    {
+        const JValue *cams = jget(sh, "cameras");
+        if (cams && cams->type == JV_OBJ) {
+            const JValue *fa = jarr(cams, "fixedAngles");
+            sx->hasCameras = 1;
+            sx->camZoneCount = jint(cams, "zoneCount", 0);
+            sx->camFovDeg = (float)jnum(cams, "fovDeg", 53.1301);
+            sx->camFixCount = 0;
+            int n = jcount(fa);
+            for (int k = 0; k < n && sx->camFixCount < SH1X_MAX_FIXED_CAMS;
+                 k++) {
+                const JValue *c = jat(fa, k);
+                if (!c || c->type != JV_OBJ) continue;
+                Sh1xCam *fc = &sx->camFixed[sx->camFixCount];
+                if (!jvec3(c, "eye", fc->eye)) continue;
+                if (!jvec3(c, "watch", fc->watch)) continue;
+                int ok = 1;
+                for (int a = 0; a < 3; a++)
+                    if (!isfinite(fc->eye[a]) || !isfinite(fc->watch[a]) ||
+                        fabsf(fc->eye[a]) > 1e5f ||
+                        fabsf(fc->watch[a]) > 1e5f) { ok = 0; break; }
+                if (!ok) continue;
+                fc->fovDeg = (float)jnum(c, "fovDeg", (double)sx->camFovDeg);
+                if (!isfinite(fc->fovDeg) || fc->fovDeg <= 1e-3f ||
+                    fc->fovDeg > 175.0f)
+                    fc->fovDeg = sx->camFovDeg;   /* degenerate -> block dflt */
+                fc->lensFlareIdx = jint(c, "lensFlareIdx", 0);
+                fc->zone = jint(c, "zone", -1);
+                fc->isolated = jintb(c, "isolated", 0);
+                sx->camFixCount++;
+            }
         }
     }
     /* ---- v36: the tvPaint tables (map4_s03 func_800D88C8's data, the

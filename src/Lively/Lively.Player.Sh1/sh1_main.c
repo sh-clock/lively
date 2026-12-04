@@ -2560,6 +2560,9 @@ int main(int argc, char **argv) {
     const char *camDumpPath = NULL;
     int camDumpSteps = 200;
     int trackSel = -1;               /* --track N: select track index N */
+    int fixCamIdx = -1;              /* v50 (W70): --fixcam N — boot the
+                                      * game's own Nth fixed camera from the
+                                      * GLB's SH1X.cameras.fixedAngles   */
     /* v23: the R2 (self) view boot state (--r2view default ON: the feature
      * the user asked to see = the options-screen "Extra View Mode:
      * Self_View" ON; --no-r2view reverts to the engine's Normal)      */
@@ -3044,6 +3047,21 @@ int main(int argc, char **argv) {
             }
         }
         else if (!strcmp(a, "--fp-dump") && i + 1 < argc) fpDumpPath = argv[++i];
+        else if (!strcmp(a, "--fixcam") && i + 1 < argc) {
+            /* v50 (W70): boot the game's OWN fixed camera N (the decomp
+             * g_MapOverlayHdr.cameraPaths tables — SH1X.cameras.
+             * fixedAngles; docs/CAMERA_SYSTEM.md). Resolved after the GLB
+             * loads (the block must be parsed); overrides --cam when both
+             * are given. */
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end || v < 0 || v > 999) {
+                fprintf(stderr, "bad --fixcam (an integer 0..999, or leave "
+                        "it off)\n");
+                return 1;
+            }
+            fixCamIdx = (int)v;
+        }
         else if (!strcmp(a, "--cam-dump") && i + 1 < argc) {
             /* --cam-dump FILE[,STEPS] — audit dump: evalTrack(t) for the
              * active track over one cycleDuration at STEPS+1 samples.
@@ -3169,6 +3187,7 @@ int main(int argc, char **argv) {
                    "  --snow-seed N    snow RNG seed (engine boot seed is unknown; default 1)\n"
                    "  --t SECONDS      start time on the camera track\n"
                    "  --cam x y z tx ty tz [fov]   fixed debug camera override\n"
+                   "  --fixcam N         boot the game's own Nth fixed camera (SH1X.cameras)\n"
                    "  --shot t=S,file=F.png  deterministic still at track time S\n"
                    "                        (simulates a 60fps playback session from t=0,\n"
                    "                        including the camdat turn filter)\n"
@@ -3615,6 +3634,44 @@ int main(int argc, char **argv) {
      * map). GLBs without a waterRipple anim consume NOTHING (the loop
      * finds no driver-21 entry) — shipped rooms are unaffected. */
     sh1x_water_ripple_spawn(&sc.sh1x);
+    /* v50 (W70): --fixcam N — the game's own fixed camera from the GLB's
+     * SH1X.cameras.fixedAngles (the decomp g_MapOverlayHdr.cameraPaths
+     * tables). The same override path --cam fills (useFixed); the camera
+     * data is the ripper's derived settled camera (the verbatim
+     * vc_main.c port — docs/CAMERA_SYSTEM.md). */
+    if (fixCamIdx >= 0) {
+        const Sh1x *sx = &sc.sh1x;
+        if (!sx->hasCameras || sx->camFixCount <= 0) {
+            fprintf(stderr, "--fixcam %d: this GLB has no SH1X.cameras "
+                    "block (pre-v50 GLB? re-rip or refresh with tools/"
+                    "glbs_extras_refresh.py --w70-cams)\n", fixCamIdx);
+            scene_free(&sc);            /* W70: the error exits free the
+                                          * loaded scene (the audit-fleet
+                                          * leak class the pre-existing
+                                          * --track path still carries) */
+            return 1;
+        }
+        if (fixCamIdx >= sx->camFixCount) {
+            fprintf(stderr, "--fixcam %d: only %d fixed camera(s) in this "
+                    "GLB (0..%d)\n", fixCamIdx, sx->camFixCount,
+                    sx->camFixCount - 1);
+            scene_free(&sc);
+            return 1;
+        }
+        const Sh1xCam *fc = &sx->camFixed[fixCamIdx];
+        if (ovr.useFixed)
+            printf("note: --fixcam overrides --cam\n");
+        ovr.useFixed = 1;
+        ovr.eye.x = fc->eye[0];   ovr.eye.y = fc->eye[1];   ovr.eye.z = fc->eye[2];
+        ovr.target.x = fc->watch[0]; ovr.target.y = fc->watch[1];
+        ovr.target.z = fc->watch[2];
+        ovr.fovDeg = fc->fovDeg;
+        printf("fixcam %d: game camera zone %d (eye %.3f,%.3f,%.3f watch "
+               "%.3f,%.3f,%.3f fov %.4f)%s\n", fixCamIdx, fc->zone,
+               fc->eye[0], fc->eye[1], fc->eye[2],
+               fc->watch[0], fc->watch[1], fc->watch[2], fc->fovDeg,
+               fc->isolated ? " [isolated zone]" : "");
+    }
     printf("GLB %s: %d draw items, %d verts, %d indices, %d textures, bounds "
            "(%.1f..%.1f, %.1f..%.1f, %.1f..%.1f) diag %.2f m\n",
            glbPath, sc.itemCount, sc.vertCount, sc.idxCount, sc.texCount,
@@ -3656,6 +3713,10 @@ int main(int argc, char **argv) {
         }
         cd.activeTrack = trackSel;
     }
+    /* v50 (W70): resolve the per-track fixCam references against the
+     * booted GLB's SH1X.cameras.fixedAngles (before any track is used;
+     * invalid references are warned + left as authored). */
+    camdat_resolve_fixcams(&cd, &sc.sh1x);
     const CamTrack *track = &cd.tracks[cd.activeTrack];
     /* v13: report the v2 env object when present */
     if (cd.hasEnv) {

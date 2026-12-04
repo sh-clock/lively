@@ -56,6 +56,16 @@ typedef struct {
      * the model-level env.weatherTarget boots, when this track becomes
      * the active one.                                                */
     int weatherTarget;
+    /* v50 (W70): the per-track GAME fixed-camera reference — the index
+     * into the booted GLB's SH1X.cameras.fixedAngles (the decomp
+     * g_MapOverlayHdr.cameraPaths tables). Absent -> -1 (the authored
+     * fields stand). Resolved by camdat_resolve_fixcams AFTER the scene
+     * loads (the GLB must be parsed first): a fixed track with a valid
+     * fixCam gets position <- eye, lookAt <- watch, lookMode <- point,
+     * fovDeg <- the game fov (the PS1-exact 53.1301). The authored
+     * values are the fallback when the GLB has no cameras block
+     * (pre-v50 GLBs) or the index is out of range (warned, ignored). */
+    int fixCam;
     char name[64];
 } CamTrack;
 
@@ -240,6 +250,16 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
         if (v < -1) v = -1;
         if (v > 8) v = 8;                          /* clamp -1..8 */
         t->weatherTarget = v;
+    }
+    /* v50 (W70): the per-track fixCam reference (see the CamTrack field
+     * comment; sanitizeTrack-twin: present + number -> int, absent -> -1;
+     * the range check happens at RESOLUTION against the booted GLB). */
+    t->fixCam = -1;
+    if (jget(raw, "fixCam") && jget(raw, "fixCam")->type == JV_NUM) {
+        int fc = jint32(raw, "fixCam", -1);
+        if (fc < -1) fc = -1;
+        if (fc > 999) fc = 999;                    /* absurd -> warned later */
+        t->fixCam = fc;
     }
 
     float def3[3] = {0, 1, 0};
@@ -634,6 +654,58 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
     }
     if (cd->activeTrack < 0 && cd->trackCount > 0) cd->activeTrack = 0;
     return cd->activeTrack >= 0;
+}
+
+/* v50 (W70): resolve the per-track fixCam references against the BOOTED
+ * GLB's SH1X.cameras.fixedAngles (the game's own fixed cameras, the
+ * decomp g_MapOverlayHdr.cameraPaths tables). Called by the boot paths
+ * right after the scene AND the camdat are loaded (sh1_main.c:2254 —
+ * before any track selection, so every track is patched in place). A
+ * fixed track with a valid fixCam gets position <- eye, lookAt <- watch,
+ * lookMode <- point, fovDeg <- the game fov (53.1301, the loader's own
+ * 5..140 clamp kept on the resolved value). Invalid references (no
+ * cameras block on the GLB / index out of range / fixCam on a non-fixed
+ * track) are WARNED and left as authored — the authored fields are the
+ * portable fallback (the camtrack editor exports both: the concrete
+ * camera AND the fixCam index).                                       */
+static void camdat_resolve_fixcams(Camdat *cd, const Sh1x *sx) {
+    if (!cd || !cd->tracks) return;
+    for (int i = 0; i < cd->trackCount; i++) {
+        CamTrack *t = &cd->tracks[i];
+        if (t->fixCam < 0) continue;
+        if (!sx || !sx->hasCameras) {
+            fprintf(stderr, "camdat track %d '%s': fixCam %d ignored — "
+                    "the booted GLB has no SH1X.cameras block (authored "
+                    "fields stand)\n", i, t->name, t->fixCam);
+            t->fixCam = -1;
+            continue;
+        }
+        if (t->type != TRK_FIXED) {
+            fprintf(stderr, "camdat track %d '%s': fixCam %d ignored — "
+                    "fixCam is a FIXED-track reference (this track is %s; "
+                    "authored fields stand)\n", i, t->name, t->fixCam,
+                    camtrack_type_name(t->type));
+            t->fixCam = -1;
+            continue;
+        }
+        if (t->fixCam >= sx->camFixCount) {
+            fprintf(stderr, "camdat track %d '%s': fixCam %d out of range — "
+                    "the GLB has %d fixed camera(s) (authored fields "
+                    "stand)\n", i, t->name, t->fixCam, sx->camFixCount);
+            t->fixCam = -1;
+            continue;
+        }
+        const Sh1xCam *fc = &sx->camFixed[t->fixCam];
+        t->position = (v3){fc->eye[0], fc->eye[1], fc->eye[2]};
+        t->lookAt = (v3){fc->watch[0], fc->watch[1], fc->watch[2]};
+        t->lookMode = LOOK_POINT;
+        t->fovDeg = fc->fovDeg;
+        if (t->fovDeg < 5) t->fovDeg = 5;        /* the loader clamp kept */
+        if (t->fovDeg > 140) t->fovDeg = 140;
+        printf("camdat track %d '%s': fixCam %d <- game camera (zone %d, "
+               "eye %.2f,%.2f,%.2f fov %.4f)\n", i, t->name, t->fixCam,
+               fc->zone, fc->eye[0], fc->eye[1], fc->eye[2], t->fovDeg);
+    }
 }
 
 static void camdat_free(Camdat *cd) {
