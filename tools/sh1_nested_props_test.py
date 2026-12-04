@@ -4,7 +4,9 @@ EXACT panel schema (nested objects) to the LIVELY_PLAYER arg-parser path and
 verifies the parsed values, by driving the shipped exe's own --wallpaper-*
 consumers through the plain build (same parser source).
 
-Since the lp_json_value_* helpers are static C inside fog_poc.c, this test
+Since the lp_json_value_* helpers are static C inside the fog_poc.c TU
+(since the W66/W67 core separation: physically in a sh1_*.c component,
+unity-#included by the fog_poc.c stub), this test
 exercises them END-TO-END the way the app does:
   - writes the panel-schema props copy (scene 42 nested, fog false nested)
   - launches the plain engine with --input <bundle> + props via the same
@@ -21,6 +23,7 @@ Exit non-zero on any mismatch.
 """
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -36,8 +39,32 @@ if not os.path.exists(FOG):
 if not os.path.exists(PROPS):
     print("FATAL: bundled LivelyProperties.json missing:", PROPS); sys.exit(1)
 
+
+def unity_tu_text(path):
+    """The single-TU text fog_poc.c compiles to (W68-a3 fix).
+
+    Since the W67 core separation fog_poc.c is the UNITY-BUILD STUB: the
+    lp_json_* helpers live in the sh1_*.c components the stub #includes,
+    so extracting them from the stub file itself raises ValueError
+    (substring not found — the split silently broke this gate). Assemble
+    the TU text the way the stub compiles: cat() the #include "sh1_*.c"
+    components in stub order (the exact order the stub lists them in).
+    A pre-split monolithic fog_poc.c (no such includes) is returned
+    verbatim, so the test also works on the pre-split tree
+    (bisect-friendly). Same fix as sh1_type16_logic_test.py.
+    """
+    raw = open(path, encoding="utf-8").read()
+    includes = re.findall(r'^\s*#include\s+"(sh1_[^"]+\.c)"\s*$',
+                          raw, flags=re.M)
+    if not includes:
+        return raw
+    d = os.path.dirname(path)
+    return "".join(open(os.path.join(d, f), encoding="utf-8").read()
+                    for f in includes)
+
+
 # --- extract the helper functions verbatim from the shipped C source -----
-src = open(FOG, encoding="utf-8").read()
+src = unity_tu_text(FOG)
 def grab(sig):
     # sig = the full signature text as it appears in the source
     i = src.index(sig)

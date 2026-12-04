@@ -31,6 +31,7 @@ with the ack — the shipped control flow acks after the early bails).
 Exit non-zero on any mismatch.
 """
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -47,7 +48,31 @@ if not os.path.exists(FOG):
 if not os.path.exists(PROPS):
     print("FATAL: bundled LivelyProperties.json missing:", PROPS); sys.exit(1)
 
-src = open(FOG, encoding="utf-8").read()
+
+def unity_tu_text(path):
+    """The single-TU text fog_poc.c compiles to (W68-a3 fix).
+
+    Since the W67 core separation fog_poc.c is the UNITY-BUILD STUB: the
+    lp_json_* helpers / lp_reload_props_live / g_lp_scenes live in the
+    sh1_*.c components the stub #includes, so extracting them from the
+    stub file itself raises ValueError (substring not found — the split
+    silently broke this gate). Assemble the TU text the way the stub
+    compiles: cat() the #include "sh1_*.c" components in stub order
+    (the exact order the stub lists them in). A pre-split monolithic
+    fog_poc.c (no such includes) is returned verbatim, so the test also
+    works on the pre-split tree (bisect-friendly).
+    """
+    raw = open(path, encoding="utf-8").read()
+    includes = re.findall(r'^\s*#include\s+"(sh1_[^"]+\.c)"\s*$',
+                          raw, flags=re.M)
+    if not includes:
+        return raw
+    d = os.path.dirname(path)
+    return "".join(open(os.path.join(d, f), encoding="utf-8").read()
+                    for f in includes)
+
+
+src = unity_tu_text(FOG)
 
 
 def grab(sig):
