@@ -347,3 +347,8 @@ ASALocalRun/
 /shots/
 /wp_a.png
 /tim_out/
+
+# patch -p2 backup-if-mismatch litter (86153ec8, W70 1d4744ed; the wallpaper
+# twin carried the same class in d7ac22b) — GNU patch leaves <file>.orig when
+# hunks apply at an offset/with fuzz; never commit them
+*.orig

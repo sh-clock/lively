@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""w70_zip_update.py — the surgical bundle-repack tool (the W70 corpus refresh).
+
+PROVENANCE (W72-a5): the primary's W70 session repacked bundle/wallpapers/2.zip
+with a session-local tool cited in the PoC WORKLOG W70 §2 as
+"scripts/w70_zip_update.py: 64 entries preserved, 60 GLBs grown, all other
+bytes identical" — the tool was never committed (no scripts/ dir existed; the
+citation was not reproducible from the repo — found by the W72 secondary
+audit). This is the verified reconstruction of that exact behavior: W72-a5
+rebuilt the committed 2.zip byte-identically from the parent-commit zip + the
+60 loose GLBs with this pass-through method (cloned ZipInfo metadata, default
+deflate level, entry order preserved), proving the repack was deterministic.
+
+Behavior: every *.glb entry in the source zip is replaced by the same-named
+file from the loose dir; every other entry is passed through with its exact
+bytes and full metadata (name order, date_time, compress_type, external_attr,
+create_system). The output is a new zip at OUT (default: alongside the source,
+"<name>.new.zip"); --in-place overwrites the source after a byte-exact
+round-trip check. Nothing else changes — surgical by construction and by
+verification (compare old vs new entry-by-entry: only the .glb payloads may
+differ).
+
+usage:
+  python scripts/w70_zip_update.py SRC.zip LOOSE_GLB_DIR [-o OUT.zip]
+  python scripts/w70_zip_update.py SRC.zip LOOSE_GLB_DIR --in-place
+  python scripts/w70_zip_update.py SRC.zip LOOSE_GLB_DIR --check
+      (--check: no writes — verify the zip's .glb entries already equal the
+       loose dir's files byte-for-byte; exit 1 on any drift)
+"""
+import argparse
+import os
+import sys
+import zipfile
+
+def build(src_zip, loose_dir):
+    entries = []
+    replaced = 0
+    with zipfile.ZipFile(src_zip) as z:
+        for info in z.infolist():
+            if info.filename.endswith(".glb"):
+                loose = os.path.join(loose_dir, os.path.basename(info.filename))
+                if not os.path.isfile(loose):
+                    sys.exit(f"error: {info.filename} has no loose counterpart "
+                             f"at {loose}")
+                with open(loose, "rb") as f:
+                    data = f.read()
+                replaced += 1
+            else:
+                data = z.read(info.filename)
+            ni = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+            ni.compress_type = info.compress_type
+            ni.external_attr = info.external_attr
+            ni.create_system = info.create_system
+            entries.append((ni, data))
+    return entries, replaced
+
+def write_zip(entries, out_path):
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zn:
+        for ni, data in entries:
+            zn.writestr(ni, data)
+
+def main():
+    ap = argparse.ArgumentParser(add_help=True, description=__doc__.splitlines()[0])
+    ap.add_argument("src_zip")
+    ap.add_argument("loose_dir")
+    ap.add_argument("-o", "--out")
+    ap.add_argument("--in-place", action="store_true")
+    ap.add_argument("--check", action="store_true",
+                    help="no writes: verify the .glb entries already match the "
+                         "loose dir byte-for-byte")
+    args = ap.parse_args()
+
+    if args.check:
+        bad = 0
+        with zipfile.ZipFile(args.src_zip) as z:
+            names = [i.filename for i in z.infolist() if i.filename.endswith(".glb")]
+            for name in names:
+                loose = os.path.join(args.loose_dir, os.path.basename(name))
+                with z.open(name) as zf, open(loose, "rb") as lf:
+                    if zf.read() != lf.read():
+                        print(f"DRIFT: {name} != {loose}")
+                        bad += 1
+        print(f"{len(names)} glb entries checked, {bad} drift")
+        sys.exit(1 if bad or not names else 0)
+
+    entries, replaced = build(args.src_zip, args.loose_dir)
+    out = args.out or args.src_zip + ".new"
+    write_zip(entries, out)
+    print(f"{len(entries)} entries written ({replaced} glb replaced, "
+          f"{len(entries) - replaced} passed through) -> {out}")
+    if args.in_place:
+        # byte-exact verification before replacing the source: re-read the
+        # fresh zip and confirm the non-GLB entries kept their bytes
+        with zipfile.ZipFile(out) as znew, zipfile.ZipFile(args.src_zip) as zold:
+            old_non_glb = [i for i in zold.infolist() if not i.filename.endswith(".glb")]
+            for info in old_non_glb:
+                if znew.read(info.filename) != zold.read(info.filename):
+                    sys.exit(f"error: {info.filename} changed — aborting in-place "
+                             f"update (left {out} for inspection)")
+        os.replace(out, args.src_zip)
+        print(f"in-place: {args.src_zip} updated")
+
+if __name__ == "__main__":
+    main()
