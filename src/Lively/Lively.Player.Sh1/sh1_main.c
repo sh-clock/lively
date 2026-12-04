@@ -4032,6 +4032,13 @@ int main(int argc, char **argv) {
         A.env.nightM0 = SH_PRESET_6_IDX; A.env.nightM1 = SH_PRESET_3_IDX;
     }
     int bootPair0 = 1, bootPair1 = 1;   /* v8: the ACTUAL boot pair (print) */
+    /* W73: --no-camdat-env means the camdat supplies the CAMERA TRACK
+     * ONLY — for an EXPLICIT --camdat too, not just the auto-discovered
+     * one. The old gates checked !camdatAuto (the auto flag) but never
+     * camdatEnvOff, so an explicit camdat's env pair/flashlight still
+     * folded over the room's own SH1X.env (the HP0100 elevator booted
+     * the camdat's {6,3} night instead of the room's {2,2} day). */
+    const int camdatEnvOn = cd.hasEnv && !camdatAuto && !camdatEnvOff;
     {
         int night = nightForced >= 0 ? nightForced : (cd.nighton ? 1 : 0);
         /* v10: `night` selects the boot PAIR + flashlight default only
@@ -4044,14 +4051,14 @@ int main(int argc, char **argv) {
          * override the saved env). The env pair supersedes the nighton-
          * derived boot pair exactly like an explicit --envpair would (the
          * night flag then reads 0, like --envpair without --night).       */
-        if (nightForced < 0 && cd.hasEnv && !camdatAuto &&
+        if (nightForced < 0 && camdatEnvOn &&
             cd.envPair0 >= 0) night = 0;
-        if (flashlightForced < 0 && cd.hasEnv && !camdatAuto &&
+        if (flashlightForced < 0 && camdatEnvOn &&
             cd.envFlashlightOn >= 0)
             flOn = cd.envFlashlightOn;
         bootPair0 = night ? A.env.nightP0 : SH_PRESET_DAY_IDX;
         bootPair1 = night ? A.env.nightP1 : SH_PRESET_DAY_IDX;
-        if (cd.hasEnv && !camdatAuto && cd.envPair0 >= 0 &&
+        if (camdatEnvOn && cd.envPair0 >= 0 &&
             nightForced < 0 && worldStage < 0 && envPair0 < 0) {
             bootPair0 = cd.envPair0;                 /* the saved v2 selection */
             bootPair1 = cd.envPair1;
@@ -4061,7 +4068,7 @@ int main(int argc, char **argv) {
          * carries the room's own WorldEnv pair resolved at rip time from
          * the decomp map overlay headers). Applies only when the camdat
          * provided no pair and no worldstage/CLI pair was given. */
-        if (!(cd.hasEnv && !camdatAuto && cd.envPair0 >= 0) &&
+        if (!(camdatEnvOn && cd.envPair0 >= 0) &&
             worldStage < 0 && envPair0 < 0 && nightForced < 0 &&
             sc.sh1x.hasEnv) {
             bootPair0 = sc.sh1x.envIdx0;
@@ -4074,7 +4081,7 @@ int main(int argc, char **argv) {
              * FLASHLIGHT ON (the school/sewer/nightmare interiors where
              * Harry finds/uses it). No camdat/CLI flashlight opinion. */
             if (flashlightForced < 0 &&
-                !(cd.hasEnv && !camdatAuto && cd.envFlashlightOn >= 0) &&
+                !(camdatEnvOn && cd.envFlashlightOn >= 0) &&
                 sc.sh1x.envIsDark)
                 flOn = 1;
         }
@@ -4162,7 +4169,7 @@ int main(int argc, char **argv) {
                 }
             }
             if (cd.lightOn >= 0 && flashlightForced < 0 &&
-                !(cd.hasEnv && !camdatAuto && cd.envFlashlightOn >= 0))
+                !(camdatEnvOn && cd.envFlashlightOn >= 0))
                 flOn = cd.lightOn;
         }
         /* the Sh1x userLightRot EXTRAs — the unbiased default aim when
@@ -4239,7 +4246,7 @@ int main(int argc, char **argv) {
      * engine does.                                                          */
     int fogEnabled;
     if (fogForced >= 0) fogEnabled = fogForced;            /* --nofog/--fog   */
-    else if (cd.hasEnv && !camdatAuto && cd.envEngine >= 0)
+    else if (camdatEnvOn && cd.envEngine >= 0)
         fogEnabled = cd.envEngine;   /* audit M-2: the auto-camdat is not an
                                       * authored env for this room */
     else fogEnabled = 1;                                   /* engine default  */
@@ -4271,7 +4278,7 @@ int main(int argc, char **argv) {
         A.snow.snowTypeEnable = 1;
         A.snow.weatherTick = 0;
         snow_reset(&A.snow);
-    } else if (bootWeather < 0 && cd.hasEnv && !camdatAuto &&
+    } else if (bootWeather < 0 && camdatEnvOn &&
                cd.envBootWeather >= 0) {
         /* v13: the camdat v2 env boot recipe — Particle_EnvironmentSet at
          * load, applied UNCONDITIONALLY like the v2 editor's setBootWeather
@@ -4291,7 +4298,7 @@ int main(int argc, char **argv) {
         A.snow.transitionLock = 1;
         snow_reset(&A.snow);
     } else if (bootWeather < 0 &&
-               !(cd.hasEnv && !camdatAuto && cd.envBootWeather >= 0) &&
+               !(camdatEnvOn && cd.envBootWeather >= 0) &&
                sc.sh1x.hasEnv && sc.sh1x.envField17 >= 0) {
         /* v33 (S20): the GLB's ROOM-ORIGINAL map-load weather — the map
          * overlay header's own field_17 (Particle_EnvironmentSet(field_17,
