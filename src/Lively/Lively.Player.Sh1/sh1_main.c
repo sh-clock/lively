@@ -1503,6 +1503,12 @@ static void lp_send_console(int error, const char *msg) {
 
 static const char *g_lp_glb_path = NULL;
 static const char *g_lp_camdat_path = NULL;
+/* W73 (audit F1): the live-switch / "camdat" property paths re-derive the
+ * env from the camdat; they must honor the SAME --no-camdat-env and
+ * auto-camdat rules as the boot path (the boot locals are main()-scoped,
+ * so mirror them here). Set in main() after the model-match reset. */
+static int g_lp_camdat_env_off = 0;
+static int g_lp_camdat_auto = 0;
 static const char *g_lp_input_dir = NULL;
 static const char *g_lp_props_path = NULL;
 
@@ -1872,7 +1878,8 @@ static void lp_apply_props(LiveApp *A) {
          * boot path: the simplest verbatim route is live_apply_preset on
          * the room's own SH1X env indices when present */
         int a = -1, b = -1;
-        if (((Camdat *)A->cd)->hasEnv && ((Camdat *)A->cd)->envPair0 >= 0) {
+        if (!g_lp_camdat_env_off && !g_lp_camdat_auto &&
+            ((Camdat *)A->cd)->hasEnv && ((Camdat *)A->cd)->envPair0 >= 0) {
             a = ((Camdat *)A->cd)->envPair0; b = ((Camdat *)A->cd)->envPair1;
         } else if (A->R.sc && ((Scene *)A->R.sc)->sh1x.hasEnv) {
             a = ((Scene *)A->R.sc)->sh1x.envIdx0;
@@ -2016,7 +2023,8 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                     {
                         Scene *ns = (Scene *)A->R.sc; Camdat *nc = (Camdat *)A->cd;
                         int a = -1, b = -1;
-                        if (nc->hasEnv && nc->envPair0 >= 0) { a = nc->envPair0; b = nc->envPair1; }
+                        if (!g_lp_camdat_env_off && !g_lp_camdat_auto &&
+                            nc->hasEnv && nc->envPair0 >= 0) { a = nc->envPair0; b = nc->envPair1; }
                         else if (ns->sh1x.hasEnv) { a = ns->sh1x.envIdx0; b = ns->sh1x.envIdx1; }
                         if (a >= 0 && b >= 0) sh_env_set_pair(&A->env, a, b);
                         /* W64-f2: the BOOT recipe precedence is CLI > the
@@ -2031,7 +2039,8 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                          * live switch and the GLB recipe (their raw
                          * field17=6) arms the rain transient the authored
                          * recipe exists to prevent. */
-                        if (nc->hasEnv && nc->envBootWeather >= 0) {
+                        if (!g_lp_camdat_env_off && !g_lp_camdat_auto &&
+                            nc->hasEnv && nc->envBootWeather >= 0) {
                             particle_environment_set(&A->snow, nc->envBootWeather,
                                             ns->sh1x.hasEnv ? ns->sh1x.envField16 : 1);
                             A->snow.snowTypeEnable = 1;
@@ -2095,7 +2104,8 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                             CamTrack *ntrk = &nc->tracks[nc->activeTrack];
                             if (wt < 0 && ntrk->weatherTarget >= 0)
                                 wt = ntrk->weatherTarget;
-                            if (wt < 0 && nc->hasEnv && nc->envWeatherTarget >= 0)
+                            if (wt < 0 && !g_lp_camdat_env_off && !g_lp_camdat_auto &&
+                                nc->hasEnv && nc->envWeatherTarget >= 0)
                                 wt = nc->envWeatherTarget;
                             if (wt >= 0)
                                 sh_particle_weather_target_set(&A->snow, wt);
@@ -3802,6 +3812,10 @@ int main(int argc, char **argv) {
          * when it matches the booted room (the launcher's plain-default
          * contract; the user still selects other envs live). */
     }
+    /* W73 (audit F1): mirror the boot-path camdat rules for the live
+     * scene-switch / "camdat" property paths (run_window_lively). */
+    g_lp_camdat_env_off = camdatEnvOff;
+    g_lp_camdat_auto = camdatAuto;
     /* W72: glbPath's last use was the camdatAuto match above "
      * (glbPathOwned's single free point) */
     free(glbPathOwned);
@@ -4040,11 +4054,11 @@ int main(int argc, char **argv) {
      * the camdat's {6,3} night instead of the room's {2,2} day). */
     const int camdatEnvOn = cd.hasEnv && !camdatAuto && !camdatEnvOff;
     {
-        int night = nightForced >= 0 ? nightForced : (cd.nighton && !camdatEnvOff ? 1 : 0);
+        int night = nightForced >= 0 ? nightForced : (cd.nighton && !camdatAuto && !camdatEnvOff ? 1 : 0);
         /* v10: `night` selects the boot PAIR + flashlight default only
          * (the renderer fog flag is preset-field_E-driven — see below)  */
         int flOn = flashlightForced >= 0 ? flashlightForced
-                                         : (cd.flashlighton && !camdatEnvOff ? 1 : 0);
+                                         : (cd.flashlighton && !camdatAuto && !camdatEnvOff ? 1 : 0);
         /* v13: the camdat v2 env object sits BETWEEN the CLI and the legacy
          * flags — a present env field overrides its legacy counterpart; the
          * CLI flags still win (the editor's own precedence: URL/CLI params
@@ -4168,7 +4182,7 @@ int main(int argc, char **argv) {
                     g_userLightOffset[2] = cd.lightOffset[2];
                 }
             }
-            if (cd.lightOn >= 0 && !camdatEnvOff && flashlightForced < 0 &&
+            if (cd.lightOn >= 0 && !camdatAuto && !camdatEnvOff && flashlightForced < 0 &&
                 !(camdatEnvOn && cd.envFlashlightOn >= 0))
                 flOn = cd.lightOn;
         }
