@@ -4040,11 +4040,11 @@ int main(int argc, char **argv) {
      * the camdat's {6,3} night instead of the room's {2,2} day). */
     const int camdatEnvOn = cd.hasEnv && !camdatAuto && !camdatEnvOff;
     {
-        int night = nightForced >= 0 ? nightForced : (cd.nighton ? 1 : 0);
+        int night = nightForced >= 0 ? nightForced : (cd.nighton && !camdatEnvOff ? 1 : 0);
         /* v10: `night` selects the boot PAIR + flashlight default only
          * (the renderer fog flag is preset-field_E-driven — see below)  */
         int flOn = flashlightForced >= 0 ? flashlightForced
-                                         : (cd.flashlighton ? 1 : 0);
+                                         : (cd.flashlighton && !camdatEnvOff ? 1 : 0);
         /* v13: the camdat v2 env object sits BETWEEN the CLI and the legacy
          * flags — a present env field overrides its legacy counterpart; the
          * CLI flags still win (the editor's own precedence: URL/CLI params
@@ -4168,7 +4168,7 @@ int main(int argc, char **argv) {
                     g_userLightOffset[2] = cd.lightOffset[2];
                 }
             }
-            if (cd.lightOn >= 0 && flashlightForced < 0 &&
+            if (cd.lightOn >= 0 && !camdatEnvOff && flashlightForced < 0 &&
                 !(camdatEnvOn && cd.envFlashlightOn >= 0))
                 flOn = cd.lightOn;
         }
