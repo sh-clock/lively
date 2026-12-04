@@ -3813,9 +3813,13 @@ int main(int argc, char **argv) {
          * contract; the user still selects other envs live). */
     }
     /* W73 (audit F1): mirror the boot-path camdat rules for the live
-     * scene-switch / "camdat" property paths (run_window_lively). */
+     * scene-switch / "camdat" property paths (run_window_lively). The
+     * statics live inside the LIVELY_PLAYER seam — guard the writes so
+     * the plain (non-Lively) build stays byte-identical to the PoC TU. */
+#ifdef LIVELY_PLAYER
     g_lp_camdat_env_off = camdatEnvOff;
     g_lp_camdat_auto = camdatAuto;
+#endif
     /* W72: glbPath's last use was the camdatAuto match above "
      * (glbPathOwned's single free point) */
     free(glbPathOwned);
