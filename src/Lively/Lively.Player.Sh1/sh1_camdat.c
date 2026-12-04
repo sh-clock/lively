@@ -659,15 +659,27 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
 /* v50 (W70): resolve the per-track fixCam references against the BOOTED
  * GLB's SH1X.cameras.fixedAngles (the game's own fixed cameras, the
  * decomp g_MapOverlayHdr.cameraPaths tables). Called by the boot paths
- * right after the scene AND the camdat are loaded (sh1_main.c:2254 —
- * before any track selection, so every track is patched in place). A
+ * right after the scene AND the camdat are loaded (sh1_main.c — after
+ * the active-track bookkeeping, before the track pointer is taken, so
+ * every track is patched in place). A
  * fixed track with a valid fixCam gets position <- eye, lookAt <- watch,
- * lookMode <- point, fovDeg <- the game fov (53.1301, the loader's own
+ * lookMode <- point, yaw/pitch <- the game angle, fovDeg <- the game fov
+ * (53.1301, the loader's own
  * 5..140 clamp kept on the resolved value). Invalid references (no
  * cameras block on the GLB / index out of range / fixCam on a non-fixed
  * track) are WARNED and left as authored — the authored fields are the
  * portable fallback (the camtrack editor exports both: the concrete
- * camera AND the fixCam index).                                       */
+ * camera AND the fixCam index).
+ * W72: the yaw/pitch write IS the aim. The fixed-type evaluator is
+ * yaw/pitch-only (camtrack_eval's fixed branch never reads lookMode/
+ * lookAt — sh1_camera.c; the JS twin's evalTrack is identical), so the
+ * lookAt/lookMode writes alone never move the camera's aim (the W70
+ * gap: a resolved track sat at the game EYE with the AUTHORED aim).
+ * The euler written below reproduces quat_from_lookat(eye, watch) —
+ * the exact orientation the --fixcam CLI boots — at the quaternion
+ * level (verified on the corpus cameras; the degenerate eye==watch
+ * resolves to the identity via the (eye - watch) atan2 argument form
+ * — see the note at the write).                                       */
 static void camdat_resolve_fixcams(Camdat *cd, const Sh1x *sx) {
     if (!cd || !cd->tracks) return;
     for (int i = 0; i < cd->trackCount; i++) {
@@ -698,7 +710,31 @@ static void camdat_resolve_fixcams(Camdat *cd, const Sh1x *sx) {
         const Sh1xCam *fc = &sx->camFixed[t->fixCam];
         t->position = (v3){fc->eye[0], fc->eye[1], fc->eye[2]};
         t->lookAt = (v3){fc->watch[0], fc->watch[1], fc->watch[2]};
-        t->lookMode = LOOK_POINT;
+        t->lookMode = LOOK_POINT;   /* forward compatibility: the
+                                     * fixed evaluator consumes the
+                                     * euler below, not the lookAt
+                                     * (see the W72 note above) */
+        {
+            /* W72: the game ANGLE — the atan2 arguments below are
+             * written in the (eye - watch) form: mathematically the same
+             * as atan2(-dx,-dz), but the degenerate eye==watch case
+             * resolves to atan2(+0,+0) = 0 (the identity, matching
+             * quat_from_lookat's -Z fallback) instead of atan2(-0,-0)
+             * = -pi (a 180-degree flip). pitch =
+             * atan2(dy,hypot(dx,dz)); exactly-vertical aims match in
+             * direction (the roll differs from three.js's perturbation
+             * fallback) — neither case occurs in the corpus
+             * (0/120). The same convention as the editor's makeTrack
+             * center default and the JS twin's addGameCamTrack. */
+            float gdx = fc->watch[0] - fc->eye[0];
+            float gdy = fc->watch[1] - fc->eye[1];
+            float gdz = fc->watch[2] - fc->eye[2];
+            t->yawDeg = atan2f(fc->eye[0] - fc->watch[0],
+                               fc->eye[2] - fc->watch[2]) *
+                        (180.0f / (float)M_PI);
+            t->pitchDeg = atan2f(gdy, sqrtf(gdx * gdx + gdz * gdz)) *
+                          (180.0f / (float)M_PI);
+        }
         t->fovDeg = fc->fovDeg;
         if (t->fovDeg < 5) t->fovDeg = 5;        /* the loader clamp kept */
         if (t->fovDeg > 140) t->fovDeg = 140;
