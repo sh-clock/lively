@@ -68,7 +68,57 @@ def main():
     ap.add_argument("--check", action="store_true",
                     help="no writes: verify the .glb entries already match the "
                          "loose dir byte-for-byte")
+    ap.add_argument("--sync-root", metavar="DIR",
+                    help="sync EVERY file under DIR into the zip under the "
+                         "sh1-wallpaper/ prefix (the E-7 rule: zip == the "
+                         "source bundle dir, not just the GLBs)")
     args = ap.parse_args()
+
+    if args.sync_root:
+        root = os.path.abspath(args.sync_root)
+        src = {}
+        for dirpath, _, files in os.walk(root):
+            for fn in files:
+                full = os.path.join(dirpath, fn)
+                rel = os.path.relpath(full, root).replace(os.sep, "/")
+                src["sh1-wallpaper/" + rel] = full
+        with zipfile.ZipFile(args.src_zip) as z:
+            infos = {i.filename: i for i in z.infolist()}
+            entries = []
+            replaced = added = 0
+            for name, info in infos.items():
+                if name in src:
+                    with open(src[name], "rb") as f:
+                        data = f.read()
+                    replaced += 1
+                else:
+                    data = z.read(name)
+                ni = zipfile.ZipInfo(name, date_time=info.date_time)
+                ni.compress_type = info.compress_type
+                ni.external_attr = info.external_attr
+                ni.create_system = info.create_system
+                entries.append((ni, data))
+            for name, full in sorted(src.items()):
+                if name not in infos:
+                    ni = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                    ni.compress_type = zipfile.ZIP_DEFLATED
+                    with open(full, "rb") as f:
+                        entries.append((ni, f.read()))
+                    added += 1
+        out = args.out or args.src_zip + ".new"
+        write_zip(entries, out)
+        print(f"{len(entries)} entries written ({replaced} synced, {added} added, "
+              f"{len(entries) - replaced - added} passed through) -> {out}")
+        if args.in_place:
+            with zipfile.ZipFile(out) as znew, zipfile.ZipFile(args.src_zip) as zold:
+                for info in zold.infolist():
+                    if info.filename not in src and \
+                       znew.read(info.filename) != zold.read(info.filename):
+                        sys.exit(f"error: {info.filename} changed — aborting in-place "
+                                 f"update (left {out} for inspection)")
+            os.replace(out, args.src_zip)
+            print(f"in-place: {args.src_zip} updated")
+        return
 
     if args.check:
         bad = 0

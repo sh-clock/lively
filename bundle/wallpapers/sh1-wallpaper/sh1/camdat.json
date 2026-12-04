@@ -668,8 +668,8 @@
     "dither": true,
     "particles": true,
     "engine": true,
-    "dayEnv": 2,
-    "nightEnv": 7
+    "dayEnv": 7,
+    "nightEnv": 4
    },
    "tracks": [
     {
