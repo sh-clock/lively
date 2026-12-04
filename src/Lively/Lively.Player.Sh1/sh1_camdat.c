@@ -677,8 +677,9 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
  * gap: a resolved track sat at the game EYE with the AUTHORED aim).
  * The euler written below reproduces quat_from_lookat(eye, watch) —
  * the exact orientation the --fixcam CLI boots — at the quaternion
- * level (verified incl. the degenerate eye==watch case: both look
- * along -Z).                                       */
+ * level (verified on the corpus cameras; the degenerate eye==watch
+ * resolves to the identity via the (eye - watch) atan2 argument form
+ * — see the note at the write).                                       */
 static void camdat_resolve_fixcams(Camdat *cd, const Sh1x *sx) {
     if (!cd || !cd->tracks) return;
     for (int i = 0; i < cd->trackCount; i++) {
@@ -714,16 +715,23 @@ static void camdat_resolve_fixcams(Camdat *cd, const Sh1x *sx) {
                                      * euler below, not the lookAt
                                      * (see the W72 note above) */
         {
-            /* W72: the game ANGLE — atan2(-dx,-dz) /
-             * atan2(dy,hypot(dx,dz)) reproduces quat_from_lookat(eye,
-             * watch) exactly under quat_from_euler_yxz (the fixed
-             * evaluator's path); the same convention as the editor's
-             * makeTrack center default and the JS twin's
-             * addGameCamTrack (camtrack.html). */
+            /* W72: the game ANGLE — the atan2 arguments below are
+             * written in the (eye - watch) form: mathematically the same
+             * as atan2(-dx,-dz), but the degenerate eye==watch case
+             * resolves to atan2(+0,+0) = 0 (the identity, matching
+             * quat_from_lookat's -Z fallback) instead of atan2(-0,-0)
+             * = -pi (a 180-degree flip). pitch =
+             * atan2(dy,hypot(dx,dz)); exactly-vertical aims match in
+             * direction (the roll differs from three.js's perturbation
+             * fallback) — neither case occurs in the corpus
+             * (0/120). The same convention as the editor's makeTrack
+             * center default and the JS twin's addGameCamTrack. */
             float gdx = fc->watch[0] - fc->eye[0];
             float gdy = fc->watch[1] - fc->eye[1];
             float gdz = fc->watch[2] - fc->eye[2];
-            t->yawDeg = atan2f(-gdx, -gdz) * (180.0f / (float)M_PI);
+            t->yawDeg = atan2f(fc->eye[0] - fc->watch[0],
+                               fc->eye[2] - fc->watch[2]) *
+                        (180.0f / (float)M_PI);
             t->pitchDeg = atan2f(gdy, sqrtf(gdx * gdx + gdz * gdz)) *
                           (180.0f / (float)M_PI);
         }
