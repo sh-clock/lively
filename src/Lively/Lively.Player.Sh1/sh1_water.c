@@ -2386,9 +2386,13 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                 } else {
                     /* the flame tiers: field_B < 2 -> u 0..63 v 128..191
                      * (tpage 0x6D); == 2 -> u 64..127 v 128..191 (0x6D);
-                     * >= 3 -> tpage 0x6E u 64..127 v 192..255 = sheet
-                     * u 128..191 v 72..135. clut 0x20E (row 0), ABR-3. */
-                    int u0 = p->tier == 0 ? 0 : p->tier == 1 ? 64 : 128;
+                     * >= 3 -> tpage 0x6D u 64..127 v 192..255 = sheet
+                     * u 64..127 v 72..135 (W76-a5: SAME column as flameB,
+                     * one band lower — the u1 store's tpage word is 0x006D
+                     * in both branches, fire.c:178-181; the sheet needs
+                     * only 128 wide, the rest is dead space). clut 0x20E
+                     * (row 0), ABR-3. */
+                    int u0 = p->tier >= 1 ? 64 : 0;
                     int v0 = p->tier == 2 ? 72 : 8;
                     fd->u0 = u0;     fd->v0 = v0;
                     fd->u1 = u0 + 63; fd->v1 = v0;
