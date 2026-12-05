@@ -726,6 +726,7 @@ typedef struct {
     const EngineFog *fog;
     Renderer R;              /* mutable: F/M/B/P/N keys (see live_action) */
     Snow snow;               /* engine snow state (30Hz ticks)           */
+    Fire fire;               /* W77: the fire particle family (30Hz ticks) */
     ShEnv env;               /* v4: night/flashlight env (30Hz ticks)    */
     Frame fb;
     uint32_t *argb;          /* fb.w*fb.h; DIB / ZPixmap pixel layout    */
@@ -916,6 +917,14 @@ static CamPose live_advance(LiveApp *A, double dt) {
                                A->track, NULL);
         }
         A->R.snow = A->snow.enabled ? &A->snow : NULL;
+        /* W77: the fire family ticks on the same whole-tick grid (the
+         * engine's func_8005E89C runs once per game frame alongside the
+         * weather particle update, game_sys_states.c:171/184) */
+        if (A->fire.enabled) {
+            if (stall) fire_sync_live_stall(&A->fire, A->play.t);
+            else       fire_sync_live(&A->fire, A->play.t);
+        }
+        A->R.fire = A->fire.enabled ? &A->fire : NULL;
         sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
         sh_env_sync_live(&A->env, A->play.t, cp.pos, cp.q, 0);
         /* v38 FIX (the RUN_SU0203.bat 'no fan spin' root cause): the
@@ -981,6 +990,7 @@ static void live_render(LiveApp *A) {
      * engine ticks Particle_Update alongside the game camera); the env
      * (Gfx_EffectsUpdate) uses the same 30Hz tick discipline           */
     A->R.snow = A->snow.enabled ? &A->snow : NULL;
+    A->R.fire = A->fire.enabled ? &A->fire : NULL;
     if (A->snow.enabled)
         snow_sync_live(&A->snow, A->play.t, cp.pos, cp.forward,
                        A->track, A->ovr.useFixed ? &A->ovr : NULL);

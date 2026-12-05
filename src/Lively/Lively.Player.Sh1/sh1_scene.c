@@ -107,8 +107,10 @@ typedef struct {
 /* v50 (W70): one derived fixed-angle camera — SH1X.cameras.fixedAngles
  * (the game's own settled FIX_ANG camera, computed by the ripper with
  * the verbatim vc_main.c port — docs/CAMERA_SYSTEM.md). eye/watch are
- * GLB space (meters), the fov the PS1-exact 53.1301 (SetGeomScreen 240)
- * unless a DMS projection overrides it. lensFlareIdx is e_LensFlareType
+ * GLB space (meters), the fov the PS1-exact 53.1301 (SetGeomScreen(
+ * gsScreenHeight)=224 on the NTSC 320x224 raster — draw.c:35 +
+ * screen/data.h:43-50; 240 is the PAL branch) unless a DMS projection
+ * overrides it. lensFlareIdx is e_LensFlareType
  * (include/bodyprog/view/enums.h:7-12: Default=0..Preset4=5).           */
 typedef struct {
     float eye[3];                   /* camera position, GLB meters         */
@@ -118,7 +120,7 @@ typedef struct {
     int zone;                       /* the overlay's camera_paths index    */
     int isolated;                   /* shadowed zone — derived isolated   */
 } Sh1xCam;
-#define SH1X_MAX_FIXED_CAMS 32      /* largest overlay table: 28 (map0_s00) */
+#define SH1X_MAX_FIXED_CAMS 32      /* largest overlay FIX_ANG table: 26 (map0_s00, the VER_USA build — the un-gated pre-W70-audit parse counted 28 incl. 2 PAL-only entries) */
 typedef struct {
     int dx, dz;                     /* grid delta to this neighbor         */
     char room[16];                  /* neighbor room name (probe file)      */
@@ -466,6 +468,10 @@ typedef struct {
     /* v3 FX (all optional — zeroed = feature off, v2 behavior) */
     int hasEnvEffects;             /* 1 = effectTexFlag present            */
     int envFlagIsWaterRefract;      /* DR/DRU shimmer flag                  */
+    int envFlagIsFire;             /* W77: effectTexFlag contains "Fire"     */
+    int fireOverlay;               /* W77: 0 MAP1_S05 (Fire|Ef), 1 MAP3_S05,
+                                     * 2 MAP4_S01 (Fire) — from env.overlay; */
+                                     /* -1 = an unknown Fire overlay           */
     int hasDrWave;                 /* v45: the waterRefract payload loaded */
     Sh1xWaterZone waterZones[4];    /* s_WaterZone, max 4 (decomp has <=2)  */
     int nWaterZones;
@@ -516,9 +522,12 @@ typedef struct {
     /* v39: SH1X.waterTex parsed (the school Water rooms — the sheet is
      * global; this flag is the boot-print/audit marker) */
     int hasWaterTex;
+    int hasFireTex;                  /* W77: SH1X.fireTex parsed            */
     /* v50 (W70): SH1X.cameras — the game's own fixed-camera system (the
-     * decomp g_MapOverlayHdr.cameraPaths tables: 43 overlays, 2358 zone
-     * records, 593 FIX_ANG). The verbatim zones ride the GLB for audit /
+     * decomp g_MapOverlayHdr.cameraPaths tables: 43 overlays, 2312 zones,
+     * 591 FIX_ANG — the VER_USA build census, tools/gen_camera_table.py;
+     * the pre-audit 2358/593 counted both branches of the tables' #if
+     * release conditionals). The verbatim zones ride the GLB for audit /
      * re-derivation (counts kept here); the derived fixedAngles are the
      * player-facing cameras: --fixcam N (the PoC CLI), the camdat fixCam
      * track reference, the camtrack editor's suggestions.               */
@@ -571,6 +580,30 @@ static int g_waterTileEverUpdated;             /* fwd: first-composite gate */
 static unsigned char g_waterTexIdx[128][128];
 static unsigned short g_waterTexClut[2][16];
 static int g_waterTexInit = 0;   /* 0 = not yet; 1 = defaults; 2 = EXTRAs */
+
+/* W77: the FIRE sheet (FIRE.TIM — the Fire effect, Map_EffectTexturesLoad
+ * env_effects.c:209-212: image -> VRAM (832,120) 4bpp, CLUT rows ->
+ * (224,8)/(224,9)). fire_tim_data.h carries the compiled-in sheet (the
+ * VERBATIM TIM when tools/extract_fire_tim.py was given one, else the
+ * documented procedural FALLBACK); the GLB's SH1X.fireTex EXTRAs (W77
+ * ripper, _room_fire_tex) OVERRIDE it at load — the waterTex contract.
+ * g_fireTexIdx[v][u] = the nibble at sheet texel (u, v) = (VRAM x - 832,
+ * VRAM y - 120); the addressed regions span u 0..191, v 0..135. */
+#define FIRE_TEX_W   256
+#define FIRE_TEX_H   136
+static unsigned char g_fireTexIdx[FIRE_TEX_H][FIRE_TEX_W];
+static unsigned short g_fireTexClut[2][16];
+static int g_fireTexInit = 0;   /* 0 = not yet; 1 = defaults; 2 = EXTRAs */
+static int g_fireTexSrc = 0;    /* 0 = fire_tim_data.h, 1 = SH1X.fireTex  */
+
+static void sh_firetex_default(void) {
+    if (g_fireTexInit) return;
+    memset(g_fireTexIdx, 0, sizeof(g_fireTexIdx));
+    for (int v = 0; v < 136; v++)
+        memcpy(g_fireTexIdx[v], g_fireTimIdx[v], 192);
+    memcpy(g_fireTexClut, g_fireTimClut, sizeof(g_fireTexClut));
+    g_fireTexInit = 1;
+}
 
 static void sh_watertex_default(void) {
     if (g_waterTexInit) return;
@@ -732,6 +765,9 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
         sx->hasEnvEffects = 1;
         const char *fl = jstr(ee, "effectTexFlag", "");
         sx->envFlagIsWaterRefract = !strcmp(fl, "WaterRefract");
+        /* W77: the Fire family ("Fire" / "Fire|Ef") — the fire.c driver
+         * gate; the Water/WaterRefract/Blood/Glass rows stay off. */
+        sx->envFlagIsFire = strstr(fl, "Fire") != NULL;
     }
     /* v33 (S20): SH1X.env — the room-original WorldEnv pair (the ripper
      * resolves it from the decomp map overlay headers: field_16/field_17
@@ -801,6 +837,14 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             sx->envIsDark = 0;
             snprintf(sx->envSrc, sizeof(sx->envSrc), "%s",
                      jstr(envarr, "src", ""));
+            /* W77: the Fire config binding — the three fire overlays map to
+             * their verbatim s_MapOverlayHdr_5C init (sh1_fire.c). */
+            {
+                const char *ov = jstr(envarr, "overlay", "");
+                sx->fireOverlay = !strcmp(ov, "MAP1_S05") ? 0 :
+                                  !strcmp(ov, "MAP3_S05") ? 1 :
+                                  !strcmp(ov, "MAP4_S01") ? 2 : -1;
+            }
         }
     }
     const JValue *wz = jarr(sh, "waterZones");
@@ -883,6 +927,51 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                         nb);
         }
     }
+    /* W77: SH1X.fireTex — the FIRE.TIM sheet (4bpp nibbles, low nibble =
+     * even u, row-major from the VRAM (832,120) upload origin; the 2 CLUT
+     * rows). Overrides the compiled-in fire_tim_data.h (verbatim TIM or
+     * the documented fallback) exactly like waterTex. The addressed
+     * regions need >= 192 x 136; a smaller/shorter block is ignored. */
+    const JValue *ftx = jget(sh, "fireTex");
+    if (ftx && ftx->type == JV_OBJ) {
+        int fw = jint(ftx, "width", 0), fh = jint(ftx, "height", 0);
+        int bpp = jint(ftx, "bpp", 4);
+        int expect = (fw > 0 && fh > 0 && fw <= FIRE_TEX_W && fh <= FIRE_TEX_H)
+                     ? (fw * fh) / 2 : -1;
+        const char *b64 = jstr(ftx, "pixels", "");
+        unsigned char *sheet = expect > 0 ? (unsigned char *)malloc((size_t)expect) : NULL;
+        int nb = sheet ? sh_b64_decode(b64, sheet, expect) : -1;
+        const JValue *cl = jarr(ftx, "clut");
+        if (sheet && nb == expect && bpp == 4 && fw >= 192 && fh >= 136 && jcount(cl) >= 2) {
+            sh_firetex_default();
+            memset(g_fireTexIdx, 0, sizeof(g_fireTexIdx));
+            for (int v = 0; v < fh; v++) {
+                const unsigned char *row = sheet + (size_t)v * (fw / 2);
+                for (int ub = 0; ub < fw / 2; ub++) {
+                    g_fireTexIdx[v][ub * 2]     = row[ub] & 0xF;
+                    g_fireTexIdx[v][ub * 2 + 1] = row[ub] >> 4;
+                }
+            }
+            for (int r = 0; r < 2; r++) {
+                const JValue *cr = jat(cl, r);
+                for (int k = 0; k < 16 && cr; k++) {
+                    const JValue *cv = jat(cr, k);
+                    if (cv)
+                        g_fireTexClut[r][k] =
+                            (unsigned short)((int)cv->num & 0xFFFF);
+                }
+            }
+            g_fireTexInit = 2;
+            g_fireTexSrc = 1;
+            sx->hasFireTex = 1;
+        } else if (nb >= 0 || sheet) {
+            if (!quiet)
+                fprintf(stderr, "sh1x: fireTex: decoded %d bytes for %dx%d "
+                                "(expect >= 192x136 4bpp) — using the "
+                                "compiled-in default sheet\n", nb, fw, fh);
+        }
+        free(sheet);
+    }
     /* v45: SH1X.envEffects.waterRefract — the DR_WAVE payload (the sewer
      * water). The ripper emits the verbatim TIM: "pixels" = the 4096
      * img_data bytes (4bpp, LOW nibble = even u), "clut" = the 2 rows
@@ -956,8 +1045,10 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
         }
     }
     /* ---- v50 (W70): SH1X.cameras — the game's own fixed cameras (the
-     * decomp g_MapOverlayHdr.cameraPaths tables; 43 overlays / 2358 zone
-     * records / 593 FIX_ANG; tools/gen_camera_table.py + the verbatim
+     * decomp g_MapOverlayHdr.cameraPaths tables; 43 overlays / 2312 zones
+     * / 591 FIX_ANG (the VER_USA build census — the pre-audit 2358/593
+     * parse kept both branches of the #if release conditionals);
+     * tools/gen_camera_table.py + the verbatim
      * vc_main.c settled port — docs/CAMERA_SYSTEM.md). The verbatim zone
      * table rides the GLB for audit/re-derivation (the engine keeps the
      * counts); the derived fixedAngles load as player-facing cameras

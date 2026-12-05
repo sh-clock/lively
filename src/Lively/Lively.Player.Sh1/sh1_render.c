@@ -18,6 +18,7 @@ typedef struct {
     FILE *fpDump;                /* optional FP-determinism debug dump    */
     FILE *snowDump;              /* optional FOGPOC_SNOWDUMP flake dump   */
     const Snow *snow;            /* NULL = no snow (tim view / disabled)  */
+    const Fire *fire;            /* W77: NULL = no fire particle family   */
 } Renderer;
 
 /* debug helper for the flake dump: is the flake center occluded? */
@@ -65,7 +66,22 @@ static int fd_depth_ge_z(float depth, const Frame *fb, int px, int py) {
  * float intermediates: the sketch's (int)floorf() cast is undefined for
  * the near-plane mega-projections this float pipeline can feed it —
  * |sx/scaleX| > 2^31 — and the clamp windows are exactly representable
- * floats, so the form is the same clamp on the whole input domain.)  */
+ * floats, so the form is the same clamp on the whole input domain.)
+ *
+ * w77: the window itself is shared with the behind-camera stretch in
+ * transform_item2 (GTE_SAT_* below) — the same PushSXY saturation, one
+ * definition.                                                             */
+/* The GTE PushSXY saturation window (swanstation gte.cpp:353-380: Sx/Sy
+ * saturate to [-1024, 1023] CENTER-relative) as ABSOLUTE engine pixels:
+ * the engine screen center (160,112) = (SCREEN_WIDTH/2,
+ * FRAMEBUFFER_HEIGHT_PROGRESSIVE/2) already applied. x in [-864,1183],
+ * y in [-912,1135] — the w9-audit (F16-bounds) absolute form. */
+#define GTE_SAT_X_MIN (-864.0f)      /* 160 - 1024 */
+#define GTE_SAT_X_MAX (1183.0f)      /* 160 + 1023 */
+#define GTE_SAT_Y_MIN (-912.0f)      /* 112 - 1024 */
+#define GTE_SAT_Y_MAX (1135.0f)      /* 112 + 1023 */
+#define GTE_SCREEN_CX  (160.0f)
+#define GTE_SCREEN_CY  (112.0f)
 static void gte_snap_screen(float *sx, float *sy, float scaleX, float scaleY) {
     if (scaleX < 1e-6f) scaleX = 1e-6f;
     if (scaleY < 1e-6f) scaleY = 1e-6f;
@@ -80,10 +96,11 @@ static void gte_snap_screen(float *sx, float *sy, float scaleX, float scaleY) {
      * center+1023]: x [-864,1183], y [-912,1135]. The old [-1024,1023]
      * window applied the center-relative bounds to the absolute
      * coordinate (off by the center shift for far-offscreen corners). */
-    if (ex < -864.0f) ex = -864.0f;       /* PushSXY saturation,           */
-    else if (ex > 1183.0f) ex = 1183.0f;  /* gte.cpp:353-380 — v43 E-11-2, */
-    if (ey < -912.0f) ey = -912.0f;       /* w9: on the ABSOLUTE coord,    */
-    else if (ey > 1135.0f) ey = 1135.0f;  /* center already applied        */
+    /* PushSXY saturation (gte.cpp:353-380 — v43 E-11-2, w9 absolute form) */
+    if (ex < GTE_SAT_X_MIN) ex = GTE_SAT_X_MIN;
+    else if (ex > GTE_SAT_X_MAX) ex = GTE_SAT_X_MAX;
+    if (ey < GTE_SAT_Y_MIN) ey = GTE_SAT_Y_MIN;
+    else if (ey > GTE_SAT_Y_MAX) ey = GTE_SAT_Y_MAX;
     *sx = ex * scaleX;
     *sy = ey * scaleY;
 }
@@ -104,10 +121,17 @@ static void gte_snap_screen(float *sx, float *sy, float scaleX, float scaleY) {
  *    none in glTF OPAQUE materials) => skipped
  *  - enum-1 runs with the light intensity blend even at flashlight-OFF:
  *    with spot=0 the func_80057658 math yields light = wLI>>5 (the ambient
- *    term) — exactly how preset 7's 0.44 ambient reaches the screen        */
+ *    term) — exactly how preset 7's 0.44 ambient reaches the screen
+ *  w77: geomScreenH = the projection's focal length in ENGINE pixels — the
+ *  GTE H (ReadGeomScreen(); SCREEN_GEOM_DIST = gsScreenHeight = 224 at the
+ *  game fov 53.1301, decomp screen/data.h:47) — consumed by the billboard
+ *  sprite rebuild below (Gfx_BillboardDraw's 1/OTZ half-sizes). The caller
+ *  derives it from the SAME perspective matrix every vertex projects
+ *  through (render_frame), so a --cam fov override scales the leaves with
+ *  the rest of the world.                                                   */
 static void transform_item2(const Renderer *R, const DrawItem *it,
                             const mat4 *view, const mat4 *viewProj, RVert *out,
-                            float *depthAvgOut) {
+                            float *depthAvgOut, float geomScreenH) {
     const Scene *sc = R->sc;
     const float *V = sc->verts;
     mat4 mv = mat4_mul(view, &it->model);
@@ -165,10 +189,15 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
      * table order, corners [top,right,left,bottom]).                       */
     uint8_t bbColors[4][3];
     uint8_t bbVeil[16][3];               /* per-quad flat fog veil color  */
+    /* the converter's leaf cluster layout (48 verts = canopy, 20 = bush) on
+     * a MASK material = an engine Gfx_BillboardDraw cluster — the ONE
+     * discriminator for both halves of that draw: the per-cluster colors
+     * (below, fog path) and the screen-aligned sprite geometry (the
+     * post-pass after the vertex loop; independent of the fog flag).     */
+    const int bbCluster = sc->mat[it->matIdx].alphaMode == 1 &&
+                          (it->vcount == 48 || it->vcount == 20);
     int isBillboard = 0;
-    if (env && R->fogEnabled &&
-        sc->mat[it->matIdx].alphaMode == 1 &&
-        (it->vcount == 48 || it->vcount == 20)) {
+    if (env && R->fogEnabled && bbCluster) {
         isBillboard = 1;
         /* the cluster ANCHOR, recovered verbatim: quad 0's bottom vertex
          * (= anchor + slot-0 ring offset; the converter loops the
@@ -243,21 +272,52 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
         float cw = mvp.m[3]*x + mvp.m[7]*y + mvp.m[11]*z + mvp.m[15];
         RVert *o = &out[i];
         if (cw <= 1e-6f) {
-            /* behind camera: marked offscreen; pipeline skips tris touching it */
-            o->sx = -1e9f; o->sy = -1e9f; o->z = -1e9f;
-            o->u = src[3]; o->v = src[4];
-            o->vcol[0] = o->vcol[1] = o->vcol[2] = 0;
-            o->ocol[0] = o->ocol[1] = o->ocol[2] = 0;
-            dsum += 1e9;
-            continue;
+            /* w77 — THE PS1 NO-NEAR-CLIP STRETCH. The GTE RTPS has NO near
+             * plane and never clips: a vertex at/behind the camera gets
+             *   SZ3 = 0             (PushSZ clamps the negative MAC3>>12 to
+             *                         0 — swanstation gte.cpp:382-399/659)
+             *   UNR  = 0x1FFFF      (UNRDivide(H, 0): rhs*2 <= lhs saturates
+             *                         the reciprocal — gte.cpp:416-420)
+             *   Sx/Sy = UNR*IR1/IR2 + OFX/OFY  (gte.cpp:679-700)
+             * so the screen coordinate blows past the screen FIFO and
+             * PushSXY SATURATES it to [-1024,1023] around the screen center
+             * (gte.cpp:353-380) — in the direction of the VIEW-SPACE x/y
+             * sign (IR1/IR2; the z sign never enters Sx/Sy). The vertex
+             * lands ON the screen edge and every polygon touching it
+             * STRETCHES out to that edge instead of vanishing (the PS1
+             * near-plane warp). The old sentinel (sx = sy = z = -1e9, "the
+             * pipeline skips tris touching it") was a near-plane CLIP the
+             * hardware never performs — a wall crossing the near plane
+             * showed a hole. The saturation window is the SAME absolute
+             * engine-pixel window gte_snap_screen clamps far-offscreen
+             * corners to (GTE_SAT_*); the depth is the saturated SZ3 = 0,
+             * so a behind vertex never wins the engine's MAX-vertex OTZ
+             * (Gfx_MeshDraw `OTZ <= 0 -> skip'; Gfx_BillboardDraw's
+             * `OTZ > 32' on the anchor) — an ALL-behind quad has OTZ 0 and
+             * the engine drops it exactly as before, a partially-behind one
+             * is bucketed on its front corners and drawn stretched. The
+             * vertex still takes the light/fog colors below (the engine
+             * colors every vertex; SZ 0 indexes fogRamp[0] = unfogged), so
+             * the stretched polygon carries its lit color to the edge
+             * rather than a black gradient. IR1 > 0 is screen-right; IR2 is
+             * the GTE's DOWN-positive screen y, i.e. -vy here (vy > 0 is
+             * above the camera -> the TOP edge). */
+            o->sx = (vx > 0.0f ? GTE_SAT_X_MAX : vx < 0.0f ? GTE_SAT_X_MIN
+                                                              : GTE_SCREEN_CX)
+                    * R->enginePixScale;
+            o->sy = (vy > 0.0f ? GTE_SAT_Y_MIN : vy < 0.0f ? GTE_SAT_Y_MAX
+                                                              : GTE_SCREEN_CY)
+                    * R->enginePixScaleY;
+            o->z = 0.0f;                   /* PushSZ saturation: SZ3 = 0 */
+        } else {
+            float ndcX = cx / cw, ndcY = cy / cw;
+            o->sx = (ndcX + 1.0f) * 0.5f * (float)R->fb_w;
+            o->sy = (1.0f - (ndcY + 1.0f) * 0.5f) * (float)R->fb_h;
+            if (R->opts.ps1)
+                gte_snap_screen(&o->sx, &o->sy, R->enginePixScale, R->enginePixScaleY);
+            o->z = -vz;                   /* view depth, positive forward */
         }
-        (void)vx; (void)vy; (void)cz;
-        float ndcX = cx / cw, ndcY = cy / cw;
-        o->sx = (ndcX + 1.0f) * 0.5f * (float)R->fb_w;
-        o->sy = (1.0f - (ndcY + 1.0f) * 0.5f) * (float)R->fb_h;
-        if (R->opts.ps1)
-            gte_snap_screen(&o->sx, &o->sy, R->enginePixScale, R->enginePixScaleY);
-        o->z = -vz;                       /* view depth, positive forward */
+        (void)cz;
         o->u = src[3]; o->v = src[4];
 
         /* ---- engine per-vertex fog + light (Gfx_MeshDraw, v5 engine-exact;
@@ -422,6 +482,77 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
             o->ocol[0] = o->ocol[1] = o->ocol[2] = 0;
         }
         dsum += o->z > 0 ? o->z : 1e9;
+    }
+
+    /* w77 — THE SCREEN-ALIGNED SPRITE GEOMETRY (Gfx_BillboardDraw, decomp
+     * billboard.c:259-301). The engine never transforms a leaf quad's
+     * corners: it projects the ONE anchor per quad — curBillboardInfo->
+     * position, the ring offset + height (= the quad's BOTTOM vertex, the
+     * RotTransPers input, :263) — and builds a screen-space diamond around
+     * its GTE-snapped screen position whose half-sizes scale with 1/depth:
+     *   depthScaleFactor = Q12(ReadGeomScreen()) / (OTZ << 2)      (:274)
+     *   w = Q12_MULT(field_6, dsf) = field_6 * H / SZ              (:294-295)
+     *   h = Q12_MULT(field_8, dsf)
+     *   setXY4(x, y-2h,  x+w, y-h,  x-w, y-h,  x, y)               (:297-301)
+     * — the (top, right, left, bottom) packet corner order the converter's
+     * static quad already carries, with the per-corner colors r0..r3 and
+     * the engine UV window in place. The converter froze each diamond as a
+     * STATIC world quad hung from the ring position (ipd2gltf.py
+     * build_billboard_meshes: "the ONLY forced deviation" — a glTF file
+     * cannot face a moving viewer), so a tangential quad seen edge-on
+     * collapsed to a sliver and the canopy thinned with the view angle.
+     * This pass re-derives the half-sizes from that static quad — field_6
+     * = |right - bottom| and field_8 = |top - bottom| / 2 in WORLD units
+     * through the item model, rounded back to the engine's Q8 integers
+     * (the converter wrote field_6/256 and field_8/256 exactly) — and
+     * rebuilds the engine's INTEGER-pixel diamond at the anchor's
+     * projected (sx, sy): every leaf quad now faces the camera at the
+     * engine's 1/z size like the game. An anchor nearer than OTZ 33
+     * (including at/behind the camera, SZ3 = 0 -> OTZ 0) fails the
+     * engine's `temp_v0_2 > 32' test (:266) and is not rebuilt — the
+     * bucket cull in render_frame (the same anchor depth) skips the quad.
+     * The GPU primitive size limit (raster_tri, >= 1024 x 512 engine px)
+     * applies to the rebuilt diamond exactly as on the console.        */
+    if (bbCluster && geomScreenH > 1.0f) {
+        const int H = (int)lrintf(geomScreenH);       /* ReadGeomScreen(): 224 */
+        int nq = n >> 2;
+        if (nq > 16) nq = 16;
+        for (int q = 0; q < nq; q++) {
+            RVert *oT = &out[q * 4], *oR = &out[q * 4 + 1],
+                   *oL = &out[q * 4 + 2], *oB = &out[q * 4 + 3];
+            /* the anchor's GTE depth: SZ3 (Q8, truncating) and OTZ = SZ3>>2 */
+            int zq8 = sh_f2i_sat(floorf(oB->z * 256.0f)) & ~3;   /* OTZ << 2 */
+            if (!(oB->z > 0.0f) || (zq8 >> 2) <= 32)
+                continue;                     /* billboard.c:266 — not drawn */
+            /* field_6 / field_8 from the static quad (world units via the
+             * item model's rotation — identity for the BILLBOARDS_* nodes) */
+            const float *lb = V + (size_t)(it->vbase + q * 4 + 3) * 8;
+            const float *lr = V + (size_t)(it->vbase + q * 4 + 1) * 8;
+            const float *lt = V + (size_t)(it->vbase + q * 4) * 8;
+            float drx = lr[0] - lb[0], dry = lr[1] - lb[1], drz = lr[2] - lb[2];
+            float dtx = lt[0] - lb[0], dty = lt[1] - lb[1], dtz = lt[2] - lb[2];
+            float rx = M->m[0]*drx + M->m[4]*dry + M->m[8]*drz;
+            float ry = M->m[1]*drx + M->m[5]*dry + M->m[9]*drz;
+            float rz = M->m[2]*drx + M->m[6]*dry + M->m[10]*drz;
+            float tx = M->m[0]*dtx + M->m[4]*dty + M->m[8]*dtz;
+            float ty = M->m[1]*dtx + M->m[5]*dty + M->m[9]*dtz;
+            float tz = M->m[2]*dtx + M->m[6]*dty + M->m[10]*dtz;
+            int hwQ8 = (int)lrintf(sqrtf(rx*rx + ry*ry + rz*rz) * 256.0f);
+            int hhQ8 = (int)lrintf(0.5f * sqrtf(tx*tx + ty*ty + tz*tz) * 256.0f);
+            if (hwQ8 <= 0 || hhQ8 <= 0) continue;
+            int dsf = (H << 12) / zq8;        /* Q12(H) / (OTZ << 2)          */
+            int w = (hwQ8 * dsf) >> 12;       /* Q12_MULT(field_6, dsf) = w px */
+            int h = (hhQ8 * dsf) >> 12;       /* Q12_MULT(field_8, dsf) = h px */
+            float sx = oB->sx, sy = oB->sy;   /* the anchor's snapped SXY      */
+            float px = R->enginePixScale, py = R->enginePixScaleY;
+            oT->sx = sx;                       oT->sy = sy - 2.0f * (float)h * py;
+            oR->sx = sx + (float)w * px;       oR->sy = sy - (float)h * py;
+            oL->sx = sx - (float)w * px;       oL->sy = sy - (float)h * py;
+            /* the GPU has no z; the PoC's flake-occlusion reference for the
+             * whole diamond is the anchor's OT depth (the engine buckets the
+             * quad on it alone — one depth per sprite, not a gradient)     */
+            oT->z = oR->z = oL->z = oB->z;
+        }
     }
     /* v15: the avg-depth output is OPTIONAL (the v13 per-mesh sort is long
      * gone — render_frame passes NULL; kept for the audit/debug callers)   */
@@ -669,6 +800,108 @@ static void rain_blit_splash(Frame *fb, const RainFlakeDraw *rd) {
                          rd->clutRow, rd->depth);
 }
 
+/* ---- W77: the FIRE family draw entry (fire.c func_64/func_68, the
+ * projection/OT half) — one affine-textured semi-trans POLY_FT4 from the
+ * FIRE sheet (g_fireTexIdx/g_fireTexClut: the VRAM (832,120) 4bpp image +
+ * CLUT rows (224,8)/(224,9)), joined to the OT at bucket SZ>>3 (the mesh /
+ * flake space). Corner order = the engine's x0..x3 with their u/v; the GPU
+ * splits the quad as (v0,v1,v2)+(v2,v1,v3) (the rain splash convention).
+ * The prim modulates the texel (F = min(31, texel5*prim>>7), flat FT4) and
+ * the blend is the VERBATIM tpage ABR of each sprite: 3 = B + F/4 (flames,
+ * tpage 0x6D/0x6E), 2 = B - F (puff/ember, 0x4D), 0 = B/2 + F/2 (smoke,
+ * 0x0D) — 5-bit channels, 5->8 replication; CLUT entry 0x0000 = transparent.
+ * (The task brief expected an additive blend; the decomp's tpages above are
+ * what ships — ported verbatim.)                                      */
+typedef struct {
+    int x0, y0, x1, y1, x2, y2, x3, y3;   /* corners, absolute PoC px      */
+    int u0, v0, u1, v1, u2, v2, u3, v3;   /* FIRE sheet texel coords         */
+    int clutRow;                          /* 0 = clut 0x20E, 1 = clut 0x24E  */
+    int ablend;                           /* tpage ABR 0 / 1 / 2 / 3          */
+    int primR, primG, primB;
+    float depth;
+} FireDraw;
+
+/* the PS1 semi-transparency modes on one 5-bit channel (B = framebuffer,
+ * F = the modulated texel): 0 B/2+F/2, 1 B+F, 2 B-F, 3 B+F/4; saturating */
+static inline int fire_abr(int b5, int f5, int mode) {
+    int r;
+    switch (mode) {
+        case 1:  r = b5 + f5; break;
+        case 2:  r = b5 - f5; break;
+        case 3:  r = b5 + (f5 >> 2); break;
+        default: r = (b5 >> 1) + (f5 >> 1); break;
+    }
+    if (r < 0) r = 0;
+    if (r > 31) r = 31;
+    return r;
+}
+
+/* one affine triangle of a fire quad (the rain_blit_splash_tri raster:
+ * barycentric edge functions, both windings — the GPU has no backface cull) */
+static void fire_blit_tri(Frame *fb, const FireDraw *fd,
+                          int x0, int y0, int u0, int v0,
+                          int x1, int y1, int u1, int v1,
+                          int x2, int y2, int u2, int v2) {
+    sh_firetex_default();
+    int minx = x0 < x1 ? (x0 < x2 ? x0 : x2) : (x1 < x2 ? x1 : x2);
+    int maxx = x0 > x1 ? (x0 > x2 ? x0 : x2) : (x1 > x2 ? x1 : x2);
+    int miny = y0 < y1 ? (y0 < y2 ? y0 : y2) : (y1 < y2 ? y1 : y2);
+    int maxy = y0 > y1 ? (y0 > y2 ? y0 : y2) : (y1 > y2 ? y1 : y2);
+    if (minx < 0) minx = 0;
+    if (miny < 0) miny = 0;
+    if (maxx >= fb->w) maxx = fb->w - 1;
+    if (maxy >= fb->h) maxy = fb->h - 1;
+    if (minx > maxx || miny > maxy) return;
+    long area = (long)(x1 - x0) * (y2 - y0) - (long)(x2 - x0) * (y1 - y0);
+    if (area == 0) return;
+    int flip = area < 0;
+    if (flip) area = -area;
+    int row = (fd->clutRow & 1);
+    for (int y = miny; y <= maxy; y++) {
+        for (int x = minx; x <= maxx; x++) {
+            /* the GPU samples at the pixel CENTER (x+.5, y+.5): the edge
+             * functions on the doubled lattice (odd = center) */
+            long px = (long)x * 2 + 1, py = (long)y * 2 + 1;
+            long w0 = ((long)x1 * 2 - px) * ((long)y2 * 2 - py) - ((long)x2 * 2 - px) * ((long)y1 * 2 - py);
+            long w1 = ((long)x2 * 2 - px) * ((long)y0 * 2 - py) - ((long)x0 * 2 - px) * ((long)y2 * 2 - py);
+            if (flip) { w0 = -w0; w1 = -w1; }
+            /* w2 = 4*area - w0 - w1 on the doubled lattice */
+            long w2 = area * 4 - w0 - w1;
+            if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+            int64_t numU = (int64_t)w0 * u0 + (int64_t)w1 * u1 + (int64_t)w2 * u2;
+            int64_t numV = (int64_t)w0 * v0 + (int64_t)w1 * v1 + (int64_t)w2 * v2;
+            int u = (int)(numU / (area * 4));
+            int v = (int)(numV / (area * 4));
+            if (u < 0 || u >= FIRE_TEX_W || v < 0 || v >= FIRE_TEX_H) continue;
+            size_t pi = (size_t)y * fb->w + x;
+            if (fd->depth >= fb->z[pi]) continue;       /* occluded by opaque */
+            int idx = g_fireTexIdx[v][u];
+            uint16_t entry = g_fireTexClut[row][idx & 0xF];
+            if (entry == 0x0000) continue;               /* transparent texel */
+            int t5r = entry & 31, t5g = (entry >> 5) & 31, t5b = (entry >> 10) & 31;
+            uint8_t *bp = fb->rgb + pi * 3;
+            int fr = (t5r * fd->primR) >> 7; if (fr > 31) fr = 31;
+            int fg = (t5g * fd->primG) >> 7; if (fg > 31) fg = 31;
+            int fbb = (t5b * fd->primB) >> 7; if (fbb > 31) fbb = 31;
+            int or5 = fire_abr(bp[0] >> 3, fr, fd->ablend);
+            int og5 = fire_abr(bp[1] >> 3, fg, fd->ablend);
+            int ob5 = fire_abr(bp[2] >> 3, fbb, fd->ablend);
+            bp[0] = (uint8_t)((or5 << 3) | (or5 >> 2));   /* 5->8 replication */
+            bp[1] = (uint8_t)((og5 << 3) | (og5 >> 2));
+            bp[2] = (uint8_t)((ob5 << 3) | (ob5 >> 2));
+        }
+    }
+}
+
+static void fire_blit_quad(Frame *fb, const FireDraw *fd) {
+    fire_blit_tri(fb, fd, fd->x0, fd->y0, fd->u0, fd->v0,
+                  fd->x1, fd->y1, fd->u1, fd->v1,
+                  fd->x2, fd->y2, fd->u2, fd->v2);
+    fire_blit_tri(fb, fd, fd->x2, fd->y2, fd->u2, fd->v2,
+                  fd->x1, fd->y1, fd->u1, fd->v1,
+                  fd->x3, fd->y3, fd->u3, fd->v3);
+}
+
 /* render one full frame into fb with the given camera pose */
 /* v14 — the transparent-pass OT entry, engine-verbatim (THE FIX for the
  * FENCE/BUSH layering bug).
@@ -706,13 +939,15 @@ static void rain_blit_splash(Frame *fb, const RainFlakeDraw *rd) {
 typedef struct {
     int bucket;              /* OT bucket = Q8 depth >> 3 (32/m, otShift 1) */
     int seq;                 /* engine add order (flakes first, then quads) */
-    int kind;                /* 0 = quad, 1 = snow, 2/3/4 = rain, 5 = TV paint */
+    int kind;                /* 0 = quad, 1 = snow, 2/3/4 = rain, 5 = TV paint,
+                              * 7 = fire quad (W77)                        */
     int item;                /* DrawItem index (kind 0)                     */
     int tri0;                /* first triangle's index offset (kind 0) / the
                               * TvQuad index (kind 5)                       */
     int ntri;                /* triangles in this entry: 2 (quad) or 1      */
     SnowFlakeDraw fd;
     RainFlakeDraw rfd;
+    FireDraw fdraw;          /* W77: kind 7                               */
 } PostEnt;
 
 /* OT walk order: bucket DESC (far first), then LIFO within a bucket

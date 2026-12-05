@@ -19,6 +19,14 @@ typedef struct {
     int linear;         /* perspective-correct UV + no snap   */
 } RenderOpts;
 
+/* w77 — the PS1 GPU's primitive size limits, verbatim from swanstation
+ * (gpu_types.h:16: MAX_PRIMITIVE_WIDTH = 1024, MAX_PRIMITIVE_HEIGHT = 512,
+ * enforced in gpu_sw_backend.cpp:452-455 — a polygon with any pairwise
+ * |dx| >= 1024 or a top-to-bottom span >= 512 is NOT drawn). In GPU screen
+ * pixels (the engine lattice), consumed by raster_tri. */
+#define GPU_MAX_PRIMITIVE_WIDTH  1024
+#define GPU_MAX_PRIMITIVE_HEIGHT 512
+
 /* transformed vertex carrying the engine's per-vertex fog outputs */
 typedef struct {
     float sx, sy;          /* screen px                       */
@@ -124,6 +132,34 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
     float x0 = V0.sx, y0 = V0.sy, x1 = V1.sx, y1 = V1.sy, x2 = V2.sx, y2 = V2.sy;
     float inv = 1.0f / area;
 
+    /* w77 — THE GPU PRIMITIVE SIZE LIMITS. The PS1 GPU draws no polygon
+     * wider than 1024 or taller than 512 screen pixels: swanstation's
+     * software rasterizer returns WITHOUT drawing when any pairwise
+     * |dx| >= MAX_PRIMITIVE_WIDTH (1024) or the top-to-bottom span
+     * >= MAX_PRIMITIVE_HEIGHT (512) (gpu_sw_backend.cpp:452-455, the
+     * constants gpu_types.h:16), and the hardware behaves the same (an
+     * oversized primitive is dropped, not clipped). The old code only
+     * clamped the bounding box to the framebuffer, so an over-wide polygon
+     * was drawn cropped — a wall spanning both GTE saturation edges
+     * (-864..1183 = 2047 engine px, the near-plane stretch) painted where
+     * the console shows nothing. The test is in ENGINE pixels (the GPU's
+     * own lattice: the PoC's sx/sy divided by the engine scale — exactly
+     * the integer GPU coordinates swanstation compares) and runs on the
+     * canonicalized (CCW-sorted) corner set like the reference's y-sorted
+     * v0/v1/v2: the three pairwise x spans and the full y span. */
+    {
+        float sX = engScaleX > 1e-6f ? engScaleX : 1.0f;
+        float sY = engScaleY > 1e-6f ? engScaleY : 1.0f;
+        float ex0 = x0 / sX, ex1 = x1 / sX, ex2 = x2 / sX;
+        float eyTop = fminf(y0, fminf(y1, y2)) / sY;
+        float eyBot = fmaxf(y0, fmaxf(y1, y2)) / sY;
+        if (fabsf(ex1 - ex0) >= (float)GPU_MAX_PRIMITIVE_WIDTH ||
+            fabsf(ex2 - ex1) >= (float)GPU_MAX_PRIMITIVE_WIDTH ||
+            fabsf(ex2 - ex0) >= (float)GPU_MAX_PRIMITIVE_WIDTH ||
+            (eyBot - eyTop) >= (float)GPU_MAX_PRIMITIVE_HEIGHT)
+            return;
+    }
+
     int minx = (int)floorf(fminf(x0, fminf(x1, x2)));
     int maxx = (int)ceilf (fmaxf(x0, fmaxf(x1, x2)));
     int miny = (int)floorf(fminf(y0, fminf(y1, y2)));
@@ -135,6 +171,21 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
     if (minx > maxx || miny > maxy) return;
 
     float z0 = V0.z, z1 = V1.z, z2 = V2.z;
+    /* w77 (the no-near-clip stretch companion): a behind-camera corner
+     * carries the GTE's saturated SZ3 = 0 (transform_item2). The GPU has
+     * no depth buffer at all — fb->z is ONLY the PoC's snow/rain/flare
+     * occlusion reference — so the stretched part of the polygon must not
+     * reference a depth that dips to 0 at the behind corner (it would
+     * occlude every flake in front of the wall): the saturated corner takes
+     * the triangle's FRONT depth, the quad's OT bucket (MAX vertex SZ) the
+     * engine orders the quad by. A front vertex never has z == 0 (cw > 1e-6
+     * -> z > 1e-6), so the substitution is exact for the stretched class. */
+    {
+        float zmax = fmaxf(z0, fmaxf(z1, z2));
+        if (z0 <= 0.0f) z0 = zmax;
+        if (z1 <= 0.0f) z1 = zmax;
+        if (z2 <= 0.0f) z2 = zmax;
+    }
     int persp = opts->linear; /* perspective-correct in modern mode */
 
     /* ---- v21: the DuckStation UV DDA (affine/ps1 path only) -------------- */

@@ -30,6 +30,7 @@
 #include "sh1_billboard.c"
 #include "sh1_snow.c"
 #include "sh1_rain.c"
+#include "sh1_fire.c"
 #include "sh1_raster.c"
 #include "sh1_lens_flare.c"
 #include "sh1_render.c"
