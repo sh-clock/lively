@@ -69,12 +69,25 @@ def write_zip(entries, out_path):
 def collect_src(root):
     """Map every file under the sh1-wallpaper source dir to its zip entry
     name (the E-7 rule: the zip mirrors the source bundle dir)."""
+    if not os.path.isdir(root):
+        sys.exit(f"error: --sync-root {root} is not a directory")
+    if os.path.basename(root) != "sh1-wallpaper":
+        sys.exit(f"error: --sync-root must BE the sh1-wallpaper source dir "
+                 f"(basename {os.path.basename(root)!r} != 'sh1-wallpaper'; "
+                 f"entry names are hardcoded as sh1-wallpaper/<rel> — pointing "
+                 f"at the parent silently doubles the tree)")
     src = {}
-    for dirpath, _, files in os.walk(root):
+    for dirpath, dirnames, files in os.walk(root):
+        for dn in dirnames:
+            if os.path.islink(os.path.join(dirpath, dn)):
+                sys.exit(f"error: symlinked dir {os.path.join(dirpath, dn)} "
+                         f"would be silently skipped by the walk")
         for fn in files:
             full = os.path.join(dirpath, fn)
             rel = os.path.relpath(full, root).replace(os.sep, "/")
             src["sh1-wallpaper/" + rel] = full
+    if not src:
+        sys.exit(f"error: no files found under {root} — refusing a no-op sync")
     return src
 
 def main():
@@ -101,7 +114,12 @@ def main():
         src = collect_src(root)
         bad = 0
         with zipfile.ZipFile(args.src_zip) as z:
-            names = set(z.namelist())
+            all_names = z.namelist()
+            names = set(all_names)
+            for name in sorted(names):
+                if all_names.count(name) > 1:
+                    print(f"DRIFT: {name} appears {all_names.count(name)}x in zip")
+                    bad += 1
             for name, full in sorted(src.items()):
                 if name not in names:
                     print(f"DRIFT: {name} missing from zip")
@@ -123,6 +141,12 @@ def main():
         src = collect_src(root)
         with zipfile.ZipFile(args.src_zip) as z:
             infos = {i.filename: i for i in z.infolist()}
+            if len(infos) != len(z.infolist()):
+                from collections import Counter
+                dups = [n for n, c in Counter(i.filename for i in z.infolist()).items()
+                        if c > 1]
+                sys.exit(f"error: duplicate entry names in {args.src_zip}: {dups} "
+                         f"— the sync would silently drop data")
             entries = []
             replaced = added = 0
             for name, info in infos.items():
