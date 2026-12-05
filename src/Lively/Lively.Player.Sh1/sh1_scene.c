@@ -829,6 +829,15 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                 else if (!strcmp(pc, "snow")) sx->envParticleCompile = 1;
                 else if (!strcmp(pc, "rain")) sx->envParticleCompile = 2;
                 else if (!strcmp(pc, "snow+rain")) sx->envParticleCompile = 3;
+                /* W76-a3 (audit fix): "none" = the overlay compiles NEITHER
+                 * family (particle.c:75 MAP_USE_PARTICLES == 0 -> the
+                 * barebones system, :100-103) -> 0, so the boot gate zeroes
+                 * EVERY recipe (fam & 0 == 0). The old fallthrough mapped
+                 * "none" to -1 (the pre-W76 no-gate sentinel) — the Nowhere
+                 * MAP7_S00/S01/S02 rooms (field_17=6) then booted rain
+                 * UNGATED: the exact "rain in Nowhere" the gate exists to
+                 * kill. Unknown strings still -1 (pre-W76 GLB safe). */
+                else if (!strcmp(pc, "none")) sx->envParticleCompile = 0;
                 else sx->envParticleCompile = -1;
             }
             /* envIsDark resolved at boot (needs the preset table defined

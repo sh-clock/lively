@@ -38,7 +38,12 @@
  *              The packed UV/tpage stores decode to:
  *                flame field_B<2  u 0..63   v 128..191 tpage 0x6D ABR-3
  *                flame field_B==2 u 64..127 v 128..191 tpage 0x6D ABR-3
- *                flame field_B>=3 u 64..127 v 192..255 tpage 0x6E ABR-3
+ *                flame field_B>=3 u 64..127 v 192..255 tpage 0x6D ABR-3
+ *                (W76-a5 audit: the u1 packed store's tpage word is 0x006D
+ *                in EVERY branch — fire.c sharedFunc_800CB040 u1 store
+ *                0x6DC000/0x6D8000, bytes 2-3 = 6D 00 both; tpage 0x6E
+ *                appears nowhere in the family. Tier-2 shares flameB's
+ *                u column, one band lower on the same page 13 sheet)
  *                puff  (state 10) u 0..7  v 120..127 clut 0x24E tpage
  *                                     0x4D ABR-2 (B-F), color 120,128,128
  *                ember (state 9)  u 0..63 v 192..255 clut 0x24E tpage
@@ -245,8 +250,13 @@ static void fire_spawn(Fire *F, int idx, int arg1) {
     if (c->flags & (1 << 4)) base += fire_gen(F, 0, 1023);
     p->age = fire_s16(base < 4095 ? base : 4095);
 
-    p->spin1 = (uint8_t)((uint8_t)fire_rand16(F) | 0x80);   // field_10.s_2.field_1
-    p->spin0 = (uint8_t)((uint8_t)fire_rand16(F) | 0x80);   // field_10.s_2.field_0
+    /* W76-a5 D2: the decomp draws spin0 FIRST (field_10.s_2.field_0 =
+     * Rng_Rand16()|0x80 at fire.c:136, then field_1 = spin1 at :137) —
+     * the old order assigned the first draw to spin1 (orbit radius) and
+     * the second to spin0 (orbit speed), exchanging the engine's stream
+     * vs the same seed. */
+    p->spin0 = (uint8_t)((uint8_t)fire_rand16(F) | 0x80);   // field_10.s_2.field_0 (fire.c:136)
+    p->spin1 = (uint8_t)((uint8_t)fire_rand16(F) | 0x80);   // field_10.s_2.field_1 (fire.c:137)
     p->angle = fire_s16(fire_gen(F, 0, 4095));
 
     if (c->flags & (1 << 0)) {
