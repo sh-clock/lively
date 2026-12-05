@@ -26,6 +26,13 @@ usage:
   python scripts/w70_zip_update.py SRC.zip LOOSE_GLB_DIR --check
       (--check: no writes — verify the zip's .glb entries already equal the
        loose dir's files byte-for-byte; exit 1 on any drift)
+  python scripts/w70_zip_update.py SRC.zip LOOSE_DIR --sync-root DIR [-o OUT.zip]
+  python scripts/w70_zip_update.py SRC.zip LOOSE_DIR --sync-root DIR --check
+      (--sync-root DIR: DIR is the sh1-wallpaper source dir itself — every
+       file under it syncs into the zip as sh1-wallpaper/<rel> (the E-7 rule:
+       zip == the source bundle dir, not just the GLBs); with --check: no
+       writes — verify every source file is in the zip byte-identical AND no
+       zip-only entries exist under sh1-wallpaper/; exit 1 on any drift)
 """
 import argparse
 import os
@@ -59,6 +66,17 @@ def write_zip(entries, out_path):
         for ni, data in entries:
             zn.writestr(ni, data)
 
+def collect_src(root):
+    """Map every file under the sh1-wallpaper source dir to its zip entry
+    name (the E-7 rule: the zip mirrors the source bundle dir)."""
+    src = {}
+    for dirpath, _, files in os.walk(root):
+        for fn in files:
+            full = os.path.join(dirpath, fn)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            src["sh1-wallpaper/" + rel] = full
+    return src
+
 def main():
     ap = argparse.ArgumentParser(add_help=True, description=__doc__.splitlines()[0])
     ap.add_argument("src_zip")
@@ -74,14 +92,35 @@ def main():
                          "source bundle dir, not just the GLBs)")
     args = ap.parse_args()
 
+    if args.check and args.sync_root:
+        # E-7 check (no writes) — the same rule --sync-root syncs: every
+        # source-bundle file present in the zip + byte-identical, and no
+        # zip-only entries under sh1-wallpaper/ (zip == the source dir).
+        # Must run BEFORE the sync branch: --check never writes.
+        root = os.path.abspath(args.sync_root)
+        src = collect_src(root)
+        bad = 0
+        with zipfile.ZipFile(args.src_zip) as z:
+            names = set(z.namelist())
+            for name, full in sorted(src.items()):
+                if name not in names:
+                    print(f"DRIFT: {name} missing from zip")
+                    bad += 1
+                    continue
+                with z.open(name) as zf, open(full, "rb") as lf:
+                    if zf.read() != lf.read():
+                        print(f"DRIFT: {name} != {full}")
+                        bad += 1
+            for name in sorted(names):
+                if name.startswith("sh1-wallpaper/") and name not in src:
+                    print(f"DRIFT: {name} in zip but not under {root}")
+                    bad += 1
+        print(f"{len(src)} source files checked, {bad} drift")
+        sys.exit(1 if bad else 0)
+
     if args.sync_root:
         root = os.path.abspath(args.sync_root)
-        src = {}
-        for dirpath, _, files in os.walk(root):
-            for fn in files:
-                full = os.path.join(dirpath, fn)
-                rel = os.path.relpath(full, root).replace(os.sep, "/")
-                src["sh1-wallpaper/" + rel] = full
+        src = collect_src(root)
         with zipfile.ZipFile(args.src_zip) as z:
             infos = {i.filename: i for i in z.infolist()}
             entries = []
