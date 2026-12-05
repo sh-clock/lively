@@ -250,8 +250,13 @@ static void fire_spawn(Fire *F, int idx, int arg1) {
     if (c->flags & (1 << 4)) base += fire_gen(F, 0, 1023);
     p->age = fire_s16(base < 4095 ? base : 4095);
 
-    p->spin1 = (uint8_t)((uint8_t)fire_rand16(F) | 0x80);   // field_10.s_2.field_1
-    p->spin0 = (uint8_t)((uint8_t)fire_rand16(F) | 0x80);   // field_10.s_2.field_0
+    /* W76-a5 D2: the decomp draws spin0 FIRST (field_10.s_2.field_0 =
+     * Rng_Rand16()|0x80 at fire.c:136, then field_1 = spin1 at :137) —
+     * the old order assigned the first draw to spin1 (orbit radius) and
+     * the second to spin0 (orbit speed), exchanging the engine's stream
+     * vs the same seed. */
+    p->spin0 = (uint8_t)((uint8_t)fire_rand16(F) | 0x80);   // field_10.s_2.field_0 (fire.c:136)
+    p->spin1 = (uint8_t)((uint8_t)fire_rand16(F) | 0x80);   // field_10.s_2.field_1 (fire.c:137)
     p->angle = fire_s16(fire_gen(F, 0, 4095));
 
     if (c->flags & (1 << 0)) {
