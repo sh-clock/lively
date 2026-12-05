@@ -495,6 +495,10 @@ typedef struct {
     int hasEnv;
     int envIdx0, envIdx1;           /* preset pair (flashlight off/on)     */
     int envField16, envField17;     /* the map header's own fields          */
+    int envParticleCompile;         /* W76: bit1 snow / bit2 rain compiled
+                                     * for the overlay (particle.c:64-73);
+                                     * -1 = the GLB predates the field (no
+                                     * gate — the pre-W76 behavior)         */
     int envIsDark;                  /* idx1 Spot && idx0 != idx1: the game's
                                      * dark-room flashlight-ON signature    */
     char envSrc[80];
@@ -620,6 +624,7 @@ static int sh_cos_q12(int angle) {
 
 static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
     memset(sx, 0, sizeof(*sx));
+    sx->envParticleCompile = -1;   /* W76: absent field = no gate */
     const JValue *scenes = jarr(json, "scenes");
     const JValue *sceneDef = jat(scenes, jint(json, "scene", 0));
     if (!sceneDef) return;
@@ -777,6 +782,19 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                                                  * it (the camtrack twin's
                                                  * r16 fallback)          */
             sx->envField17 = jint(envarr, "field17", 0);
+            /* W76: the overlay's compiled particle families, verbatim from
+             * particle.c:64-73 (an overlay in neither list compiles the
+             * barebones system — NO particle spawns, whatever field_17
+             * says; e.g. MAP7_S00/S01/S02 with field_17=6). Absent on
+             * pre-W76 GLBs -> -1 (no gate, the old behavior). */
+            {
+                const char *pc = jstr(envarr, "particleCompile", "");
+                if (!pc[0]) sx->envParticleCompile = -1;
+                else if (!strcmp(pc, "snow")) sx->envParticleCompile = 1;
+                else if (!strcmp(pc, "rain")) sx->envParticleCompile = 2;
+                else if (!strcmp(pc, "snow+rain")) sx->envParticleCompile = 3;
+                else sx->envParticleCompile = -1;
+            }
             /* envIsDark resolved at boot (needs the preset table defined
              * below): idx1 Spot && idx0 != idx1 = the dark-room
              * flashlight-ON signature. */

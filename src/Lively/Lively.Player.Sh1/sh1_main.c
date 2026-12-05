@@ -4338,8 +4338,27 @@ int main(int argc, char **argv) {
          * field17=2) boots identical bits; all other demo rooms
          * (field17 0/1/5/6) never hit the old gate. (W65 twin port of
          * PoC #283.) */
-        particle_environment_set(&A.snow, sc.sh1x.envField17,
-                       sc.sh1x.envField16);   /* arg1 = field_16 verbatim (load_screen.c:36) */
+        /* W76: the per-overlay particle compile gate (particle.c:64-73).
+         * An overlay in neither MAP_PARTICLE_HAS_SNOW nor _HAS_RAIN
+         * compiles the barebones system — NO particle spawns, whatever
+         * field_17 says (the Nowhere MAP7_S00/S01/S02 overlays carry
+         * field_17=6 but compile neither family; the old boot armed the
+         * rain transient there). envParticleCompile < 0 = a pre-W76 GLB
+         * (no gate, the old behavior). */
+        {
+            int recipe = sc.sh1x.envField17;
+            if (sc.sh1x.envParticleCompile >= 0) {
+                int fam = (recipe >= 1 && recipe <= 4) ? 1 :
+                          ((recipe >= 5 && recipe <= 8) ? 2 : 0);
+                if (fam == 0 || !(sc.sh1x.envParticleCompile & fam))
+                    recipe = 0;
+            }
+            particle_environment_set(&A.snow, recipe,
+                           sc.sh1x.envField16);   /* arg1 = field_16 verbatim (load_screen.c:36) */
+            printf("[weather] boot Particle_EnvironmentSet(%d) — the room's "
+                   "map-load recipe (SH1X.env.field17=%d, compile=%d)\n",
+                   recipe, sc.sh1x.envField17, sc.sh1x.envParticleCompile);
+        }
         A.snow.weatherSettings = (uint16_t)(A.snow.weatherBits >> 12);
         A.snow.weatherCurrent = A.snow.weatherBits;
         A.snow.weatherTarget = A.snow.weatherBits;
@@ -4348,8 +4367,6 @@ int main(int argc, char **argv) {
         A.snow.weatherTick = 0;
         A.snow.transitionLock = 1;
         snow_reset(&A.snow);
-        printf("[weather] boot Particle_EnvironmentSet(%d) — the room's "
-               "map-load recipe (SH1X.env.field17)\n", sc.sh1x.envField17);
     }
     A.snow.nextWeather = 2;    /* the W-key cycle starts at snow          */
     /* v41-AUDFX: the SystemUpdate case-0/NO_VALUE arm's FIRST hunk
