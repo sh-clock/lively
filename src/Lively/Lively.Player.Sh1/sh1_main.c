@@ -2615,6 +2615,10 @@ int main(int argc, char **argv) {
     const char *camDumpPath = NULL;
     int camDumpSteps = 200;
     int trackSel = -1;               /* --track N: select track index N */
+    int fixcamLensFlare = -1;        /* W80: the booted game camera's own
+                                     * per-zone flare (the PoC W76 G4 twin
+                                     * cell — the game reads it from the
+                                     * active road, vc_main.c:108-111)    */
     int fixCamIdx = -1;              /* v50 (W70): --fixcam N — boot the
                                       * game's own Nth fixed camera from the
                                       * GLB's SH1X.cameras.fixedAngles   */
@@ -3833,6 +3837,7 @@ int main(int argc, char **argv) {
         ovr.target.x = fc->watch[0]; ovr.target.y = fc->watch[1];
         ovr.target.z = fc->watch[2];
         ovr.fovDeg = fc->fovDeg;
+        fixcamLensFlare = fc->lensFlareIdx;   /* W80: the zone's own flare */
         printf("fixcam %d: game camera zone %d (eye %.3f,%.3f,%.3f watch "
                "%.3f,%.3f,%.3f fov %.4f)%s\n", fixCamIdx, fc->zone,
                fc->eye[0], fc->eye[1], fc->eye[2],
@@ -3981,6 +3986,12 @@ int main(int argc, char **argv) {
          * flags --anims-demo/--no-anims (g_animsForced) opt out/in; a camdat
          * envAnimsDemo value is IGNORED (parsed for compatibility, never
          * folded). The schema doc + editor stop emitting the field. */
+    /* W80: the --fixcam camera's own per-zone flare (the PoC W76 G4 twin
+     * cell) — below the CLI and the camdat's authored env flare, above
+     * the engine default 0. Outside the camdat-env block so the
+     * room-original boot still carries the game camera's flare. */
+    if (lensFlareType < 0 && fixcamLensFlare >= 0)
+        lensFlareType = fixcamLensFlare;
     }
     /* V41 audit (E-10): resolve the CLI-silent sentinel — neither the CLI
      * nor the camdat authored a lens flare -> the engine default 0
