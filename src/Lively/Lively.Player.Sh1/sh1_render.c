@@ -573,7 +573,31 @@ typedef struct {
     float  depth;         /* view depth (m) for occlusion ordering         */
 } SnowFlakeDraw;
 
-static void snow_blit_flake(Frame *fb, const SnowFlakeDraw *fd) {
+/* W79: the GPU semantics shared by the particle blitters (all four are
+ * engine POLY_FT3/FT4 prims — NOT rectangles):
+ *  - DITHER: the modulated foreground goes through the 4x4 dither LUT
+ *    like every textured non-raw polygon (swanstation gpu_types.h:88-102
+ *    IsDitheringEnabled: shading_enable || (texture_enable &&
+ *    !raw_texture_enable) — TRUE for FT3/FT4; the engine keeps the draw
+ *    mode's DTE on everywhere via SetDrawMode(...,dtd=1,...),
+ *    bodyprog_80055028.c:130-131/164, billboard.c:117) —
+ *    F5 = clamp5((((T5*C8) >> 4) + D[y&3][x&3]) >> 3) (the LUT build,
+ *    gpu_sw_backend.cpp:60-77, indexed :136-139). quantize8(F8,d,x,y)>>3
+ *    IS that entry (F8 = (T5*C8)>>4; the [0,255] clamp only bites past
+ *    F8=252 where both forms give 31).
+ *  - NO PER-PIXEL DEPTH: the PS1 GPU has no depth buffer — the ONLY
+ *    ordering is the OT. The blitters are walked inside render_frame's
+ *    PostEnt OT sort (bucket DESC, seq LIFO) exactly like the engine's
+ *    DrawOTag, so occlusion by nearer opaque quads is the painter walk
+ *    itself; the old `depth >= fb->z[pi] -> skip` was a hidden depth test
+ *    the hardware never runs (it also SUPPRESSED flakes the engine draws:
+ *    a flake in a nearer bucket than a wall's MAX-vertex-SZ bucket but
+ *    behind the wall's local surface — the engine's OT draws it over the
+ *    wall, the depth test skipped it). fb->z stays what it was designed
+ *    to be: the flare probe's TILE-readback model, written by opaque
+ *    quads only, never consulted by the blitters.                    */
+static void snow_blit_flake(Frame *fb, const SnowFlakeDraw *fd,
+                            int quantize, int dither) {
     int scale = fb->w / 320;               /* engine screen is 320-wide     */
     if (scale < 1) scale = 1;
     if (fd->sizePx < 1) return;
@@ -594,14 +618,25 @@ static void snow_blit_flake(Frame *fb, const SnowFlakeDraw *fd) {
             int t5r = entry & 31, t5g = (entry >> 5) & 31, t5b = (entry >> 10) & 31;
             int stp  = (entry >> 15) & 1;
             size_t pi = (size_t)py * fb->w + px;
-            if (fd->depth >= fb->z[pi]) continue;    /* occluded by opaque  */
             uint8_t *bp = fb->rgb + pi * 3;
-            /* texel modulated by prim (PS1: F5 = min(31, texel5*prim>>7)) —
-             * per-channel (decomp particle.c:2590-2620: the else-branch
+            /* texel modulated by prim through the GPU's dither LUT — F5 =
+             * s_dither_lut[y&3][x&3][(T5*C8)>>4] = clamp5((F8+D)>>3) (the
+             * flat-color FT3 modulate, gpu_sw_backend.cpp:136-139)      */
+            int fr, fg, fbb;
+            if (quantize) {
+                fr  = quantize8((t5r * fd->primR) >> 4, dither, px, py) >> 3;
+                fg  = quantize8((t5g * fd->primG) >> 4, dither, px, py) >> 3;
+                fbb = quantize8((t5b * fd->primB) >> 4, dither, px, py) >> 3;
+            } else {
+                fr = (t5r * fd->primR) >> 7;
+                fg = (t5g * fd->primG) >> 7;
+                fbb = (t5b * fd->primB) >> 7;
+            }
+            if (fr > 31) fr = 31;
+            if (fg > 31) fg = 31;
+            if (fbb > 31) fbb = 31;
+            /* per-channel (decomp particle.c:2590-2620: the else-branch
              * colored path carries full SnowColor r/g/b into r0/g0/b0)  */
-            int fr = (t5r * fd->primR) >> 7; if (fr > 31) fr = 31;
-            int fg = (t5g * fd->primG) >> 7; if (fg > 31) fg = 31;
-            int fbb = (t5b * fd->primB) >> 7; if (fbb > 31) fbb = 31;
             if (stp) {
                 /* tpage 44 bits 5-6 = ABR 1: B + F, saturating in 5-bit    */
                 int or5 = (bp[0] >> 3) + fr; if (or5 > 31) or5 = 31;
@@ -646,7 +681,8 @@ typedef struct {
  * texel column of the 3-wide sprite, matching the hardware's pixel-center
  * UV of a 1-px-wide quad). The 1-ENGINE-px width (x0+1 edge) paints a
  * scale-px-wide horizontal brush per step (v43 E-11-4).                        */
-static void rain_blit_streak(Frame *fb, const RainFlakeDraw *rd) {
+static void rain_blit_streak(Frame *fb, const RainFlakeDraw *rd,
+                            int quantize, int dither) {
     int scale = fb->w / 320;
     if (scale < 1) scale = 1;
     int dx = rd->x1 - rd->x0, dy = rd->y1 - rd->y0;
@@ -672,21 +708,34 @@ static void rain_blit_streak(Frame *fb, const RainFlakeDraw *rd) {
         if (entry == 0x0000) continue;
         int t5r = entry & 31, t5g = (entry >> 5) & 31, t5b = (entry >> 10) & 31;
         int stp = (entry >> 15) & 1;
-        int fr = (t5r * rd->primR) >> 7; if (fr > 31) fr = 31;
-        int fg = (t5g * rd->primG) >> 7; if (fg > 31) fg = 31;
-        int fbb = (t5b * rd->primB) >> 7; if (fbb > 31) fbb = 31;
         /* v43 E-11-4: the engine quad is 1 ENGINE px wide (the x0+1 edge —
          * particle.c:2857-2861 streak / 3102-3106 drip) -> a scale-wide
          * horizontal brush in PoC px (the fb-scaled x0..x0+1 column).
          * The 3 kRainStreak sprite columns are identical ({v,v,v}) so the
          * whole brush samples the same middle texel column — the texel
-         * choice is output-neutral (rain_tim_data.h).                    */
+         * choice is output-neutral (rain_tim_data.h).
+         * W79: the F5 modulation is PER PIXEL through the dither LUT
+         * (the FT4 is textured non-raw — IsDitheringEnabled,
+         * gpu_types.h:88-102 — with the engine's dtd=1 draw mode), so it
+         * moved INSIDE the brush loop (the dither offset is x&3).    */
         for (int o = 0; o < scale; o++) {
             int qx = px + o;
             if (qx < 0 || qx >= fb->w) continue;
             size_t pi = (size_t)py * fb->w + qx;
-            if (rd->depth >= fb->z[pi]) continue;    /* occluded by opaque */
             uint8_t *bp = fb->rgb + pi * 3;
+            int fr, fg, fbb;
+            if (quantize) {
+                fr  = quantize8((t5r * rd->primR) >> 4, dither, qx, py) >> 3;
+                fg  = quantize8((t5g * rd->primG) >> 4, dither, qx, py) >> 3;
+                fbb = quantize8((t5b * rd->primB) >> 4, dither, qx, py) >> 3;
+            } else {
+                fr  = (t5r * rd->primR) >> 7;
+                fg  = (t5g * rd->primG) >> 7;
+                fbb = (t5b * rd->primB) >> 7;
+            }
+            if (fr > 31) fr = 31;
+            if (fg > 31) fg = 31;
+            if (fbb > 31) fbb = 31;
             if (stp) {
                 int or5 = (bp[0] >> 3) + fr; if (or5 > 31) or5 = 31;
                 int og5 = (bp[1] >> 3) + fg; if (og5 > 31) og5 = 31;
@@ -711,7 +760,7 @@ static void rain_blit_splash_tri(Frame *fb,
                                  int x1, int y1, int u1, int v1,
                                  int x2, int y2, int u2, int v2,
                                  int primR, int primG, int primB,
-                                 int clutRow, float depth) {
+                                 int clutRow, int quantize, int dither) {
     int minx = x0 < x1 ? (x0 < x2 ? x0 : x2) : (x1 < x2 ? x1 : x2);
     int maxx = x0 > x1 ? (x0 > x2 ? x0 : x2) : (x1 > x2 ? x1 : x2);
     int miny = y0 < y1 ? (y0 < y2 ? y0 : y2) : (y1 < y2 ? y1 : y2);
@@ -733,17 +782,38 @@ static void rain_blit_splash_tri(Frame *fb,
      * (ground-plane signed area -4c^2 per triangle; the ground->screen
      * map is orientation-preserving), so a positive-only acceptance test
      * rasterized ZERO pixels — the splashes never appeared. Fix: accept
-     * both windings — flip a negative-area triangle's edge functions.
-     * The UV/prim math is invariant: numerator and area flip together. */
-    int flip = area < 0;
-    if (flip) area = -area;
+     * both windings — canonicalize by SWAPPING V1/V2 when the area is
+     * negative (the raster_tri E-10-1 form: the tie-breaks below need
+     * the canonical edge directions).
+     * W79: the TOP-LEFT FILL RULE. The GPU draws an integer-lattice span
+     * [x_start, x_bound) per row over rows [y_top, y_bottom) — a point
+     * exactly ON the left/top boundary is drawn, on the right/bottom is
+     * not (MakePolyXFP's (1-2^-21) bias + DrawSpan's half-open loops,
+     * gpu_sw_backend.cpp:260-263/:281-284/:387-402 — the mesh raster's
+     * v43 E-10-1 rule). The old all-inclusive `w < 0` test accepted
+     * on-edge pixels on ALL THREE edges, so the FT4's two triangles
+     * (v0,v1,v2)+(v2,v1,v3 — swanstation DrawPolygon :36-38) BOTH drew
+     * the shared v1-v2 diagonal: the ABR-1 additive splash blended its
+     * diagonal TWICE (a 2x-bright seam through every splash diamond).  */
+    if (area < 0) {
+        int sx = x1, sy = y1, su = u1, sv = v1;
+        x1 = x2; y1 = y2; u1 = u2; v1 = v2;
+        x2 = sx; y2 = sy; u2 = su; v2 = sv;
+        area = -area;
+    }
     for (int y = miny; y <= maxy; y++) {
         for (int x = minx; x <= maxx; x++) {
             long w0 = (long)(x1 - x) * (y2 - y) - (long)(x2 - x) * (y1 - y);
             long w1 = (long)(x2 - x) * (y0 - y) - (long)(x0 - x) * (y2 - y);
-            if (flip) { w0 = -w0; w1 = -w1; }
             long w2 = area - w0 - w1;
             if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+            /* w_i == 0 <-> P exactly ON edge (V_j -> V_k); accept only
+             * TOP (dy == 0, dx > 0) and LEFT (dy < 0) edges, reject RIGHT
+             * (dy > 0) and BOTTOM (dy == 0, dx < 0) — raster_tri's
+             * verbatim tie-break forms (E-10-1)                       */
+            if (w0 == 0 && (y2 > y1 || (y2 == y1 && x2 < x1))) continue;
+            if (w1 == 0 && (y0 > y2 || (y0 == y2 && x0 < x2))) continue;
+            if (w2 == 0 && (y1 > y0 || (y1 == y0 && x1 < x0))) continue;
             int64_t numU = (int64_t)w0 * u0 + (int64_t)w1 * u1 + (int64_t)w2 * u2;
             int64_t numV = (int64_t)w0 * v0 + (int64_t)w1 * v1 + (int64_t)w2 * v2;
             int u = (int)(numU / area);
@@ -753,7 +823,6 @@ static void rain_blit_splash_tri(Frame *fb,
             if (v < 0) v = 0;
             if (v > 15) v = 15;
             size_t pi = (size_t)y * fb->w + x;
-            if (depth >= fb->z[pi]) continue;
             if (clutRow < 104 || clutRow > 111) continue;
             int idx = kRainSplash[v][u];
             uint16_t entry = kRainClut[clutRow - 104][idx];
@@ -761,9 +830,22 @@ static void rain_blit_splash_tri(Frame *fb,
             int t5r = entry & 31, t5g = (entry >> 5) & 31, t5b = (entry >> 10) & 31;
             int stp = (entry >> 15) & 1;
             uint8_t *bp = fb->rgb + pi * 3;
-            int fr = (t5r * primR) >> 7; if (fr > 31) fr = 31;
-            int fg = (t5g * primG) >> 7; if (fg > 31) fg = 31;
-            int fbb = (t5b * primB) >> 7; if (fbb > 31) fbb = 31;
+            /* W79: the F5 modulate through the dither LUT (textured
+             * non-raw FT4 + the engine's dtd=1 — IsDitheringEnabled,
+             * gpu_types.h:88-102; the LUT, gpu_sw_backend.cpp:60-77)     */
+            int fr, fg, fbb;
+            if (quantize) {
+                fr  = quantize8((t5r * primR) >> 4, dither, x, y) >> 3;
+                fg  = quantize8((t5g * primG) >> 4, dither, x, y) >> 3;
+                fbb = quantize8((t5b * primB) >> 4, dither, x, y) >> 3;
+            } else {
+                fr  = (t5r * primR) >> 7;
+                fg  = (t5g * primG) >> 7;
+                fbb = (t5b * primB) >> 7;
+            }
+            if (fr > 31) fr = 31;
+            if (fg > 31) fg = 31;
+            if (fbb > 31) fbb = 31;
             if (stp) {
                 int or5 = (bp[0] >> 3) + fr; if (or5 > 31) or5 = 31;
                 int og5 = (bp[1] >> 3) + fg; if (og5 > 31) og5 = 31;
@@ -780,7 +862,8 @@ static void rain_blit_splash_tri(Frame *fb,
     }
 }
 
-static void rain_blit_splash(Frame *fb, const RainFlakeDraw *rd) {
+static void rain_blit_splash(Frame *fb, const RainFlakeDraw *rd,
+                            int quantize, int dither) {
     /* the engine FT4: x0..x3 corners with UV (16,112) (16,127) (31,112)
      * (31,127) — sprite-space u,v 0..15 within kRainSplash. The GPU
      * rasterizes an FT4 as (v0,v1,v2)+(v2,v1,v3) — shared edge v1-v2
@@ -792,12 +875,12 @@ static void rain_blit_splash(Frame *fb, const RainFlakeDraw *rd) {
                          rd->x1, rd->y1, 0, 15,
                          rd->x2, rd->y2, 15, 0,
                          rd->primR, rd->primG, rd->primB,
-                         rd->clutRow, rd->depth);
+                         rd->clutRow, quantize, dither);
     rain_blit_splash_tri(fb, rd->x1, rd->y1, 0, 15,
                          rd->x3, rd->y3, 15, 15,
                          rd->x2, rd->y2, 15, 0,
                          rd->primR, rd->primG, rd->primB,
-                         rd->clutRow, rd->depth);
+                         rd->clutRow, quantize, dither);
 }
 
 /* ---- W77: the FIRE family draw entry (fire.c func_64/func_68, the
@@ -822,14 +905,20 @@ typedef struct {
 } FireDraw;
 
 /* the PS1 semi-transparency modes on one 5-bit channel (B = framebuffer,
- * F = the modulated texel): 0 B/2+F/2, 1 B+F, 2 B-F, 3 B+F/4; saturating */
+ * F = the modulated texel): 0 B/2+F/2, 1 B+F, 2 B-F, 3 B+F/4; saturating.
+ * W79: ABR-0 is the exact per-channel blargg form — swanstation
+ * gpu_sw_backend.cpp:163-167 HalfBackgroundPlusHalfForeground =
+ * ((F+BG) - ((F^BG)&0x421)) >> 1 on the packed 15-bit words, which per
+ * 5-bit channel is (F5 + B5 - ((F5 ^ B5) & 1)) >> 1 (numeric-verified
+ * over all 1024 (F5,B5) pairs) — the old (b5>>1)+(f5>>1) lost the
+ * shared low bit on 256/1024 pairs (e.g. F=B=3: engine 3, old 2). */
 static inline int fire_abr(int b5, int f5, int mode) {
     int r;
     switch (mode) {
         case 1:  r = b5 + f5; break;
         case 2:  r = b5 - f5; break;
         case 3:  r = b5 + (f5 >> 2); break;
-        default: r = (b5 >> 1) + (f5 >> 1); break;
+        default: r = (f5 + b5 - ((f5 ^ b5) & 1)) >> 1; break;
     }
     if (r < 0) r = 0;
     if (r > 31) r = 31;
@@ -837,11 +926,24 @@ static inline int fire_abr(int b5, int f5, int mode) {
 }
 
 /* one affine triangle of a fire quad (the rain_blit_splash_tri raster:
- * barycentric edge functions, both windings — the GPU has no backface cull) */
+ * barycentric edge functions, both windings — the GPU has no backface cull).
+ * W79: the GPU's own sampling lattice + fill rule + dither:
+ *  - the integer pixel coordinate, NOT the pixel center — DrawSpan steps
+ *    x from x_start and shades AT the integer position (gpu_sw_backend.cpp
+ *    :366-402; the mesh raster's v43 E-10-1 rule — the old doubled-lattice
+ *    (x*2+1, y*2+1) center test was the same +0.5 overfill E-10-1
+ *    removed for the mesh: it overfilled every near-horizontal edge and
+ *    half-shifted the fire quads vs the console);
+ *  - the TOP-LEFT rule — on-edge pixels accepted only on top/left edges
+ *    (the tie-breaks below; the FT4's shared v1-v2 diagonal then paints
+ *    exactly once — the old all-inclusive test double-blended it);
+ *  - the F5 modulate through the dither LUT (textured non-raw FT4 + the
+ *    engine's dtd=1 draw mode — IsDitheringEnabled gpu_types.h:88-102). */
 static void fire_blit_tri(Frame *fb, const FireDraw *fd,
                           int x0, int y0, int u0, int v0,
                           int x1, int y1, int u1, int v1,
-                          int x2, int y2, int u2, int v2) {
+                          int x2, int y2, int u2, int v2,
+                          int quantize, int dither) {
     sh_firetex_default();
     int minx = x0 < x1 ? (x0 < x2 ? x0 : x2) : (x1 < x2 ? x1 : x2);
     int maxx = x0 > x1 ? (x0 > x2 ? x0 : x2) : (x1 > x2 ? x1 : x2);
@@ -854,35 +956,47 @@ static void fire_blit_tri(Frame *fb, const FireDraw *fd,
     if (minx > maxx || miny > maxy) return;
     long area = (long)(x1 - x0) * (y2 - y0) - (long)(x2 - x0) * (y1 - y0);
     if (area == 0) return;
-    int flip = area < 0;
-    if (flip) area = -area;
+    if (area < 0) {           /* canonicalize: swap V1/V2 (raster_tri form) */
+        int sx = x1, sy = y1, su = u1, sv = v1;
+        x1 = x2; y1 = y2; u1 = u2; v1 = v2;
+        x2 = sx; y2 = sy; u2 = su; v2 = sv;
+        area = -area;
+    }
     int row = (fd->clutRow & 1);
     for (int y = miny; y <= maxy; y++) {
         for (int x = minx; x <= maxx; x++) {
-            /* the GPU samples at the pixel CENTER (x+.5, y+.5): the edge
-             * functions on the doubled lattice (odd = center) */
-            long px = (long)x * 2 + 1, py = (long)y * 2 + 1;
-            long w0 = ((long)x1 * 2 - px) * ((long)y2 * 2 - py) - ((long)x2 * 2 - px) * ((long)y1 * 2 - py);
-            long w1 = ((long)x2 * 2 - px) * ((long)y0 * 2 - py) - ((long)x0 * 2 - px) * ((long)y2 * 2 - py);
-            if (flip) { w0 = -w0; w1 = -w1; }
-            /* w2 = 4*area - w0 - w1 on the doubled lattice */
-            long w2 = area * 4 - w0 - w1;
+            long w0 = (long)(x1 - x) * (y2 - y) - (long)(x2 - x) * (y1 - y);
+            long w1 = (long)(x2 - x) * (y0 - y) - (long)(x0 - x) * (y2 - y);
+            long w2 = area - w0 - w1;
             if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+            /* the top-left fill rule (E-10-1 tie-breaks, see the splash) */
+            if (w0 == 0 && (y2 > y1 || (y2 == y1 && x2 < x1))) continue;
+            if (w1 == 0 && (y0 > y2 || (y0 == y2 && x0 < x2))) continue;
+            if (w2 == 0 && (y1 > y0 || (y1 == y0 && x1 < x0))) continue;
             int64_t numU = (int64_t)w0 * u0 + (int64_t)w1 * u1 + (int64_t)w2 * u2;
             int64_t numV = (int64_t)w0 * v0 + (int64_t)w1 * v1 + (int64_t)w2 * v2;
-            int u = (int)(numU / (area * 4));
-            int v = (int)(numV / (area * 4));
+            int u = (int)(numU / area);
+            int v = (int)(numV / area);
             if (u < 0 || u >= FIRE_TEX_W || v < 0 || v >= FIRE_TEX_H) continue;
             size_t pi = (size_t)y * fb->w + x;
-            if (fd->depth >= fb->z[pi]) continue;       /* occluded by opaque */
             int idx = g_fireTexIdx[v][u];
             uint16_t entry = g_fireTexClut[row][idx & 0xF];
             if (entry == 0x0000) continue;               /* transparent texel */
             int t5r = entry & 31, t5g = (entry >> 5) & 31, t5b = (entry >> 10) & 31;
             uint8_t *bp = fb->rgb + pi * 3;
-            int fr = (t5r * fd->primR) >> 7; if (fr > 31) fr = 31;
-            int fg = (t5g * fd->primG) >> 7; if (fg > 31) fg = 31;
-            int fbb = (t5b * fd->primB) >> 7; if (fbb > 31) fbb = 31;
+            int fr, fg, fbb;
+            if (quantize) {
+                fr  = quantize8((t5r * fd->primR) >> 4, dither, x, y) >> 3;
+                fg  = quantize8((t5g * fd->primG) >> 4, dither, x, y) >> 3;
+                fbb = quantize8((t5b * fd->primB) >> 4, dither, x, y) >> 3;
+            } else {
+                fr  = (t5r * fd->primR) >> 7;
+                fg  = (t5g * fd->primG) >> 7;
+                fbb = (t5b * fd->primB) >> 7;
+            }
+            if (fr > 31) fr = 31;
+            if (fg > 31) fg = 31;
+            if (fbb > 31) fbb = 31;
             int or5 = fire_abr(bp[0] >> 3, fr, fd->ablend);
             int og5 = fire_abr(bp[1] >> 3, fg, fd->ablend);
             int ob5 = fire_abr(bp[2] >> 3, fbb, fd->ablend);
@@ -893,13 +1007,14 @@ static void fire_blit_tri(Frame *fb, const FireDraw *fd,
     }
 }
 
-static void fire_blit_quad(Frame *fb, const FireDraw *fd) {
+static void fire_blit_quad(Frame *fb, const FireDraw *fd,
+                           int quantize, int dither) {
     fire_blit_tri(fb, fd, fd->x0, fd->y0, fd->u0, fd->v0,
                   fd->x1, fd->y1, fd->u1, fd->v1,
-                  fd->x2, fd->y2, fd->u2, fd->v2);
+                  fd->x2, fd->y2, fd->u2, fd->v2, quantize, dither);
     fire_blit_tri(fb, fd, fd->x2, fd->y2, fd->u2, fd->v2,
                   fd->x1, fd->y1, fd->u1, fd->v1,
-                  fd->x3, fd->y3, fd->u3, fd->v3);
+                  fd->x3, fd->y3, fd->u3, fd->v3, quantize, dither);
 }
 
 /* render one full frame into fb with the given camera pose */

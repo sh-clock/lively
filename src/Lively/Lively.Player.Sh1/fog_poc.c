@@ -27,6 +27,7 @@
 #include "sh1_camera.c"
 #include "sh1_fog.c"
 #include "sh1_env.c"
+#include "sh1_gte.c"
 #include "sh1_billboard.c"
 #include "sh1_snow.c"
 #include "sh1_rain.c"

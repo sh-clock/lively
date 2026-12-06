@@ -119,6 +119,11 @@ typedef struct {
     int lensFlareIdx;               /* e_LensFlareType 0..5                */
     int zone;                       /* the overlay's camera_paths index    */
     int isolated;                   /* shadowed zone — derived isolated   */
+    int isFixAng;                   /* W79: 1 = the game's TRUE fixed
+                                     * angle (VC_MV_FIX_ANG); 0 = a
+                                     * chase/road-family PREVIEW
+                                     * (zoneCameras — a MOVING camera
+                                     * in-game)                           */
 } Sh1xCam;
 #define SH1X_MAX_FIXED_CAMS 32      /* largest overlay FIX_ANG table: 26 (map0_s00, the VER_USA build — the un-gated pre-W70-audit parse counted 28 incl. 2 PAL-only entries) */
 typedef struct {
@@ -533,6 +538,9 @@ typedef struct {
      * track reference, the camtrack editor's suggestions.               */
     int hasCameras;
     int camZoneCount, camFixCount;
+    int camFixAngCount;             /* W79: the TRUE fixed-angle count
+                                     * (fixedAngles only; the rest of
+                                     * camFixCount is zoneCameras)        */
     float camFovDeg;                /* the block default (53.1301)        */
     Sh1xCam camFixed[SH1X_MAX_FIXED_CAMS];
 } Sh1x;
@@ -1063,11 +1071,19 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
      * counts); the derived fixedAngles load as player-facing cameras
      * (--fixcam N / the camdat fixCam resolution / camtrack suggestions).
      * Malformed entries are SKIPPED (finite + the engine domain |v|<=1e5,
-     * the same guard as --cam); a truncated list keeps the valid prefix. */
+     * the same guard as --cam); a truncated list keeps the valid prefix.
+     * W79: the SCHEMA SPLIT — `fixedAngles` carries ONLY the game's TRUE
+     * fixed angles (VC_MV_FIX_ANG) and the chase/road-family PREVIEWS ride
+     * `zoneCameras` (MOVING cameras in-game). The engine concatenates
+     * [fixedAngles..., zoneCameras...] so every --fixcam N / camdat fixCam
+     * index keeps pointing at the SAME camera as the pre-W79 single list
+     * (the ripper's emission order is unchanged); a pre-W79 GLB (no
+     * zoneCameras key) parses exactly as before. */
     {
         const JValue *cams = jget(sh, "cameras");
         if (cams && cams->type == JV_OBJ) {
             const JValue *fa = jarr(cams, "fixedAngles");
+            const JValue *zc = jarr(cams, "zoneCameras");   /* W79 */
             sx->hasCameras = 1;
             sx->camZoneCount = jint(cams, "zoneCount", 0);
             sx->camFovDeg = (float)jnum(cams, "fovDeg", 53.1301);
@@ -1081,10 +1097,15 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                                               * the PS1 value stands
                                               * (2*atan(112/224)) */
             sx->camFixCount = 0;
-            int n = jcount(fa);
+            sx->camFixAngCount = 0;   /* W79: the true fixed-angle count */
+            /* W79: two passes — fixedAngles first, then zoneCameras (the
+             * concatenation preserves the pre-W79 index order). */
+            for (int pass = 0; pass < 2; pass++) {
+            const JValue *list = pass == 0 ? fa : zc;
+            int n = jcount(list);
             for (int k = 0; k < n && sx->camFixCount < SH1X_MAX_FIXED_CAMS;
                  k++) {
-                const JValue *c = jat(fa, k);
+                const JValue *c = jat(list, k);
                 if (!c || c->type != JV_OBJ) continue;
                 Sh1xCam *fc = &sx->camFixed[sx->camFixCount];
                 /* W72: strict vec3 elements — the shared jvec3 only
@@ -1118,7 +1139,18 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                 fc->lensFlareIdx = jint(c, "lensFlareIdx", 0);
                 fc->zone = jint(c, "zone", -1);
                 fc->isolated = jintb(c, "isolated", 0);
+                /* W79: `isFixAng` — the game's TRUE fixed angle (the
+                 * camMvType string; absent -> a pre-W79 GLB, where the
+                 * mixed list keeps 0 and the entry stays bootable). */
+                const char *mt = jstr(c, "camMvType", NULL);
+                fc->isFixAng = (mt && strcmp(mt, "VC_MV_FIX_ANG") == 0);
+                if (pass == 0 && fc->isFixAng)
+                    sx->camFixAngCount++;   /* W79 census (the split list
+                                             * is FIX_ANG-only by emission;
+                                             * a hostile mixed list still
+                                             * counts only its true ones) */
                 sx->camFixCount++;
+            }
             }
         }
     }

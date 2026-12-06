@@ -2560,11 +2560,17 @@ int main(int argc, char **argv) {
      * (gpu.cpp:2988-2994): polygon dithering follows the draw-mode DTE bit
      * for every shaded or texture-modulated polygon (the SH1 engine's mesh
      * quads — the fog composite writes modulated GT4s), and the 4x4 matrix
-     * (gpu_types.h:269 DITHER_MATRIX) is byte-identical to this PoC's
-     * DITHER4 (DuckStation gpu_sw_rasterizer.cpp:20-32 applies
-     * (value + offset) >> 3 — the same clamp-then-truncate this PoC's
-     * quantize8+rgb_to_15bit_expand performs). Sprites/flakes never dither
-     * (gpu.cpp:2991: rectangles always disabled) — the PoC's blitters match.
+     * (gpu_types.h:207-210 DITHER_MATRIX) is byte-identical to this PoC's
+     * DITHER4 (DuckStation applies (value + offset) >> 3 — the same
+     * clamp-then-truncate this PoC's quantize8+rgb_to_15bit_expand
+     * performs). GPU RECTANGLE sprites never dither — but the weather/
+     * fire particles are POLYGON prims (POLY_FT3/FT4, particle.c:2585/
+     * :2815/:2995/:3086, fire.c's FT4s), and W79 brought the particle
+     * blitters onto the same rule: a textured non-raw polygon dithers
+     * whenever DTE is on (swanstation gpu_types.h:88-102
+     * IsDitheringEnabled; the engine keeps dtd=1 via SetDrawMode —
+     * bodyprog_80055028.c:130-131/164, billboard.c:117), so the snow/
+     * rain/fire blitters take the flag too (sh1_render.c, W79).
      * --no-dither remains the opt-out; the camdat env dither field and the
      * CLI flag override the default exactly as before.                           */
     int dither = 1, snowEnabled = 1, wantWindow = 0, dbgItem = -1;

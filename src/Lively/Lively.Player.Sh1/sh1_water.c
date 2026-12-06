@@ -2972,24 +2972,31 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
     qsort(post, (size_t)nPost, sizeof(PostEnt), postent_cmp);
 
     for (int bi = 0; bi < nPost; bi++) {
+        /* W79: the particle blitters take the render's quantize/dither pair
+         * (the same gates the mesh raster uses): quantize = the ps1/15-bit
+         * framebuffer mode, dither = the DTE flag (default ON — the
+         * engine's SetDrawMode(...,dtd=1,...) keeps it on everywhere;
+         * gpu_types.h:88-102 IsDitheringEnabled makes every textured
+         * non-raw polygon dither). The GPU has no depth buffer — the
+         * blitters are ordered by THIS walk (the OT) alone.            */
         if (post[bi].kind == 7) {           /* W77: the fire quad */
-            fire_blit_quad(fb, &post[bi].fdraw);
+            fire_blit_quad(fb, &post[bi].fdraw, R->opts.ps1, R->dither);
             continue;
         }
         if (post[bi].kind == 1) {
-            snow_blit_flake(fb, &post[bi].fd);
+            snow_blit_flake(fb, &post[bi].fd, R->opts.ps1, R->dither);
             continue;
         }
         if (post[bi].kind == 2) {           /* v8: rain falling streak */
-            rain_blit_streak(fb, &post[bi].rfd);
+            rain_blit_streak(fb, &post[bi].rfd, R->opts.ps1, R->dither);
             continue;
         }
         if (post[bi].kind == 3) {           /* v8: rain landing splash */
-            rain_blit_splash(fb, &post[bi].rfd);
+            rain_blit_splash(fb, &post[bi].rfd, R->opts.ps1, R->dither);
             continue;
         }
         if (post[bi].kind == 4) {           /* v8: rain drip streak    */
-            rain_blit_streak(fb, &post[bi].rfd);
+            rain_blit_streak(fb, &post[bi].rfd, R->opts.ps1, R->dither);
             continue;
         }
         if (post[bi].kind == 5) {           /* v36: the TV paint quad   */
