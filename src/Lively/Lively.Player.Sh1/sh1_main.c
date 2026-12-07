@@ -3344,7 +3344,15 @@ int main(int argc, char **argv) {
                    "                    by spaces and/or commas — --cam 53.0,4.3,\n"
                    "                    53.2,50.0,0.7,50.6,53.1301 — the copy-paste-\n"
                    "                    safe camera_roads.py output form)\n"
-                   "  --fixcam N         boot the game's own Nth fixed camera (SH1X.cameras)\n"
+                   "  --fixcam N         boot the game's own Nth room camera (SH1X.cameras).\n"
+                   "                     N indexes the CONCATENATION [fixedAngles...,\n"
+                   "                     zoneCameras...] (the W79 index-stability contract)\n"
+                   "                     — past the room's true fixed angles, N reaches\n"
+                   "                     the chase/rail zone cameras, which are MOVING-\n"
+                   "                     camera PREVIEWS at a representative spot, NOT\n"
+                   "                     fixed angles (a note prints when the booted entry\n"
+                   "                     is one; e.g. DR01FE/APU00FF have 0 true fixed\n"
+                   "                     angles, so --fixcam 0 there boots a preview)\n"
                    "  --shot t=S,file=F.png  deterministic still at track time S\n"
                    "                        (simulates a 60fps playback session from t=0,\n"
                    "                        including the camdat turn filter)\n"
@@ -3822,8 +3830,14 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (fixCamIdx >= sx->camFixCount) {
-            fprintf(stderr, "--fixcam %d: only %d fixed camera(s) in this "
-                    "GLB (0..%d)\n", fixCamIdx, sx->camFixCount,
+            /* W86-d: "room camera(s)" (was "fixed camera(s)") — the W79
+             * split carries the chase previews in the same list, so the
+             * count is the room's whole [fixedAngles..., zoneCameras...]
+             * concatenation, not just the true fixed angles. */
+            fprintf(stderr, "--fixcam %d: only %d room camera(s) in this "
+                    "GLB (0..%d) — the [fixedAngles..., zoneCameras...] "
+                    "concatenation; past the true fixed angles, N reaches "
+                    "the MOVING-camera previews\n", fixCamIdx, sx->camFixCount,
                     sx->camFixCount - 1);
             scene_free(&sc);
             free(glbPathOwned);         /* W72: + the owned GLB path */
@@ -3843,6 +3857,24 @@ int main(int argc, char **argv) {
                fc->eye[0], fc->eye[1], fc->eye[2],
                fc->watch[0], fc->watch[1], fc->watch[2], fc->fovDeg,
                fc->isolated ? " [isolated zone]" : "");
+        /* W86-d (the consumer audit, twin parity with the PoC): the
+         * preview-class note — the owner's "some fixed cameras look
+         * wrong" class. N indexes the concatenation [fixedAngles...,
+         * zoneCameras...] (the declared index-stability contract,
+         * unchanged), so in a room whose zone table has NO true
+         * VC_MV_FIX_ANG record for its chunk (roomFixAngCount=0 — e.g.
+         * DR01FE, APU00FF) --fixcam 0 happily boots — a CHASE-PREVIEW:
+         * the game's chase/rail camera settled at a representative
+         * spot, a MOVING camera in-game, NOT a fixed angle. Say so,
+         * loudly. Behavior is unchanged (the same camera boots; the
+         * print is new). */
+        if (!fc->isFixAng)
+            printf("note: --fixcam %d is NOT a VC_MV_FIX_ANG record — a "
+                   "MOVING-camera PREVIEW (the game's chase/rail camera at "
+                   "a representative spot); N indexes [fixedAngles..., "
+                   "zoneCameras...] (this GLB: %d true fixed angle(s) of "
+                   "%d camera(s))\n",
+                   fixCamIdx, sx->camFixAngCount, sx->camFixCount);
     }
     printf("GLB %s: %d draw items, %d verts, %d indices, %d textures, bounds "
            "(%.1f..%.1f, %.1f..%.1f, %.1f..%.1f) diag %.2f m\n",
