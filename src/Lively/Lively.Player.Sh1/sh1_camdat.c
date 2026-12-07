@@ -253,9 +253,21 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
     }
     /* v50 (W70): the per-track fixCam reference (see the CamTrack field
      * comment; sanitizeTrack-twin: present + number -> int, absent -> -1;
-     * the range check happens at RESOLUTION against the booted GLB). */
+     * the range check happens at RESOLUTION against the booted GLB).
+     * W86-d (the consumer audit, twin parity with the PoC): the "number"
+     * gate is the editor/Java twin's exact rule — present + typeof number
+     * + isFinite (camtrack.html sanitizeTrack; CamtrackDoc.optionalClamp).
+     * A non-finite value (JSON 1e999 -> strtod inf) never counts as present
+     * there. The old JV_NUM gate took it: js_toint32(inf) = 0 (the
+     * ECMA-262 ToInt32 rule), so a HAND-WRITTEN hostile camdat with fixCam
+     * 1e999 resolved to CAMERA 0 here while the editor/Java twins dropped
+     * the reference — a twin divergence in exactly the hostile class.
+     * Drop it here too (absent -> authored fields stand). Well-formed
+     * camdats never carry it; index stability is untouched (finite
+     * indices map identically). */
     t->fixCam = -1;
-    if (jget(raw, "fixCam") && jget(raw, "fixCam")->type == JV_NUM) {
+    if (jget(raw, "fixCam") && jget(raw, "fixCam")->type == JV_NUM &&
+        isfinite(jget(raw, "fixCam")->num)) {
         int fc = jint32(raw, "fixCam", -1);
         if (fc < -1) fc = -1;
         if (fc > 999) fc = 999;                    /* absurd -> warned later */
@@ -701,8 +713,12 @@ static void camdat_resolve_fixcams(Camdat *cd, const Sh1x *sx) {
             continue;
         }
         if (t->fixCam >= sx->camFixCount) {
+            /* W86-d: "room camera(s)" (was "fixed camera(s)") — the W79
+             * split carries the chase previews in the same concatenated
+             * list, so the count is the whole room's camera list, not
+             * just its true fixed angles. */
             fprintf(stderr, "camdat track %d '%s': fixCam %d out of range — "
-                    "the GLB has %d fixed camera(s) (authored fields "
+                    "the GLB has %d room camera(s) (authored fields "
                     "stand)\n", i, t->name, t->fixCam, sx->camFixCount);
             t->fixCam = -1;
             continue;
@@ -739,8 +755,14 @@ static void camdat_resolve_fixcams(Camdat *cd, const Sh1x *sx) {
         if (t->fovDeg < 5) t->fovDeg = 5;        /* the loader clamp kept */
         if (t->fovDeg > 140) t->fovDeg = 140;
         printf("camdat track %d '%s': fixCam %d <- game camera (zone %d, "
-               "eye %.2f,%.2f,%.2f fov %.4f)\n", i, t->name, t->fixCam,
-               fc->zone, fc->eye[0], fc->eye[1], fc->eye[2], t->fovDeg);
+               "eye %.2f,%.2f,%.2f fov %.4f)%s\n", i, t->name, t->fixCam,
+               fc->zone, fc->eye[0], fc->eye[1], fc->eye[2], t->fovDeg,
+               /* W86-d: the preview class rides the resolve line too —
+                * a track authored from a zone-camera PREVIEW (the
+                * camtrack panel names them "(moving preview)") resolves
+                * at playback to the same representative spot; say so
+                * (print-only; the resolved camera is unchanged). */
+               fc->isFixAng ? "" : " [MOVING-camera preview]");
     }
 }
 
