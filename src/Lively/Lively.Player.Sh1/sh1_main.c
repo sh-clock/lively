@@ -1339,14 +1339,16 @@ static void lp_drwave_default(void) {
 }
 
 /* the seam's 3 path probes (boot scene / boot camdat / live scene switch)
- * build their separator through LP_SEP: '\' on the shipped Windows exe
- * (byte-identical string to the original literal), '/' on the non-Win32
- * test stub. One source, both platforms, no #ifdef at the use sites.    */
-#if defined(_WIN32)
-  #define LP_SEP "\\"
-#else
-  #define LP_SEP "/"
-#endif
+ * build their separator through LP_SEP — always '/', the CRT-legal form
+ * on BOTH platforms (mingw/ucrt fopen+stat accept it; the C# host passes
+ * a backslashed --wallpaper-path and the mixed result still opens).
+ * W87-K: the old '\' value silently killed the mapLink neighbor merge
+ * on the shipped Windows exe — sh1x_load_neighbors (sh1_sh1x_ot.c) splits
+ * the neighbor dir with strrchr(dir, '/') and falls back to "." (CWD)
+ * when it finds no '/', so every probe missed (the wallpaper dir holds
+ * the neighbor GLBs, the CWD plugins\sh1 does not) and aim 6 streamed
+ * nothing. One source, both platforms, no #ifdef at the use sites.    */
+#define LP_SEP "/"
 
 
 #if !defined(_WIN32)
