@@ -1,18 +1,21 @@
-/* ==================================================================== */
-
 /* w8-audit (D5-1): in LIVELY_PLAYER builds stdout IS the JSON IPC wire
  * (the C# host tolerates non-JSON lines by logging them, but the seam's
  * own contract — see the printf-silencing reroute — is a CLEAN wire).
- * The live_* helpers sit ABOVE the old macro position, so their printf
- * chatter compiled ACTIVE: lp_wndproc routes the light keys straight
- * into user_light_nudge/user_light_aim, whose "[userlight]" printfs (and
- * the [env]/[r2view] peers on the live paths) hit the pipe. Silence
- * printf from the top of the live helper region in LIVELY builds only;
- * the plain CLI's terminal output is untouched (LIVELY-only guard).   */
+ * The live_* helpers sit BELOW this block (the REALTIME PREVIEW region
+ * this file carries since the W87-c resync made sh1_preview.c its own
+ * TU, the PoC layout), so their printf chatter compiles SILENT here:
+ * lp_wndproc routes the light keys straight into user_light_nudge/
+ * user_light_aim, whose "[userlight]" printfs (and the [env]/[r2view]
+ * peers on the live paths) must never hit the pipe. Silence printf from
+ * the top of the live helper region in LIVELY builds only; the plain
+ * CLI's terminal output is untouched (LIVELY-only guard — the plain
+ * build strips this whole block, keeping the TU byte-identical to the
+ * PoC's preprocessed form).                                            */
 #ifdef LIVELY_PLAYER
 #define printf(...) ((void)0)   /* chatter silenced; stderr untouched    */
 #endif
 
+/* ==================================================================== */
 /* REALTIME PREVIEW — live window, engine renderer driven by wall clock  */
 /*                                                                      */
 /*  Windows : native Win32 window + GDI StretchDIBits upscale.          */

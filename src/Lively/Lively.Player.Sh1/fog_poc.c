@@ -2,20 +2,20 @@
  * fog_poc.c — UNITY BUILD (the W66 core separation, branch cleanup/fog-poc-split)
  *
  * The engine is physically organized into the sh1_*.c components in
- * this directory — the W87 resync made the layout 1:1 with PoC's
- * src/sh1_*.c (the REALTIME-PREVIEW section moved out of
- * sh1_playback_selfview.c into its own sh1_preview.c TU, exactly like
- * the PoC and the wallpaper twin; the W80/W82/W83 TUs — DMS, glass,
- * acid, smoke, mapData, vcam — joined at the PoC's own stub order).
- * This file stays the SINGLE translation unit every build system
- * compiles (the zig cc Lively player build — SH1_PORT.md 'Verify
- * locally' + CI sh1-app.yml; the lively twin has no Makefile/CMakeLists;
- * the PoC and wallpaper twins compile their own copies of this same
- * TU), so the compiled engine is unchanged by construction:
- *   cat sh1_*.c (in include order) == the pre-split fog_poc.c
- * (byte-identical, md5-proven at split time — W67: both sides
- * c6f9a06de5349fdbb5112a70672ad91b; comments and #include lines aside,
- * the TU text is the same text).
+ * this directory (the lively twin of PoC's src/sh1_*.c — since the W87-c
+ * resync the file layout MATCHES the PoC's 1:1, including sh1_preview.c
+ * as its own TU) — this file's former sections, cut VERBATIM at the
+ * original section-banner boundaries. This file stays the SINGLE
+ * translation unit every build system compiles (the zig cc Lively player
+ * build — SH1_PORT.md 'Verify locally' + CI sh1-app.yml; the lively twin
+ * has no Makefile/CMakeLists; the PoC and wallpaper twins compile their
+ * own copies of this same TU), so the compiled engine is unchanged by
+ * construction:
+ *   cat sh1_*.c (in include order) == the PoC's cat src/sh1_*.c, modulo
+ *   the LIVELY_PLAYER seam ONLY (sh1_main.c's #ifdef LIVELY_PLAYER
+ *   regions + the D5-1 printf-silencer at the top of sh1_preview.c —
+ *   both compile away in the plain build, so the plain gcc build is
+ *   byte-identical to the PoC's, the W65/W68 twin-parity contract).
  * ============================================================================ */
 #include "sh1_platform.c"
 #include "sh1_json.c"

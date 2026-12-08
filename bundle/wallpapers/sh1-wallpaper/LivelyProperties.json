@@ -53,6 +53,16 @@
     "value": true,
     "text": "PSX vertex wobble"
   },
+  "vcam": {
+    "type": "checkbox",
+    "value": false,
+    "text": "Game camera (per-tick camera system)"
+  },
+  "mapdata": {
+    "type": "checkbox",
+    "value": false,
+    "text": "Map data overlay (debug)"
+  },
   "fps": {
     "type": "slider",
     "value": 30,

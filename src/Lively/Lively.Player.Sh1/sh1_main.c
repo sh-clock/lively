@@ -1476,6 +1476,8 @@ static int g_lp_fire_forced = -1;           /* W77: the --fire/--no-fire CLI ver
 static int g_lp_glass_forced = -1;   /* W82: the --glass/--no-glass CLI verdict; the live scene switch re-applies it */
 static int g_lp_acid_forced = -1;    /* W83: the --acid/--no-acid CLI verdict; same */
 static int g_lp_smoke_forced = -1;   /* W83: the --smoke/--no-smoke CLI verdict; same */
+static int g_lp_prop_vcam = -1;      /* lp_chekbox "vcam" — the W82 per-tick camera runtime, toggled LIVE */
+static int g_lp_prop_mapdata = -1;   /* lp_chekbox "mapdata" — the W80 map-data debug overlay, toggled LIVE */
 static char g_lp_scene_new[LP_SCENE_MAX] = {0};   /* "" = no request     */
 static volatile int g_lp_scene_reload = 0;
 static int  g_lp_prop_fog = -1, g_lp_prop_snow = -1;
@@ -1705,6 +1707,12 @@ static void lp_reload_props_live(void) {
     if ((v = lp_json_bool(txt, "flashlight", -1)) < 0)
         v = lp_json_value_bool(txt, "flashlight", -1);
     if (v >= 0) g_lp_prop_flashlight = v;
+    if ((v = lp_json_bool(txt, "vcam", -1)) < 0)
+        v = lp_json_value_bool(txt, "vcam", -1);
+    if (v >= 0) g_lp_prop_vcam = v;
+    if ((v = lp_json_bool(txt, "mapdata", -1)) < 0)
+        v = lp_json_value_bool(txt, "mapdata", -1);
+    if (v >= 0) g_lp_prop_mapdata = v;
     /* the fps present cap — flat first (hand senders), nested second (the
      * panel schema), the same 1..240 the live Type-12 path accepts       */
     if ((v = lp_json_int(txt, "fps")) < 1 || v > 240)
@@ -1891,12 +1899,15 @@ static DWORD WINAPI lp_stdin_thread(LPVOID arg) {
                     else if (!strcmp(name, "dither"))     g_lp_prop_dither = v;
                     else if (!strcmp(name, "wobble"))     g_lp_prop_wobble = v;
                     else if (!strcmp(name, "flashlight")) g_lp_prop_flashlight = v;
+                    else if (!strcmp(name, "vcam"))       g_lp_prop_vcam = v;
+                    else if (!strcmp(name, "mapdata"))    g_lp_prop_mapdata = v;
                     /* "night" handled at boot only (a boot env, not live) */
                     else
                         /* w62-E m2: unknown checkbox names were dropped
                          * silently while 'scene' reported errors — report */
                         lp_send_console(1, "unknown checkbox name (fog/snow/"
-                                          "dither/wobble/flashlight)");
+                                          "dither/wobble/flashlight/vcam/"
+                                          "mapdata)");
                 }
                 break;
             }
@@ -1980,6 +1991,40 @@ static LRESULT CALLBACK lp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcA(hwnd, msg, wp, lp);
 }
 
+/* W82 (camsys): (re)arm the per-tick camera runtime against the CURRENT
+ * scene — the boot site's own recipe (main()'s --vcam block), reused by
+ * the live lp_chekbox "vcam" toggle and every live scene switch while the
+ * mode is on (a switched room must drive the runtime with ITS OWN
+ * SH1X.cameras.zones table — the previous room's roads would steer every
+ * camera-zone decision). Harry re-derives from the active track pose
+ * exactly like a --vcam boot without --vcam-harry; a GLB without the
+ * zones table fails (the boot path's clean-exit condition — here a
+ * console error and the track camera stays).                       */
+static int lp_vcam_reinit(LiveApp *A) {
+    const Scene *ns = (const Scene *)A->R.sc;
+    if (!ns->sh1x.hasCameras || !ns->sh1x.camZones || ns->sh1x.camZoneParsed <= 1)
+        return 0;
+    v3 harry, fwd;
+    TrackEv ev = camtrack_eval(A->track, A->play.t);
+    harry = ev.pos;
+    if (ev.hasLookAt) {
+        v3 d = v3_sub(ev.lookAt, ev.pos); d.y = 0.0f;
+        fwd = v3_len(d) > 1e-9f ? v3_norm(d) : (v3){0.0f, 0.0f, -1.0f};
+    } else {
+        double yaw = ev.yaw * CAM_DEG;
+        fwd = (v3){(float)sin(yaw), 0.0f, (float)-cos(yaw)};
+    }
+    Sh1Vcam *V = vcam_global();
+    if (ns->sh1x.mapData.hasMapData)
+        vcam_set_map_type(ns->sh1x.mapData.mapType, ns->sh1x.mapData.overlay);
+    vcam_boot(V, ns->sh1x.camZones, &harry, &fwd, 0);
+    V->hasStatic = 0;
+    V->roadCount = ns->sh1x.camZoneParsed - 1;
+    A->vcam = V;
+    A->ovr.useFixed = 0;   /* the boot site's precedence: --vcam owns the camera */
+    return 1;
+}
+
 /* apply pending property toggles ONCE per presented frame — using the
  * SAME toggle entry semantics as the keyboard handler (the engine's own
  * live_action cases), never touching the math directly.               */
@@ -2018,6 +2063,31 @@ static void lp_apply_props(LiveApp *A) {
         }
         g_lp_prop_flashlight = -1;
     }
+    if (g_lp_prop_vcam >= 0) {
+        /* W82 (camsys): the per-tick camera runtime toggled LIVE — ON
+         * re-arms it against the current scene (the boot recipe; the
+         * road-follow lens flare stays a boot-tier rule, the resolved
+         * flare is kept); OFF drops the override and the track camera
+         * resumes (V->on is what live_advance's vcam_held() consults —
+         * clearing it, not just A->vcam, is what returns the camera). */
+        if ((A->vcam != NULL ? 1 : 0) != g_lp_prop_vcam) {
+            if (g_lp_prop_vcam) {
+                if (!lp_vcam_reinit(A))
+                    lp_send_console(1, "vcam: this room has no SH1X.cameras."
+                                     "zones table — the track camera stays");
+            } else {
+                vcam_global()->on = 0;
+                A->vcam = NULL;
+            }
+        }
+        g_lp_prop_vcam = -1;
+    }
+    if (g_lp_prop_mapdata >= 0) {
+        /* W80 (MapDataRun): the debug overlay's draw gate is the plain
+         * global the --map-data-debug CLI sets — the same toggle live. */
+        g_mapdataDebug = g_lp_prop_mapdata;
+        g_lp_prop_mapdata = -1;
+    }
     if (g_lp_prop_pair0 == -2) {   /* "camdat": revert to the authored env */
         /* the boot pair is re-derived from the GLB/camdat exactly like the
          * boot path: the simplest verbatim route is live_apply_preset on
@@ -2036,40 +2106,6 @@ static void lp_apply_props(LiveApp *A) {
         sh_env_set_pair(&A->env, g_lp_prop_pair0, g_lp_prop_pair1); /* audit A-D1: the PAIR, not (idx,idx) */
         g_lp_prop_pair0 = -1; g_lp_prop_pair1 = -1;
     }
-}
-
-/* W82 (camsys): (re)arm the per-tick camera runtime against the CURRENT
- * scene — the boot site's own recipe (main()'s --vcam block), reused by
- * every live scene switch while the mode is on (a switched room must
- * drive the runtime with ITS OWN SH1X.cameras.zones table — the previous
- * room's roads would steer every camera-zone decision). Harry re-derives
- * from the active track pose exactly like a --vcam boot without
- * --vcam-harry (the CLI spot is a boot-tier rule); a GLB without the
- * zones table fails (the boot path's clean-exit condition — here a
- * console error and the track camera stays).                       */
-static int lp_vcam_rearm(LiveApp *A) {
-    const Scene *ns = (const Scene *)A->R.sc;
-    if (!ns->sh1x.hasCameras || !ns->sh1x.camZones || ns->sh1x.camZoneParsed <= 1)
-        return 0;
-    v3 harry, fwd;
-    TrackEv ev = camtrack_eval(A->track, A->play.t);
-    harry = ev.pos;
-    if (ev.hasLookAt) {
-        v3 d = v3_sub(ev.lookAt, ev.pos); d.y = 0.0f;
-        fwd = v3_len(d) > 1e-9f ? v3_norm(d) : (v3){0.0f, 0.0f, -1.0f};
-    } else {
-        double yaw = ev.yaw * CAM_DEG;
-        fwd = (v3){(float)sin(yaw), 0.0f, (float)-cos(yaw)};
-    }
-    Sh1Vcam *V = vcam_global();
-    if (ns->sh1x.mapData.hasMapData)
-        vcam_set_map_type(ns->sh1x.mapData.mapType, ns->sh1x.mapData.overlay);
-    vcam_boot(V, ns->sh1x.camZones, &harry, &fwd, 0);
-    V->hasStatic = 0;
-    V->roadCount = ns->sh1x.camZoneParsed - 1;
-    A->vcam = V;
-    A->ovr.useFixed = 0;   /* the boot site's precedence: --vcam owns the camera */
-    return 1;
 }
 
 static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
@@ -2340,13 +2376,11 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                         A->R.fire = A->fire.enabled ? &A->fire : NULL;
                         /* W82/W83: the glass/acid/smoke families re-bind
                          * for the NEW room exactly like a fresh boot of it
-                         * (main()'s boot sites: the SH1X.envEffects gate for
-                         * the glass, the overlay binding for all three, the
-                         * --glass/--acid/--smoke CLI verdicts kept) + the
-                         * one-way sheet restores for payload-less rooms (the
-                         * fireTex contract above: a fresh boot of a room
-                         * without the SH1X block runs the compiled-in
-                         * sheet, so restore the defaults). */
+                         * (main()'s boot sites: the SH1X.envEffects gate
+                         * where the engine has one AND the overlay binding,
+                         * the --glass/--acid/--smoke CLI verdicts kept) +
+                         * the one-way sheet restores for payload-less
+                         * rooms (the fireTex contract above).             */
                         if (!ns->sh1x.hasGlassTex) {
                             memset(g_glassTexIdx, 0, sizeof(g_glassTexIdx));
                             memcpy(g_glassTexIdx, g_glassTimIdx,
@@ -2365,6 +2399,7 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                                                ns->sh1x.glassOverlay >= 0;
                         A->R.glass = A->glass.enabled ? &A->glass : NULL;
                         if (!ns->sh1x.hasAcidTex) {
+                            memset(g_acidTexIdx, 0, sizeof(g_acidTexIdx));
                             memcpy(g_acidTexIdx, g_acidTimIdx,
                                    sizeof(g_acidTexIdx));
                             memcpy(g_acidTexClut, g_acidTimClut,
@@ -2379,6 +2414,7 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                                               ns->sh1x.acidOverlay >= 0;
                         A->R.acid = A->acid.enabled ? &A->acid : NULL;
                         if (!ns->sh1x.hasSmokeTex) {
+                            memset(g_smokeTexIdx, 0, sizeof(g_smokeTexIdx));
                             memcpy(g_smokeTexIdx, g_smokeTimIdx,
                                    sizeof(g_smokeTexIdx));
                             memcpy(g_smokeTexClut, g_smokeTimClut,
@@ -2392,14 +2428,13 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                             A->smoke.enabled = g_lp_smoke_forced &&
                                                ns->sh1x.smokeOverlay >= 0;
                         A->R.smoke = A->smoke.enabled ? &A->smoke : NULL;
-                        /* W82 (camsys): --vcam stays armed across the switch
+                        /* W82 (camsys): vcam stays armed across the switch
                          * — the NEW room's own road table must drive the
-                         * runtime (the previous room's zones would steer
-                         * every camera-zone decision); a GLB without the
-                         * zones table drops the mode with a console error
-                         * and the track camera resumes (the boot path's
-                         * clean-exit condition, kept live here). */
-                        if (A->vcam && !lp_vcam_rearm(A)) {
+                         * runtime (the stale table would steer every zone
+                         * decision with the previous room's camera paths);
+                         * a zones-less GLB drops the mode with a console
+                         * error, exactly like the live toggle's failure. */
+                        if (A->vcam && !lp_vcam_reinit(A)) {
                             vcam_global()->on = 0;
                             A->vcam = NULL;
                             lp_send_console(1, "vcam: the switched room has no "
@@ -2776,6 +2811,31 @@ static int cli_time_kv(const char *s, double *out) {
     return 1;
 }
 
+/* W87-k (F2): the --acid-at/--acid-to/--smoke-at X,Y,Z triple — the
+ * --glass-at parse form factorized: three finite floats, comma- or
+ * space-separated inside ONE argument, or space-separated across argv
+ * (--glass-at X Y Z). Advances *i past the consumed arguments; returns 0
+ * (the caller prints the usage message) on a short/malformed triple. */
+static int cli_xyz(int argc, char **argv, int *i, float v[3]) {
+    int nv = 0;
+    const char *q = argv[*i];
+    for (int k = 0; k < 3; k++) {
+        char *end = NULL;
+        double d = strtod(q, &end);
+        if (end == q || !isfinite(d)) break;
+        v[nv++] = (float)d;
+        q = end;
+        while (*q == ',' || *q == ' ') q++;
+    }
+    while (nv < 3 && *i + 1 < argc) {
+        char *end = NULL;
+        double d = strtod(argv[++*i], &end);
+        if (end == argv[*i] || *end != '\0' || !isfinite(d)) return 0;
+        v[nv++] = (float)d;
+    }
+    return nv == 3;
+}
+
 int main(int argc, char **argv) {
 #if defined(LIVELY_PLAYER) && defined(_WIN32)
     /* S20 bug 2: a console window flashed at wallpaper startup. The
@@ -2842,6 +2902,22 @@ int main(int argc, char **argv) {
     int glassForced = -1;              /* W82: -1 CLI-silent (--glass / --no-glass) */
     int acidForced = -1;               /* W83: -1 CLI-silent (--acid / --no-acid) */
     int smokeForced = -1;              /* W83: -1 CLI-silent (--smoke / --no-smoke) */
+    /* W87-k (F2): the two families' documented debug surfaces (the
+     * sh1_acid.c / sh1_smoke.c headers) — the flags were documented but
+     * never parsed; the globals they feed already existed (sh1_acid.c:428-
+     * 434 / sh1_smoke.c:377-379). --acid-throw/--acid-every are seconds on
+     * the 30 Hz tick grid (the --glass-break form); --acid-at/--acid-to/
+     * --smoke-at are glTF metres (the --glass-at form). */
+    unsigned acidSeed = ACID_SEED_DEFAULT;   /* --acid-seed                */
+    double acidThrowT = 0.0;                 /* --acid-throw (s; 0 = the boot throw) */
+    double acidEveryT = 0.0;                 /* --acid-every (s; 0 = once) */
+    int acidAtSet = 0;                       /* --acid-at X,Y,Z (glTF m)   */
+    float acidAt[3] = { 0.0f, 0.0f, 0.0f };
+    int acidToSet = 0;                       /* --acid-to X,Y,Z (glTF m)   */
+    float acidTo[3] = { 0.0f, 0.0f, 0.0f };
+    unsigned smokeSeed = SMOKE_SEED_DEFAULT; /* --smoke-seed               */
+    int smokeAtSet = 0;                      /* --smoke-at X,Y,Z (glTF m)  */
+    float smokeAt[3] = { 0.0f, 0.0f, 0.0f };
     unsigned glassSeed = GLASS_SEED_DEFAULT;   /* W82: --glass-seed       */
     double glassBreakT = 0.0;          /* W82: --glass-break (seconds on the tick grid) */
     int glassAtSet = 0;                /* W82: --glass-at X,Y,Z (glTF metres, debug) */
@@ -3314,6 +3390,75 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--acid")) { acidForced = 1; }
         else if (!strcmp(a, "--no-smoke")) { smokeForced = 0; }
         else if (!strcmp(a, "--smoke")) { smokeForced = 1; }
+        /* W87-k (F2): the acid/smoke debug surfaces — VERBATIM the flags
+         * the family headers document (sh1_acid.c:101-130 event/RNG
+         * sections, sh1_smoke.c:100-123). The seconds flags take the
+         * --glass-break validation form; the triples take the --glass-at
+         * form (cli_xyz). */
+        else if (!strcmp(a, "--acid-seed") && i + 1 < argc) {
+            const char *v = argv[++i];
+            char *end = NULL;
+            unsigned long n = strtoul(v, &end, 0);
+            if (end == v || *end != '\0') {
+                fprintf(stderr, "bad --acid-seed (not a number: '%s')\n", v);
+                return 1;
+            }
+            acidSeed = (unsigned)n;
+        }
+        else if (!strcmp(a, "--acid-throw") && i + 1 < argc) {
+            const char *v = argv[++i];
+            char *end = NULL;
+            double d = strtod(v, &end);
+            if (end == v || *end != '\0' || !isfinite(d) || d < 0.0) {
+                fprintf(stderr, "bad --acid-throw (must be a finite >= 0 number of seconds: '%s')\n", v);
+                return 1;
+            }
+            acidThrowT = d;
+        }
+        else if (!strcmp(a, "--acid-every") && i + 1 < argc) {
+            const char *v = argv[++i];
+            char *end = NULL;
+            double d = strtod(v, &end);
+            if (end == v || *end != '\0' || !isfinite(d) || d < 0.0) {
+                fprintf(stderr, "bad --acid-every (must be a finite >= 0 number of seconds: '%s')\n", v);
+                return 1;
+            }
+            acidEveryT = d;
+        }
+        else if (!strcmp(a, "--acid-at") && i + 1 < argc) {
+            i++;                               /* the triple's first argument */
+            if (!cli_xyz(argc, argv, &i, acidAt)) {
+                fprintf(stderr, "bad --acid-at (expect X,Y,Z glTF metres)\n");
+                return 1;
+            }
+            acidAtSet = 1;
+        }
+        else if (!strcmp(a, "--acid-to") && i + 1 < argc) {
+            i++;                               /* the triple's first argument */
+            if (!cli_xyz(argc, argv, &i, acidTo)) {
+                fprintf(stderr, "bad --acid-to (expect X,Y,Z glTF metres)\n");
+                return 1;
+            }
+            acidToSet = 1;
+        }
+        else if (!strcmp(a, "--smoke-seed") && i + 1 < argc) {
+            const char *v = argv[++i];
+            char *end = NULL;
+            unsigned long n = strtoul(v, &end, 0);
+            if (end == v || *end != '\0') {
+                fprintf(stderr, "bad --smoke-seed (not a number: '%s')\n", v);
+                return 1;
+            }
+            smokeSeed = (unsigned)n;
+        }
+        else if (!strcmp(a, "--smoke-at") && i + 1 < argc) {
+            i++;                               /* the triple's first argument */
+            if (!cli_xyz(argc, argv, &i, smokeAt)) {
+                fprintf(stderr, "bad --smoke-at (expect X,Y,Z glTF metres)\n");
+                return 1;
+            }
+            smokeAtSet = 1;
+        }
         else if (!strcmp(a, "--glass-seed") && i + 1 < argc) {
             const char *v = argv[++i];
             char *end = NULL;
@@ -4317,6 +4462,12 @@ int main(int argc, char **argv) {
                         if ((v = LP_BOOL("dither", -1)) >= 0) { dither = v; ditherForced = v; }
                         if ((v = LP_BOOL("wobble", -1)) >= 0) { opts.ps1 = v; opts.linear = !v; psxForced = v; }
                         if ((v = LP_BOOL("flashlight", -1)) >= 0) flashlightForced = v;
+                        /* W82/W80 surfaces: the vcam checkbox boots the
+                         * per-tick camera runtime (the boot site below runs
+                         * the full --vcam recipe); the mapdata checkbox is
+                         * the debug overlay's plain draw gate. */
+                        if ((v = LP_BOOL("vcam", -1)) >= 0) vcamOn = v;
+                        if ((v = LP_BOOL("mapdata", -1)) >= 0) g_mapdataDebug = v;
                         /* S19 latent: the "Present cap (fps)" slider is a
                          * NESTED "value" too — restore it at boot exactly
                          * like the live lp_slider Type-12 does (g_lp_fps_cap
@@ -4358,9 +4509,20 @@ int main(int argc, char **argv) {
         if (camdatPath) g_lp_camdat_path = camdatPath;  /* audit A-D4 */
     }
 #endif /* LIVELY_PLAYER */
-    /* ---- optional standalone TIM viewer (S19: BEFORE the camdat/GLB
-     * discovery — a lone --tim-file boots the viewer with NO camdat/GLB;
-     * the CI TIM gate and the documented plain-CLI delta rely on this) ---- */
+    /* ---- optional standalone TIM viewer ----
+     * W55 audit (f6s, TIM/Live/CLI): moved ABOVE the scene-input discovery.
+     * The viewer is a STANDALONE tool (its own doc block at the TimImage
+     * section: "OPTIONAL TIM PAGE VIEWER ... NOT required by the scene
+     * (GLTF only)"; --help: "--tim-file F --tim N[,PAL]  view page N
+     * (palette PAL) of a TIM file") — it touches NO scene state, yet the
+     * old position (after the discovery chain) made `--tim-file X` in a
+     * clean directory exit 1 with "cannot find THRF9FD.glb" BEFORE the
+     * viewer ever ran (verified: cwd without input/THRF9FD.glb). The
+     * packaged release layout (input/THRF9FD.glb + camdat.json beside
+     * the exe) masked it. --listmodes already exits pre-discovery for the
+     * same standalone reason; a --tim-file run now does too. Behavior is
+     * unchanged when the scene inputs exist (the viewer returns before
+     * any scene loading either way). */
     if (timFile) {
         TimImage tim;
         if (!tim_load(&tim, timFile)) {
@@ -4386,6 +4548,7 @@ int main(int argc, char **argv) {
         free(fb.rgb); free(fb.z);
         return 0;
     }
+
     /* ---- locate inputs: explicit path > cwd > input/ ----
      * v33.8: the CAMDAT resolves FIRST and its FIRST MODEL's GLB is the
      * default scene. The old order always booted THRF9FD.glb (the town
@@ -5478,33 +5641,65 @@ int main(int argc, char **argv) {
            A.glass.count, g_glassSeed, A.glass.nBreaks, A.glass.breakTick,
            g_glassAtSet ? " (debug --glass-at origin)" : "",
            g_glassTexSrc ? "SH1X.glassTex" : "glass_tim_data.h");
+#ifdef LIVELY_PLAYER
+    g_lp_glass_forced = glassForced;   /* W82: the live scene switch re-applies the CLI verdict */
+#endif
     /* ---- W83: the ACID particle family (acid.c — the MAP4_S03 Twinfeeler
      * / MAP4_S05 Floatstinger blood globs). Gated on the overlay binding
      * (SH1X.env.overlay -> the verbatim acid config); --acid forces it on
-     * for the overlay (the test-render switch), --no-acid forces it off. */
+     * for the overlay (the test-render switch), --no-acid forces it off.
+     * W87-k (F2): the debug staging globals (--acid-seed / -throw / -every
+     * / -at / -to) are set BEFORE the init — the emitter start reads them
+     * (the --glass seed discipline, v41-ENGFX bug 2). */
+    g_acidSeed = acidSeed;
+    g_acidThrowT = acidThrowT;
+    g_acidEveryT = acidEveryT;
+    g_acidAtSet = acidAtSet;
+    for (int c = 0; c < 3; c++) g_acidAt[c] = acidAt[c];
+    g_acidToSet = acidToSet;
+    for (int c = 0; c < 3; c++) g_acidTo[c] = acidTo[c];
     acid_init(&A.acid, sc.sh1x.acidOverlay);
     A.acid.enabled = sc.sh1x.acidOverlay >= 0;
     if (acidForced >= 0) A.acid.enabled = acidForced && sc.sh1x.acidOverlay >= 0;
-    printf("[acid] %s (overlay=%s, buffer=%d, sheet=%s)\n",
-           A.acid.enabled ? "enabled" : "disabled",
-           sc.sh1x.acidOverlay == 0 ? "MAP4_S03" : sc.sh1x.acidOverlay == 1 ? "MAP4_S05" : "none",
-           A.acid.count, g_acidTexSrc ? "SH1X.acidTex" : "acid_tim_data.h");
+    /* the effective staged throw (acid_reset's own resolution, for the log) */
+    {
+        float fx = g_acidAtSet ? g_acidAt[0] : 0.0f;
+        float fy = g_acidAtSet ? g_acidAt[1] : 1.5f;
+        float fz = g_acidAtSet ? g_acidAt[2] : 0.0f;
+        float tx = g_acidToSet ? g_acidTo[0] : fx;
+        float ty = g_acidToSet ? g_acidTo[1] : fy - 1.0f;
+        float tz = g_acidToSet ? g_acidTo[2] : fz - 3.0f;
+        printf("[acid] %s (overlay=%s, buffer=%d, sheet=%s, seed=%u, throw t=%.3g s, "
+               "every=%.3g s, at=(%.2f,%.2f,%.2f), to=(%.2f,%.2f,%.2f))\n",
+               A.acid.enabled ? "enabled" : "disabled",
+               sc.sh1x.acidOverlay == 0 ? "MAP4_S03" : sc.sh1x.acidOverlay == 1 ? "MAP4_S05" : "none",
+               A.acid.count, g_acidTexSrc ? "SH1X.acidTex" : "acid_tim_data.h",
+               g_acidSeed, g_acidThrowT, g_acidEveryT, fx, fy, fz, tx, ty, tz);
+    }
+#ifdef LIVELY_PLAYER
+    g_lp_acid_forced = acidForced;     /* W83: same */
+#endif
     /* ---- W83: the SMOKE particle family (smoke.c — the MAP1_S01 hand
-     * statue / the MAP6_S04 parasite cutscene). --smoke/--no-smoke force. */
+     * statue / the MAP6_S04 parasite cutscene). --smoke/--no-smoke force.
+     * W87-k (F2): --smoke-seed / --smoke-at wire the same way (the
+     * emitter's verbatim origin stands unless --smoke-at overrides). */
+    g_smokeSeed = smokeSeed;
+    g_smokeAtSet = smokeAtSet;
+    for (int c = 0; c < 3; c++) g_smokeAt[c] = smokeAt[c];
     smoke_init(&A.smoke, sc.sh1x.smokeOverlay);
     A.smoke.enabled = sc.sh1x.smokeOverlay >= 0;
     if (smokeForced >= 0) A.smoke.enabled = smokeForced && sc.sh1x.smokeOverlay >= 0;
-    printf("[smoke] %s (overlay=%s, buffer=%d, sheet=%s)\n",
+    printf("[smoke] %s (overlay=%s, buffer=%d, sheet=%s, seed=%u, at=(%.2f,%.2f,%.2f)%s)\n",
            A.smoke.enabled ? "enabled" : "disabled",
            sc.sh1x.smokeOverlay == 0 ? "MAP1_S01" : sc.sh1x.smokeOverlay == 1 ? "MAP6_S04" : "none",
-           A.smoke.count, g_smokeTexSrc ? "SH1X.smokeTex" : "smoke_tim_data.h");
+           A.smoke.count, g_smokeTexSrc ? "SH1X.smokeTex" : "smoke_tim_data.h",
+           g_smokeSeed,
+           g_smokeAtSet ? smokeAt[0] : (float)(A.smoke.cfg.field_14 / 4096.0),
+           g_smokeAtSet ? smokeAt[1] : (float)(-(double)A.smoke.cfg.field_8 / 4096.0),
+           g_smokeAtSet ? smokeAt[2] : (float)(-(double)A.smoke.cfg.field_18 / 4096.0),
+           g_smokeAtSet ? " (debug --smoke-at origin)" : " (the verbatim emitter origin)");
 #ifdef LIVELY_PLAYER
-    /* W82/W83 (the W77 fire pattern): keep the CLI verdicts for the live
-     * scene switch — a switched room re-applies them exactly like a
-     * fresh boot of it would. */
-    g_lp_glass_forced = glassForced;
-    g_lp_acid_forced  = acidForced;
-    g_lp_smoke_forced = smokeForced;
+    g_lp_smoke_forced = smokeForced;    /* W83: same */
 #endif
     /* the env light anchors to the virtual camera (HERO, per the task
      * spec); establish the initial env state (the engine runs
@@ -6007,7 +6202,6 @@ int main(int argc, char **argv) {
     camdat_free(&cd);
     return 0;
 }
-
 
 
 

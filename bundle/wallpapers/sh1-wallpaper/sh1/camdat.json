@@ -2714,16 +2714,16 @@
   },
   {
    "file": "DR01FE.glb",
-   "addedAt": "2026-12-02T00:00:00.000Z",
+   "addedAt": "2026-11-21T21:31:24.000Z",
    "bounds": {
     "min": [
-     -0.2,
+     40.0,
      -0.5,
-     -0.16
+     40.0
     ],
     "max": [
-     64.02,
-     5.01,
+     64.0,
+     5.0,
      64.0
     ]
    },
@@ -2744,34 +2744,890 @@
     "particles": true,
     "engine": true,
     "dayEnv": 6,
-    "nightEnv": 3
+    "nightEnv": 3,
+    "animsDemo": true
    },
    "tracks": [
     {
-     "id": "water-ripples",
-     "name": "water ripples ambient",
+     "id": "channelpan",
+     "name": "Water channel pan (the DR_WAVE floor + the glint column)",
      "type": "line",
      "enabled": true,
      "fovDeg": 55,
      "loopMode": "pingPong",
      "start": [
-      55.5,
-      2.2,
-      55.0
+      49.0,
+      2.0,
+      58.0
      ],
      "end": [
-      54.9,
-      2.1,
-      54.4
+      53.0,
+      1.6,
+      58.0
      ],
-     "speedMS": 0.06,
+     "speedMS": 0.25,
      "lookMode": "point",
      "lookAt": [
-      48.5,
-      0.5,
-      50.0
+      53.0,
+      -0.6,
+      47.0
      ],
-     "durationSec": 60.0
+     "durationSec": 60
+    },
+    {
+     "id": "waterlook",
+     "name": "Water surface closeup (the dappled DR_WAVE pattern)",
+     "type": "fixed",
+     "enabled": false,
+     "fovDeg": 55,
+     "position": [
+      51.0,
+      2.6,
+      55.0
+     ],
+     "yawDeg": 0,
+     "pitchDeg": -55,
+     "durationSec": 30
+    },
+    {
+     "id": "glintview",
+     "name": "Flashlight glint on the water (light faces the camera)",
+     "type": "fixed",
+     "enabled": false,
+     "fovDeg": 55,
+     "position": [
+      49.0,
+      2.0,
+      58.0
+     ],
+     "yawDeg": 35,
+     "pitchDeg": -18,
+     "durationSec": 30
+    }
+   ]
+  },
+  {
+   "file": "HP00FF.glb",
+   "addedAt": "2026-12-01T00:00:00.000Z",
+   "bounds": {
+    "min": [
+     17.488,
+     -0.012,
+     15.902
+    ],
+    "max": [
+     25.598,
+     5.602,
+     19.902
+    ]
+   },
+   "fogon": true,
+   "nighton": false,
+   "flashlighton": false,
+   "env": {
+    "pair": [
+     2,
+     2
+    ],
+    "weatherTarget": 1,
+    "bootWeather": -1,
+    "lensFlare": 0,
+    "flashlightOn": false,
+    "psxWobble": true,
+    "dither": true,
+    "particles": true,
+    "engine": true,
+    "dayEnv": 2,
+    "nightEnv": 7
+   },
+   "tracks": [
+    {
+     "id": "fixed_hp00ff",
+     "name": "HP00FF room-center fixed",
+     "type": "fixed",
+     "enabled": true,
+     "fovDeg": 58,
+     "loopMode": "loop",
+     "position": [
+      19.759,
+      3.595,
+      17.902
+     ],
+     "yawDeg": -90.0,
+     "pitchDeg": 0.0,
+     "yawSpeedDegS": 0.6,
+     "pitchSpeedDegS": 0,
+     "durationSec": 0
+    }
+   ]
+  },
+  {
+   "file": "HP0000.glb",
+   "addedAt": "2026-12-01T00:00:00.000Z",
+   "bounds": {
+    "min": [
+     10.398,
+     -0.012,
+     -34.402
+    ],
+    "max": [
+     23.301,
+     3.602,
+     -8.391
+    ]
+   },
+   "fogon": true,
+   "nighton": false,
+   "flashlighton": false,
+   "env": {
+    "pair": [
+     2,
+     2
+    ],
+    "weatherTarget": 1,
+    "bootWeather": -1,
+    "lensFlare": 0,
+    "flashlightOn": false,
+    "psxWobble": true,
+    "dither": true,
+    "particles": true,
+    "engine": true,
+    "dayEnv": 2,
+    "nightEnv": 7
+   },
+   "tracks": [
+    {
+     "id": "fixed_hp0000",
+     "name": "HP0000 room-center fixed",
+     "type": "fixed",
+     "enabled": true,
+     "fovDeg": 58,
+     "loopMode": "loop",
+     "position": [
+      16.85,
+      2.595,
+      -27.119
+     ],
+     "yawDeg": -0.0,
+     "pitchDeg": 0.0,
+     "yawSpeedDegS": 0.6,
+     "pitchSpeedDegS": 0,
+     "durationSec": 0
+    }
+   ]
+  },
+  {
+   "file": "HP0001.glb",
+   "addedAt": "2026-12-01T00:00:00.000Z",
+   "bounds": {
+    "min": [
+     -5.449,
+     -2.5,
+     -61.656
+    ],
+    "max": [
+     23.504,
+     3.602,
+     4.5
+    ]
+   },
+   "fogon": true,
+   "nighton": false,
+   "flashlighton": false,
+   "env": {
+    "pair": [
+     2,
+     2
+    ],
+    "weatherTarget": 1,
+    "bootWeather": -1,
+    "lensFlare": 0,
+    "flashlightOn": false,
+    "psxWobble": true,
+    "dither": true,
+    "particles": true,
+    "engine": true,
+    "dayEnv": 2,
+    "nightEnv": 7
+   },
+   "tracks": [
+    {
+     "id": "fixed_hp0001",
+     "name": "HP0001 room-center fixed",
+     "type": "fixed",
+     "enabled": true,
+     "fovDeg": 58,
+     "loopMode": "loop",
+     "position": [
+      9.027,
+      1.351,
+      -43.132
+     ],
+     "yawDeg": -0.0,
+     "pitchDeg": 0.0,
+     "yawSpeedDegS": 0.6,
+     "pitchSpeedDegS": 0,
+     "durationSec": 0
+    }
+   ]
+  },
+  {
+   "file": "HP01FF.glb",
+   "addedAt": "2026-12-01T00:00:00.000Z",
+   "bounds": {
+    "min": [
+     59.398,
+     -0.012,
+     12.398
+    ],
+    "max": [
+     64.5,
+     3.602,
+     28.398
+    ]
+   },
+   "fogon": true,
+   "nighton": false,
+   "flashlighton": false,
+   "env": {
+    "pair": [
+     2,
+     2
+    ],
+    "weatherTarget": 1,
+    "bootWeather": -1,
+    "lensFlare": 0,
+    "flashlightOn": false,
+    "psxWobble": true,
+    "dither": true,
+    "particles": true,
+    "engine": true,
+    "dayEnv": 2,
+    "nightEnv": 7
+   },
+   "tracks": [
+    {
+     "id": "fixed_hp01ff",
+     "name": "HP01FF room-center fixed",
+     "type": "fixed",
+     "enabled": true,
+     "fovDeg": 58,
+     "loopMode": "loop",
+     "position": [
+      61.949,
+      2.595,
+      16.878
+     ],
+     "yawDeg": -0.0,
+     "pitchDeg": 0.0,
+     "yawSpeedDegS": 0.6,
+     "pitchSpeedDegS": 0,
+     "durationSec": 0
+    }
+   ]
+  },
+  {
+   "file": "HP0101.glb",
+   "addedAt": "2026-12-01T00:00:00.000Z",
+   "bounds": {
+    "min": [
+     -5.699,
+     -2.602,
+     -62.398
+    ],
+    "max": [
+     63.301,
+     3.602,
+     5.57
+    ]
+   },
+   "fogon": true,
+   "nighton": false,
+   "flashlighton": false,
+   "env": {
+    "pair": [
+     2,
+     2
+    ],
+    "weatherTarget": 1,
+    "bootWeather": -1,
+    "lensFlare": 0,
+    "flashlightOn": false,
+    "psxWobble": true,
+    "dither": true,
+    "particles": true,
+    "engine": true,
+    "dayEnv": 2,
+    "nightEnv": 7
+   },
+   "tracks": [
+    {
+     "id": "fixed_hp0101",
+     "name": "HP0101 room-center fixed",
+     "type": "fixed",
+     "enabled": true,
+     "fovDeg": 58,
+     "loopMode": "loop",
+     "position": [
+      13.621,
+      1.3,
+      -28.414
+     ],
+     "yawDeg": -90.0,
+     "pitchDeg": 0.0,
+     "yawSpeedDegS": 0.6,
+     "pitchSpeedDegS": 0,
+     "durationSec": 0
+    }
+   ]
+  },
+  {
+   "file": "HP02FF.glb",
+   "addedAt": "2026-12-01T00:00:00.000Z",
+   "bounds": {
+    "min": [
+     94.602,
+     -0.0,
+     17.301
+    ],
+    "max": [
+     101.199,
+     3.602,
+     23.699
+    ]
+   },
+   "fogon": true,
+   "nighton": false,
+   "flashlighton": false,
+   "env": {
+    "pair": [
+     2,
+     2
+    ],
+    "weatherTarget": 1,
+    "bootWeather": -1,
+    "lensFlare": 0,
+    "flashlightOn": false,
+    "psxWobble": true,
+    "dither": true,
+    "particles": true,
+    "engine": true,
+    "dayEnv": 2,
+    "nightEnv": 7
+   },
+   "tracks": [
+    {
+     "id": "fixed_hp02ff",
+     "name": "HP02FF room-center fixed",
+     "type": "fixed",
+     "enabled": true,
+     "fovDeg": 58,
+     "loopMode": "loop",
+     "position": [
+      96.449,
+      2.601,
+      20.5
+     ],
+     "yawDeg": -90.0,
+     "pitchDeg": 0.0,
+     "yawSpeedDegS": 0.6,
+     "pitchSpeedDegS": 0,
+     "durationSec": 0
+    }
+   ]
+  },
+  {
+   "file": "HP0200.glb",
+   "addedAt": "2026-12-01T00:00:00.000Z",
+   "bounds": {
+    "min": [
+     96.992,
+     -2.0,
+     -21.402
+    ],
+    "max": [
+     105.102,
+     3.602,
+     -17.402
+    ]
+   },
+   "fogon": true,
+   "nighton": false,
+   "flashlighton": false,
+   "env": {
+    "pair": [
+     2,
+     2
+    ],
+    "weatherTarget": 1,
+    "bootWeather": -1,
+    "lensFlare": 0,
+    "flashlightOn": false,
+    "psxWobble": true,
+    "dither": true,
+    "particles": true,
+    "engine": true,
+    "dayEnv": 2,
+    "nightEnv": 7
+   },
+   "tracks": [
+    {
+     "id": "fixed_hp0200",
+     "name": "HP0200 room-center fixed",
+     "type": "fixed",
+     "enabled": true,
+     "fovDeg": 58,
+     "loopMode": "loop",
+     "position": [
+      99.263,
+      1.601,
+      -19.402
+     ],
+     "yawDeg": -90.0,
+     "pitchDeg": 0.0,
+     "yawSpeedDegS": 0.6,
+     "pitchSpeedDegS": 0,
+     "durationSec": 0
+    }
+   ]
+  },
+  {
+   "file": "HP0201.glb",
+   "addedAt": "2026-12-01T00:00:00.000Z",
+   "bounds": {
+    "min": [
+     -7.25,
+     -3.602,
+     -61.41
+    ],
+    "max": [
+     103.602,
+     3.602,
+     7.367
+    ]
+   },
+   "fogon": true,
+   "nighton": false,
+   "flashlighton": false,
+   "env": {
+    "pair": [
+     2,
+     2
+    ],
+    "weatherTarget": 1,
+    "bootWeather": -1,
+    "lensFlare": 0,
+    "flashlightOn": false,
+    "psxWobble": true,
+    "dither": true,
+    "particles": true,
+    "engine": true,
+    "dayEnv": 2,
+    "nightEnv": 7
+   },
+   "tracks": [
+    {
+     "id": "fixed_hp0201",
+     "name": "HP0201 room-center fixed",
+     "type": "fixed",
+     "enabled": true,
+     "fovDeg": 58,
+     "loopMode": "loop",
+     "position": [
+      23.788,
+      0.8,
+      -27.021
+     ],
+     "yawDeg": -90.0,
+     "pitchDeg": 0.0,
+     "yawSpeedDegS": 0.6,
+     "pitchSpeedDegS": 0,
+     "durationSec": 0
+    }
+   ]
+  },
+  {
+   "file": "ERFCFD.glb",
+   "addedAt": "2026-12-01T00:00:00.000Z",
+   "bounds": {
+    "min": [
+     -141.602,
+     -0.012,
+     96.0
+    ],
+    "max": [
+     -136.699,
+     3.602,
+     100.898
+    ]
+   },
+   "fogon": true,
+   "nighton": true,
+   "flashlighton": true,
+   "env": {
+    "pair": [
+     7,
+     4
+    ],
+    "weatherTarget": 0,
+    "bootWeather": 0,
+    "lensFlare": 0,
+    "flashlightOn": true,
+    "psxWobble": true,
+    "dither": true,
+    "particles": true,
+    "engine": true,
+    "dayEnv": 7,
+    "nightEnv": 4
+   },
+   "tracks": [
+    {
+     "id": "fixed_erfcfd",
+     "name": "ERFCFD room-center fixed",
+     "type": "fixed",
+     "enabled": true,
+     "fovDeg": 58,
+     "loopMode": "loop",
+     "position": [
+      -140.376,
+      2.395,
+      98.4
+     ],
+     "yawDeg": -90.0,
+     "pitchDeg": 0.0,
+     "yawSpeedDegS": 0.6,
+     "pitchSpeedDegS": 0,
+     "durationSec": 0
+    }
+   ]
+  },
+  {
+   "file": "ERFCFE.glb",
+   "addedAt": "2026-12-01T00:00:00.000Z",
+   "bounds": {
+    "min": [
+     -142.512,
+     -0.012,
+     55.902
+    ],
+    "max": [
+     -134.402,
+     5.602,
+     59.902
+    ]
+   },
+   "fogon": true,
+   "nighton": true,
+   "flashlighton": true,
+   "env": {
+    "pair": [
+     7,
+     4
+    ],
+    "weatherTarget": 0,
+    "bootWeather": 0,
+    "lensFlare": 0,
+    "flashlightOn": true,
+    "psxWobble": true,
+    "dither": true,
+    "particles": true,
+    "engine": true,
+    "dayEnv": 7,
+    "nightEnv": 4
+   },
+   "tracks": [
+    {
+     "id": "fixed_erfcfe",
+     "name": "ERFCFE room-center fixed",
+     "type": "fixed",
+     "enabled": true,
+     "fovDeg": 58,
+     "loopMode": "loop",
+     "position": [
+      -140.402,
+      3.401,
+      57.902
+     ],
+     "yawDeg": -90.0,
+     "pitchDeg": 0.0,
+     "yawSpeedDegS": 0.6,
+     "pitchSpeedDegS": 0,
+     "durationSec": 0
+    }
+   ]
+  },
+  {
+   "file": "ERFCFF.glb",
+   "addedAt": "2026-12-01T00:00:00.000Z",
+   "bounds": {
+    "min": [
+     -141.602,
+     -5.352,
+     -4.352
+    ],
+    "max": [
+     5.051,
+     3.602,
+     23.602
+    ]
+   },
+   "fogon": true,
+   "nighton": true,
+   "flashlighton": true,
+   "env": {
+    "pair": [
+     7,
+     4
+    ],
+    "weatherTarget": 0,
+    "bootWeather": 0,
+    "lensFlare": 0,
+    "flashlightOn": true,
+    "psxWobble": true,
+    "dither": true,
+    "particles": true,
+    "engine": true,
+    "dayEnv": 7,
+    "nightEnv": 4
+   },
+   "tracks": [
+    {
+     "id": "fixed_erfcff",
+     "name": "ERFCFF room-center fixed",
+     "type": "fixed",
+     "enabled": true,
+     "fovDeg": 58,
+     "loopMode": "loop",
+     "position": [
+      -140.0,
+      2.401,
+      18.4
+     ],
+     "yawDeg": -0.0,
+     "pitchDeg": 0.0,
+     "yawSpeedDegS": 0.6,
+     "pitchSpeedDegS": 0,
+     "durationSec": 0
+    }
+   ]
+  },
+  {
+   "file": "ERFDFD.glb",
+   "addedAt": "2026-12-01T00:00:00.000Z",
+   "bounds": {
+    "min": [
+     -104.699,
+     -3.199,
+     86.902
+    ],
+    "max": [
+     -98.09,
+     3.602,
+     101.551
+    ]
+   },
+   "fogon": true,
+   "nighton": true,
+   "flashlighton": true,
+   "env": {
+    "pair": [
+     7,
+     4
+    ],
+    "weatherTarget": 0,
+    "bootWeather": 0,
+    "lensFlare": 0,
+    "flashlightOn": true,
+    "psxWobble": true,
+    "dither": true,
+    "particles": true,
+    "engine": true,
+    "dayEnv": 7,
+    "nightEnv": 4
+   },
+   "tracks": [
+    {
+     "id": "fixed_erfdfd",
+     "name": "ERFDFD room-center fixed",
+     "type": "fixed",
+     "enabled": true,
+     "fovDeg": 58,
+     "loopMode": "loop",
+     "position": [
+      -101.145,
+      2.395,
+      90.802
+     ],
+     "yawDeg": -0.0,
+     "pitchDeg": 0.0,
+     "yawSpeedDegS": 0.6,
+     "pitchSpeedDegS": 0,
+     "durationSec": 0
+    }
+   ]
+  },
+  {
+   "file": "ERFEFD.glb",
+   "addedAt": "2026-12-01T00:00:00.000Z",
+   "bounds": {
+    "min": [
+     -61.801,
+     -3.199,
+     89.598
+    ],
+    "max": [
+     -55.102,
+     3.602,
+     108.91
+    ]
+   },
+   "fogon": true,
+   "nighton": true,
+   "flashlighton": true,
+   "env": {
+    "pair": [
+     7,
+     4
+    ],
+    "weatherTarget": 0,
+    "bootWeather": 0,
+    "lensFlare": 0,
+    "flashlightOn": true,
+    "psxWobble": true,
+    "dither": true,
+    "particles": true,
+    "engine": true,
+    "dayEnv": 7,
+    "nightEnv": 4
+   },
+   "tracks": [
+    {
+     "id": "fixed_erfefd",
+     "name": "ERFEFD room-center fixed",
+     "type": "fixed",
+     "enabled": true,
+     "fovDeg": 58,
+     "loopMode": "loop",
+     "position": [
+      -58.656,
+      2.395,
+      94.6
+     ],
+     "yawDeg": -0.0,
+     "pitchDeg": 0.0,
+     "yawSpeedDegS": 0.6,
+     "pitchSpeedDegS": 0,
+     "durationSec": 0
+    }
+   ]
+  },
+  {
+   "file": "ERFEFE.glb",
+   "addedAt": "2026-12-01T00:00:00.000Z",
+   "bounds": {
+    "min": [
+     -64.91,
+     -2.0,
+     58.398
+    ],
+    "max": [
+     -56.801,
+     3.602,
+     62.398
+    ]
+   },
+   "fogon": true,
+   "nighton": true,
+   "flashlighton": true,
+   "env": {
+    "pair": [
+     7,
+     4
+    ],
+    "weatherTarget": 0,
+    "bootWeather": 0,
+    "lensFlare": 0,
+    "flashlightOn": true,
+    "psxWobble": true,
+    "dither": true,
+    "particles": true,
+    "engine": true,
+    "dayEnv": 7,
+    "nightEnv": 4
+   },
+   "tracks": [
+    {
+     "id": "fixed_erfefe",
+     "name": "ERFEFE room-center fixed",
+     "type": "fixed",
+     "enabled": true,
+     "fovDeg": 58,
+     "loopMode": "loop",
+     "position": [
+      -62.883,
+      1.401,
+      60.398
+     ],
+     "yawDeg": -90.0,
+     "pitchDeg": 0.0,
+     "yawSpeedDegS": 0.6,
+     "pitchSpeedDegS": 0,
+     "durationSec": 0
+    }
+   ]
+  },
+  {
+   "file": "ERFEFF.glb",
+   "addedAt": "2026-12-01T00:00:00.000Z",
+   "bounds": {
+    "min": [
+     -65.102,
+     -0.012,
+     15.102
+    ],
+    "max": [
+     -58.199,
+     3.602,
+     29.711
+    ]
+   },
+   "fogon": true,
+   "nighton": true,
+   "flashlighton": true,
+   "env": {
+    "pair": [
+     7,
+     4
+    ],
+    "weatherTarget": 0,
+    "bootWeather": 0,
+    "lensFlare": 0,
+    "flashlightOn": true,
+    "psxWobble": true,
+    "dither": true,
+    "particles": true,
+    "engine": true,
+    "dayEnv": 7,
+    "nightEnv": 4
+   },
+   "tracks": [
+    {
+     "id": "fixed_erfeff",
+     "name": "ERFEFF room-center fixed",
+     "type": "fixed",
+     "enabled": true,
+     "fovDeg": 58,
+     "loopMode": "loop",
+     "position": [
+      -61.6,
+      2.401,
+      18.699
+     ],
+     "yawDeg": -0.0,
+     "pitchDeg": 0.0,
+     "yawSpeedDegS": 0.6,
+     "pitchSpeedDegS": 0,
+     "durationSec": 0
     }
    ]
   }
