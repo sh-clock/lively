@@ -13,6 +13,193 @@ static void frame_alloc(Frame *fb, int w, int h) {
     fb->z   = (float *)malloc((size_t)w * h * 4);
 }
 
+/* ---- W78: THE AUTHENTIC 4:3 PRESENTATION (the PS1 display pixel aspect) ---
+ * THE PS1 DISPLAY FACTS: the console's NTSC progressive mode is a 320x224
+ * framebuffer (SCREEN_WIDTH=320 x FRAMEBUFFER_HEIGHT_PROGRESSIVE=224 —
+ * screen/data.h:11/:17; Screen_Init(SCREEN_WIDTH,false) at game_main.c:81 ->
+ * gsScreenHeight=224 (draw.c:35); BOTH GsDISPENV.screen.h and GsDRAWENV.clip.h
+ * are 224 — draw.c:42-43; SetGeomScreen(gsScreenHeight) at vc_util.c:22) shown
+ * on a 4:3 TV. The GTE
+ * projection is SQUARE-PIXEL — ONE focal length H = gsScreenHeight serves
+ * both axes (RTPS: Sx = UNR*IR1 + OFX, Sy = UNR*IR2 + OFY; the horizontal
+ * extent simply follows from the 320 columns), so the stored image has the
+ * storage aspect 320/224 = 10/7 = 1.4286 and the 4:3 display stretches it:
+ *     pixel aspect ratio PAR = (4/3) / (320/224) = 0.9333
+ * i.e. every displayed pixel is 240/224 = 1.0714x (7.14 %) TALLER than wide.
+ * A 320x224 PNG viewed 1:1 (or stretched to its own 10:7 shape) and a 16:9
+ * render are therefore NOT the authentic presentation.
+ *
+ * THE PRESENTATION: the engine raster STAYS 320x224 (the renderer is not
+ * touched — the projection above is the engine's own); this resampler puts
+ * that frame onto a 4:3 canvas with NEAREST sampling (the crisp console
+ * pixels — no filtering, no new colors). Output pixel (X,Y) takes source
+ * pixel (floor(X*w/outW), floor(Y*h/outH)) — the integer-exact nearest
+ * neighbor. At the default 640x480: sx = 640/320 = 2.0, sy = 480/224 =
+ * 2.1428 — every source column becomes 2 output columns, every source row
+ * 2 or 3 output rows (480 = 224*2 + 32: 32 of the 224 rows take a third
+ * row) — the pixels are taller than wide, exactly the console display.    */
+static int frame_scale_nearest(const Frame *fb, int outW, int outH,
+                                uint8_t *outRgb) {
+    if (!fb || !fb->rgb || outW < 1 || outH < 1 || !outRgb) return 0;
+    int *colMap = (int *)malloc(sizeof(int) * (size_t)outW);
+    if (!colMap) return 0;    /* W80-a2: caller falls back to the raw frame */
+    for (int x = 0; x < outW; x++)
+        colMap[x] = (int)((int64_t)x * fb->w / outW);
+    for (int y = 0; y < outH; y++) {
+        const uint8_t *srcRow = fb->rgb +
+            (size_t)((int64_t)y * fb->h / outH) * (size_t)fb->w * 3;
+        uint8_t *dstRow = outRgb + (size_t)y * (size_t)outW * 3;
+        for (int x = 0; x < outW; x++) {
+            const uint8_t *s = srcRow + (size_t)colMap[x] * 3;
+            dstRow[0] = s[0]; dstRow[1] = s[1]; dstRow[2] = s[2];
+            dstRow += 3;
+        }
+    }
+    free(colMap);
+    return 1;
+}
+
+/* W80 — THE AUTHENTIC 480i INTERLACED PRESENTATION (--interlace).
+ *
+ * THE EVIDENCE (does SH1 ever ship 480i? YES — but never for the 3D
+ * rooms): the game's own Screen_Init(w, isInterlaced) switches the GPU
+ * between the progressive room framebuffer and a 448-row interlaced
+ * framebuffer — GsInitGraph2(w, FRAMEBUFFER_HEIGHT_INTERLACED=448,
+ * isInterlaced|(1<<2) [GsINTER|GsOFSGPU], 1, 0) + GsDefDispBuff2(0, 32,
+ * 0, isInterlaced ? 32 : 256) (draw.c:32-44); the interlaced height is
+ * FRAMEBUFFER_HEIGHT_INTERLACED = 224*2 = 448 rows at VRAM y=32
+ * (SCREEN_FRAMEBUFFER_Y_INTERLACED/SCREEN_DISPBUFF_Y_INTERLACED = 32,
+ * data.h:17/20/26/33).  SH1's 480i screens: the Konami boot logo at
+ * 640x448 (b_konami.c:33 Screen_Init(SCREEN_WIDTH*2, true)), the
+ * staff-roll credits at 512x448 (credits.c:215), the item inspection
+ * screens at 320x448 (item_screens_2.c:115-117/278-280 — entering even
+ * clears the 448-row buffer to black first, Screen_RectInterlacedClear),
+ * the title (title.c:104), the intro map0_s01 events (:798) and the FMV
+ * stream screens — every one a UI/FMV screen (60 Hz ticks,
+ * g_IntervalVBlanks=1, item_screens_2.c:119).  THE ROOMS stay
+ * progressive 320x224 for the whole game (game_main.c:81
+ * Screen_Init(SCREEN_WIDTH, false) in GameState_Init_Update; 30 Hz
+ * ticks, g_IntervalVBlanks=2, game_sys_states.c:90) — so the DEFAULT
+ * presentation stays 240p; --interlace is an opt-in mode.
+ *
+ * THE MODEL (the PS1 odd/even line behavior, swanstation):
+ *  - the display field toggles every VSync frame start in interlace
+ *    mode (gpu.cpp:933-937: m_crtc_state.interlaced_field ^= 1), and
+ *    the field scanned out during a frame is interlaced_field^1 with
+ *    the drawing phase's active_line_lsb = (Y + field)&1 (gpu.cpp:
+ *    918-921/:947-951; the display Y base 32 is even, so the parity IS
+ *    the field bit);
+ *  - the game's DR_MODE packets NEVER allow drawing to the displayed
+ *    field: SetDrawMode(p, dfe, dtd, tpage, tw)'s THIRD arg ("dtd" in
+ *    PSY-Q's libgpu.h:766) is DITHER (GP0(E1h) bit 9 / GPUSTAT bit 9)
+ *    — the draw-to-displayed-field allowance is the SECOND arg dfe
+ *    (GP0(E1h) bit 10 / GPUSTAT bit 10), and every SH1 call site passes
+ *    dfe=0, dtd=1 (dither on): fade.c:37/41, map5_s00.c:480,
+ *    map6_s04_2.c:1377, map7_s03_3.c:344/708/1119/1524/5180,
+ *    monster_incubator.c:212 — and the shipped DR_MODE code words show
+ *    it directly (fade.c:20-23: 0xE1000240 = the dither bit set, bit 10
+ *    CLEAR).  So in the 480i mode the GPU skips the DISPLAYED field's
+ *    lines (swanstation gpu.h:325-330 SkipDrawingToActiveField =
+ *    480i && !(GPUSTAT bit 10); the skip itself gpu_sw_backend.cpp:
+ *    230-233 `interlaced_rendering && active_line_lsb == (y & 1)`, fed
+ *    to every draw command, gpu_sw.cpp:628-634): each VSync's drawing
+ *    lands ONLY on the HIDDEN field's lines — the classic no-tear
+ *    interlaced flip-flop — and is scanned out at the NEXT VSync;
+ *  - each field's scanout reads every OTHER VRAM row: field F displays
+ *    the 224 lines from rows 32+F, 32+F+2, ... (gpu_sw.cpp:592-609
+ *    CopyOut15Bit(src_y = vram_top + field, ..., rows = h>>1, src_step
+ *    = 2 rows — :344-360, the interleaved-480i readout).
+ *
+ * THE PRESENTATION: the engine raster STAYS 320x224 (rooms are
+ * progressive — the renderer is untouched); the interlaced presentation
+ * is the 448-row buffer modeling VRAM rows 32..479, zeroed black at
+ * boot = the game's own entry state (Screen_RectInterlacedClear(0, 32,
+ * 320, 448, 0,0,0), item_screens_2.c:115).  Each written engine frame
+ * is one VSync drawing pass onto the HIDDEN field's lines:
+ *   frame k (VSync k, displayed field D = k&1, toggling like gpu.cpp:935):
+ *     draw  : fb line i -> buffer row 2i + (D^1)     (the dfe=0 skip)
+ *     field : the just-drawn field (D^1) is what VSync k+1 displays —
+ *             written as the 224-line field PNG `<base>_even.png` /
+ *             `<base>_odd.png` (rows (D^1), (D^1)+2, ...), named by ITS
+ *             row parity;
+ *     weave : each even-field pass completes the 448-row interleave
+ *             (the newest pass on its parity, the previous pass on the
+ *             other) — written as `<base>_480i.png`, the full interlaced
+ *             frame an emulator shows for the interlaced mode.  Two
+ *             consecutive VSyncs carrying two engine ticks interleave
+ *             them per line parity — the hardware's 480i combing.   */
+static unsigned char *g_intBuf = NULL;   /* w x (2h) content rows    */
+static int g_intW = 0, g_intH = 0;        /* the engine frame size     */
+static int g_intField = 0;                /* the DISPLAYED field parity
+                                          * (toggles per VSync, gpu.cpp:935) */
+
+static void frame_interlace_reset(void) {
+    g_intField = 0;          /* a fresh session starts at VSync 0
+                              * (displayed field parity 0)          */
+}
+
+/* draw-to-HIDDEN-field: write fb's h lines onto the 2h-row buffer's
+ * lines of parity D^1 (VRAM rows 32+2i+(D^1) — the 32-row base is even,
+ * so the VRAM-row parity IS D^1; the dfe=0 displayed-field skip,
+ * gpu_sw_backend.cpp:230-233 with SkipDrawingToActiveField, gpu.h:325).
+ * Returns the parity of the field just drawn (= the field the NEXT
+ * VSync scans out). */
+static int frame_interlace_blit(const Frame *fb) {
+    if (!fb || !fb->rgb || fb->w < 1 || fb->h < 1) return g_intField ^ 1;
+    if (g_intW != fb->w || g_intH != fb->h || !g_intBuf) {
+        free(g_intBuf);
+        g_intBuf = (unsigned char *)malloc((size_t)fb->w * fb->h * 2 * 3);
+        if (!g_intBuf) { g_intW = g_intH = 0; return g_intField ^ 1; }
+        memset(g_intBuf, 0, (size_t)fb->w * fb->h * 2 * 3);
+        g_intW = fb->w; g_intH = fb->h;
+    }
+    int F = g_intField ^ 1;  /* the HIDDEN field this pass draws on  */
+    for (int y = 0; y < fb->h; y++) {
+        memcpy(g_intBuf + (size_t)((2 * y + F) * fb->w) * 3,
+               fb->rgb + (size_t)y * fb->w * 3, (size_t)fb->w * 3);
+    }
+    g_intField ^= 1;         /* the next VSync's field (gpu.cpp:935)  */
+    return F;
+}
+
+/* the field scanout: 224 lines, every other buffer row starting at F
+ * (gpu_sw.cpp CopyOut15Bit: src_y = vram_top + field, rows = h>>1,
+ * src_step = 2 rows — the interleaved-480i readout). */
+static int frame_interlace_scanout(Frame *out, int field) {
+    if (!out || !g_intBuf || g_intW < 1 || g_intH < 1) return 0;
+    out->w = g_intW; out->h = g_intH;
+    out->rgb = (uint8_t *)malloc((size_t)g_intW * g_intH * 3);
+    out->z = (float *)malloc((size_t)g_intW * g_intH * 4);
+    if (!out->rgb || !out->z) {
+        free(out->rgb); free(out->z);
+        out->rgb = NULL; out->z = NULL; return 0;
+    }
+    for (int i = 0; i < g_intH; i++) {
+        memcpy(out->rgb + (size_t)i * g_intW * 3,
+               g_intBuf + (size_t)((2 * i + field) * g_intW) * 3,
+               (size_t)g_intW * 3);
+    }
+    return 1;
+}
+
+/* the 480i weave: the full interlaced frame = the 2h-row buffer with
+ * the newest pass's lines on its own parity rows and the previous
+ * pass's on the other — exactly the buffer the alternating blits built
+ * (the emulator's interlaced output frame interleaves the field pair
+ * the same way, gpu_sw.cpp CopyOut15Bit's field-offset dst rows). */
+static int frame_interlace_weave(Frame *out) {
+    if (!out || !g_intBuf || g_intW < 1 || g_intH < 1) return 0;
+    out->w = g_intW; out->h = g_intH * 2;
+    out->rgb = g_intBuf;
+    out->z = NULL;
+    return 1;
+}
+
+static void frame_interlace_weave_release(Frame *out) {
+    /* the weave aliases the persistent buffer — release the alias only */
+    out->rgb = NULL; out->z = NULL;
+}
+
 typedef struct {
     int ps1;            /* GTE integer snap + affine UV + 15-bit   */
     int dither;         /* ordered dither when quantizing     */
@@ -405,25 +592,87 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
              * Visible texels take the full fogged color, so STP objects
              * fade to exactly fogColor at the fog distance like the game.
              *
-             * v12 AUDIT NOTE (D2 — analyzed, deliberately NOT changed):
-             * A literal reading of Gfx_MeshDraw's STP branch
-             * (bodyprog_80056D8C.c:1157-1174: OPAQUE textured GT4 + the
+             * v12 AUDIT NOTE (D2) — W79 RESOLVED (the fog G4 over STP
+             * holes, the W75 missed-additions item). A literal reading of
+             * Gfx_MeshDraw's STP branch (bodyprog_80056D8C.c:1153-1166
+             * enum-0 / :851-869 enum!=0: OPAQUE textured GT4 + the
              * semi-trans fog G4 added LAST = drawn ON TOP over the whole
-             * quad, and DuckStation's untextured semi-trans blend applying
-             * to every pixel) suggests STP holes should also receive the
-             * additive veil (dst += fogColor*f). Implemented and tested:
-             * the change brightened the verified day street by +33/255
-             * mean RGB (VLM: "noticeably brighter and washed-out ... breaks
-             * the atmospheric immersion") — a direct contradiction of the
-             * user-verified v3 WORKING FOG ground truth (byte-compared:
-             * v11 == v3 within ~1 unit). The premise of the literal
-             * reading (which room prims carry bits1.flags & 0x8000) is NOT
-             * verifiable from the GLB — the glTF alpha channel is the
-             * converter's encoding, and the v3-verified composite matches
-             * the game. Per the v12 ZERO-REGRESSION mandate and the task
-             * book's own designation of v3 as the fog ground truth, the
-             * v11/v3 hole treatment is KEPT. See worklog v12-2. */
-            if (ta == 0) continue;   /* PSX 0x0000 hole (DuckStation: `texture_color == 0 -> return`) */
+             * quad) requires STP holes to also receive the veil — and the
+             * W75 owner ordered it in. The v12 rejection ("+33/255 mean,
+             * washed out") predates three pieces of hard evidence:
+             *   1. WHICH prims are the engine's STP class IS now known:
+             *      the ripper exports the IPD pack byte-7 STP bit
+             *      (bits1.flags & (1<<15), ipd2gltf.py:196-199) as the
+             *      material-name suffix `_STP` — the ONLY THRF9FD
+             *      hole-bearing mesh materials (THR0004F_pal14_STP,
+             *      THR7201F_pal0_STP, THR7201H_pal3/4_STP). The engine
+             *      class is per-prim data, not a guess.
+             *   2. The class-B (non-STP) fog branch (:870-879/:1171-1179:
+             *      setSemiTrans(poly3,1); addPrim(poly3); addPrim(veil)
+             *      -> LIFO: veil UNDER the semi-trans GT4) has its texels
+             *      blend B+V+F ONLY where the CLUT entry carries the STP
+             *      bit — and every plain THRF9FD palette row was decoded
+             *      from the shipped TIMs: ALL 16 entries STP-set, zero
+             *      0x0000 (no holes, every texel blends -> the fused
+             *      F+V composite above stays exactly right for class B).
+             *      The _STP materials' rows are the inverse: STP-clear
+             *      colors + one 0x0000 hole entry — the opaque GT4 + the
+             *      veil ON TOP class.
+             *   3. The veil G4's own blend: untextured semi-trans ALWAYS
+             *      blends (swanstation gpu_sw_backend.cpp:147,156 — `||
+             *      !texture_enable`), its ABR comes from the draw mode the
+             *      DR_MODE sets right before it in the OT draw order
+             *      (SetDrawMode(mode, 0, dtd=1, tpage 32), billboard.c:
+             *      303-335 / bodyprog_80055028.c:130-131/164-165 — tpage
+             *      0x20 bits 5-6 = 01 = ABR-1 BackgroundPlusForeground,
+             *      DITHER ON) — the additive, dithered veil this raster
+             *      already composites on texels. The G4's corners are the
+             *      GT4's own corners, so its coverage IS the GT4's two
+             *      triangles (the same split) — the veil lands on every
+             *      covered pixel INCLUDING the 0x0000 holes, where the
+             *      framebuffer still holds the farther-bucket background:
+             *      hole = min(31, B5 + V5), the SAME per-pixel veil value
+             *      (dither LUT quantize8(ocol)) the texels take.
+             * The billboard MASK class gets the identical treatment
+             * (Gfx_BillboardDraw billboard.c:303-335: the semi-trans veil
+             * G4 addPrim'd after the leaf GT4 = drawn ON TOP over the
+             * whole diamond incl. its ~67.6% 0x0000 holes). The water
+             * family is exempt (func_80059E34 replaces the veil draw —
+             * ocol = 0 there, so the zero-veil test below skips them). */
+            if (ta == 0) {
+                /* PSX 0x0000 hole (DuckStation: `texture_color == 0 ->
+                 * return`) — plus the fog G4 veil over it when the fog
+                 * branch emitted one (veil != 0), the engine's OT order:
+                 * the GT4 first, then the veil G4 on top of the hole. */
+                if (orr | og | ob) {
+                    if (quantize) {
+                        /* the veil G4's own two-step form: the gouraud
+                         * color through the dither LUT
+                         * (s_dither_lut[dy][dx][color], the untextured
+                         * path gpu_sw_backend.cpp:148-150), then the
+                         * ABR-1 saturating 5-bit add (:170-178)          */
+                        int v5r = quantize8(orr, dither, x, y) >> 3;
+                        int v5g = quantize8(og, dither, x, y) >> 3;
+                        int v5b = quantize8(ob, dither, x, y) >> 3;
+                        uint8_t *dp = fb->rgb + pi * 3;
+                        int or5 = (dp[0] >> 3) + v5r; if (or5 > 31) or5 = 31;
+                        int og5 = (dp[1] >> 3) + v5g; if (og5 > 31) og5 = 31;
+                        int ob5 = (dp[2] >> 3) + v5b; if (ob5 > 31) ob5 = 31;
+                        dp[0] = (uint8_t)((or5 << 3) | (or5 >> 2));
+                        dp[1] = (uint8_t)((og5 << 3) | (og5 >> 2));
+                        dp[2] = (uint8_t)((ob5 << 3) | (ob5 >> 2));
+                    } else {
+                        /* modern (non-15-bit-framebuffer) mode: the fused
+                         * 8-bit composite of the same add — no GPU
+                         * counterpart to be faithful to                    */
+                        int r = (int)fb->rgb[pi * 3 + 0] + orr;
+                        int g = (int)fb->rgb[pi * 3 + 1] + og;
+                        int b = (int)fb->rgb[pi * 3 + 2] + ob;
+                        fb_put(fb, x, y, r, g, b, quantize, dither);
+                    }
+                }
+                continue;
+            }
             /* v15: painter's algorithm — the opaque depth write is now
              * UNCONDITIONAL (last-drawn covering quad wins, exactly like
              * the engine's OT paint-over); it never gates visibility.

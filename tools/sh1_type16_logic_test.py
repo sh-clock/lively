@@ -120,6 +120,8 @@ static volatile int g_lp_scene_reload = 0;
 static int  g_lp_prop_fog = -1, g_lp_prop_snow = -1;
 static int  g_lp_prop_dither = -1, g_lp_prop_wobble = -1;
 static int  g_lp_prop_flashlight = -1;
+static int  g_lp_prop_vcam = -1;      /* W87-c: the live vcam toggle slot */
+static int  g_lp_prop_mapdata = -1;   /* W87-c: the mapdata debug overlay slot */
 static int  g_lp_prop_pair0 = -1, g_lp_prop_pair1 = -1;
 __SCENES__
 #define LP_SCENE_COUNT (int)(sizeof(g_lp_scenes)/sizeof(g_lp_scenes[0]))

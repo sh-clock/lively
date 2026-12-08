@@ -266,7 +266,7 @@ static void sh_billboard_colors(const ShEnv *env, const int anchorQ8[3],
         if (var_a1 > 64) var_a1 = 64;             /* dead engine clamp */
         for (int c = 0; c < 3; c++) {
             int sum = env->field_24[c] + ((env->worldTintColor[c] * var_a1) >> 7);
-            bk[c] = ((int)(((int64_t)sum * fogAlpha) >> 12)) * 16;  /* SetBackColor: BK = arg<<4; the <<4-on-negative is UB (w62-B F1) — *16 bit-identical */  /* SetBackColor: BK = arg<<4 */
+            bk[c] = ((int)(((int64_t)sum * fogAlpha) >> 12)) * 16;  /* SetBackColor: BK = arg<<4; the <<4-on-negative is UB (w62-B F1) — *16 bit-identical */
         }
     } else {
         /* func_8005A838 (enum-2 directional): light source = field_28

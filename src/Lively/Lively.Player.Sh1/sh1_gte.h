@@ -37,7 +37,7 @@
 /*             the >>16 TRUNCATION of MAC0 clamped to [-1024,1023].            */
 /*   sz_out    SZ3 — u16, z>>12 clamped to [0,0xFFFF] (the fog/depth feed).  */
 /*                                                                            */
-/* The SZ/SXY FIFO companions (SZ0..2, SXY0/1) are a consumer concern: the    */
+/* The SZ/SXY FIFO companions (SZ1..2, SXY0/1) are a consumer concern: the    */
 /* game's gte_stsz3/gte_stsxy3c (func_80057B7C:537-538) read back the three   */
 /* most recent pushes, which for the RTPT trio are just the three consecutive */
 /* per-vertex outputs of this function.                                       */
@@ -73,8 +73,9 @@ void sh1_gte_rtps(int16_t vx, int16_t vy, int16_t vz,
 /*   stored Q12_TO_Q8 (= >>4, fixed_point.h:399-400) in Vw_SetLookAtMatrix      */
 /*   (vw_main.c:59-61); the object translation sits on the same Q8 world grid */
 /*   (s_WorldObject position bitfields, world_object.h:27-38; the grid cell   */
-/*   stride is 10240 = Q8(40 m) — terrain.h CHUNK_SIZE / world_map.c /         */
-/*   ipd2gltf.py:319-329 MAP_CELL). The view translation is composed by        */
+/*   stride is 10240 = Q8(40 m) — CHUNK_SIZE 40.0f (formats/ipd.h:19) used  */
+/*   as Q8(CHUNK_SIZE) in world/map.c:515-516; ipd2gltf.py:318-329            */
+/*   SCALE/MAP_CELL). The view translation is composed by                    */
 /*   Vw_CoordToWorldAndViewMatrices (vw_calc.c:415-417: worldMat.t -= cam t,   */
 /*   Q8-Q8) and Vw_MultiplyAndTransformMatrix's tail (:277-279): gte_ldlvl     */
 /*   (inline_c.h:112-117 — lwc2 into IR1..3: each s32 t component enters      */

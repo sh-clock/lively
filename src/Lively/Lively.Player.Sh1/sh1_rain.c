@@ -743,6 +743,11 @@ typedef struct {
     int useFixed;
     v3 eye, target;
     float fovDeg;
+    struct Sh1DmsPlayer *cut;   /* W80: the DMS cutscene source (--cutscene) —
+                                 * playback_step advances g_Cutscene_Timer and
+                                 * refreshes eye/target/fovDeg per tick BEFORE
+                                 * the static branch reads them, so the DMS
+                                 * camera rides this same override path */
 } CamOverrideFixed;
 
 /* snow camera source: during PLAYBACK the engine samples the ACTUAL view

@@ -1,3 +1,115 @@
+/* ==================================================================== */
+/* W78 — THE AUTHENTIC 4:3 PRESENTATION (--aspect43)                     */
+/* The PS1 shows the 320x224 NTSC progressive framebuffer on a 4:3 TV: the */
+/* pixel aspect ratio is (4/3)/(320/224) = 0.9333 (pixels 7.14 % taller    */
+/* than wide — the full derivation at frame_scale_nearest, sh1_raster.c).  */
+/* The engine raster stays 320x224; ONLY the presentation is scaled. The  */
+/* CLI sets g_presentW/H once (0 = off: every PNG carries the raw render   */
+/* resolution, the pre-W78 behavior); every frame PNG sink goes through    */
+/* write_frame_png so --shot / --r2shot / --save-final / the S key / the   */
+/* HUD snap all present identically.                                      */
+/* ==================================================================== */
+static int g_presentW = 0, g_presentH = 0;   /* the 4:3 canvas; 0 = off  */
+static int g_interlace = 0;                 /* W80: the 480i presentation
+ * (see the model block at frame_interlace_blit, sh1_raster.c)  */
+
+/* the ONE PNG sink for engine frames: the raw render-res frame, or the
+ * 4:3 nearest-neighbor presentation when --aspect43 is on (1 = written).
+ *
+ * W80 --interlace: the authentic 480i presentation (the game's own
+ * interlaced screens — b_konami.c:33 / credits.c:215 /
+ * item_screens_2.c:115-117 — run the 448-row interlaced framebuffer
+ * at VRAM y=32; the rooms stay progressive, game_main.c:81 — so this
+ * is an opt-in mode and the default render is untouched).  Every
+ * written frame is one VSync drawing pass onto the HIDDEN field's
+ * lines (the game's DR_MODEs never allow drawing to the displayed
+ * field — SetDrawMode dfe=0, so the 480i GPU skips the displayed
+ * field, gpu_sw_backend.cpp:230-233 + gpu.h:325-330), scanned out as
+ * the field PNG (every other VRAM row, gpu_sw.cpp:344-360/:592-609) —
+ * `<base>_even.png` / `<base>_odd.png`, named by the drawn field's row
+ * parity — and each even-field pass completes a full interlaced
+ * frame, also written as the 448-row weave `<base>_480i.png` (the
+ * emulator's interlaced output).  The displayed-field parity toggles
+ * per written frame (gpu.cpp:933-937), so a two-shot run at
+ * consecutive engine ticks renders the odd/even pair; two flags stay
+ * mutually exclusive (--aspect43 presents the 240p pixel aspect,
+ * --interlace the 480i field geometry — combining them needs its own
+ * 480i resampler, out of this wave's scope).                      */
+static int write_frame_png(const char *path, const Frame *fb) {
+    if (g_interlace) {
+        int field = frame_interlace_blit(fb);
+        char base[1024];
+        size_t n = strlen(path);
+        if (n >= 4 && !strcmp(path + n - 4, ".png")) {
+            if (n - 4 >= sizeof(base)) { fprintf(stderr, "path too long\n"); return 0; }
+            memcpy(base, path, n - 4); base[n - 4] = 0;
+        } else {
+            if (n >= sizeof(base)) { fprintf(stderr, "path too long\n"); return 0; }
+            strcpy(base, path);
+        }
+        char fpath[1100];
+        Frame fld;
+        if (!frame_interlace_scanout(&fld, field)) {
+            fprintf(stderr, "interlace: field scanout failed\n");
+            return 0;
+        }
+        snprintf(fpath, sizeof(fpath), "%s_%s.png", base,
+                 field ? "odd" : "even");
+        int ok = write_png_rgb(fpath, fld.rgb, fld.w, fld.h);
+        free(fld.rgb); free(fld.z);
+        if (!ok) { fprintf(stderr, "failed to write %s\n", fpath); return 0; }
+        if (field == 0) {
+            /* each EVEN-field pass completes the pair with the previous
+             * odd pass — write the full 448-row weave then (the first
+             * pass is always odd: displayed field starts at parity 0,
+             * the drawing lands on 1 — gpu_sw_backend.cpp:230-233) */
+            Frame wv;
+            if (frame_interlace_weave(&wv)) {
+                snprintf(fpath, sizeof(fpath), "%s_480i.png", base);
+                ok = write_png_rgb(fpath, wv.rgb, wv.w, wv.h);
+                frame_interlace_weave_release(&wv);
+                if (!ok) { fprintf(stderr, "failed to write %s\n", fpath); return 0; }
+            }
+        }
+        return 1;
+    }
+    if (g_presentW <= 0 || g_presentH <= 0)
+        return write_png_rgb(path, fb->rgb, fb->w, fb->h);
+    uint8_t *rgb = (uint8_t *)malloc((size_t)g_presentW * (size_t)g_presentH * 3);
+    if (!rgb) {
+        fprintf(stderr, "present: out of memory for the %dx%d 4:3 canvas\n",
+                g_presentW, g_presentH);
+        return 0;
+    }
+    if (!frame_scale_nearest(fb, g_presentW, g_presentH, rgb)) {   /* W80-a2 */
+        fprintf(stderr, "present: 4:3 scale failed (%dx%d <- %dx%d) — "
+                "writing the raw render\n", g_presentW, g_presentH, fb->w, fb->h);
+        free(rgb);
+        return write_png_rgb(path, fb->rgb, fb->w, fb->h);
+    }
+    int ok = write_png_rgb(path, rgb, g_presentW, g_presentH);
+    free(rgb);
+    return ok;
+}
+
+/* the 32bpp presentation for the window backend that cannot stretch (the
+ * raw X11 path: XPutImage is 1:1) — the SAME nearest mapping over the
+ * packed pixels, so the window shows exactly the PNG's pixels. (Win32
+ * stretches through StretchDIBits and never calls it — guarded so the
+ * MinGW build stays warning-free.) */
+#if !defined(_WIN32)
+static void present_argb_nearest(const Frame *fb, const uint32_t *argb,
+                                 int outW, int outH, uint32_t *out) {
+    for (int y = 0; y < outH; y++) {
+        const uint32_t *srcRow = argb +
+            (size_t)((int64_t)y * fb->h / outH) * (size_t)fb->w;
+        uint32_t *dstRow = out + (size_t)y * (size_t)outW;
+        for (int x = 0; x < outW; x++)
+            dstRow[x] = srcRow[(int64_t)x * fb->w / outW];
+    }
+}
+#endif
+
 static void user_light_aim(int axis, float d) {
     g_userLightHasRot = 1;           /* the first press AUTHORS the aim      */
     g_userLightRot[axis] += d;       /* pitch deg (0) / yaw deg (1)          */
@@ -165,6 +277,12 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         /* W77: the fire family restarts engine-fresh too (the same fixed
          * seed, the emitter re-primed — the R == fresh-session contract) */
         fire_reset(&A->fire);
+        /* W82: the glass family restarts engine-fresh too (the break event
+         * re-fires on the re-simulated 30 Hz grid from tick 0) */
+        glass_reset(&A->glass);
+        /* W83: the acid + smoke families restart engine-fresh too */
+        acid_reset(&A->acid);
+        smoke_reset(&A->smoke);
         /* v41-ENGFX bug 3b: the fresh-session flashlight fade + the boot
          * dt=0 prime. The restart had been carrying the env's converged
          * flashlightIntensity (4096) while a fresh session ramps 0->4096
@@ -298,9 +416,12 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         A->snow.enabled ^= 1;
         if (A->snow.enabled) snow_reset(&A->snow);
         break;
-    case K_P:     /* PSX wobble: GTE integer vertex snap (+affine+15-bit) */
+    case K_P:     /* PSX wobble: GTE fixed-point transform (+affine+15-bit) */
         A->R.opts.ps1 ^= 1; A->R.opts.linear ^= 1;
         A->R.quantize = A->R.opts.ps1;
+        /* W80-c: the toggle switches the whole pipeline, like --ps1/
+         * --modern — the GTE fixed-point transform (the console's own
+         * vertex arithmetic) rides the opts.ps1 flag with the raster. */
         break;
     case K_D:     /* v15: ordered dither (hardware default ON; D toggles) */
         A->R.dither ^= 1;
@@ -444,7 +565,7 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         char fn[512];
         ensure_dir_simple("shots");
         snprintf(fn, sizeof(fn), "shots/live_%08.2f.png", A->play.t);
-        if (write_png_rgb(fn, A->fb.rgb, A->fb.w, A->fb.h))
+        if (write_frame_png(fn, &A->fb))   /* W78: the 4:3 presentation when --aspect43 */
             printf("wrote %s\n", fn);
         else fprintf(stderr, "failed to write %s\n", fn);
         break;
@@ -497,8 +618,9 @@ static int live_save_final(LiveApp *A) {
     }
     live_render(A);
     ensure_parent_dir(A->saveFinal);
-    int ok = write_png_rgb(A->saveFinal, A->fb.rgb, A->fb.w, A->fb.h);
-    if (ok) printf("wrote %s (final frame, t=%.3f)\n", A->saveFinal, A->play.t);
+    int ok = write_frame_png(A->saveFinal, &A->fb);   /* W78: the 4:3 presentation */
+    if (ok) printf("wrote %s (final frame, t=%.3f%s)\n", A->saveFinal, A->play.t,
+                   g_presentW > 0 ? ", presented 4:3" : "");
     else fprintf(stderr, "failed to write %s\n", A->saveFinal);
     return ok;
 }
@@ -947,7 +1069,7 @@ static int run_window_sdl(LiveApp *A, int winW, int winH) {
                     ensure_dir_simple("shots");
                     char fn[64];
                     snprintf(fn, sizeof(fn), "shots/hudsnap_%d.png", hudSnapN);
-                    if (write_png_rgb(fn, A->fb.rgb, A->fb.w, A->fb.h))
+                    if (write_frame_png(fn, &A->fb))   /* W78 */
                         printf("wrote %s (HUD frame %d)\n", fn, hudSnapN);
                     hudSnapN = -1;     /* one shot per run */
                 }
@@ -1096,9 +1218,21 @@ static int run_window_x11(LiveApp *A) {
     if (depth != 24 && depth != 32) { pClose(d); return 0; }
     unsigned long root = pRoot(d);
     void *visual = pVisual(d, scr);
-    unsigned long win = pCreateWin(d, root, 0, 0, (unsigned)A->fb.w,
-                                   (unsigned)A->fb.h, 0, 0, 0);
-    if (!win) { pClose(d); return 0; }
+    /* W78: --aspect43 — the raw X11 path cannot stretch (XPutImage is 1:1),
+     * so under the flag the window opens at the 4:3 PRESENTATION size and
+     * every frame is nearest-scaled into a dedicated buffer (the same
+     * mapping as the PNG — the window shows exactly the PNG's pixels).
+     * Without the flag nothing changes (the window at render res).        */
+    int pw = A->fb.w, ph = A->fb.h;
+    uint32_t *pres = NULL;
+    if (g_presentW > 0 && g_presentH > 0) {
+        pres = (uint32_t *)malloc((size_t)g_presentW * (size_t)g_presentH * 4);
+        if (pres) { pw = g_presentW; ph = g_presentH; }
+    }
+    uint32_t *pix = pres ? pres : A->argb;
+    unsigned long win = pCreateWin(d, root, 0, 0, (unsigned)pw,
+                                   (unsigned)ph, 0, 0, 0);
+    if (!win) { free(pres); pClose(d); return 0; }
 
     live_title(A);
     pStoreName(d, win, A->title);
@@ -1107,9 +1241,9 @@ static int run_window_x11(LiveApp *A) {
     pSelectInput(d, win, 1L /*KeyPressMask*/ | (1L << 1) /*KeyReleaseMask*/);
     void *gc = pCreateGC(d, win, 0, NULL);
     void *img = pCreateImg(d, visual, (unsigned)depth, 2 /*ZPixmap*/, 0,
-                           (char *)A->argb, (unsigned)A->fb.w, (unsigned)A->fb.h,
-                           32, A->fb.w * 4);
-    if (!gc || !img) { pClose(d); return 0; }
+                           (char *)pix, (unsigned)pw, (unsigned)ph,
+                           32, pw * 4);
+    if (!gc || !img) { free(pres); pClose(d); return 0; }
     /* XCreateImage leaves the RGB masks zeroed — patch them for our
      * 32-bpp LSB BGRX layout (matches fb_to_argb packing exactly)      */
     XImageHdr *im = (XImageHdr *)img;
@@ -1119,8 +1253,8 @@ static int run_window_x11(LiveApp *A) {
     im->blue_mask = 0xFFUL;
     pMap(d, win);
     pFlush(d);
-    printf("realtime: X11 window %dx%d (engine fog+snow, camtrack camera)\n",
-           A->fb.w, A->fb.h);
+    printf("realtime: X11 window %dx%d (engine fog+snow, camtrack camera%s)\n",
+           pw, ph, pres ? ", the 4:3 presentation of the 320x224 raster" : "");
 
     unsigned char ev[256];
     double prev = now_sec(), statT = 0;
@@ -1152,7 +1286,8 @@ static int run_window_x11(LiveApp *A) {
         render_frame(&A->fb, &A->R, &cp);
         live_draw_overlay(A);          /* v9: HUD / mode browser (UI only) */
         fb_to_argb(&A->fb, A->argb);
-        pPutImg(d, win, gc, img, 0, 0, 0, 0, (unsigned)A->fb.w, (unsigned)A->fb.h);
+        if (pres) present_argb_nearest(&A->fb, A->argb, pw, ph, pres);   /* W78 */
+        pPutImg(d, win, gc, img, 0, 0, 0, 0, (unsigned)pw, (unsigned)ph);
         pFlush(d);
 
         /* v22: pace FIRST, then measure — true presentation rate. */
@@ -1168,6 +1303,7 @@ static int run_window_x11(LiveApp *A) {
     }
     pClose(d);
     live_save_final(A);
+    free(pres);
     return 1;
 }
 #endif /* platform backends */
@@ -1335,6 +1471,11 @@ static volatile int g_lp_fps_cap = 0;   /* lp_slider "fps" (0 = default) */
 #define LP_SCENE_MAX 32
 static int g_lp_boot_weather_target = -1;   /* S20 F5: the boot-resolved weather target; the live scene switch re-arms it (V42 D-1 parity) */
 static int g_lp_fire_forced = -1;           /* W77: the --fire/--no-fire CLI verdict (-1 = follow SH1X.envEffects); the live scene switch re-applies it */
+static int g_lp_glass_forced = -1;   /* W82: the --glass/--no-glass CLI verdict; the live scene switch re-applies it */
+static int g_lp_acid_forced = -1;    /* W83: the --acid/--no-acid CLI verdict; same */
+static int g_lp_smoke_forced = -1;   /* W83: the --smoke/--no-smoke CLI verdict; same */
+static int g_lp_prop_vcam = -1;      /* lp_chekbox "vcam" — the W82 per-tick camera runtime, toggled LIVE */
+static int g_lp_prop_mapdata = -1;   /* lp_chekbox "mapdata" — the W80 map-data debug overlay, toggled LIVE */
 static char g_lp_scene_new[LP_SCENE_MAX] = {0};   /* "" = no request     */
 static volatile int g_lp_scene_reload = 0;
 static int  g_lp_prop_fog = -1, g_lp_prop_snow = -1;
@@ -1564,6 +1705,12 @@ static void lp_reload_props_live(void) {
     if ((v = lp_json_bool(txt, "flashlight", -1)) < 0)
         v = lp_json_value_bool(txt, "flashlight", -1);
     if (v >= 0) g_lp_prop_flashlight = v;
+    if ((v = lp_json_bool(txt, "vcam", -1)) < 0)
+        v = lp_json_value_bool(txt, "vcam", -1);
+    if (v >= 0) g_lp_prop_vcam = v;
+    if ((v = lp_json_bool(txt, "mapdata", -1)) < 0)
+        v = lp_json_value_bool(txt, "mapdata", -1);
+    if (v >= 0) g_lp_prop_mapdata = v;
     /* the fps present cap — flat first (hand senders), nested second (the
      * panel schema), the same 1..240 the live Type-12 path accepts       */
     if ((v = lp_json_int(txt, "fps")) < 1 || v > 240)
@@ -1750,12 +1897,15 @@ static DWORD WINAPI lp_stdin_thread(LPVOID arg) {
                     else if (!strcmp(name, "dither"))     g_lp_prop_dither = v;
                     else if (!strcmp(name, "wobble"))     g_lp_prop_wobble = v;
                     else if (!strcmp(name, "flashlight")) g_lp_prop_flashlight = v;
+                    else if (!strcmp(name, "vcam"))       g_lp_prop_vcam = v;
+                    else if (!strcmp(name, "mapdata"))    g_lp_prop_mapdata = v;
                     /* "night" handled at boot only (a boot env, not live) */
                     else
                         /* w62-E m2: unknown checkbox names were dropped
                          * silently while 'scene' reported errors — report */
                         lp_send_console(1, "unknown checkbox name (fog/snow/"
-                                          "dither/wobble/flashlight)");
+                                          "dither/wobble/flashlight/vcam/"
+                                          "mapdata)");
                 }
                 break;
             }
@@ -1839,6 +1989,40 @@ static LRESULT CALLBACK lp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcA(hwnd, msg, wp, lp);
 }
 
+/* W82 (camsys): (re)arm the per-tick camera runtime against the CURRENT
+ * scene — the boot site's own recipe (main()'s --vcam block), reused by
+ * the live lp_chekbox "vcam" toggle and every live scene switch while the
+ * mode is on (a switched room must drive the runtime with ITS OWN
+ * SH1X.cameras.zones table — the previous room's roads would steer every
+ * camera-zone decision). Harry re-derives from the active track pose
+ * exactly like a --vcam boot without --vcam-harry; a GLB without the
+ * zones table fails (the boot path's clean-exit condition — here a
+ * console error and the track camera stays).                       */
+static int lp_vcam_reinit(LiveApp *A) {
+    const Scene *ns = (const Scene *)A->R.sc;
+    if (!ns->sh1x.hasCameras || !ns->sh1x.camZones || ns->sh1x.camZoneParsed <= 1)
+        return 0;
+    v3 harry, fwd;
+    TrackEv ev = camtrack_eval(A->track, A->play.t);
+    harry = ev.pos;
+    if (ev.hasLookAt) {
+        v3 d = v3_sub(ev.lookAt, ev.pos); d.y = 0.0f;
+        fwd = v3_len(d) > 1e-9f ? v3_norm(d) : (v3){0.0f, 0.0f, -1.0f};
+    } else {
+        double yaw = ev.yaw * CAM_DEG;
+        fwd = (v3){(float)sin(yaw), 0.0f, (float)-cos(yaw)};
+    }
+    Sh1Vcam *V = vcam_global();
+    if (ns->sh1x.mapData.hasMapData)
+        vcam_set_map_type(ns->sh1x.mapData.mapType, ns->sh1x.mapData.overlay);
+    vcam_boot(V, ns->sh1x.camZones, &harry, &fwd, 0);
+    V->hasStatic = 0;
+    V->roadCount = ns->sh1x.camZoneParsed - 1;
+    A->vcam = V;
+    A->ovr.useFixed = 0;   /* the boot site's precedence: --vcam owns the camera */
+    return 1;
+}
+
 /* apply pending property toggles ONCE per presented frame — using the
  * SAME toggle entry semantics as the keyboard handler (the engine's own
  * live_action cases), never touching the math directly.               */
@@ -1876,6 +2060,31 @@ static void lp_apply_props(LiveApp *A) {
             sh_flashlight_toggle(&A->env);   /* K_F semantics verbatim */
         }
         g_lp_prop_flashlight = -1;
+    }
+    if (g_lp_prop_vcam >= 0) {
+        /* W82 (camsys): the per-tick camera runtime toggled LIVE — ON
+         * re-arms it against the current scene (the boot recipe; the
+         * road-follow lens flare stays a boot-tier rule, the resolved
+         * flare is kept); OFF drops the override and the track camera
+         * resumes (V->on is what live_advance's vcam_held() consults —
+         * clearing it, not just A->vcam, is what returns the camera). */
+        if ((A->vcam != NULL ? 1 : 0) != g_lp_prop_vcam) {
+            if (g_lp_prop_vcam) {
+                if (!lp_vcam_reinit(A))
+                    lp_send_console(1, "vcam: this room has no SH1X.cameras."
+                                     "zones table — the track camera stays");
+            } else {
+                vcam_global()->on = 0;
+                A->vcam = NULL;
+            }
+        }
+        g_lp_prop_vcam = -1;
+    }
+    if (g_lp_prop_mapdata >= 0) {
+        /* W80 (MapDataRun): the debug overlay's draw gate is the plain
+         * global the --map-data-debug CLI sets — the same toggle live. */
+        g_mapdataDebug = g_lp_prop_mapdata;
+        g_lp_prop_mapdata = -1;
     }
     if (g_lp_prop_pair0 == -2) {   /* "camdat": revert to the authored env */
         /* the boot pair is re-derived from the GLB/camdat exactly like the
@@ -2150,6 +2359,73 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                             A->fire.enabled = g_lp_fire_forced &&
                                               ns->sh1x.fireOverlay >= 0;
                         A->R.fire = A->fire.enabled ? &A->fire : NULL;
+                        /* W82/W83: the glass/acid/smoke families re-bind
+                         * for the NEW room exactly like a fresh boot of it
+                         * (main()'s boot sites: the SH1X.envEffects gate
+                         * where the engine has one AND the overlay binding,
+                         * the --glass/--acid/--smoke CLI verdicts kept) +
+                         * the one-way sheet restores for payload-less
+                         * rooms (the fireTex contract above).             */
+                        if (!ns->sh1x.hasGlassTex) {
+                            memset(g_glassTexIdx, 0, sizeof(g_glassTexIdx));
+                            memcpy(g_glassTexIdx, g_glassTimIdx,
+                                   sizeof(g_glassTexIdx));
+                            memcpy(g_glassTexClut, g_glassTimClut,
+                                   sizeof(g_glassTexClut));
+                            g_glassTexInit = 1;
+                            g_glassTexSrc = 0;
+                        }
+                        glass_init(&A->glass, ns->sh1x.glassOverlay);
+                        A->glass.enabled = ns->sh1x.hasEnvEffects &&
+                                           ns->sh1x.envFlagIsGlass &&
+                                           ns->sh1x.glassOverlay >= 0;
+                        if (g_lp_glass_forced >= 0)
+                            A->glass.enabled = g_lp_glass_forced &&
+                                               ns->sh1x.glassOverlay >= 0;
+                        A->R.glass = A->glass.enabled ? &A->glass : NULL;
+                        if (!ns->sh1x.hasAcidTex) {
+                            memset(g_acidTexIdx, 0, sizeof(g_acidTexIdx));
+                            memcpy(g_acidTexIdx, g_acidTimIdx,
+                                   sizeof(g_acidTexIdx));
+                            memcpy(g_acidTexClut, g_acidTimClut,
+                                   sizeof(g_acidTexClut));
+                            g_acidTexInit = 1;
+                            g_acidTexSrc = 0;
+                        }
+                        acid_init(&A->acid, ns->sh1x.acidOverlay);
+                        A->acid.enabled = ns->sh1x.acidOverlay >= 0;
+                        if (g_lp_acid_forced >= 0)
+                            A->acid.enabled = g_lp_acid_forced &&
+                                              ns->sh1x.acidOverlay >= 0;
+                        A->R.acid = A->acid.enabled ? &A->acid : NULL;
+                        if (!ns->sh1x.hasSmokeTex) {
+                            memset(g_smokeTexIdx, 0, sizeof(g_smokeTexIdx));
+                            memcpy(g_smokeTexIdx, g_smokeTimIdx,
+                                   sizeof(g_smokeTexIdx));
+                            memcpy(g_smokeTexClut, g_smokeTimClut,
+                                   sizeof(g_smokeTexClut));
+                            g_smokeTexInit = 1;
+                            g_smokeTexSrc = 0;
+                        }
+                        smoke_init(&A->smoke, ns->sh1x.smokeOverlay);
+                        A->smoke.enabled = ns->sh1x.smokeOverlay >= 0;
+                        if (g_lp_smoke_forced >= 0)
+                            A->smoke.enabled = g_lp_smoke_forced &&
+                                               ns->sh1x.smokeOverlay >= 0;
+                        A->R.smoke = A->smoke.enabled ? &A->smoke : NULL;
+                        /* W82 (camsys): vcam stays armed across the switch
+                         * — the NEW room's own road table must drive the
+                         * runtime (the stale table would steer every zone
+                         * decision with the previous room's camera paths);
+                         * a zones-less GLB drops the mode with a console
+                         * error, exactly like the live toggle's failure. */
+                        if (A->vcam && !lp_vcam_reinit(A)) {
+                            vcam_global()->on = 0;
+                            A->vcam = NULL;
+                            lp_send_console(1, "vcam: the switched room has no "
+                                             "SH1X.cameras.zones table — the "
+                                             "track camera is used");
+                        }
                         A->env.flashlightIntensity = 0;
                         sh_env_reset(&A->env, 0.0);
                         {
@@ -2554,6 +2830,10 @@ int main(int argc, char **argv) {
     const char *timFile = NULL;
     int timView = -1, timPalette = 0;
     int w = 320, h = 224, winW = 960, winH = 672;
+    int resExplicit = 0, winSizeExplicit = 0;   /* W78: --res / --window-size given */
+    /* W78: --aspect43 [W] — the authentic PS1 4:3 presentation of the
+     * engine-native 320x224 raster (resolved after the arg loop)        */
+    int aspect43 = 0, presentW = 640;
     RenderOpts opts; memset(&opts, 0, sizeof(opts));
     opts.ps1 = 1; opts.linear = 0;     /* PSX wobble ON by default (v7)    */
     /* v15: DITHER DEFAULT ON — the PSX hardware behavior. DuckStation
@@ -2579,6 +2859,13 @@ int main(int argc, char **argv) {
     int snowForced = -1;              /* v13: -1 CLI-silent                  */
     int fireForced = -1;              /* W77: -1 CLI-silent (--fire / --no-fire) */
     unsigned fireSeed = FIRE_SEED_DEFAULT;   /* W77: --fire-seed            */
+    int glassForced = -1;              /* W82: -1 CLI-silent (--glass / --no-glass) */
+    int acidForced = -1;               /* W83: -1 CLI-silent (--acid / --no-acid) */
+    int smokeForced = -1;              /* W83: -1 CLI-silent (--smoke / --no-smoke) */
+    unsigned glassSeed = GLASS_SEED_DEFAULT;   /* W82: --glass-seed       */
+    double glassBreakT = 0.0;          /* W82: --glass-break (seconds on the tick grid) */
+    int glassAtSet = 0;                /* W82: --glass-at X,Y,Z (glTF metres, debug) */
+    float glassAt[3] = { 0.0f, 0.0f, 0.0f };
     int fogForced = -1;                /* -1: follow camdat.json fogon     */
     int nightForced = -1;              /* v4: -1 camdat nighton, 0 day, 1 night */
     int flashlightForced = -1;         /* v4: -1 camdat flashlighton            */
@@ -2615,13 +2902,32 @@ int main(int argc, char **argv) {
     const char *camDumpPath = NULL;
     int camDumpSteps = 200;
     int trackSel = -1;               /* --track N: select track index N */
-    int fixcamLensFlare = -1;        /* W80: the booted game camera's own
-                                     * per-zone flare (the PoC W76 G4 twin
-                                     * cell — the game reads it from the
-                                     * active road, vc_main.c:108-111)    */
+    int fixcamLensFlare = -1;        /* W76: the booted game camera's own
+                                     * per-zone lens flare (vc_main.c:108
+                                     * Vc_LensFlareTypeGet reads the active
+                                     * road every frame; the --fixcam path
+                                     * now carries it into the boot) */
     int fixCamIdx = -1;              /* v50 (W70): --fixcam N — boot the
                                       * game's own Nth fixed camera from the
                                       * GLB's SH1X.cameras.fixedAngles   */
+    /* W82 (camsys): --vcam — run the game's PER-TICK camera runtime
+     * (src/sh1_vcam.c, the verbatim vcExecCamera port) instead of the
+     * camdat track camera. Harry walks the active camdat track's path (or
+     * the static --vcam-harry X Y Z spot, facing --vcam-face X Z); the
+     * booted GLB's SH1X.cameras.zones is the road table. Opt-in: the
+     * default camera paths are untouched.                              */
+    int vcamOn = 0, vcamHarrySet = 0, vcamFaceSet = 0;
+    v3 vcamHarry = {0, 0, 0}, vcamFace = {0, 0, 0};
+    /* W84: --far-watch N (the look button: N >= 0.5 = held; Pad_ButtonHeldBind
+     * (view) -> VC_PRS_F_VIEW_F -> vcRetFarWatchRate), --far-watch-t T (the
+     * game time the button goes down, default 0 = from the boot),
+     * --door-rail [N] (arm the through-door rail at the boot like the room
+     * event's setCameraRail; N = the Nth setCameraRail map event, default 0;
+     * Harry's boot pose = its destination map point — Game_PlayerMapPositionSet
+     * — else the --vcam-harry / track pose), --door-rail-walk V (walk Harry
+     * straight on from the door at V m/s).                                 */
+    int farWatchOn = 0, farWatchHeld = 0, doorRailOn = 0, doorRailIdx = 0, doorRailWalkMps = 0;
+    double farWatchAt = 0.0;
     /* v23: the R2 (self) view boot state (--r2view default ON: the feature
      * the user asked to see = the options-screen "Extra View Mode:
      * Self_View" ON; --no-r2view reverts to the engine's Normal)      */
@@ -2631,6 +2937,12 @@ int main(int argc, char **argv) {
     struct { double t; double panYawDeg, panPitchDeg; char file[512]; }
         r2Shot = { 0, 0, 0, {0} };
     int r2ShotSet = 0;
+    /* W80 — the DMS cutscene system (CUTSCENE_LOADER_DESIGN.md): the rip's
+     * ANIM folder .DMS camera/actor track read DIRECTLY (no SH1X schema change
+     * — the design doc §2/§6 "the PoC operates directly here"). */
+    const char *cutPath = NULL;       /* --cutscene FILE.DMS             */
+    double cutRate = 1.0;             /* --cutscene-rate R (playback fr/s) */
+    const char *cutDumpPath = NULL;   /* --cutscene-dump FILE.csv         */
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -2643,9 +2955,79 @@ int main(int argc, char **argv) {
             if (sscanf(argv[++i], "%dx%d", &w, &h) != 2 || w < 16 || h < 16 || w > 4096 || h > 4096) {
                 fprintf(stderr, "bad --res\n"); return 1;
             }
+            resExplicit = 1;
         }
-        else if (!strcmp(a, "--ps1") || !strcmp(a, "--wobble")) { opts.ps1 = 1; opts.linear = 0; psxForced = 1; }
-        else if (!strcmp(a, "--modern") || !strcmp(a, "--no-wobble")) { opts.ps1 = 0; opts.linear = 1; psxForced = 0; }
+        else if (!strcmp(a, "--aspect43")) {
+            /* W78 — THE AUTHENTIC PS1 4:3 PRESENTATION. The console shows
+             * its 320x224 NTSC progressive framebuffer (SCREEN_WIDTH x
+             * FRAMEBUFFER_HEIGHT_PROGRESSIVE, screen/data.h) on a 4:3 TV; the GTE
+             * projection is square-pixel (one focal length for both axes),
+             * so the displayed pixel aspect is (4/3)/(320/224) = 0.9333 —
+             * pixels 7.14 % taller than wide. The flag (a) locks the render
+             * to the engine-native 320x224 raster (the 3D render itself is
+             * NEVER scaled or re-projected) and (b) scales ONLY the
+             * presentation — every PNG (--shot/--r2shot/--save-final/S) and
+             * the realtime window — onto a 4:3 canvas by nearest-neighbor:
+             * default 640x480 (x scale 640/320 = 2.0, y scale 480/224 =
+             * 2.1428). The optional value is the output WIDTH (multiple of
+             * 4; height = width*3/4) — the --benchmark [N] optional-arg
+             * precedent. Without the flag nothing changes: a raw --res
+             * render (320x224 shown square-pixel, or 640x360 16:9) is the
+             * NON-authentic presentation and stays available.            */
+            aspect43 = 1;
+            if (g_interlace) {
+                fprintf(stderr, "--aspect43 and --interlace are mutually exclusive "
+                        "(the 240p pixel aspect vs the 480i field geometry; "
+                        "a combined 480i 4:3 resampler is out of scope)\n");
+                return 1;
+            }
+            if (i + 1 < argc && isdigit((unsigned char)argv[i + 1][0])) {
+                if (!cli_int(argv[++i], &presentW)) {            /* V41 (E-8) */
+                    fprintf(stderr, "bad --aspect43 width (not a number: '%s')\n", argv[i]);
+                    return 1;
+                }
+                if (presentW < 64 || presentW > 4096 || (presentW % 4) != 0) {
+                    fprintf(stderr, "bad --aspect43 width %d (64..4096, a multiple of 4 "
+                            "so the height width*3/4 is whole)\n", presentW);
+                    return 1;
+                }
+            }
+        }
+        else if (!strcmp(a, "--interlace")) {
+            /* W80 — THE AUTHENTIC 480i INTERLACED PRESENTATION. SH1's own
+             * interlaced screens (the Konami boot logo 640x448, the credits
+             * 512x448, the item inspection 320x448) run the 448-row
+             * interlaced framebuffer at VRAM y=32; the ROOMS stay
+             * progressive 320x224 (game_main.c:81) — so the default render
+             * stays 240p and this flag is OPT-IN. Each written frame is
+             * one VSync drawing pass onto the HIDDEN field's lines (the
+             * game's SetDrawMode dfe=0 never allows drawing to the
+             * displayed field — the 480i GPU skips it), scanned out as
+             * `<base>_even.png` / `<base>_odd.png` (every other VRAM row,
+             * named by the drawn field's parity); each even-field pass
+             * completes a full interlaced frame, also written as the
+             * 448-row weave `<base>_480i.png`. See the full model +
+             * citations at frame_interlace_blit (sh1_raster.c). */
+            if (aspect43) {
+                fprintf(stderr, "--aspect43 and --interlace are mutually exclusive "
+                        "(the 240p pixel aspect vs the 480i field geometry; "
+                        "a combined 480i 4:3 resampler is out of scope)\n");
+                return 1;
+            }
+            g_interlace = 1;
+        }
+        else if (!strcmp(a, "--ps1") || !strcmp(a, "--wobble")) {
+            /* W80-c: --ps1 = the authentic PS1 look — the GTE fixed-point
+             * vertex transform (the console's own arithmetic, via the
+             * committed sh1_gte.c TU) with the affine/15-bit raster. */
+            opts.ps1 = 1; opts.linear = 0; psxForced = 1;
+        }
+        else if (!strcmp(a, "--modern") || !strcmp(a, "--no-wobble")) {
+            /* W80-c: --modern is the documented OPT-OUT of the PS1 look —
+             * the legacy float mvp/NDC vertex transform + perspective-
+             * correct UV + 24-bit output (the full modern renderer). */
+            opts.ps1 = 0; opts.linear = 1; psxForced = 0;
+        }
         else if (!strcmp(a, "--dither")) { dither = 1; ditherForced = 1; }
         else if (!strcmp(a, "--no-dither")) { dither = 0; ditherForced = 0; }
         else if (!strcmp(a, "--nofog")) fogForced = 0;
@@ -2939,6 +3321,72 @@ int main(int argc, char **argv) {
          * (the test-render switch), --no-fire disables it. */
         else if (!strcmp(a, "--no-fire")) { fireForced = 0; }
         else if (!strcmp(a, "--fire")) { fireForced = 1; }
+        /* W82: the glass particle family (glass.c) — --glass force-enables it
+         * for the room's overlay even without the SH1X.envEffects gate and
+         * fires the overlay's cutscene break(s) at the --glass-break tick (the
+         * test-render switch: the family is event-driven, no sustained
+         * emitter); --no-glass disables it. --glass-at X,Y,Z shifts the break
+         * origin to the glTF point (a room without the cafe chunk can stage
+         * it; the pane normal moves with it). */
+        else if (!strcmp(a, "--no-glass")) { glassForced = 0; }
+        else if (!strcmp(a, "--glass")) { glassForced = 1; }
+        else if (!strcmp(a, "--no-acid")) { acidForced = 0; }
+        else if (!strcmp(a, "--acid")) { acidForced = 1; }
+        else if (!strcmp(a, "--no-smoke")) { smokeForced = 0; }
+        else if (!strcmp(a, "--smoke")) { smokeForced = 1; }
+        else if (!strcmp(a, "--glass-seed") && i + 1 < argc) {
+            const char *v = argv[++i];
+            char *end = NULL;
+            unsigned long n = strtoul(v, &end, 0);
+            if (end == v || *end != '\0') {
+                fprintf(stderr, "bad --glass-seed (not a number: '%s')\n", v);
+                return 1;
+            }
+            glassSeed = (unsigned)n;
+        }
+        else if (!strcmp(a, "--glass-break") && i + 1 < argc) {
+            const char *v = argv[++i];
+            char *end = NULL;
+            double d = strtod(v, &end);
+            if (end == v || *end != '\0' || !isfinite(d) || d < 0.0) {
+                fprintf(stderr, "bad --glass-break (must be a finite >= 0 number of seconds: '%s')\n", v);
+                return 1;
+            }
+            glassBreakT = d;
+        }
+        else if (!strcmp(a, "--glass-at") && i + 1 < argc) {
+            /* three glTF metres, comma- or space-separated (the --cam form) */
+            float v[3];
+            int nv = 0;
+            const char *q = argv[++i];
+            for (int k = 0; k < 3; k++) {
+                char *end = NULL;
+                double d = strtod(q, &end);
+                if (end == q || !isfinite(d)) break;
+                v[k] = (float)d;
+                nv++;
+                q = end;
+                while (*q == ',' || *q == ' ') q++;
+            }
+            if (nv < 3) {
+                /* the space-separated argv form: --glass-at X Y Z */
+                while (nv < 3 && i + 1 < argc) {
+                    char *end = NULL;
+                    double d = strtod(argv[++i], &end);
+                    if (end == argv[i] || *end != '\0' || !isfinite(d)) {
+                        fprintf(stderr, "bad --glass-at (expect X,Y,Z glTF metres)\n");
+                        return 1;
+                    }
+                    v[nv++] = (float)d;
+                }
+            }
+            if (nv < 3) {
+                fprintf(stderr, "bad --glass-at (expect X,Y,Z glTF metres)\n");
+                return 1;
+            }
+            for (int k = 0; k < 3; k++) glassAt[k] = v[k];
+            glassAtSet = 1;
+        }
         else if (!strcmp(a, "--fire-seed") && i + 1 < argc) {
             const char *v = argv[++i];
             char *end = NULL;
@@ -2967,6 +3415,7 @@ int main(int argc, char **argv) {
             if (sscanf(argv[++i], "%dx%d", &winW, &winH) != 2 || winW < 16 || winH < 16 || winW > 8192 || winH > 8192) {
                 fprintf(stderr, "bad --window-size\n"); return 1;
             }
+            winSizeExplicit = 1;
         }
         else if (!strcmp(a, "--duration") && i + 1 < argc) {
             /* V41 audits (E-8/E-13): strict parse — a negative duration
@@ -3196,6 +3645,14 @@ int main(int argc, char **argv) {
             }
         }
         else if (!strcmp(a, "--fp-dump") && i + 1 < argc) fpDumpPath = argv[++i];
+        else if (!strcmp(a, "--map-data-debug")) {
+            /* W80 (MapDataRun): the SH1X.mapData debug overlay — the
+             * collision trigger rects / speed zones / map points +
+             * event trigger shapes / the exec'd chara spawn instances
+             * at the decomp world positions (src/sh1_mapdata.c; the
+             * findings: fleet_w80/mapdatarun_findings.md). */
+            g_mapdataDebug = 1;
+        }
         else if (!strcmp(a, "--fixcam") && i + 1 < argc) {
             /* v50 (W70): boot the game's OWN fixed camera N (the decomp
              * g_MapOverlayHdr.cameraPaths tables — SH1X.cameras.
@@ -3210,6 +3667,94 @@ int main(int argc, char **argv) {
                 return 1;
             }
             fixCamIdx = (int)v;
+        }
+        else if (!strcmp(a, "--vcam")) {
+            /* W82 (camsys): the per-tick camera runtime (sh1_vcam.c) —
+             * docs/CAMERA_SYSTEM.md "The per-tick runtime (--vcam)".   */
+            vcamOn = 1;
+        }
+        else if (!strcmp(a, "--vcam-harry") && i + 3 < argc) {
+            /* Harry's FEET position in GLB metres (the camera_roads.py
+             * --harry convention); without it Harry walks the camdat
+             * track's path. */
+            double hx, hy, hz;
+            if (!cli_dbl(argv[++i], &hx) || !cli_dbl(argv[++i], &hy) ||
+                !cli_dbl(argv[++i], &hz) ||
+                fabs(hx) > 1e5 || fabs(hy) > 1e5 || fabs(hz) > 1e5) {
+                fprintf(stderr, "bad --vcam-harry (three finite GLB metres, |v| <= 1e5)\n");
+                return 1;
+            }
+            vcamHarry.x = (float)hx; vcamHarry.y = (float)hy; vcamHarry.z = (float)hz;
+            vcamHarrySet = 1;
+        }
+        else if (!strcmp(a, "--vcam-face") && i + 2 < argc) {
+            /* a GLB (x,z) point Harry looks at (camera_roads.py --face);
+             * default: the static Harry faces -Z (glTF)                  */
+            double fx, fz;
+            if (!cli_dbl(argv[++i], &fx) || !cli_dbl(argv[++i], &fz) ||
+                fabs(fx) > 1e5 || fabs(fz) > 1e5) {
+                fprintf(stderr, "bad --vcam-face (two finite GLB metres)\n");
+                return 1;
+            }
+            vcamFace.x = (float)fx; vcamFace.z = (float)fz;
+            vcamFaceSet = 1;
+        }
+        else if (!strcmp(a, "--far-watch")) {
+            /* W84: the look button (Pad_ButtonHeldBind(view)) — N is the
+             * held state 0..1 (>= 0.5 = held); the engine's own
+             * VC_PRS_F_VIEW_F plumbing + vcRetFarWatchRate do the rest. The
+             * optional second token is the game time the button goes down
+             * (--far-watch 1 2.0 == --far-watch 1 --far-watch-t 2).    */
+            double v;
+            if (i + 1 >= argc || !cli_dbl(argv[i + 1], &v) || v < 0.0 || v > 1.0) {
+                fprintf(stderr, "bad --far-watch (the held state 0..1, e.g. --far-watch 1)\n");
+                return 1;
+            }
+            i++;
+            farWatchOn = 1;
+            farWatchHeld = v >= 0.5;
+            if (i + 1 < argc && cli_dbl(argv[i + 1], &v) && v >= 0.0 && v < 3600.0) { i++; farWatchAt = v; }
+        }
+        else if (!strcmp(a, "--far-watch-t") && i + 1 < argc) {
+            /* W84: the game time (s) the look button goes down (default 0) */
+            double v;
+            if (!cli_dbl(argv[++i], &v) || v < 0.0 || v >= 3600.0) {
+                fprintf(stderr, "bad --far-watch-t (seconds 0..<3600)\n");
+                return 1;
+            }
+            farWatchAt = v;
+        }
+        else if (!strcmp(a, "--door-rail")) {
+            /* W84: arm the THROUGH-DOOR rail at the boot — the room event's
+             * setCameraRail (game_sys_states.c:646-653 -> SysFlag_SetCameraRail
+             * -> vcSetCameraUseWarp -> vcSetFirstCamWork, vc_util.c:51). The
+             * optional value N picks the Nth setCameraRail map event of the
+             * GLB's SH1X.mapData (default 0): Harry boots at its DESTINATION
+             * map point (mapPoints[eventParam] — Game_PlayerMapPositionSet,
+             * player_pos_update.c:11-40: the point's x/z, its triggerParam0
+             * heading, +0.4 m on when triggerParam1 >= 2, the feet on the
+             * floor). Without mapData the --vcam-harry / track pose is the
+             * (documented) test pose and the rail still arms.             */
+            doorRailOn = 1;
+            if (i + 1 < argc && isdigit((unsigned char)argv[i + 1][0])) {
+                if (!cli_int(argv[++i], &doorRailIdx) || doorRailIdx < 0 || doorRailIdx > 255) {
+                    fprintf(stderr, "bad --door-rail index (0..255)\n");
+                    return 1;
+                }
+            }
+        }
+        else if (!strcmp(a, "--door-rail-walk") && i + 1 < argc) {
+            /* W84: walk Harry straight on from the door pose at V m/s (the
+             * player's moveSpeed tops at 4.0 — 3.5 slow / 5.0 fast speed
+             * zones, Player_LowerBodyUpdate GET_MOVE_SPEED, player_control.c
+             * :4603) so the rail's distance / yaw fall-offs and its 2.3 m
+             * END run live                                                    */
+            double v;
+            if (!cli_dbl(argv[++i], &v) || v < 0.0 || v > 20.0) {
+                fprintf(stderr, "bad --door-rail-walk (m/s 0..20)\n");
+                return 1;
+            }
+            doorRailWalkMps = (int)(v * 1000.0 + 0.5);
         }
         else if (!strcmp(a, "--cam-dump") && i + 1 < argc) {
             /* --cam-dump FILE[,STEPS] — audit dump: evalTrack(t) for the
@@ -3229,6 +3774,34 @@ int main(int argc, char **argv) {
                 snprintf(cdBuf, sizeof(cdBuf), "%s", s);
             }
             camDumpPath = cdBuf;
+        }
+        else if (!strcmp(a, "--cutscene") && i + 1 < argc) {
+            /* W80: the DMS cutscene file (the rip's ANIM folder .DMS) — the
+             * camera + actor blocking track, played by the verbatim dms.c
+             * port (src/sh1_dms.c). */
+            cutPath = argv[++i];
+        }
+        else if (!strcmp(a, "--cutscene-rate") && i + 1 < argc) {
+            /* the event-step rate knob: the engine's g_Cutscene_Timer +=
+             * g_DeltaTime * Q12(rate) with the real drivers' per-step rates
+             * 10x/8x/5x/4x/1x (map0_s00_2.c:142-177, map6_s04_2.c:2492+).
+             * R = playback frames per SECOND of wall time (the decomp's own
+             * Event_CutsceneTimerAdvance doc: "Rate of timer advancement in
+             * DMS frames per second"); default 1.0 = the formula's neutral
+             * rate literal. W81-a3: cli_dbl (the file's own strict parse —
+             * raw atof accepted trailing junk, e.g. --cutscene-rate 12abc
+             * silently read as 12). */
+            if (!cli_dbl(argv[++i], &cutRate) || cutRate <= 0.0 || cutRate > 1000.0) {
+                fprintf(stderr, "bad --cutscene-rate %s (must be > 0 and "
+                        "finite, <= 1000)\n", argv[i]);
+                return 1;
+            }
+        }
+        else if (!strcmp(a, "--cutscene-dump") && i + 1 < argc) {
+            /* the design doc §6 --dump audit (the --cam-dump practice):
+             * one CSV row per (playback frame x actor) — the camera
+             * pos/look/projDist/fov + every chara entry's TRS. */
+            cutDumpPath = argv[++i];
         }
         else if (!strcmp(a, "--track") && i + 1 < argc) {
             if (!cli_int(argv[++i], &trackSel)) {       /* V41 (E-8) */
@@ -3267,15 +3840,55 @@ int main(int argc, char **argv) {
                    "  --res WxH        render resolution (default 320x224 — the\n"
                    "                   ENGINE-NATIVE NTSC progressive video mode:\n"
                    "                   SCREEN_WIDTH=320 / FRAMEBUFFER_HEIGHT_\n"
-                   "                   PROGRESSIVE=224, game.h; Screen_Init(\n"
-                   "                   SCREEN_WIDTH,false) at game_main.c:82 and\n"
+                   "                   PROGRESSIVE=224, screen/data.h; Screen_Init(\n"
+                   "                   SCREEN_WIDTH,false) at game_main.c:81 and\n"
                    "                   SetGeomScreen(gsScreenHeight=224)). The old\n"
                    "                   640x360 16:9 presentation remains available as\n"
-                   "                   a NON-ENGINE mode: --res 640x360\n"
-                   "  --ps1            PSX wobble: GTE integer vertex snap + affine UV\n"
-                   "                   + 15-bit (ON by default — authentic PS1 look;\n"
-                   "                   keybind P toggles it; --modern disables)\n"
-                   "  --modern         no wobble: perspective-correct, 24-bit (opt-out)\n"
+                   "                   a NON-ENGINE mode: --res 640x360. NOTE (W78): a\n"
+                   "                   --res frame is NOT the authentic 4:3 display —\n"
+                   "                   the 320x224 raster has NON-SQUARE pixels on the\n"
+                   "                   PS1's 4:3 TV; use --aspect43 to present it right\n"
+                   "  --aspect43 [W]   W78: THE AUTHENTIC PS1 4:3 PRESENTATION. The PS1\n"
+                   "                   shows its 320x224 NTSC progressive framebuffer\n"
+                   "                   (SCREEN_WIDTH=320 / FRAMEBUFFER_HEIGHT_\n"
+                   "                   PROGRESSIVE=224, screen/data.h) on a 4:3 TV with a\n"
+                   "                   square-pixel GTE projection -> pixel aspect\n"
+                   "                   (4/3)/(320/224) = 0.9333 (pixels 7.14%% taller\n"
+                   "                   than wide). The 3D render stays 320x224 (the\n"
+                   "                   engine-native raster, --res is refused); ONLY\n"
+                   "                   the presentation is scaled, nearest-neighbor,\n"
+                   "                   onto a 4:3 canvas: default 640x480 (x 640/320 =\n"
+                   "                   2.0, y 480/224 = 2.1428), or W x W*3/4 (W a\n"
+                   "                   multiple of 4). Applies to --shot/--r2shot/\n"
+                   "                   --save-final/the S key AND the realtime window\n"
+                   "                   (default client 960x720)\n"
+                   "  --interlace       W80: THE AUTHENTIC 480i INTERLACED PRESENTATION\n"
+                   "                   (OPT-IN — the rooms are progressive 240p,\n"
+                   "                   game_main.c:81). SH1's interlaced screens (the\n"
+                   "                   Konami logo 640x448, the credits 512x448, the\n"
+                   "                   item inspection 320x448) run the 448-row\n"
+                   "                   interlaced framebuffer at VRAM y=32; every\n"
+                   "                   written frame is one VSync drawing pass onto\n"
+                   "                   the HIDDEN field's lines (the game's DR_MODEs\n"
+                   "                   never allow drawing to the displayed field,\n"
+                   "                   dfe=0 — the 480i GPU skips it; the displayed\n"
+                   "                   parity toggles per frame, swanstation\n"
+                   "                   gpu.cpp:933-937): scanned out as\n"
+                   "                   <base>_even.png / <base>_odd.png (every other\n"
+                   "                   VRAM row, named by the drawn field's parity),\n"
+                   "                   and each even-field pass completes the\n"
+                   "                   448-row interlaced frame, also written as\n"
+                   "                   <base>_480i.png. Two shots at consecutive\n"
+                   "                   ticks render the ODD/EVEN pair; mutually\n"
+                   "                   exclusive with --aspect43\n"
+                   "  --ps1            PSX look (ON by default): the GTE fixed-point\n"
+                   "                   vertex transform (the console's own\n"
+                   "                   arithmetic: UNR reciprocal + s16 1.3.12\n"
+                   "                   matrices + >>12/>>16 truncations,\n"
+                   "                   src/sh1_gte.c) + affine UV + 15-bit;\n"
+                   "                   keybind P toggles it; --modern disables\n"
+                   "  --modern         no wobble: float transform, perspective-\n"
+                   "                   correct, 24-bit (the full opt-out)\n"
                    "  --dither         ordered dither in ps1 mode (v15: DEFAULT ON\n"
                    "                   — the PSX hardware DTE behavior; --no-dither\n"
                    "                   disables)\n"
@@ -3338,6 +3951,15 @@ int main(int argc, char **argv) {
                    "                   room's overlay (default: on iff SH1X.envEffects.effectTexFlag\n"
                    "                   contains Fire); --no-fire disables it\n"
                    "  --fire-seed N    fire RNG seed (engine boot seed is unknown; default 1)\n"
+                   "  --glass          W82: force-enable the glass particle family for the\n"
+                   "                   room's overlay (default: on iff SH1X.envEffects.effectTexFlag\n"
+                   "                   is Glass) and fire its cutscene break(s) at the --glass-break\n"
+                   "                   tick; --no-glass disables it\n"
+                   "  --glass-seed N   glass RNG seed (engine boot seed is unknown; default 1)\n"
+                   "  --glass-break T  the break event's tick time in track seconds (default 0;\n"
+                   "                   the MAP0_S01 second break follows 53 ticks later)\n"
+                   "  --glass-at X,Y,Z debug: stage the break at the glTF point X,Y,Z (metres)\n"
+                   "                   instead of the overlay's verbatim pane origin\n"
                    "  --t SECONDS      start time on the camera track\n"
                    "  --cam x y z tx ty tz [fov]   fixed debug camera override\n"
                    "                   (also ONE word, the same 6-7 values separated\n"
@@ -3353,12 +3975,43 @@ int main(int argc, char **argv) {
                    "                     fixed angles (a note prints when the booted entry\n"
                    "                     is one; e.g. DR01FE/APU00FF have 0 true fixed\n"
                    "                     angles, so --fixcam 0 there boots a preview)\n"
+                   "  --vcam             W82: run the game's PER-TICK camera system (the\n"
+                   "                     vcExecCamera port, src/sh1_vcam.c) on the GLB's\n"
+                   "                     SH1X.cameras.zones road table; Harry walks the\n"
+                   "                     camdat track path (or --vcam-harry X Y Z [GLB feet]\n"
+                   "                     facing --vcam-face X Z). One line per --shot:\n"
+                   "                     'vcam: ticks=.. smooth=.. road=.. cam_mv=.. flare=..'\n"
+                   "  --far-watch N [T]  W84: the look button (Pad_ButtonHeldBind(view)): N is\n"
+                   "                     the held state 0..1 (>= 0.5 = held), T the game\n"
+                   "                     time it goes down (default 0; also --far-watch-t\n"
+                   "                     T). CHASE/SETTLE -> the far watch target (2.8/5.5/10\n"
+                   "                     m ahead per area size, 0.8 m up), the camera target\n"
+                   "                     warped every held tick, the character-in-screen\n"
+                   "                     bias off; THROUGH_DOOR -> 1 held, else the 0.9->0\n"
+                   "                     fall-off with the distance from the rail start\n"
+                   "  --door-rail [N]    W84: arm the THROUGH-DOOR rail at the boot (the room\n"
+                   "                     event's setCameraRail -> SysFlag_SetCameraRail ->\n"
+                   "                     vcSetFirstCamWork). N = the Nth setCameraRail map\n"
+                   "                     event of SH1X.mapData (default 0); Harry boots at its\n"
+                   "                     destination map point (the heading, the +0.4 m step,\n"
+                   "                     the floor), else the --vcam-harry / track pose. The\n"
+                   "                     first tick's camera target = 1.3 m behind the rail\n"
+                   "                     start at feet - 1.95, then the per-map-type slide\n"
+                   "  --door-rail-walk V W84: walk Harry on from the door at V m/s (the rail\n"
+                   "                     ends 2.3 m from its start)                    \n"
+                   "  --map-data-debug   W80: the SH1X.mapData overlay — the collision\n"
+                   "                     trigger rects, the speed zones (the run-cap\n"
+                   "                     hints), the map points + event trigger shapes,\n"
+                   "                     and the chara spawn instances at the decomp\n"
+                   "                     world positions (tools/gen_map_data.py data)\n"
                    "  --shot t=S,file=F.png  deterministic still at track time S\n"
                    "                        (simulates a 60fps playback session from t=0,\n"
                    "                        including the camdat turn filter)\n"
                    "  --tim-file F --tim N[,PAL]  view page N (palette PAL) of a TIM file\n"
                    "  --window         force the realtime window (default anyway)\n"
-                   "  --window-size WxH  window client size (default 960x672)\n"
+                   "  --window-size WxH  window client size (default 960x672; 960x720\n"
+                   "                   under --aspect43 — the 4:3 client that presents the\n"
+                   "                   320x224 frame at the PS1 pixel aspect)\n"
                    "  --fps N          realtime present cap (v22 default 30 - the engine's\n"
                    "                   g_IntervalVBlanks=2 in-game cadence, one present per\n"
                    "                   tick; 60 = the 60 Hz display-duplicate presentation;\n"
@@ -3369,6 +4022,20 @@ int main(int argc, char **argv) {
                    "  --cam-dump F[,N]  audit: dump evalTrack over one cycle (N+1 rows)\n"
                    "                   to CSV (t,pos,look/yaw/pitch,fov) for the active\n"
                    "                   track, then exit\n"
+                   "  --cutscene F.DMS  W80: play a game cutscene's DMS camera track\n"
+                   "                   (the rip's ANIM folder .DMS files; src/sh1_dms.c = the\n"
+                   "                   dms.c port — segments, hold-range compression, the\n"
+                   "                   Q12 sample pipeline). The camera flies the authored\n"
+                   "                   posTarget/lookAtTarget/projDist (fov = 2*atan(112/\n"
+                   "                   projDist), SetGeomScreen semantics); --shot t=S /\n"
+                   "                   --t scrub it. Overrides --cam/--fixcam\n"
+                   "  --cutscene-rate R  the event-step rate (playback frames / s; the\n"
+                   "                   real drivers' 10x/8x/5x/4x on their steps —\n"
+                   "                   map0_s00_2.c:142+; default 1.0)\n"
+                   "  --cutscene-dump F  audit: one CSV row per (playback frame x\n"
+                   "                   actor) — camera pos/look/projDist/fov + every\n"
+                   "                   chara entry's TRS (the design doc §6 --dump), then\n"
+                   "                   exit; needs --cutscene\n"
                    "\nrealtime window keys:\n"
                    "  ESC quit | SPACE pause | R restart | +/- speed x0.125..x8\n"
                    "  Left/Right scrub 1s | N night/nightmare cycle | F flashlight\n"
@@ -3419,6 +4086,71 @@ int main(int argc, char **argv) {
         }
 #endif
         else { fprintf(stderr, "unknown arg: %s (try --help)\n", a); return 1; }
+    }
+    /* W84: the look button and the through-door rail are --vcam inputs —
+     * given without --vcam they switch it on (said once, here)              */
+    if ((farWatchOn || doorRailOn) && !vcamOn) {
+        vcamOn = 1;
+        printf("note: --far-watch/--door-rail run the per-tick camera (--vcam implied)\n");
+    }
+
+    /* ---- W78: resolve --aspect43 — the authentic PS1 4:3 presentation ----
+     * The render locks to the engine-native raster (the flag's contract:
+     * it presents the 320x224 frame); a conflicting explicit --res is a
+     * clean error (never a silent override). The 4:3 canvas is width x
+     * width*3/4 (640x480 by default). The window default becomes 4:3 too
+     * (960x720: the backends stretch the frame to the client rect — x3.0 /
+     * y3.214, the same pixel aspect as the PNG); an explicit non-4:3
+     * --window-size is kept and reported (the frame follows the client). */
+    if (aspect43) {
+        if (resExplicit && (w != 320 || h != 224)) {
+            fprintf(stderr, "bad --aspect43 with --res %dx%d: the 4:3 presentation "
+                    "renders the engine-native 320x224 raster (the PS1 framebuffer) "
+                    "and scales ONLY the presentation — drop --res (a --res render "
+                    "is the NON-authentic presentation)\n", w, h);
+            return 1;
+        }
+        w = 320; h = 224;
+        g_presentW = presentW;
+        g_presentH = presentW * 3 / 4;
+        if (!winSizeExplicit) {
+            winW = 960; winH = 720;
+        } else if (winW * 3 != winH * 4) {
+            printf("note: --window-size %dx%d is not 4:3 — the frame is stretched to "
+                   "the client rect; a 4:3 window (e.g. %dx%d) is the authentic "
+                   "presentation\n", winW, winH, winW, winW * 3 / 4);
+        }
+        printf("[aspect43] the PS1 4:3 presentation: render 320x224 (engine-native), "
+               "present %dx%d nearest (x%.4f / y%.4f; pixel aspect (4/3)/(320/224) = "
+               "%.4f — pixels %.2f%% taller than wide), window %dx%d\n",
+               g_presentW, g_presentH,
+               (double)g_presentW / 320.0, (double)g_presentH / 224.0,
+               (4.0 / 3.0) / (320.0 / 224.0), (240.0 / 224.0 - 1.0) * 100.0,
+               winW, winH);
+    }
+
+    /* ---- W80: resolve --interlace — the authentic 480i presentation ----
+     * Like --aspect43 the interlaced presentation renders the
+     * engine-native 320x224 raster (the game's own interlaced screens
+     * draw the 448-row framebuffer as 224-line fields — the projection
+     * geometry stays the room's own); a conflicting explicit --res is
+     * a clean error. The 320x448 weave is the interlaced frame geometry
+     * (VRAM rows 32..479); the field PNGs are the per-VSync displays. */
+    if (g_interlace) {
+        if (resExplicit && (w != 320 || h != 224)) {
+            fprintf(stderr, "bad --interlace with --res %dx%d: the 480i presentation "
+                    "renders the engine-native 320x224 raster and presents the "
+                    "interlaced field pair — drop --res\n", w, h);
+            return 1;
+        }
+        w = 320; h = 224;
+        frame_interlace_reset();
+        printf("[interlace] W80: the authentic 480i presentation — render 320x224 "
+               "(engine-native), each written frame is one VSync drawing pass "
+               "onto the HIDDEN field's lines (the dfe=0 displayed-field skip + "
+               "every-other-row scanout, swanstation gpu.cpp:933-957 / gpu_sw."
+               "cpp:344-360/:592-609); each even-field pass completes the "
+               "448-row interlaced frame (<base>_480i.png)\n");
     }
 
     /* ---- v8: --listmodes — the complete world-mode inventory ---- */
@@ -3605,6 +4337,12 @@ int main(int argc, char **argv) {
                         if ((v = LP_BOOL("dither", -1)) >= 0) { dither = v; ditherForced = v; }
                         if ((v = LP_BOOL("wobble", -1)) >= 0) { opts.ps1 = v; opts.linear = !v; psxForced = v; }
                         if ((v = LP_BOOL("flashlight", -1)) >= 0) flashlightForced = v;
+                        /* W82/W80 surfaces: the vcam checkbox boots the
+                         * per-tick camera runtime (the boot site below runs
+                         * the full --vcam recipe); the mapdata checkbox is
+                         * the debug overlay's plain draw gate. */
+                        if ((v = LP_BOOL("vcam", -1)) >= 0) vcamOn = v;
+                        if ((v = LP_BOOL("mapdata", -1)) >= 0) g_mapdataDebug = v;
                         /* S19 latent: the "Present cap (fps)" slider is a
                          * NESTED "value" too — restore it at boot exactly
                          * like the live lp_slider Type-12 does (g_lp_fps_cap
@@ -3646,9 +4384,20 @@ int main(int argc, char **argv) {
         if (camdatPath) g_lp_camdat_path = camdatPath;  /* audit A-D4 */
     }
 #endif /* LIVELY_PLAYER */
-    /* ---- optional standalone TIM viewer (S19: BEFORE the camdat/GLB
-     * discovery — a lone --tim-file boots the viewer with NO camdat/GLB;
-     * the CI TIM gate and the documented plain-CLI delta rely on this) ---- */
+    /* ---- optional standalone TIM viewer ----
+     * W55 audit (f6s, TIM/Live/CLI): moved ABOVE the scene-input discovery.
+     * The viewer is a STANDALONE tool (its own doc block at the TimImage
+     * section: "OPTIONAL TIM PAGE VIEWER ... NOT required by the scene
+     * (GLTF only)"; --help: "--tim-file F --tim N[,PAL]  view page N
+     * (palette PAL) of a TIM file") — it touches NO scene state, yet the
+     * old position (after the discovery chain) made `--tim-file X` in a
+     * clean directory exit 1 with "cannot find THRF9FD.glb" BEFORE the
+     * viewer ever ran (verified: cwd without input/THRF9FD.glb). The
+     * packaged release layout (input/THRF9FD.glb + camdat.json beside
+     * the exe) masked it. --listmodes already exits pre-discovery for the
+     * same standalone reason; a --tim-file run now does too. Behavior is
+     * unchanged when the scene inputs exist (the viewer returns before
+     * any scene loading either way). */
     if (timFile) {
         TimImage tim;
         if (!tim_load(&tim, timFile)) {
@@ -3674,6 +4423,7 @@ int main(int argc, char **argv) {
         free(fb.rgb); free(fb.z);
         return 0;
     }
+
     /* ---- locate inputs: explicit path > cwd > input/ ----
      * v33.8: the CAMDAT resolves FIRST and its FIRST MODEL's GLB is the
      * default scene. The old order always booted THRF9FD.glb (the town
@@ -3782,6 +4532,11 @@ int main(int argc, char **argv) {
     /* ---- load the scene DIRECTLY from the GLB ---- */
     Scene sc;
     if (!scene_load_glb(&sc, glbPath)) { free(glbPathOwned); return 1; }
+    /* W80 (MapDataRun): the --map-data-debug plane anchor — the MAIN
+     * room's own floor, captured BEFORE the mapLink neighbor merge
+     * extends sc.bounds (a merged neighbor at another level would sink
+     * the overlay plane under the room; src/sh1_mapdata.c). */
+    g_mapdataPlaneY = sc.bounds.bmin.y;
     {   /* v27 mapLink: merge the present neighbor GLBs (silent no-op when
          * the files are absent; interior rooms never stream) */
         int nb = sh1x_load_neighbors(&sc, glbPath);
@@ -3799,6 +4554,21 @@ int main(int argc, char **argv) {
      * map). GLBs without a waterRipple anim consume NOTHING (the loop
      * finds no driver-21 entry) — shipped rooms are unaffected. */
     sh1x_water_ripple_spawn(&sc.sh1x);
+    /* W80 (MapDataRun): the chara spawn exec — Game_NpcRoomInitSpawn's
+     * slot derivation (npc_main.c:58-161) placing the ACTOR INSTANCES
+     * engine-fresh (charaId/group resolve, stateStep = the spawn flags,
+     * the slot bit, position + heading), minus the gameplay-only gates
+     * (the 22 m player proximity, the difficulty) — src/sh1_mapdata.c.
+     * A render engine has no player; the instances feed the
+     * --map-data-debug overlay markers. */
+    sh1x_mapdata_spawn_exec(&sc.sh1x);
+    if (sc.sh1x.mapData.hasMapData) {
+        const Sh1xMapData *md = &sc.sh1x.mapData;
+        printf("mapData: %s [%s] %d pts, %d ct, %d ev, %d spawns"
+               " (%d inst), %d zones\n",
+               md->overlay, md->mapType, md->nPoints, md->nCollTriggers,
+               md->nEvents, md->nSpawns, md->nSpawnInst, md->nSpeedZones);
+    }
     /* v50 (W70): --fixcam N — the game's own fixed camera from the GLB's
      * SH1X.cameras.fixedAngles (the decomp g_MapOverlayHdr.cameraPaths
      * tables). The same override path --cam fills (useFixed); the camera
@@ -3851,23 +4621,22 @@ int main(int argc, char **argv) {
         ovr.target.x = fc->watch[0]; ovr.target.y = fc->watch[1];
         ovr.target.z = fc->watch[2];
         ovr.fovDeg = fc->fovDeg;
-        fixcamLensFlare = fc->lensFlareIdx;   /* W80: the zone's own flare */
+        fixcamLensFlare = fc->lensFlareIdx;   /* W76: the zone's own flare */
         printf("fixcam %d: game camera zone %d (eye %.3f,%.3f,%.3f watch "
                "%.3f,%.3f,%.3f fov %.4f)%s\n", fixCamIdx, fc->zone,
                fc->eye[0], fc->eye[1], fc->eye[2],
                fc->watch[0], fc->watch[1], fc->watch[2], fc->fovDeg,
                fc->isolated ? " [isolated zone]" : "");
-        /* W86-d (the consumer audit, twin parity with the PoC): the
-         * preview-class note — the owner's "some fixed cameras look
-         * wrong" class. N indexes the concatenation [fixedAngles...,
-         * zoneCameras...] (the declared index-stability contract,
-         * unchanged), so in a room whose zone table has NO true
-         * VC_MV_FIX_ANG record for its chunk (roomFixAngCount=0 — e.g.
-         * DR01FE, APU00FF) --fixcam 0 happily boots — a CHASE-PREVIEW:
-         * the game's chase/rail camera settled at a representative
-         * spot, a MOVING camera in-game, NOT a fixed angle. Say so,
-         * loudly. Behavior is unchanged (the same camera boots; the
-         * print is new). */
+        /* W86-d (the consumer audit): the preview-class note — the owner's
+         * "some fixed cameras look wrong" class. N indexes the
+         * concatenation [fixedAngles..., zoneCameras...] (the declared
+         * index-stability contract, unchanged), so in a room whose zone
+         * table has NO true VC_MV_FIX_ANG record for its chunk
+         * (roomFixAngCount=0 — e.g. DR01FE, APU00FF) --fixcam 0 happily
+         * boots — a CHASE-PREVIEW: the game's chase/rail camera settled
+         * at a representative spot, a MOVING camera in-game, NOT a fixed
+         * angle. Say so, loudly. Behavior is unchanged (the same camera
+         * boots; the print is new). */
         if (!fc->isFixAng)
             printf("note: --fixcam %d is NOT a VC_MV_FIX_ANG record — a "
                    "MOVING-camera PREVIEW (the game's chase/rail camera at "
@@ -3875,6 +4644,43 @@ int main(int argc, char **argv) {
                    "zoneCameras...] (this GLB: %d true fixed angle(s) of "
                    "%d camera(s))\n",
                    fixCamIdx, sx->camFixAngCount, sx->camFixCount);
+    }
+    /* ---- W80: the DMS cutscene boot (--cutscene FILE.DMS) ----
+     * The rip's camera/actor track (the sh1_assets/ANIM .DMS files) loaded by the
+     * verbatim dms.c port (src/sh1_dms.c). Takes the camera precedence over
+     * --cam/--fixcam (the same override path: playback_step refreshes the
+     * override targets from Dms_CameraTargetsGet every tick); the engine's
+     * own per-event-step rates are exposed as --cutscene-rate. The dump
+     * mode writes the design doc §6 audit CSV and exits (the --cam-dump
+     * practice — no render needed). */
+    if (cutDumpPath && !cutPath) {
+        fprintf(stderr, "--cutscene-dump needs --cutscene FILE.DMS "
+                "(the file IS the dump's subject)\n");
+        scene_free(&sc);
+        free(glbPathOwned);
+        return 1;
+    }
+    if (cutPath) {
+        if (!sh1_dms_load(&g_cutPlayer.dms, cutPath)) {
+            scene_free(&sc);
+            free(glbPathOwned);
+            return 1;
+        }
+        if (cutDumpPath) {
+            int ok = sh1_dms_dump_csv(&g_cutPlayer.dms, cutDumpPath);
+            sh1_dms_free(&g_cutPlayer.dms);
+            scene_free(&sc);
+            free(glbPathOwned);
+            return ok ? 0 : 1;
+        }
+        sh1_dms_player_init(&g_cutPlayer, cutRate);
+        if (ovr.useFixed)
+            printf("note: --cutscene overrides --cam/--fixcam\n");
+        ovr.useFixed = 1;
+        ovr.cut = &g_cutPlayer;
+        printf("cutscene: camera track active, rate %.6g playback frames / s "
+                "(total %.2f s wall)\n", cutRate,
+                g_cutPlayer.dms.totalFrames / 30.0 / cutRate);
     }
     printf("GLB %s: %d draw items, %d verts, %d indices, %d textures, bounds "
            "(%.1f..%.1f, %.1f..%.1f, %.1f..%.1f) diag %.2f m\n",
@@ -3934,6 +4740,140 @@ int main(int argc, char **argv) {
      * invalid references are warned + left as authored). */
     camdat_resolve_fixcams(&cd, &sc.sh1x);
     const CamTrack *track = &cd.tracks[cd.activeTrack];
+    /* ---- W82 (camsys): --vcam boot — the per-tick camera runtime ----
+     * The road table is the booted GLB's SH1X.cameras.zones (the decomp
+     * camera_paths records, sh1_scene.c -> VcRoadData); Harry boots at the
+     * static --vcam-harry spot or at the camdat track's t=--t pose, and
+     * the runtime applies the map-load warp (vcSetCameraUseWarp: 1.5 m
+     * behind Harry, feet - 1.7). It takes the camera precedence over
+     * --cam/--fixcam/--cutscene: the fixed override path would otherwise
+     * pin every consumer to the static eye.                            */
+    int lensFlareFollowRoad = 0;
+    if (vcamOn) {
+        Sh1Vcam *V = vcam_global();
+        if (!sc.sh1x.hasCameras || !sc.sh1x.camZones || sc.sh1x.camZoneParsed <= 1) {
+            fprintf(stderr, "--vcam: this GLB has no SH1X.cameras.zones table "
+                    "(pre-v50 GLB? re-rip or refresh with tools/glbs_extras_refresh.py "
+                    "--w70-cams)\n");
+            scene_free(&sc);
+            camdat_free(&cd);
+            return 1;
+        }
+        v3 harry, fwd;
+        int useRail = 0;
+        if (doorRailOn) {
+            /* W84: the room event's setCameraRail -> SysFlag_SetCameraRail ->
+             * vcSetCameraUseWarp's third argument. Harry's door pose is the
+             * event's DESTINATION map point (Game_PlayerMapPositionSet,
+             * player_pos_update.c:11-40): mapPoints[eventParam].positionX/Z
+             * (q19_12, the decomp frame -> glTF (x, -z)), the heading
+             * Q12_ANGLE_FROM_Q8(triggerParam0), +0.4 m along it when
+             * triggerParam1 >= 2, the feet on the floor (Game_PlayerHeightUpdate). */
+            const Sh1xMapData *md = sc.sh1x.mapData.hasMapData ? &sc.sh1x.mapData : NULL;
+            int nRail = 0, pick = -1, nInRoom = 0;
+            /* the overlay tables span the whole district (MAP1_S02: 102 map
+             * points), the GLB is one room (plus its mapLink neighbors): the
+             * index counts the rail events whose DESTINATION point lies in
+             * the booted scene first — the room's own doors — and falls back
+             * to the whole table (said below) when none does.                 */
+            int inRoom[SH1X_MAX_MAP_EVENTS];
+            if (md) {
+                for (int k = 0; k < md->nEvents; k++) {
+                    inRoom[k] = 0;
+                    if (!(md->events[k].w8 & (1u << 24))) continue;   /* setCameraRail:1 @8+24 */
+                    unsigned pIdx = (md->events[k].w8 >> 5) & 0xFF;
+                    if (pIdx < (unsigned)md->nPoints) {
+                        float x = (float)md->points[pIdx].x / 4096.0f, z = -(float)md->points[pIdx].z / 4096.0f;
+                        if (x >= sc.bounds.bmin.x - 1.0f && x <= sc.bounds.bmax.x + 1.0f &&
+                            z >= sc.bounds.bmin.z - 1.0f && z <= sc.bounds.bmax.z + 1.0f) { inRoom[k] = 1; nInRoom++; }
+                    }
+                    nRail++;
+                }
+                for (int k = 0, n = 0; k < md->nEvents && pick < 0; k++) {
+                    if (!(md->events[k].w8 & (1u << 24))) continue;
+                    if (nInRoom > 0 ? inRoom[k] : 1) { if (n == doorRailIdx) pick = k; n++; }
+                }
+            }
+            if (md && pick >= 0) {
+                unsigned pointIdx = (md->events[pick].w8 >> 5) & 0xFF;   /* eventParam:8 @8+5 -> mapPoints[] */
+                if (pointIdx < (unsigned)md->nPoints) {
+                    const Sh1xMapPoint *mp = &md->points[pointIdx];
+                    /* the packed @4 word: triggerParam0:8 @+16 (the q0_8 heading),
+                     * triggerParam1:8 @+24 (>= 2: the +0.4 m step on)              */
+                    int tp0 = (int)(signed char)((mp->packed4 >> 16) & 0xFF);
+                    int tp1 = (int)((mp->packed4 >> 24) & 0xFF);
+                    int angQ12 = VC_Q12_ANGLE_FROM_Q8(tp0);   /* the sh1_vcam.c macro: (s8) << 4 */
+                    float dx = (float)sin(angQ12 * 6.283185307179586 / 4096.0);
+                    float dz = (float)cos(angQ12 * 6.283185307179586 / 4096.0);
+                    float x = (float)mp->x / 4096.0f, z = -(float)mp->z / 4096.0f;
+                    if (tp1 >= 2) { x += 0.4f * dx; z -= 0.4f * dz; }
+                    float y = sh1x_mapdata_floor_at(&sc, x, z);
+                    vcamHarry = (v3){x, y, z};
+                    vcamFace  = (v3){x + dx, y, z - dz};
+                    vcamHarrySet = 1; vcamFaceSet = 1;
+                    printf("vcam door-rail: mapEvent[%d] (of %d setCameraRail) -> mapPoints[%u] "
+                           "(%.3f,%.3f) heading %d (Q8 %.1f deg) triggerParam1=%d: Harry (%.3f,%.3f,%.3f)%s\n",
+                           pick, nRail, pointIdx, (float)mp->x / 4096.0f, (float)mp->z / 4096.0f,
+                           tp0, tp0 * 360.0f / 256.0f, tp1, vcamHarry.x, vcamHarry.y, vcamHarry.z,
+                           tp1 >= 2 ? " +0.4 m on" : "");
+                } else {
+                    fprintf(stderr, "--door-rail %d: mapEvent[%d]'s eventParam %u is outside the %d mapPoints — "
+                            "the --vcam-harry / track pose is used\n", doorRailIdx, pick, pointIdx, md->nPoints);
+                }
+            } else if (md) {
+                fprintf(stderr, "--door-rail %d: this GLB's mapData has %d setCameraRail event(s) — "
+                        "the --vcam-harry / track pose is the test pose\n", doorRailIdx, nRail);
+            } else {
+                fprintf(stderr, "--door-rail: this GLB has no SH1X.mapData — the --vcam-harry / track "
+                        "pose is the (documented) test pose\n");
+            }
+            useRail = 1;
+        }
+        if (sc.sh1x.mapData.hasMapData)
+            vcam_set_map_type(sc.sh1x.mapData.mapType, sc.sh1x.mapData.overlay);
+        if (vcamHarrySet) {
+            harry = vcamHarry;
+            if (vcamFaceSet) {
+                v3 d = v3_sub(vcamFace, vcamHarry); d.y = 0.0f;
+                fwd = v3_len(d) > 1e-9f ? v3_norm(d) : (v3){0.0f, 0.0f, -1.0f};
+            } else {
+                fwd = (v3){0.0f, 0.0f, -1.0f};
+            }
+        } else {
+            TrackEv ev = camtrack_eval(track, tStart);
+            harry = ev.pos;
+            if (ev.hasLookAt) {
+                v3 d = v3_sub(ev.lookAt, ev.pos); d.y = 0.0f;
+                fwd = v3_len(d) > 1e-9f ? v3_norm(d) : (v3){0.0f, 0.0f, -1.0f};
+            } else {
+                double y = ev.yaw * CAM_DEG;
+                fwd = (v3){(float)sin(y), 0.0f, (float)-cos(y)};
+            }
+        }
+        vcam_boot(V, sc.sh1x.camZones, &harry, &fwd, useRail);
+        V->hasStatic = vcamHarrySet;
+        V->harryGlb = vcamHarry;
+        V->faceGlb = vcamFace;
+        V->hasFace = vcamFaceSet;
+        V->roadCount = sc.sh1x.camZoneParsed - 1;
+        /* W84: the look button schedule + the rail walk */
+        V->viewHeld         = farWatchHeld;
+        V->viewHeldFromTick = farWatchOn ? (int)(farWatchAt * 30.0 + 0.5) : 0;
+        V->doorRailWalk     = doorRailWalkMps;
+        if (ovr.useFixed || ovr.cut)
+            printf("note: --vcam overrides --cam/--fixcam/--cutscene (the per-tick "
+                   "game camera renders)\n");
+        ovr.useFixed = 0;
+        ovr.cut = NULL;
+        printf("vcam: %d camera zones (%s), Harry %s (%.3f,%.3f,%.3f) facing (%.3f,%.3f)%s%s%s\n",
+               V->roadCount, sc.sh1x.hasCameras ? "SH1X.cameras.zones" : "-",
+               vcamHarrySet ? "static" : "on the camdat track",
+               harry.x, harry.y, harry.z, fwd.x, fwd.z,
+               useRail ? ", the through-door rail ARMED" : "",
+               farWatchOn ? (farWatchHeld ? (farWatchAt > 0.0 ? ", the look button held from the press time" : ", the look button HELD") :
+                                         ", the look button released") : "",
+               doorRailWalkMps ? ", walking on from the door" : "");
+    }
     /* v13: report the v2 env object when present */
     if (cd.hasEnv) {
         printf("camdat %s: model %s (fogon=%d nighton=%d flashlighton=%d)\n"
@@ -3992,6 +4932,9 @@ int main(int argc, char **argv) {
         if (psxForced < 0 && cd.envPsxWobble >= 0) {
             opts.ps1 = cd.envPsxWobble ? 1 : 0;          /* 0 = --modern    */
             opts.linear = cd.envPsxWobble ? 0 : 1;
+            /* W80-c: the env psxWobble bit carries the same full-pipeline
+             * meaning as --ps1/--modern — the GTE fixed-point transform
+             * rides opts.ps1 with the raster, so nothing else to steer. */
         }
         if (ditherForced < 0 && cd.envDither >= 0)
             dither = cd.envDither;
@@ -4005,6 +4948,7 @@ int main(int argc, char **argv) {
          * value that must override the camdat.                          */
         if (lensFlareType < 0 && cd.envLensFlare >= 0)
             lensFlareType = cd.envLensFlare;
+
         if (bootWeatherTarget < 0 && cd.envWeatherTarget >= 0)
             bootWeatherTarget = cd.envWeatherTarget;     /* resolved below  */
         /* v34: the camdat env animsDemo boolean NO LONGER gates playback.
@@ -4018,12 +4962,20 @@ int main(int argc, char **argv) {
          * flags --anims-demo/--no-anims (g_animsForced) opt out/in; a camdat
          * envAnimsDemo value is IGNORED (parsed for compatibility, never
          * folded). The schema doc + editor stop emitting the field. */
-    /* W80: the --fixcam camera's own per-zone flare (the PoC W76 G4 twin
-     * cell) — below the CLI and the camdat's authored env flare, above
-     * the engine default 0. Outside the camdat-env block so the
-     * room-original boot still carries the game camera's flare. */
+    }
+    /* W76: the --fixcam camera's own per-zone flare (the game reads it
+     * from the active road, vc_main.c:108-111) — below the CLI and the
+     * camdat's authored env flare, above the engine default 0. Outside the
+     * camdat-env block so --no-camdat-env (the room-original boot) still
+     * carries the game camera's flare. */
     if (lensFlareType < 0 && fixcamLensFlare >= 0)
         lensFlareType = fixcamLensFlare;
+    /* W82 (camsys): with --vcam the game's own per-frame road read
+     * (Vc_LensFlareTypeGet) owns the flare when nothing authored one —
+     * the same tier as the --fixcam boot flare, re-read every tick.     */
+    if (lensFlareType < 0 && vcamOn) {
+        lensFlareFollowRoad = 1;
+        lensFlareType = 0;             /* the boot value until the first tick */
     }
     /* V41 audit (E-10): resolve the CLI-silent sentinel — neither the CLI
      * nor the camdat authored a lens flare -> the engine default 0
@@ -4339,6 +5291,9 @@ int main(int argc, char **argv) {
         g_r2_viewkey = r2Key;
         /* v8: the enum-2 light source (--lensflare; road data absent)   */
         A.env.lensFlareType = lensFlareType;
+        /* W82: the per-tick camera runtime rides the app (NULL = off)     */
+        A.vcam = vcamOn ? vcam_global() : NULL;
+        A.vcamFlareFollow = lensFlareFollowRoad;
         /* v8: --lightning arms the func_8003EDA8 one-shot                */
         if (armLightning) A.env.flashEffect = 1;
         sh_flashlight_set(&A.env, flOn);
@@ -4445,8 +5400,7 @@ int main(int argc, char **argv) {
          * -> decomp drawCase 3) kept the map0 default drawCase 1 instead.
          * Verified no-op for every shipped demo: THRF9FD (field16=1,
          * field17=2) boots identical bits; all other demo rooms
-         * (field17 0/1/5/6) never hit the old gate. (W65 twin port of
-         * PoC #283.) */
+         * (field17 0/1/5/6) never hit the old gate. */
         /* W76: the per-overlay particle compile gate (particle.c:64-73).
          * An overlay in neither MAP_PARTICLE_HAS_SNOW nor _HAS_RAIN
          * compiles the barebones system — NO particle spawns, whatever
@@ -4538,6 +5492,59 @@ int main(int argc, char **argv) {
            sc.sh1x.fireOverlay == 2 ? "MAP4_S01" : "none",
            A.fire.count, g_fireBootMode, g_fireSeed,
            g_fireTexSrc ? "SH1X.fireTex" : "fire_tim_data.h");
+    /* ---- W82: the GLASS particle family (src/maps/common/particles/glass.c,
+     * the MAP0_S01 cafe window / the MAP7_S01 Nowhere window). Gated on the
+     * GLB's SH1X.envEffects.effectTexFlag == "Glass" AND a known overlay
+     * binding (SH1X.env.overlay -> the verbatim break calls of the map's
+     * cutscene); --glass forces it on (the test-render switch: the family
+     * has no sustained emitter — the break is cutscene-gated, so an enabled
+     * family fires the overlay's break(s) at the --glass-break tick), and
+     * --no-glass forces it off. The seed is set BEFORE the init. */
+    g_glassSeed = glassSeed;
+    g_glassBreakT = glassBreakT;
+    g_glassAtSet = glassAtSet;
+    for (int c = 0; c < 3; c++) g_glassAt[c] = glassAt[c];
+    glass_init(&A.glass, sc.sh1x.glassOverlay);
+    A.glass.enabled = sc.sh1x.hasEnvEffects && sc.sh1x.envFlagIsGlass &&
+                      sc.sh1x.glassOverlay >= 0;
+    if (glassForced >= 0) A.glass.enabled = glassForced && sc.sh1x.glassOverlay >= 0;
+    printf("[glass] %s (SH1X.envEffects.effectTexFlag=%s, overlay=%s, buffer=%d, "
+           "seed=%u, breaks=%d @tick %d%s, sheet=%s)\n",
+           A.glass.enabled ? "enabled" : "disabled",
+           sc.sh1x.hasEnvEffects ? (sc.sh1x.envFlagIsGlass ? "Glass" : "non-Glass") : "absent",
+           sc.sh1x.glassOverlay == 0 ? "MAP0_S01" : sc.sh1x.glassOverlay == 1 ? "MAP7_S01" : "none",
+           A.glass.count, g_glassSeed, A.glass.nBreaks, A.glass.breakTick,
+           g_glassAtSet ? " (debug --glass-at origin)" : "",
+           g_glassTexSrc ? "SH1X.glassTex" : "glass_tim_data.h");
+#ifdef LIVELY_PLAYER
+    g_lp_glass_forced = glassForced;   /* W82: the live scene switch re-applies the CLI verdict */
+#endif
+    /* ---- W83: the ACID particle family (acid.c — the MAP4_S03 Twinfeeler
+     * / MAP4_S05 Floatstinger blood globs). Gated on the overlay binding
+     * (SH1X.env.overlay -> the verbatim acid config); --acid forces it on
+     * for the overlay (the test-render switch), --no-acid forces it off. */
+    acid_init(&A.acid, sc.sh1x.acidOverlay);
+    A.acid.enabled = sc.sh1x.acidOverlay >= 0;
+    if (acidForced >= 0) A.acid.enabled = acidForced && sc.sh1x.acidOverlay >= 0;
+    printf("[acid] %s (overlay=%s, buffer=%d, sheet=%s)\n",
+           A.acid.enabled ? "enabled" : "disabled",
+           sc.sh1x.acidOverlay == 0 ? "MAP4_S03" : sc.sh1x.acidOverlay == 1 ? "MAP4_S05" : "none",
+           A.acid.count, g_acidTexSrc ? "SH1X.acidTex" : "acid_tim_data.h");
+#ifdef LIVELY_PLAYER
+    g_lp_acid_forced = acidForced;     /* W83: same */
+#endif
+    /* ---- W83: the SMOKE particle family (smoke.c — the MAP1_S01 hand
+     * statue / the MAP6_S04 parasite cutscene). --smoke/--no-smoke force. */
+    smoke_init(&A.smoke, sc.sh1x.smokeOverlay);
+    A.smoke.enabled = sc.sh1x.smokeOverlay >= 0;
+    if (smokeForced >= 0) A.smoke.enabled = smokeForced && sc.sh1x.smokeOverlay >= 0;
+    printf("[smoke] %s (overlay=%s, buffer=%d, sheet=%s)\n",
+           A.smoke.enabled ? "enabled" : "disabled",
+           sc.sh1x.smokeOverlay == 0 ? "MAP1_S01" : sc.sh1x.smokeOverlay == 1 ? "MAP6_S04" : "none",
+           A.smoke.count, g_smokeTexSrc ? "SH1X.smokeTex" : "smoke_tim_data.h");
+#ifdef LIVELY_PLAYER
+    g_lp_smoke_forced = smokeForced;    /* W83: same */
+#endif
     /* the env light anchors to the virtual camera (HERO, per the task
      * spec); establish the initial env state (the engine runs
      * Gfx_EffectsUpdate on the first frame; dt = 0 keeps the flashlight
@@ -4558,7 +5565,7 @@ int main(int argc, char **argv) {
          * camera.                                                          */
         A.env.ticksDone = 0;
     }
-    printf("engine env: pair {%d,%d}%s%s\n"
+    printf("engine env: pair {%d,%d}%s%s lensFlare=%d\n"
            "  fogColor=(%d,%d,%d) fogDistance=%.1fm tintEff=(%d,%d,%d) wLI=%.2f\n"
            "  depthShift=%d nearQ8=%d farQ8=%d intensity=%d/4096%s\n"
            "  flashlight=%s (fade %d/4096)%s  lighting enum=%d  brightness=%d\n"
@@ -4571,6 +5578,7 @@ int main(int argc, char **argv) {
            A.env.night ? " (night boot)" : "",
            A.env.isFlashlightUnavailable ? " [flashlight unavailable — engine auto-off]"
                                          : "",
+           A.env.lensFlareType,
            A.env.fog.fogColor[0], A.env.fog.fogColor[1], A.env.fog.fogColor[2],
            A.env.cur.effectsInfo.fogDistance / 4096.0,
            A.env.fog.tintEff[0], A.env.fog.tintEff[1], A.env.fog.tintEff[2],
@@ -4643,6 +5651,7 @@ int main(int argc, char **argv) {
     A.R.snowDump = snowDump;
     A.R.snow = A.snow.enabled ? &A.snow : NULL;
     A.R.fire = A.fire.enabled ? &A.fire : NULL;
+    A.R.glass = A.glass.enabled ? &A.glass : NULL;
     frame_alloc(&A.fb, w, h);
     A.argb = (uint32_t *)malloc((size_t)w * h * 4);
     A.play.t = tStart; A.play.speed = 1.0;
@@ -4681,6 +5690,17 @@ int main(int argc, char **argv) {
         Fire Fs = A.fire;
         Fs.ticksDone = 0; Fs.lastTickT = 0;
         fire_reset(&Fs);
+        /* W82: the glass copy for the deterministic r2 shot */
+        Glass Gs = A.glass;
+        Gs.ticksDone = 0; Gs.lastTickT = 0;
+        glass_reset(&Gs);
+        /* W83: the acid + smoke copies for the deterministic shot */
+        Acid As = A.acid;
+        As.ticksDone = 0; As.lastTickT = 0;
+        acid_reset(&As);
+        Smoke Sm = A.smoke;
+        Sm.ticksDone = 0; Sm.lastTickT = 0;
+        smoke_reset(&Sm);
         /* v41-ENGFX bug 2: the CLI seed goes INTO the reset (the old
          * pre-reset assignment was clobbered by the default re-seed) */
         snow_reset_seed(&Ss, snowSeed);
@@ -4690,6 +5710,9 @@ int main(int argc, char **argv) {
         Renderer R = A.R;
         R.snow = Ss.enabled ? &Ss : NULL;
         R.fire = Fs.enabled ? &Fs : NULL;
+        R.glass = Gs.enabled ? &Gs : NULL;
+        R.acid = As.enabled ? &As : NULL;     /* W83 */
+        R.smoke = Sm.enabled ? &Sm : NULL;    /* W83 */
         R.env = &Es;
         R.fog = &Es.fog;
         R2View Vr = A.r2;
@@ -4723,6 +5746,9 @@ int main(int argc, char **argv) {
                     snow_sync_live(&Ss, P.t, cp.pos, cp.forward, track, NULL);
             }
             if (Fs.enabled) fire_sync_live(&Fs, P.t);
+            if (Gs.enabled) glass_sync_live(&Gs, P.t);   /* W82 */
+            if (As.enabled) acid_sync_live(&As, P.t);     /* W83 */
+            if (Sm.enabled) smoke_sync_live(&Sm, P.t);    /* W83 */
             sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
             sh_env_sync_live(&Es, P.t, cp.pos, cp.q, 0);
             fx_flare_walk_tick(&R, &cp); /* W60: the per-tick flare exec+ease */
@@ -4782,11 +5808,12 @@ int main(int argc, char **argv) {
         if (cli_path_is_abs(r2Shot.file)) snprintf(out, sizeof(out), "%s", r2Shot.file);
         else snprintf(out, sizeof(out), "%s/%s", outdir, r2Shot.file);
         ensure_dir_simple(outdir);
-        if (!write_png_rgb(out, fb2.rgb, fb2.w, fb2.h)) {
+        if (!write_frame_png(out, &fb2)) {   /* W78: the 4:3 presentation */
             fprintf(stderr, "failed to write %s\n", out); return 1;
         }
-        printf("wrote %s (t=%.3f, R2 view %s)\n", out, r2Shot.t,
-               Vr.active ? "ACTIVE" : "inactive");
+        printf("wrote %s (t=%.3f, R2 view %s%s)\n", out, r2Shot.t,
+               Vr.active ? "ACTIVE" : "inactive",
+               g_presentW > 0 ? ", 4:3 presentation" : "");
         free(fb2.rgb); free(fb2.z);
         if (fpDump) fclose(fpDump);
         if (snowDump) fclose(snowDump);
@@ -4871,6 +5898,17 @@ int main(int argc, char **argv) {
         Fire Fs = A.fire;
         Fs.ticksDone = 0; Fs.lastTickT = 0;
         fire_reset(&Fs);
+        /* W82: the glass copy for the deterministic shot */
+        Glass Gs = A.glass;
+        Gs.ticksDone = 0; Gs.lastTickT = 0;
+        glass_reset(&Gs);
+        /* W83: the acid + smoke copies for the deterministic shot */
+        Acid As = A.acid;
+        As.ticksDone = 0; As.lastTickT = 0;
+        acid_reset(&As);
+        Smoke Sm = A.smoke;
+        Sm.ticksDone = 0; Sm.lastTickT = 0;
+        smoke_reset(&Sm);
         /* v41-ENGFX bug 2: the CLI seed goes INTO the reset (the old
          * pre-reset assignment was clobbered by the default re-seed) */
         snow_reset_seed(&Ss, snowSeed);
@@ -4880,6 +5918,9 @@ int main(int argc, char **argv) {
         Renderer R = A.R;
         R.snow = Ss.enabled ? &Ss : NULL;
         R.fire = Fs.enabled ? &Fs : NULL;
+        R.glass = Gs.enabled ? &Gs : NULL;
+        R.acid = As.enabled ? &As : NULL;     /* W83 */
+        R.smoke = Sm.enabled ? &Sm : NULL;    /* W83 */
         R.env = &Es;
         /* v8 FIX (latent v7 shot-path bug): R.fog must follow the SIMULATED
          * env (Es), not the boot-state A.env.fog. For every v7-reachable
@@ -4916,6 +5957,12 @@ int main(int argc, char **argv) {
                 break;                  /* partial tick: engine never renders it */
             cp = playback_step(&P, track, tickDt, sc.bounds.diag,
                                ovr.useFixed ? &ovr : NULL);
+            /* W82: --vcam — the per-tick game camera on the same whole-tick
+             * grid (vcExecCamera once per game tick, exactly live_advance) */
+            if (vcamOn) {
+                cp = vcam_tick(vcam_global(), track, P.t);
+                if (lensFlareFollowRoad) Es.lensFlareType = vcam_lens_flare(vcam_global());
+            }
             if (Ss.enabled) {
                 if (ovr.useFixed)
                     snow_sync_live(&Ss, P.t, ovr.eye,
@@ -4925,6 +5972,9 @@ int main(int argc, char **argv) {
                     snow_sync_live(&Ss, P.t, cp.pos, cp.forward, track, NULL);
             }
             if (Fs.enabled) fire_sync_live(&Fs, P.t);
+            if (Gs.enabled) glass_sync_live(&Gs, P.t);   /* W82 */
+            if (As.enabled) acid_sync_live(&As, P.t);     /* W83 */
+            if (Sm.enabled) smoke_sync_live(&Sm, P.t);    /* W83 */
             sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
             sh_env_sync_live(&Es, P.t, cp.pos, cp.q, 0);
             fx_flare_walk_tick(&R, &cp); /* W60: the per-tick flare exec+ease */
@@ -4949,6 +5999,9 @@ int main(int argc, char **argv) {
         else
             cp = playback_current_pose(&P, track,
                                        ovr.useFixed ? &ovr : NULL);
+        /* W82: --vcam holds the last game-tick camera (the engine renders
+         * nothing between ticks)                                          */
+        if (vcamOn) vcam_held(vcam_global(), &cp);
         /* the held tick pose (bit-identical to the last playback_step) —
          * also covers the phase wrap/edge cases where the pose should be
          * re-read from the current phase rather than the stepped one      */
@@ -4969,11 +6022,13 @@ int main(int argc, char **argv) {
         if (cli_path_is_abs(shots[i].file)) snprintf(out, sizeof(out), "%s", shots[i].file);
         else snprintf(out, sizeof(out), "%s/%s", outdir, shots[i].file);
         ensure_dir_simple(outdir);
-        if (!write_png_rgb(out, fb.rgb, fb.w, fb.h)) {
+        if (!write_frame_png(out, &fb)) {     /* W78: the 4:3 presentation */
             fprintf(stderr, "failed to write %s\n", out); return 1;
         }
-        printf("wrote %s (t=%.3f%s)\n", out, shots[i].t,
-               ovr.useFixed ? " fixed-cam" : "");
+        printf("wrote %s (t=%.3f%s%s)\n", out, shots[i].t,
+               ovr.useFixed ? " fixed-cam" : "",
+               g_presentW > 0 ? ", presented 4:3 (320x224 raster)" : "");
+        if (vcamOn) vcam_report(vcam_global(), stdout);   /* W82 audit line */
     }
     if (fpDump) fclose(fpDump);
     if (snowDump) fclose(snowDump);
