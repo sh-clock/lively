@@ -1,6 +1,7 @@
 /* ==================================================================== */
 /* SCENE MODEL — GLTF-native (loaded straight from the GLB at runtime)    */
 /* ==================================================================== */
+#include "sh1_vcam.h"   /* W82: VcRoadData — the SH1X.cameras.zones parse */
 typedef struct {
     int w, h;
     uint32_t off;             /* RGBA8 blob in Scene.texBlob */
@@ -126,6 +127,145 @@ typedef struct {
                                      * in-game)                           */
 } Sh1xCam;
 #define SH1X_MAX_FIXED_CAMS 32      /* largest overlay FIX_ANG table: 26 (map0_s00, the VER_USA build — the un-gated pre-W70-audit parse counted 28 incl. 2 PAL-only entries) */
+/* ---- W80 (MapDataRun): SH1X.mapData — the decomp map-overlay tables
+ * packed in the VERBATIM decomp layouts (include/bodyprog/map/map.h +
+ * include/bodyprog/collision/trigger.h; the full runtime-consumption
+ * model: fleet_w80/mapdatarun_findings.md). The data side is W76-W78
+ * (tools/gen_map_data.py -> tools/map_data_table.json -> the GLB's
+ * scenes[0].extras.SH1X.mapData); this is the parse into engine state.
+ * The units are the decomp's own: positions q19_12 (meters<<12, decomp
+ * world frame — the GLB's vertices are the SAME world mapped (x,-y,-z),
+ * so a consumer draws mapData at glTF (X, y, -Z)). */
+#define SH1X_MAX_MAP_POINTS     256 /* largest table: MAP7_S02's 220 points */
+#define SH1X_MAX_COLL_TRIGGERS  200 /* COLLISION_TRIGGER_COUNT_MAX, map.h:11 */
+#define SH1X_MAX_SPEED_ZONES     16 /* largest per-type table: HU's 10 */
+#define SH1X_MAX_MAP_EVENTS     260 /* largest table: MAP7_S02's 251 records */
+#define SH1X_MAX_EVENT_FUNCS     64 /* largest table: MAP7_S01's 47 */
+#define SH1X_MAX_EVENT_TOKEN     64 /* longest token: EventFlag_MapMark_AltHospital1F_ExaminationMedicineArrows (57) */
+#define SH1X_MAX_CHARA_GROUPS     4 /* CHARA_GROUP_COUNT, chara.h:16 */
+#define SH1X_MAX_CHARA_SPAWNS    32 /* charaSpawnInfos[2][16], map.h:553 */
+/* s_MapPoint2d (map.h:365-376, 12 B): q19_12 positionX @0, the packed
+ * @4 u32 (paperMapIdx:5 | field_4_5:4 | loadingScreenId:3 | unused:4 |
+ * triggerParam0:8 (q24_8 — usually a Q8_ANGLE) | triggerParam1:8), q19_12
+ * positionZ @8. triggerParam0/1 are OVERLOADED by the referencing event's
+ * triggerType (events_main.c:119-134 TouchAabb half-extents x0.25 m;
+ * :283-284/:309-310 the OBB angle q0_8 / length). */
+typedef struct {
+    int x, z;                       /* positionX/positionZ, q19_12 raw */
+    unsigned packed4;               /* the @4 u32 verbatim (see above) */
+    char paperMap[SH1X_MAX_EVENT_TOKEN]; /* the PaperMapIdx token (labels) */
+} Sh1xMapPoint;
+/* s_CollisionTrigger (collision/trigger.h:34-43, 4 B): the 32-bit word
+ * isEndOfArray:1 | positionX:10 (SIGNED meter steps) | positionZ:10 |
+ * sizeX:4 | sizeZ:4 | height:3 (half-meter steps). Packed with explicit
+ * masks (the PSYQ/MIPS and little-endian gcc allocations coincide
+ * LSB-first, but the masks make the layout compiler-independent). The
+ * runtime AABB is [positionX, positionX+sizeX] x [positionZ,
+ * positionZ+sizeZ] METERS (trigger.c:113-116, collision.c:60-63 — the
+ * position is the SW corner, NOT a center); the height decodes
+ * TRIGGER_HEIGHT_GET(steps) = -Q12(steps)/2 - Q12(1.5) (trigger.c:21-22). */
+typedef struct {
+    unsigned raw;                   /* the packed word, verbatim */
+} Sh1xCollisionTrigger;
+/* s_SpeedZone (map.h:260-269): s8 type (e_SpeedZoneType map.h:131-137:
+ * Slow 0 / Normal 1 / Fast 2) + q11_4 bounds (map_info.c:403-497, the
+ * SPEED_ZONES_XX tables; whole-town Q4 meters). */
+typedef struct {
+    int type;                       /* e_SpeedZoneType 0/1/2 */
+    int minX, maxX, minZ, maxZ;     /* q11_4 raw (meters<<4) */
+} Sh1xSpeedZone;
+/* s_EventData (map.h:379-395, 12 B) — the field packing verbatim:
+ * requiredFlag s16 @0, completeFlag s16 @2, @4 triggerType:4 |
+ * activationType:4, @5 mapPointIdx u8, @6 requiredItemId u8, @7 pad,
+ * @8 sysState:5 | eventParam:8 | transitionFlags:6 | sfxPairIdx:5 |
+ * setCameraRail:1 | mapIdx:6. The enums: triggerType (map.h:149-157)
+ * Tick 0 / TouchAabb 1 / TouchFacing 2 / TouchObbFacing 3 / TouchObb 4 /
+ * EndOfArray -1; activationType (map.h:140-146) None 0 / Exclusive 1 /
+ * Button 2 / Item 3; sysState (game.h:136-152) Gameplay 0 .. Invalid 15.
+ * The flag tokens stay STRINGS (the savegame e_EventFlag domain — a
+ * render engine has no savegame to test them against; the plain-numbered
+ * EventFlag_NNN tokens resolve, the named ones keep idx -1).
+ * requiredItemId resolves through the verbatim e_InvItemId table
+ * (items.h:55-182); sfxPairIdx through the numeric e_SfxPairIdx members
+ * (sfx.h:16-43). */
+typedef struct {
+    short requiredFlagIdx;          /* EventFlag_NNN -> NNN, else -1 */
+    short completeFlagIdx;          /* (token in tokReq/tokCmp either way) */
+    unsigned f4;                    /* triggerType:4 | activationType:4 */
+    unsigned char mapPointIdx;      /* -> mapPoints[] */
+    unsigned char requiredItemId;   /* e_InvItemId resolved (items.h) */
+    unsigned w8;                    /* the @8 bitfields (see above) */
+    char tokReq[SH1X_MAX_EVENT_TOKEN], tokCmp[SH1X_MAX_EVENT_TOKEN];
+    char eventFunc[SH1X_MAX_EVENT_TOKEN]; /* resolved mapEventFuncs[eventParam]
+                                     * (SysState_EventCallback only —
+                                     * game_sys_states.c:806-813) */
+} Sh1xMapEvent;
+/* s_SpawnInfo (map.h:417-426, 12 B): q19_12 positionX @0, s8 charaId @4
+ * (e_CharaId, chara.h:67-138), q0_8 rotationY @5 (Q8_ANGLE, full turn =
+ * 256), s8 flags @6 (e_CharaSpawnFlags, spawn.h:10-18 — 0 = the unused
+ * slot), gameDifficultyMin:4 of s32 @7 (Easy -1 / Normal 0 / Hard 1,
+ * game.h:164-169), q19_12 positionZ @8. Flattened in table order with
+ * the row (group) + slot, as the GLB emits it. */
+typedef struct {
+    int group, slot;                /* charaSpawnInfos[group][slot] */
+    int x, z;                       /* positionX/positionZ, q19_12 raw */
+    signed char charaId;            /* e_CharaId (raw) */
+    unsigned char rotY;             /* q0_8 rotationY, the stored byte */
+    signed char flags;              /* e_CharaSpawnFlags (-> stateStep) */
+    signed char diffMin;            /* e_GameDifficulty */
+    signed char charaIdEffective;   /* npc_main.c:131-139: charaId, else
+                                      * charaGroupIds[row] for Chara_None */
+} Sh1xCharaSpawn;
+/* The (c) exec product: the ACTOR instances Game_NpcRoomInitSpawn would
+ * place (npc_main.c:58-161) — the slot derivation verbatim (slot bit =
+ * attackingNpcIdx -> the savegame mapEnemyStates bit, stateStep = flags,
+ * charaId/group resolve, position + heading), minus the gameplay-only
+ * gates (the 22 m/20 m player proximity :113-120 and the difficulty
+ * :108 — a render engine has no player position / savegame). */
+typedef struct {
+    int taken;                      /* 1 = an actor instance was placed */
+    int slot;                       /* the table slot (mapEnemyStates bit) */
+    int charaId;                     /* the resolved e_CharaId */
+    int stateStep;                  /* model.stateStep = spawn flags */
+    float x, z;                     /* decomp world meters */
+    float rotDeg;                   /* rotationY (Q8_TO_Q12 of the q0_8) */
+} Sh1xSpawnInst;
+/* the per-shape walkable floor Y (glTF meters), computed lazily on the
+ * first --map-data-debug draw: the decomp anchors its map data on the
+ * walkable surface (npc_main.c:149-150 places every spawn on
+ * Collision_SurfaceGet's floor; the touch events fire at the player's
+ * walkable position). The render mesh's up-facing opaque surface is
+ * the proxy (snow_gnd_at, sh1_snow.c:182-196 — the same probe the snow
+ * ground datum uses); NOHIT (a point over a void / off-mesh) falls back
+ * to the flat debug plane. */
+typedef struct {
+    int floorsDone;                 /* 1 = the floors below are computed */
+    float ptFloor[SH1X_MAX_MAP_POINTS];   /* mapPoints */
+    float ctFloor[SH1X_MAX_COLL_TRIGGERS];/* collision trigger AABBs */
+    float siFloor[SH1X_MAX_CHARA_SPAWNS]; /* the exec'd spawn instances */
+} Sh1xMapDataFloors;
+typedef struct {
+    int hasMapData;
+    char overlay[16];               /* e.g. "MAP7_S02" (the whole district) */
+    char mapType[8];                /* e.g. "ER" (MAP_INFOS tag) */
+    Sh1xMapPoint points[SH1X_MAX_MAP_POINTS];
+    int nPoints;
+    Sh1xCollisionTrigger collTriggers[SH1X_MAX_COLL_TRIGGERS];
+    int nCollTriggers;
+    Sh1xSpeedZone speedZones[SH1X_MAX_SPEED_ZONES];
+    int nSpeedZones;
+    Sh1xMapEvent events[SH1X_MAX_MAP_EVENTS];
+    int nEvents;
+    char eventFuncs[SH1X_MAX_EVENT_FUNCS][SH1X_MAX_EVENT_TOKEN];
+    int nEventFuncs;                /* table entries incl. NULL (kept "") */
+    Sh1xCharaSpawn spawns[SH1X_MAX_CHARA_SPAWNS];
+    int nSpawns;
+    char groupIds[SH1X_MAX_CHARA_GROUPS][SH1X_MAX_EVENT_TOKEN];
+    int nGroupIds;
+    Sh1xSpawnInst spawnInst[SH1X_MAX_CHARA_SPAWNS];
+    int nSpawnInst;                 /* the exec'd actor instances */
+    Sh1xMapDataFloors floors;        /* the per-shape walkable floors */
+} Sh1xMapData;
 typedef struct {
     int dx, dz;                     /* grid delta to this neighbor         */
     char room[16];                  /* neighbor room name (probe file)      */
@@ -477,6 +617,19 @@ typedef struct {
     int fireOverlay;               /* W77: 0 MAP1_S05 (Fire|Ef), 1 MAP3_S05,
                                      * 2 MAP4_S01 (Fire) — from env.overlay; */
                                      /* -1 = an unknown Fire overlay           */
+    int envFlagIsGlass;            /* W82 (glass): effectTexFlag == "Glass"  */
+    int glassOverlay;              /* W82: 0 MAP0_S01 (the cafe, 2 breaks),
+                                     * 1 MAP7_S01 (Nowhere, 1 break) — from
+                                     * env.overlay; -1 = a non-glass overlay  */
+    int envFlagIsBlood;            /* W83 (acid): effectTexFlag == "Blood" (the
+                                     * MAP4_S05 BLOOD.TIM load row; a SHEET flag,
+                                     * NOT the family gate — see sh1_acid.c)  */
+    int acidOverlay;               /* W83: 0 MAP4_S03 (Twinfeeler), 1 MAP4_S05
+                                     * (Floatstinger) — from env.overlay; -1 = a
+                                     * non-acid overlay                        */
+    int smokeOverlay;              /* W83: 0 MAP1_S01 (the hand-statue fumes),
+                                     * 1 MAP6_S04 (the parasite cutscene) — from
+                                     * env.overlay; -1 = a non-smoke overlay   */
     int hasDrWave;                 /* v45: the waterRefract payload loaded */
     Sh1xWaterZone waterZones[4];    /* s_WaterZone, max 4 (decomp has <=2)  */
     int nWaterZones;
@@ -528,6 +681,9 @@ typedef struct {
      * global; this flag is the boot-print/audit marker) */
     int hasWaterTex;
     int hasFireTex;                  /* W77: SH1X.fireTex parsed            */
+    int hasGlassTex;                 /* W82: SH1X.glassTex parsed           */
+    int hasAcidTex;                  /* W83: SH1X.acidTex parsed            */
+    int hasSmokeTex;                 /* W83: SH1X.smokeTex parsed           */
     /* v50 (W70): SH1X.cameras — the game's own fixed-camera system (the
      * decomp g_MapOverlayHdr.cameraPaths tables: 43 overlays, 2312 zones,
      * 591 FIX_ANG — the VER_USA build census, tools/gen_camera_table.py;
@@ -543,10 +699,23 @@ typedef struct {
                                      * camFixCount is zoneCameras)        */
     float camFovDeg;                /* the block default (53.1301)        */
     Sh1xCam camFixed[SH1X_MAX_FIXED_CAMS];
+    /* W82 (camsys): SH1X.cameras.zones parsed onto the engine's VC_ROAD_DATA
+     * grids — the road table the per-tick camera runtime (sh1_vcam.c,
+     * --vcam) selects from with the game's own hysteresis. The fixedAngles
+     * above stay the precomputed settled cameras (--fixcam); this is the
+     * RAW zone table (END terminator appended), NULL when the block has no
+     * zones array (pre-v50 GLB) -> --vcam reports and exits.             */
+    VcRoadData *camZones;
+    int camZoneParsed;
+    /* W80 (MapDataRun): SH1X.mapData — the decomp map-overlay tables
+     * packed verbatim (see the Sh1xMapData block comment). */
+    Sh1xMapData mapData;
 } Sh1x;
 
 static void sh1x_free(Sh1x *sx) {
     sh_tvpaint_free(&sx->tvp);
+    free(sx->camZones);           /* W82: the parsed zone table          */
+    sx->camZones = NULL;
     for (int i = 0; sx->bufs && i < sx->nBuffers; i++) {
         free(sx->bufs[i].billboards);
         free(sx->bufs[i].subchunkRanges);
@@ -556,6 +725,10 @@ static void sh1x_free(Sh1x *sx) {
     memset(sx, 0, sizeof(*sx));
 }
 
+/* W80 (MapDataRun): the SH1X.mapData parse (src/sh1_mapdata.c — the
+ * component below sh1_hud.c in the unity TU; defined there because the
+ * overlay half uses hud_text). Fwd-declared here like fx_water_tile_update. */
+static void sh1x_mapdata_parse(Sh1x *sx, const JValue *sh);
 /* Parse scenes[0].extras.SH1X into sx (all counts bounds-checked; on any
  * structural problem the room falls back to the legacy all-items path
  * with extras ot_base where present, which is still engine-correct for
@@ -613,6 +786,73 @@ static void sh_firetex_default(void) {
     g_fireTexInit = 1;
 }
 
+/* W82 (glass): the GLASS sheet (GLASS.TIM — the Glass effect, Map_Effect-
+ * TexturesLoad env_effects.c:117-135/197-198: image -> VRAM (832,0) tpage 13
+ * 4bpp, CLUT -> (224,0)). glass_tim_data.h carries the compiled-in sheet
+ * (the VERBATIM TIM when tools/extract_glass_tim.py was given one, else the
+ * documented procedural FALLBACK); a GLB SH1X.glassTex EXTRAs block can
+ * OVERRIDE it at load — the fireTex contract. g_glassTexIdx[v][u] = the
+ * nibble at sheet texel (u, v) = (VRAM x - 832, VRAM y); the prim addresses
+ * the 4x4 grid of 16x16 cells over u 0..63, v 0..63. */
+#define GLASS_TEX_W   64
+#define GLASS_TEX_H   64
+static unsigned char g_glassTexIdx[GLASS_TEX_H][GLASS_TEX_W];
+static unsigned short g_glassTexClut[16];
+static int g_glassTexInit = 0;   /* 0 = not yet; 1 = defaults; 2 = EXTRAs */
+static int g_glassTexSrc = 0;    /* 0 = glass_tim_data.h, 1 = SH1X.glassTex */
+
+static void sh_glasstex_default(void) {
+    if (g_glassTexInit) return;
+    memcpy(g_glassTexIdx, g_glassTimIdx, sizeof(g_glassTexIdx));
+    memcpy(g_glassTexClut, g_glassTimClut, sizeof(g_glassTexClut));
+    g_glassTexInit = 1;
+}
+
+/* W83 (acid): the acid family's sheet (BLOOD.TIM — the 128x128 4bpp blood
+ * image uploaded at VRAM (832,0) tpage 13, CLUT rows (224,0)/(224,1): the
+ * MAP4_S05 EffectTextureFlag_Blood row env_effects.c:160-162/:220-222, or
+ * MAP4_S03's own load map4_s03.c:1849; the acid prim addresses the whole
+ * sheet as a 2x2 grid of 64x64 glob cells, acid.c:142-156). acid_tim_data.h
+ * carries the compiled-in VERBATIM TIM (tools/extract_acid_tim.py); a GLB
+ * SH1X.acidTex EXTRAs block can OVERRIDE it at load — the fireTex contract.
+ * g_acidTexIdx[v][u] = the nibble at sheet texel (u, v) = (VRAM x - 832,
+ * VRAM y). */
+#define ACID_TEX_W   128
+#define ACID_TEX_H   128
+static unsigned char g_acidTexIdx[ACID_TEX_H][ACID_TEX_W];
+static unsigned short g_acidTexClut[2][16];
+static int g_acidTexInit = 0;   /* 0 = not yet; 1 = defaults; 2 = EXTRAs */
+static int g_acidTexSrc = 0;    /* 0 = acid_tim_data.h, 1 = SH1X.acidTex  */
+
+static void sh_acidtex_default(void) {
+    if (g_acidTexInit) return;
+    memcpy(g_acidTexIdx, g_acidTimIdx, sizeof(g_acidTexIdx));
+    memcpy(g_acidTexClut, g_acidTimClut, sizeof(g_acidTexClut));
+    g_acidTexInit = 1;
+}
+
+/* W83 (smoke): the smoke family's sheet region (BLD.TIM — the boot-time
+ * common effect sheet at VRAM (704,0) tpage 11, b_konami.c:43 /
+ * env_effects.c:125-128; the smoke prim addresses texels (224..255,
+ * 160..255) = three 32x32 puffs, with CLUT row (304,4) = clut 0x0113,
+ * smoke.c:111-114). smoke_tim_data.h carries the compiled-in VERBATIM region
+ * (tools/extract_smoke_tim.py); a GLB SH1X.smokeTex EXTRAs block can OVERRIDE
+ * it at load — the fireTex contract. g_smokeTexIdx[v][u] = the nibble at
+ * sheet texel (u, v) = (VRAM x - 928, VRAM y - 160) of the 32x96 region. */
+#define SMOKE_TEX_W   32
+#define SMOKE_TEX_H   96
+static unsigned char g_smokeTexIdx[SMOKE_TEX_H][SMOKE_TEX_W];
+static unsigned short g_smokeTexClut[16];
+static int g_smokeTexInit = 0;   /* 0 = not yet; 1 = defaults; 2 = EXTRAs */
+static int g_smokeTexSrc = 0;    /* 0 = smoke_tim_data.h, 1 = SH1X.smokeTex */
+
+static void sh_smoketex_default(void) {
+    if (g_smokeTexInit) return;
+    memcpy(g_smokeTexIdx, g_smokeTimIdx, sizeof(g_smokeTexIdx));
+    memcpy(g_smokeTexClut, g_smokeTimClut, sizeof(g_smokeTexClut));
+    g_smokeTexInit = 1;
+}
+
 static void sh_watertex_default(void) {
     if (g_waterTexInit) return;
     memcpy(g_waterTexIdx, g_waterTimIdx, sizeof(g_waterTexIdx));
@@ -666,6 +906,9 @@ static int sh_cos_q12(int angle) {
 static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
     memset(sx, 0, sizeof(*sx));
     sx->envParticleCompile = -1;   /* W76: absent field = no gate */
+    sx->glassOverlay = -1;         /* W82: no SH1X.env -> no glass binding (0 is MAP0_S01) */
+    sx->acidOverlay = -1;          /* W83: no SH1X.env -> no acid binding (0 is MAP4_S03)   */
+    sx->smokeOverlay = -1;         /* W83: no SH1X.env -> no smoke binding (0 is MAP1_S01)  */
     const JValue *scenes = jarr(json, "scenes");
     const JValue *sceneDef = jat(scenes, jint(json, "scene", 0));
     if (!sceneDef) return;
@@ -776,6 +1019,16 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
         /* W77: the Fire family ("Fire" / "Fire|Ef") — the fire.c driver
          * gate; the Water/WaterRefract/Blood/Glass rows stay off. */
         sx->envFlagIsFire = strstr(fl, "Fire") != NULL;
+        /* W82 (glass): the Glass family ("Glass" — the MAP0_S01 cafe /
+         * MAP7_S01 window rows, EffectTextureFlag_Glass while EventFlag_47
+         * is unset); the Water/WaterRefract/Blood rows stay off. */
+        sx->envFlagIsGlass = !strcmp(fl, "Glass");
+        /* W83 (acid): the "Blood" row = MAP4_S05's BLOOD.TIM upload (the sheet
+         * the acid draws from — env_effects.c:160-162/:220-222); it is a SHEET
+         * flag, not the family gate (MAP4_S03 has no row and loads the same
+         * TIM from its npcSpawnEvent, map4_s03.c:1849). Recorded for the boot
+         * print / audit; the family binds on SH1X.env.overlay (sh1_acid.c). */
+        sx->envFlagIsBlood = !strcmp(fl, "Blood");
     }
     /* v33 (S20): SH1X.env — the room-original WorldEnv pair (the ripper
      * resolves it from the decomp map overlay headers: field_16/field_17
@@ -861,6 +1114,18 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                 sx->fireOverlay = !strcmp(ov, "MAP1_S05") ? 0 :
                                   !strcmp(ov, "MAP3_S05") ? 1 :
                                   !strcmp(ov, "MAP4_S01") ? 2 : -1;
+                /* W82 (glass): the two glass overlays (glass.c's two map
+                 * headers: map0_s01/header.c:76-77, map7_s01/header.c:112-113) */
+                sx->glassOverlay = !strcmp(ov, "MAP0_S01") ? 0 :
+                                   !strcmp(ov, "MAP7_S01") ? 1 : -1;
+                /* W83 (acid): the two acid overlays (acid.c's two map headers:
+                 * map4_s03/header.c:80-81, map4_s05/header.c:77-78 func_AC/func_B0) */
+                sx->acidOverlay = !strcmp(ov, "MAP4_S03") ? 0 :
+                                  !strcmp(ov, "MAP4_S05") ? 1 : -1;
+                /* W83 (smoke): the two smoke overlays (smoke.c's two map headers:
+                 * map1_s01/header.c:78-80, map6_s04/header.c:89-91 field_7C/func_80/84) */
+                sx->smokeOverlay = !strcmp(ov, "MAP1_S01") ? 0 :
+                                   !strcmp(ov, "MAP6_S04") ? 1 : -1;
             }
         }
     }
@@ -986,6 +1251,132 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                 fprintf(stderr, "sh1x: fireTex: decoded %d bytes for %dx%d "
                                 "(expect >= 192x136 4bpp) — using the "
                                 "compiled-in default sheet\n", nb, fw, fh);
+        }
+        free(sheet);
+    }
+    /* W82 (glass): SH1X.glassTex — the GLASS.TIM sheet (4bpp nibbles, low
+     * nibble = even u, row-major from the VRAM (832,0) upload origin; ONE
+     * CLUT row of 16). Overrides the compiled-in glass_tim_data.h exactly
+     * like fireTex. The addressed region is the top-left 64x64 texels; a
+     * smaller/shorter block is ignored. */
+    const JValue *gx = jget(sh, "glassTex");
+    if (gx && gx->type == JV_OBJ) {
+        int gw = jint(gx, "width", 0), gh = jint(gx, "height", 0);
+        int bpp = jint(gx, "bpp", 4);
+        int expect = (gw > 0 && gh > 0 && gw <= 1024 && gh <= 1024) ? (gw * gh) / 2 : -1;
+        const char *b64 = jstr(gx, "pixels", "");
+        unsigned char *sheet = expect > 0 ? (unsigned char *)malloc((size_t)expect) : NULL;
+        int nb = sheet ? sh_b64_decode(b64, sheet, expect) : -1;
+        const JValue *cl = jarr(gx, "clut");
+        if (sheet && nb == expect && bpp == 4 && gw >= GLASS_TEX_W && gh >= GLASS_TEX_H && jcount(cl) >= 1) {
+            sh_glasstex_default();
+            memset(g_glassTexIdx, 0, sizeof(g_glassTexIdx));
+            for (int v = 0; v < GLASS_TEX_H; v++) {
+                const unsigned char *row = sheet + (size_t)v * (gw / 2);
+                for (int ub = 0; ub < GLASS_TEX_W / 2; ub++) {
+                    g_glassTexIdx[v][ub * 2]     = row[ub] & 0xF;
+                    g_glassTexIdx[v][ub * 2 + 1] = row[ub] >> 4;
+                }
+            }
+            const JValue *cr = jat(cl, 0);
+            for (int k = 0; k < 16 && cr; k++) {
+                const JValue *cv = jat(cr, k);
+                if (cv)
+                    g_glassTexClut[k] = (unsigned short)((int)cv->num & 0xFFFF);
+            }
+            g_glassTexInit = 2;
+            g_glassTexSrc = 1;
+            sx->hasGlassTex = 1;
+        } else if (nb >= 0 || sheet) {
+            if (!quiet)
+                fprintf(stderr, "sh1x: glassTex: decoded %d bytes for %dx%d "
+                                "(expect >= 64x64 4bpp + 1 clut row) — using the "
+                                "compiled-in default sheet\n", nb, gw, gh);
+        }
+        free(sheet);
+    }
+    /* W83 (acid): SH1X.acidTex — the acid family's BLOOD.TIM sheet (4bpp
+     * nibbles, low nibble = even u, row-major from the VRAM (832,0) upload
+     * origin; the 2 CLUT rows (224,0)/(224,1)). Overrides the compiled-in
+     * acid_tim_data.h (the verbatim TIM) exactly like fireTex. The addressed
+     * region is the whole 128x128 sheet; a smaller/shorter block is ignored. */
+    const JValue *atx = jget(sh, "acidTex");
+    if (atx && atx->type == JV_OBJ) {
+        int aw = jint(atx, "width", 0), ah = jint(atx, "height", 0);
+        int bpp = jint(atx, "bpp", 4);
+        int expect = (aw > 0 && ah > 0 && aw <= 1024 && ah <= 1024) ? (aw * ah) / 2 : -1;
+        const char *b64 = jstr(atx, "pixels", "");
+        unsigned char *sheet = expect > 0 ? (unsigned char *)malloc((size_t)expect) : NULL;
+        int nb = sheet ? sh_b64_decode(b64, sheet, expect) : -1;
+        const JValue *cl = jarr(atx, "clut");
+        if (sheet && nb == expect && bpp == 4 && aw >= ACID_TEX_W && ah >= ACID_TEX_H && jcount(cl) >= 2) {
+            sh_acidtex_default();
+            memset(g_acidTexIdx, 0, sizeof(g_acidTexIdx));
+            for (int v = 0; v < ACID_TEX_H; v++) {
+                const unsigned char *row = sheet + (size_t)v * (aw / 2);
+                for (int ub = 0; ub < ACID_TEX_W / 2; ub++) {
+                    g_acidTexIdx[v][ub * 2]     = row[ub] & 0xF;
+                    g_acidTexIdx[v][ub * 2 + 1] = row[ub] >> 4;
+                }
+            }
+            for (int r = 0; r < 2; r++) {
+                const JValue *cr = jat(cl, r);
+                for (int k = 0; k < 16 && cr; k++) {
+                    const JValue *cv = jat(cr, k);
+                    if (cv)
+                        g_acidTexClut[r][k] = (unsigned short)((int)cv->num & 0xFFFF);
+                }
+            }
+            g_acidTexInit = 2;
+            g_acidTexSrc = 1;
+            sx->hasAcidTex = 1;
+        } else if (nb >= 0 || sheet) {
+            if (!quiet)
+                fprintf(stderr, "sh1x: acidTex: decoded %d bytes for %dx%d "
+                                "(expect >= 128x128 4bpp + 2 clut rows) — using the "
+                                "compiled-in default sheet\n", nb, aw, ah);
+        }
+        free(sheet);
+    }
+    /* W83 (smoke): SH1X.smokeTex — the smoke family's BLD.TIM REGION (4bpp
+     * nibbles, low nibble = even u, row-major from the region origin VRAM
+     * (928, 160) = BLD texels (224, 160); ONE CLUT row of 16 = the (304,4)
+     * row). Overrides the compiled-in smoke_tim_data.h (the verbatim region)
+     * exactly like fireTex. The addressed region is 32x96; a smaller block is
+     * ignored. */
+    const JValue *stx = jget(sh, "smokeTex");
+    if (stx && stx->type == JV_OBJ) {
+        int sw = jint(stx, "width", 0), sh_ = jint(stx, "height", 0);
+        int bpp = jint(stx, "bpp", 4);
+        int expect = (sw > 0 && sh_ > 0 && sw <= 1024 && sh_ <= 1024) ? (sw * sh_) / 2 : -1;
+        const char *b64 = jstr(stx, "pixels", "");
+        unsigned char *sheet = expect > 0 ? (unsigned char *)malloc((size_t)expect) : NULL;
+        int nb = sheet ? sh_b64_decode(b64, sheet, expect) : -1;
+        const JValue *cl = jarr(stx, "clut");
+        if (sheet && nb == expect && bpp == 4 && sw >= SMOKE_TEX_W && sh_ >= SMOKE_TEX_H && jcount(cl) >= 1) {
+            sh_smoketex_default();
+            memset(g_smokeTexIdx, 0, sizeof(g_smokeTexIdx));
+            for (int v = 0; v < SMOKE_TEX_H; v++) {
+                const unsigned char *row = sheet + (size_t)v * (sw / 2);
+                for (int ub = 0; ub < SMOKE_TEX_W / 2; ub++) {
+                    g_smokeTexIdx[v][ub * 2]     = row[ub] & 0xF;
+                    g_smokeTexIdx[v][ub * 2 + 1] = row[ub] >> 4;
+                }
+            }
+            const JValue *cr = jat(cl, 0);
+            for (int k = 0; k < 16 && cr; k++) {
+                const JValue *cv = jat(cr, k);
+                if (cv)
+                    g_smokeTexClut[k] = (unsigned short)((int)cv->num & 0xFFFF);
+            }
+            g_smokeTexInit = 2;
+            g_smokeTexSrc = 1;
+            sx->hasSmokeTex = 1;
+        } else if (nb >= 0 || sheet) {
+            if (!quiet)
+                fprintf(stderr, "sh1x: smokeTex: decoded %d bytes for %dx%d "
+                                "(expect >= 32x96 4bpp + 1 clut row) — using the "
+                                "compiled-in default sheet\n", nb, sw, sh_);
         }
         free(sheet);
     }
@@ -1151,6 +1542,62 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                                              * counts only its true ones) */
                 sx->camFixCount++;
             }
+            }
+            /* ---- W82 (camsys): the verbatim zone table -> VcRoadData ----
+             * The ripper's zones[] are the decomp camera_paths records with
+             * the Q4 / Q8_ANGLE grids DECODED to metres / degrees (Q4(x) ->
+             * x/16, Q8_ANGLE -> deg); vcam_zone_from_json re-quantizes onto
+             * the same grids (lrintf on exact multiples), so the runtime reads
+             * the table the hardware reads. A malformed record is skipped;
+             * an END record is kept verbatim and a terminator is appended. */
+            {
+                const JValue *zs = jarr(cams, "zones");
+                int nz = jcount(zs);
+                sx->camZones = (VcRoadData *)calloc((size_t)nz + 1, sizeof(VcRoadData));
+                sx->camZoneParsed = 0;
+                for (int k = 0; k < nz; k++) {
+                    const JValue *z = jat(zs, k);
+                    if (!z || z->type != JV_OBJ || !sx->camZones) continue;
+                    const JValue *sw = jarr(z, "sw"), *rd = jarr(z, "rd");
+                    if (jcount(sw) < 4 || jcount(rd) < 4) continue;
+                    float swv[4], rdv[4];
+                    int ok = 1;
+                    for (int a = 0; a < 4; a++) {
+                        if (jat(sw, a)->type != JV_NUM || jat(rd, a)->type != JV_NUM) { ok = 0; break; }
+                        swv[a] = (float)jat(sw, a)->num;
+                        rdv[a] = (float)jat(rd, a)->num;
+                        if (!isfinite(swv[a]) || !isfinite(rdv[a]) ||
+                            fabsf(swv[a]) > 2000.0f || fabsf(rdv[a]) > 2000.0f) ok = 0;
+                    }
+                    if (!ok) continue;
+                    float max_hy = (float)jnum(z, "lim_rd_max_hy", 0.0),
+                          min_hy = (float)jnum(z, "lim_rd_min_hy", 0.0),
+                          ofs_hy = (float)jnum(z, "ofs_watch_hy", 0.0),
+                          fix_x = (float)jnum(z, "fix_ang_x", 0.0),
+                          fix_y = (float)jnum(z, "fix_ang_y", 0.0);
+                    if (!isfinite(max_hy) || !isfinite(min_hy) || !isfinite(ofs_hy) ||
+                        !isfinite(fix_x) || !isfinite(fix_y)) continue;
+                    VcRoadData r;
+                    if (!vcam_zone_from_json(swv, rdv, jstr(z, "flags", ""), jstr(z, "area", "VC_AREA_TINY"),
+                                             jstr(z, "rd_type", "VC_RD_TYPE_ROAD"), jstr(z, "mv_y_type", "VC_MV_CHASE"),
+                                             jstr(z, "cam_mv_type", "VC_MV_CHASE"), max_hy, min_hy, ofs_hy,
+                                             jstr(z, "lens_flare", "LensFlareType_Default"), fix_x, fix_y,
+                                             jintb(z, "end", 0), &r))
+                        continue;
+                    sx->camZones[sx->camZoneParsed++] = r;
+                }
+                if (sx->camZones && (sx->camZoneParsed == 0 ||
+                    !(sx->camZones[sx->camZoneParsed - 1].flags & VC_RD_END_DATA_F))) {
+                    /* the table terminator (screen/data.c:31-40 record 2)   */
+                    VcRoadData end;
+                    memset(&end, 0, sizeof(end));
+                    end.flags = VC_RD_END_DATA_F;
+                    end.area_size_type = VC_AREA_TINY;
+                    end.rd_type = VC_RD_TYPE_ROAD;
+                    end.mv_y_type = VC_MV_CHASE;
+                    end.cam_mv_type = VC_MV_CHASE;
+                    sx->camZones[sx->camZoneParsed++] = end;
+                }
             }
         }
     }
@@ -1766,6 +2213,11 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             sx->userLightRot[2] = (float)jat(lr, 2)->num;
         }
     }
+    /* W80 (MapDataRun): SH1X.mapData — the decomp map-overlay tables
+     * (mapPoints / collisionTriggers / speedZones / mapEvents +
+     * mapEventFuncs / charaSpawns + charaGroupIds) packed verbatim.
+     * Static data — before the animsFresh snapshot is irrelevant to it. */
+    sh1x_mapdata_parse(sx, sh);
     /* v38: the engine-fresh driver snapshot (the R-restart restore point)
      * + the session-tick clock zero — taken AFTER every parse-time live
      * state init (the dampedSwing demo seeds, the tv/rngWalk zero init). */

@@ -524,7 +524,7 @@ static void snow_movement_update(Snow *S, SnowPart *p, uint16_t *randv,
      *   mv.vy += (12 - prevPosY) - (prevPosY << 1)
      *            - (addedCount[0] >> 4) + GEN(rand, -2, 2)
      *   limitRange(mv.vy, 5, 1000)  (particle.c:3215 — v100 in the old
- *   comment was a typo; the code below is the verbatim [5, 1000])  */
+     *   comment was a typo; the code below is the verbatim [5, 1000])  */
     if (p->type == 0) {
         p->mv[0] += (int16_t)SNOW_GEN(*randv, -7, 7);
         *randv    = (uint16_t)snow_rand16(S);

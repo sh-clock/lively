@@ -145,6 +145,24 @@
  * original TIM, else the documented procedural FALLBACK (the SH1X.fireTex
  * EXTRAs override either at load). */
 #include "fire_tim_data.h"
+/* W82 (glass): the GLASS.TIM effect sheet (the glass particle family,
+ * glass.c) — the 64x64 4bpp sheet uploaded at VRAM (832,0) tpage 13 + the
+ * one CLUT row (224,0); VERBATIM when tools/extract_glass_tim.py was given
+ * the original TIM, else the documented procedural FALLBACK (a SH1X.glassTex
+ * EXTRAs block overrides either at load). */
+#include "glass_tim_data.h"
+/* W83 (acid): the acid family's effect sheet = BLOOD.TIM (acid.c draws the
+ * 128x128 4bpp blood image uploaded at VRAM (832,0) tpage 13 + its 2 CLUT rows
+ * (224,0)/(224,1); there is no ACID.TIM in the game's file table); the VERBATIM
+ * TIM (tools/extract_acid_tim.py on input/BLOOD.TIM; a SH1X.acidTex EXTRAs
+ * block overrides it at load). */
+#include "acid_tim_data.h"
+/* W83 (smoke): the smoke family's sheet region = texels (224..255, 160..255)
+ * of BLD.TIM (the boot-time common effect sheet at VRAM (704,0) tpage 11) +
+ * CLUT row (304,4); there is no SMOKE.TIM in the game's file table; the
+ * VERBATIM region (tools/extract_smoke_tim.py on input/BLD.TIM; a
+ * SH1X.smokeTex EXTRAs block overrides it at load). */
+#include "smoke_tim_data.h"
 /* the engine's VERBATIM sine LUT (g_SineTable from libkmath.s) — v8:
  * Math_Sin/Math_Cos are RAW 4096-entry lookups (no interpolation); needed
  * for the weather-transition sine driver (Particle_SystemUpdate) and the
