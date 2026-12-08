@@ -1,0 +1,567 @@
+/* ==================================================================== */
+/* GLASS — the map particle family of src/maps/common/particles/glass.c    */
+/* (MAP0_S01 + MAP7_S01), ported 1:1 from the decomp (read in full).       */
+/*                                                                      */
+/* Engine truth (silent-hill-decomp):                                    */
+/*   spawn      sharedFunc_800CCB8C_0_s01(arg0..arg7) (glass.c:32-158) = */
+/*              the glass BREAK EVENT, called by the cutscene code:      */
+/*                MAP0_S01 MapEvent_CafeCutscene steps 15 / 17           */
+/*                  (map0_s01_events.c:688 / :701, the Air Screamer      */
+/*                  crashing through the cafe window — EventFlag_47):    */
+/*                  break 1 (&D_800CCA1C, &D_800CCA28, Q12(2.5f),        */
+/*                           Q12(0.05f), Q12(0.6f), Q12(0.4f), Q12(0.1f), 0) */
+/*                  break 2 (&D_800CCA40, &D_800CCA4C, Q12(3.0f),        */
+/*                           Q12(0.08f), Q12(0.4f), Q12(0.4f), Q12(0.058f), 0) */
+/*                MAP7_S01 map7_s01_2.c:962 (&D_800CC594, &D_800CC5A0,   */
+/*                  Q12(2.4f), Q12(0.022f), Q12(0.18f), Q12(0.2f),        */
+/*                  Q12(0.05f), 0) — the Nowhere window                  */
+/*              arg0 = the pane centre (Q12, the decomp Y-DOWN world),    */
+/*              arg1 = a point on the pane normal (field_0 = arg0 - arg1  */
+/*              -> the pane's facing), arg2 = the launch force, arg3 =   */
+/*              the shard size scale, arg4/arg5 = the pane half extents  */
+/*              (u / v; arg5 == 0 -> a DISC of radius arg4), arg6 = the  */
+/*              grid step, arg7 = the sharedData_800DFB10_0_s01 slot.     */
+/*              The pane is walked on a jittered grid (var_s7 = u,       */
+/*              var_s5 = v), each cell spawns ONE shard through          */
+/*              Particle_FreeSlotGet(ParticleType_Glass0 + arg7) (field_A */
+/*              = 23); the full buffer stops the walk (NO_VALUE ->       */
+/*              return).                                                  */
+/*   advance    sharedFunc_800CD1F8_0_s01(poly, idx) (glass.c:160-371) = */
+/*              the map header's func_8C (header.c:77), dispatched for   */
+/*              field_A 23..26 (env_effects.c:619-624). TWO states keyed  */
+/*              on field_B bit 7:                                        */
+/*                HOLD   (field_B & 0x80, the spawn state): the timer    */
+/*                       field_10.s_0.field_2 -= g_DeltaTime (CLAMP_LOW 0) */
+/*                       with the shard FROZEN at its spawn pose; at 0   */
+/*                       field_B += 0x80 (u8 wrap -> bit 7 clears, the   */
+/*                       size class k = field_B>>4 survives) and the    */
+/*                       two spin rates + signs are rolled from the     */
+/*                       launch velocity.                                */
+/*                FLY    (bit 7 clear): a constant deceleration of the   */
+/*                       horizontal velocity along the radial from the  */
+/*                       pane centre (ratan2 of the POSITION x/z),      */
+/*                       magnitude ((k*k + 7) * Q12(1.5) / 28), gravity  */
+/*                       scaled by the size class (g_GravitySpeed *    */
+/*                       (k + 9) >> 4 — BIG shards fall FASTER), the two */
+/*                       spin angles, and the floor test                 */
+/*                       Collision_SurfaceGet(x, z): FloorType_Default  */
+/*                       && y > 0, or floorHeight < y -> field_A = 0.    */
+/*              All the s_Particle stores are s16 (map.h:181-257: x/z    */
+/*              field_0.s_0.field_0 / field_4.s_0.field_0, y vy_8, the   */
+/*              velocities field_C.s_0.field_0 (vx) / .field_2 (vy) /    */
+/*              field_10.s_0.field_0 (vz), the angles field_0.s_0.field_2 */
+/*              / field_4.s_0.field_2, the timer/spin word               */
+/*              field_10.s_0.field_2).                                   */
+/*   draw       the SAME function, fused after the advance: a POLY_FT4  */
+/*              (code 0x2E = poly + texture + blend), 16x16 texels of    */
+/*              the GLASS sheet at cell ((field_B & 3) * 16,             */
+/*              ((field_B >> 2) & 3) * 16), clut 0x000E = VRAM (224, 0), */
+/*              tpage 0x002D = texture page 13 (VRAM x 832), ABR-1 =     */
+/*              B + F/2, 4bpp (glass.c:273-280 — the packed UV/tpage      */
+/*              stores decoded; the v0 bits ride the 0x3000 term of the  */
+/*              u0 store, NOT the clut). The quad is a 2s x 2s square   */
+/*              in the pane's local XY plane, rotated by the shard's    */
+/*              (rotX, rotY) (Math_RotMatrixZxyNegGte) about the shard  */
+/*              position + the sharedData origin, s = ((s16)arg3 *      */
+/*              (k*k + 4)) >> 4 (the size class k = field_B >> 4 of the */
+/*              spawn-distance roll: the far rim shards are the big     */
+/*              ones). The 4 corners go through the GTE (rtpt x3 + rtps, */
+/*              the Q12->Q8 snap of pos + corner), the depth = the mean */
+/*              of the 4 SZ, the culls SZ <= 0 / SZ>>3 >= OT_SIZE /     */
+/*              |corner-3 sxy| > 200 / 160, the OT bucket                */
+/*              (SZ - 0x1800) >> 3 clamped low to 0 (the glass is sorted */
+/*              6144 Q8 = 24 m NEARER than its depth — on top of the    */
+/*              pane frame / near geometry), the color = the dpcl of    */
+/*              worldTintColor by the fog ramp at the mean depth with   */
+/*              the 128<<5 light scale (func_80055A90's SECOND output,  */
+/*              bodyprog_80055028.c:463-506).                            */
+/*   per frame  func_8005E89C (env_effects.c:559-654) dispatches every   */
+/*              live slot by field_A AFTER the D_800C4414 family passes  */
+/*              (the glass sets no D_800C4414 bit — it is purely event-  */
+/*              driven), at the 30 Hz logic rate (g_DeltaTime = 136,     */
+/*              g_GravitySpeed = Q12_MULT(526, 10419) >> 12 = 1337 at   */
+/*              interval 2; the V_BLANKS_MAX stall frame 273 / 2675).    */
+/*   buffer     g_Particle_Buffer[MAP_PARTICLE_COUNT_MAX]: 300 (map0_s01.h:30), */
+/*              250 (map7_s01.h:34); Particle_FreeSlotGet starts at     */
+/*              g_Particle_ActiveCount and wraps (env_effects.c:346-380). */
+/*   RNG        the GLOBAL kernel RNG (main/rng.c LCG) — the same fixed  */
+/*              seed stand-in as the fire/snow (--glass-seed).           */
+/*   sheet      GLASS.TIM -> VRAM (832, 0) 4bpp page 13, CLUT (224, 0)    */
+/*              (D_800A908C data.c:113 + Map_EffectTexturesLoad          */
+/*              env_effects.c:117-135/197-198: the MAP0_S01 row loads    */
+/*              while EventFlag_47 is UNSET). The compiled-in sheet is   */
+/*              the documented FALLBACK (glass_tim_data.h,              */
+/*              tools/extract_glass_tim.py); a SH1X.glassTex EXTRAs      */
+/*              block overrides it at load (the fireTex contract).      */
+/*   event      the break is CUTSCENE-GATED (the PoC has no cutscene    */
+/*              scripting): the debug force-enable fires the overlay's  */
+/*              break(s) at the --glass-break tick (sh1_main.c), the    */
+/*              two MAP0_S01 breaks 53 ticks apart (the cutscene timer  */
+/*              115 -> 146 at 18/s, map0_s01_events.c:693).             */
+/*                                                                      */
+/* DECOMP AMBIGUITY (ported as noted): the spawn walk's two `continue`s  */
+/* (glass.c:103 / :108) sit in a `for (var_s5 = -var_s1; var_s1 >= var_s5;)` */
+/* whose increment the decompiler moved into the body tail (:149-151) — a */
+/* literal `continue` would re-test the same var_s5 forever (the game    */
+/* hangs on the first rim skip). The original was a `for` header         */
+/* increment (the decompiler hoists header expressions that use body     */
+/* temporaries into the tail and renders `continue` as the jump to the  */
+/* condition), so the skip paths ADVANCE the walk here.                  */
+/*                                                                      */
+/* PoC architecture (the fire family's split): the TICK (30 Hz) runs the */
+/* break events, the per-slot advance and the corner build (the fused    */
+/* draw's local half — the rotation, the size, the +origin corners); the */
+/* RENDER (sh1_water.c pass 2) projects the corners through the PoC's   */
+/* GTE (gte_rtps_world), applies the culls / the OT bucket / the fog     */
+/* color, and the fire blit (sh1_render.c fire_blit_quad, sheet 1)      */
+/* rasterizes the quad from the GLASS sheet with the ABR-1 blend. The   */
+/* engine draws the particles from the PLAYER's integer-metre position  */
+/* (func_8005E89C posX/Y/Z + Vw_WorldScreenMatrixAtPositionGet); the PoC */
+/* projects from the real camera like every other particle family       */
+/* (the fire's documented deviation). Collision_SurfaceGet needs the    */
+/* IPD collision mesh the PoC does not load — the Default-floor rule    */
+/* (y > 0 kills) is the stand-in.                                        */
+/* ==================================================================== */
+
+#define GLASS_COUNT_MAP0_S01   300   /* MAP_PARTICLE_COUNT_MAX (map0_s01.h:30) */
+#define GLASS_COUNT_MAP7_S01   250   /* MAP_PARTICLE_COUNT_MAX (map7_s01.h:34) */
+#define GLASS_TS30             136   /* TIMESTEP_30_FPS = g_DeltaTime          */
+#define GLASS_TS30_STALL       273   /* the V_BLANKS_MAX stall dt (fire parity) */
+#define GLASS_GRAVITY30        1337  /* g_GravitySpeed = (526 * 10419) >> 12   */
+#define GLASS_GRAVITY_STALL    2675  /* vCount 1052 -> (1052 * 10419) >> 12    */
+#define GLASS_OT_SIZE          2048  /* ORDERING_TABLE_SIZE                     */
+#define GLASS_TYPE             23    /* ParticleType_Glass0 + arg7 (0)          */
+#define GLASS_BREAK2_DTICKS    53    /* the cafe's 2nd break: cutscene timer 115 -> 146
+                                       * at Q12(18)/s = 2448/tick = 52 step-16 ticks,
+                                       * the step-17 frame is the 53rd (events :693/:701) */
+#define GLASS_SEED_DEFAULT     1u
+
+/* the decomp's fixed-point macros, verbatim (fixed_point.h / arithmetic.h) */
+#define GLASS_Q12F(f)          ((int32_t)((float)(f) * 4096.0f))   /* TO_FIXED trunc */
+#define GLASS_Q12_MULT(a, b)   ((int32_t)(uint32_t)(((uint64_t)(uint32_t)(a) * (uint64_t)(uint32_t)(b)) & 0xFFFFFFFFu) >> 12)
+#define GLASS_Q12_MULT_PRECISE(a, b) ((int32_t)(((int64_t)(a) * (int64_t)(b)) >> 12))
+#define GLASS_MIN(a, b)        (((a) < (b)) ? (a) : (b))
+#define GLASS_MAX(a, b)        (((a) > (b)) ? (a) : (b))
+#define GLASS_CLAMP_LOW(x, lo) (((x) < (lo)) ? (lo) : (x))
+#define GLASS_CLAMP_HIGH(x, hi) (((x) > (hi)) ? (hi) : (x))
+#define GLASS_ABS(x)           (((x) < 0) ? -(x) : (x))
+#define GLASS_SQUARE(x)        ((x) * (x))
+#define GLASS_Q12_TO_Q8(x)     ((x) >> 4)
+#define GLASS_Q12_TO_Q6(x)     ((x) >> 6)     /* Q12_TO_Q6 (fixed_point.h)      */
+#define GLASS_Q6_TO_Q12(x)     ((x) << 6)
+
+/* the s_Particle fields glass.c touches (map.h:181-257), the PoC split */
+typedef struct {
+    int16_t  x, z;         /* field_0.s_0.field_0 / field_4.s_0.field_0 — Q12, RELATIVE
+                            * to the sharedData origin (added at draw)              */
+    int16_t  y;            /* vy_8 — Q12 absolute, the decomp Y-DOWN world          */
+    uint8_t  type;         /* field_A: 0 free / 23 glass                              */
+    uint8_t  flags;        /* field_B: bit7 HOLD state | bits 4-6 size class k |
+                            * bits 0-3 sprite nibble r (bits 0-1 col, 2-3 row)        */
+    int16_t  vx, vy, vz;   /* field_C.s_0.field_0 / .field_2 / field_10.s_0.field_0 */
+    int16_t  rotX, rotY;   /* field_0.s_0.field_2 / field_4.s_0.field_2 (q3_12)     */
+    uint16_t timerSpin;    /* field_10.s_0.field_2: the HOLD timer, then the packed
+                            * spin word [signB|rateB][signA|rateA] (glass.c:193-210) */
+    /* ---- the PoC split of the fused advance+draw (see the header) ---- */
+    uint8_t  draw;         /* emit the quad this frame (set for every dispatched slot) */
+    int32_t  sizeSq;       /* ptr->field_1C0 = SQUARE(k)                              */
+    int32_t  cx[4], cy[4], cz[4];   /* the corners: pos + R*(±s,±s,0) + origin, Q12 */
+} GlassPart;
+
+/* sharedFunc_800CCB8C_0_s01's argument block (the cutscene call sites) */
+typedef struct {
+    int32_t ox, oy, oz;    /* arg0 — the pane centre (Q12, decomp frame)  */
+    int32_t nx, ny, nz;    /* arg1 — the pane normal point                */
+    int32_t force;         /* arg2                                        */
+    int32_t size;          /* arg3 -> sharedData.vz (the shard size scale) */
+    int32_t halfW;         /* arg4 (u half extent / the disc radius)      */
+    int32_t halfH;         /* arg5 (v half extent; 0 -> disc)             */
+    int32_t step;          /* arg6 (the grid step)                        */
+} GlassBreakCfg;
+
+/* the verbatim break calls (TO_FIXED truncation of the float literals) */
+static const GlassBreakCfg kGlassBreakMap0S01[2] = {
+    /* map0_s01_events.c:570-571 + :688 — D_800CCA1C / D_800CCA28 */
+    { GLASS_Q12F(0.8f), GLASS_Q12F(-1.4f), GLASS_Q12F(267.7f),
+      GLASS_Q12F(0.3f), GLASS_Q12F(-1.4f), GLASS_Q12F(267.7f),
+      GLASS_Q12F(2.5f), GLASS_Q12F(0.05f), GLASS_Q12F(0.6f), GLASS_Q12F(0.4f), GLASS_Q12F(0.1f) },
+    /* map0_s01_events.c:573-574 + :701 — D_800CCA40 / D_800CCA4C */
+    { GLASS_Q12F(0.8f), GLASS_Q12F(-1.4f), GLASS_Q12F(273.9f),
+      GLASS_Q12F(0.3f), GLASS_Q12F(-1.4f), GLASS_Q12F(273.9f),
+      GLASS_Q12F(3.0f), GLASS_Q12F(0.08f), GLASS_Q12F(0.4f), GLASS_Q12F(0.4f), GLASS_Q12F(0.058f) },
+};
+static const GlassBreakCfg kGlassBreakMap7S01[1] = {
+    /* map7_s01_2.c:893-894 + :962 — D_800CC594 / D_800CC5A0 */
+    { GLASS_Q12F(-16.6661f), GLASS_Q12F(-1.234f), GLASS_Q12F(-61.49756f),
+      GLASS_Q12F(-16.6661f), GLASS_Q12F(-1.234f), GLASS_Q12F(-61.69751f),
+      GLASS_Q12F(2.4f), GLASS_Q12F(0.022f), GLASS_Q12F(0.18f), GLASS_Q12F(0.2f), GLASS_Q12F(0.05f) },
+};
+
+typedef struct {
+    GlassPart p[GLASS_COUNT_MAP0_S01];
+    int       count;          /* particleBufferSize (per overlay)             */
+    int       activeCount;    /* g_Particle_ActiveCount                       */
+    int32_t   emX, emZ, emSize;   /* sharedData_800DFB10_0_s01[0]: (arg0.x, arg0.z, arg3) */
+    uint32_t  rngSeed;        /* g_RngSeed                                    */
+    int       enabled;        /* user toggle                                 */
+    int       overlay;        /* 0 MAP0_S01, 1 MAP7_S01                      */
+    int       nBreaks;        /* the overlay's break-event count (2 / 1)     */
+    GlassBreakCfg cfg[2];     /* the (possibly debug-shifted) break calls    */
+    int       breakTick;      /* debug trigger tick of break 1 (-1 = never)  */
+    int       breaksDone;     /* 0 / 1 / 2                                   */
+    int       ticksDone;      /* 30 Hz ticks simulated so far                */
+    double    lastTickT;
+    int       liveCount;      /* diagnostic: live shards                     */
+    int32_t   dt, gravity;    /* this tick's g_DeltaTime / g_GravitySpeed   */
+} Glass;
+
+/* ---- RNG: main/rng.c 1:1 (the fire's stream discipline) --------------- */
+static uint32_t glass_rng(Glass *G) {
+    G->rngSeed = G->rngSeed * 1664525u + 1013904223u;
+    return G->rngSeed;
+}
+static int glass_rand16(Glass *G) {            /* Rng_Rand16 = Rand32 >> 17 */
+    return (int)(glass_rng(G) >> 17);
+}
+/* Rng_GenerateUInt/Int(rand, low, high) (rng.h:62-73): Rand16 % range + low;
+ * an empty/inverted range would divide by zero on the MIPS too — guarded. */
+static int glass_gen(Glass *G, int lo, int hi) {
+    int32_t n = (int32_t)(((uint32_t)hi - (uint32_t)lo) + 1u);
+    if (n <= 0) return lo;
+    return (int)((uint32_t)glass_rand16(G) % (uint32_t)n) + lo;
+}
+/* Rng_AddGeneratedUInt(base, low, high) = base + Rand16 % (high-low+1) + low */
+static int32_t glass_add_gen(Glass *G, int32_t base, int lo, int hi) {
+    return base + glass_gen(G, lo, hi);
+}
+
+/* the s16 store of a Q12 field (the engine's C assignment) */
+static inline int16_t glass_s16(int32_t v) { return (int16_t)(uint16_t)((uint32_t)v & 0xFFFFu); }
+
+/* ---- the libgte primitives the decomp links (sh1_vcam.c B semantics) ---
+ * ratan2 / SquareRoot0 are defined later in this TU (r2_ratan2,
+ * sh1_playback_selfview.c; the rain's forward declaration discipline) and
+ * Math_RotMatrixZxyNeg is the register-exact sh1x_rot_matrix_zxy_neg
+ * (sh1_render.c; its Gte variant shares the libkmath rotation). */
+static int32_t r2_ratan2(int32_t y, int32_t x);
+static void sh1x_rot_matrix_zxy_neg(const int rotQ12[3], int m9[9]);
+
+static uint32_t glass_sqrt0(uint32_t a) {      /* SquareRoot0: floor(sqrt(a)) */
+    uint32_t r = (uint32_t)sqrt((double)a);
+    while (r > 0 && r * r > a) r--;
+    while ((uint64_t)(r + 1) * (r + 1) <= a) r++;
+    return r;
+}
+/* Math_Vector2MagCalcSafeQ6 / Math_Vector3MagCalcSafe (math.h:184 / :215) */
+static int32_t glass_mag2_q6(int32_t x, int32_t z) {
+    int32_t qx = GLASS_Q12_TO_Q6(x), qz = GLASS_Q12_TO_Q6(z);
+    return GLASS_Q6_TO_Q12((int32_t)glass_sqrt0((uint32_t)(GLASS_SQUARE(qx) + GLASS_SQUARE(qz))));
+}
+static int32_t glass_mag3(int32_t x, int32_t y, int32_t z) {
+    int32_t qx = GLASS_Q12_TO_Q6(x), qy = GLASS_Q12_TO_Q6(y), qz = GLASS_Q12_TO_Q6(z);
+    return GLASS_Q6_TO_Q12((int32_t)glass_sqrt0((uint32_t)(GLASS_SQUARE(qx) + GLASS_SQUARE(qy) + GLASS_SQUARE(qz))));
+}
+/* the GTE rt (gte_ldv0 / gte_rt / gte_stlvnl): MAC = (M * v) >> 12 + T, the
+ * 3x3 row-major M of sh1x_rot_matrix_zxy_neg, the long (unsaturated) store */
+static void glass_rt(const int m9[9], int32_t x, int32_t y, int32_t z,
+                     int32_t tx, int32_t ty, int32_t tz, int32_t out[3]) {
+    out[0] = (int32_t)(((int64_t)m9[0] * x + (int64_t)m9[1] * y + (int64_t)m9[2] * z) >> 12) + tx;
+    out[1] = (int32_t)(((int64_t)m9[3] * x + (int64_t)m9[4] * y + (int64_t)m9[5] * z) >> 12) + ty;
+    out[2] = (int32_t)(((int64_t)m9[6] * x + (int64_t)m9[7] * y + (int64_t)m9[8] * z) >> 12) + tz;
+}
+
+/* ---- Particle_FreeSlotGet (env_effects.c:346-380) — 1:1 --------------- */
+static int glass_free_slot(Glass *G) {
+    int partIdx = G->activeCount;
+    int i;
+    for (i = 0; i < G->count; i++, partIdx++) {
+        if (partIdx >= G->count) partIdx = 0;     /* wrap to the first slot  */
+        if (G->p[partIdx].type == 0) break;       /* free slot found         */
+    }
+    if (i == G->count) return -1;                 /* NO_VALUE: buffer full   */
+    G->p[partIdx].type = GLASS_TYPE;
+    G->activeCount = partIdx + 1;
+    return partIdx;
+}
+
+/* ---- sharedFunc_800CCB8C_0_s01 — the break event, 1:1 (glass.c:32-158) */
+static void glass_break(Glass *G, const GlassBreakCfg *c) {
+    int32_t rotM[9];
+    int32_t rv[3];
+
+    /* sharedData_800DFB10_0_s01[arg7] = { arg0.vx, arg0.vz, arg3 } (:60-62) */
+    G->emX = c->ox;
+    G->emZ = c->oz;
+    G->emSize = c->size;
+
+    int32_t var_s1 = c->halfH;
+    int disc;
+    if (var_s1 != 0) {
+        disc = 0;
+    } else {
+        disc = 1;
+        var_s1 = c->halfW;
+    }
+
+    /* field_0 = arg0 - arg1 (the pane normal), the facing angles (:76-85) */
+    int32_t dx = c->ox - c->nx;
+    int32_t dy = c->oy - c->ny;
+    int32_t dz = c->oz - c->nz;
+    int16_t ang48 = glass_s16(r2_ratan2(dy, dz));    /* field_48 (rotX) */
+    int16_t ang4A = glass_s16(r2_ratan2(dx, dz));    /* field_4A (rotY) */
+    {
+        int rot[3] = { ang48, ang4A, 0 };
+        sh1x_rot_matrix_zxy_neg(rot, rotM);          /* RotMatrixZxyNegGte + TransMatrix(Zero) */
+    }
+    int32_t field44 = glass_mag2_q6(var_s1, c->halfW) + 1;   /* :91 */
+    int32_t sp24 = c->step * 3;
+
+    for (int32_t var_s7 = -c->halfW; c->halfW >= var_s7; ) {
+        for (int32_t var_s5 = -var_s1; var_s1 >= var_s5; ) {
+            int32_t sp20 = GLASS_SQUARE(var_s7 >> 6);
+            int skip = 0;
+            if (disc && GLASS_SQUARE(c->halfW >> 6) < sp20 + GLASS_SQUARE(var_s5 >> 6)) {
+                skip = 1;                             /* the disc cull (:101-104) */
+            } else {
+                /* the rim sparsity roll (:106-109): 1/32 at the centre ->
+                 * ~1/8 at the rim. The modulus 0x20 - X is positive for every
+                 * pane the game ships (X <= 24); guarded against the MIPS
+                 * divide-by-zero otherwise. */
+                int32_t mod = 0x20 - (int32_t)(((int64_t)(glass_sqrt0((uint32_t)(sp20 + GLASS_SQUARE(var_s5 >> 6))) << 6) * 24) / field44);
+                if (mod <= 0) mod = 1;
+                if ((glass_rand16(G) % mod) == 0) skip = 1;
+            }
+            if (!skip) {
+                int partIdx = glass_free_slot(G);
+                if (partIdx < 0) return;              /* NO_VALUE -> stop the walk */
+                GlassPart *p = &G->p[partIdx];
+
+                /* the jittered pane-plane offset, rotated into the world (:117-128) */
+                int32_t jx = (var_s7 + (glass_rand16(G) % (c->step >> 1))) - (c->step >> 2);
+                int32_t jy = (var_s5 + (glass_rand16(G) % (c->step >> 1))) - (c->step >> 2);
+                glass_rt(rotM, jx, jy, 0, 0, 0, 0, rv);
+                p->x = glass_s16(rv[0]);
+                p->y = glass_s16(rv[1] + c->oy);
+                p->z = glass_s16(rv[2]);
+
+                int32_t mag = glass_mag3(rv[0], rv[1], rv[2]);
+                /* the HOLD timer = min(dist / (force >> 10), Q12(1.0)) (:132)
+                 * — force >> 10 is 10 / 12 for the shipped configs (guarded) */
+                int32_t forceDiv = c->force >> 10;
+                if (forceDiv <= 0) forceDiv = 1;
+                p->timerSpin = (uint16_t)glass_s16(GLASS_MIN(mag / forceDiv, 4096));
+
+                /* field_B = (Rand16 % min(dist*6/diag + 3, 8)) * 16 - 0x80 + Rand(0, 15)
+                 * (:134): the size class k in bits 4-6, the sprite nibble in 0-3,
+                 * bit 7 = the HOLD state                                                          */
+                int32_t k = glass_rand16(G) % GLASS_MIN(((mag * 6) / field44) + 3, 8);
+                p->flags = (uint8_t)((int32_t)(k * 16) - 0x80 + glass_gen(G, 0, 15));
+
+                /* the launch velocity: (force * Rand(64, 191) >> 7) * (offset +
+                 * normal) / |offset + normal| — ONE RNG draw PER COMPONENT
+                 * (:136-144, three separate Rng_GenerateUInt calls)            */
+                int32_t nx2 = rv[0] + dx, ny2 = rv[1] + dy, nz2 = rv[2] + dz;
+                int32_t mag2 = glass_mag3(nx2, ny2, nz2);
+                if (mag2 == 0) mag2 = 1;             /* div-by-zero guard (UB on the MIPS) */
+                p->vx = glass_s16(((c->force * glass_gen(G, 64, 191)) >> 7) * nx2 / mag2);
+                p->vy = glass_s16(((c->force * glass_gen(G, 64, 191)) >> 7) * ny2 / mag2);
+                p->vz = glass_s16(((c->force * glass_gen(G, 64, 191)) >> 7) * nz2 / mag2);
+
+                /* the spawn orientation = the pane facing +- [0, 511] (:146-147) */
+                p->rotX = glass_s16(glass_add_gen(G, ang48, -255, 256));
+                p->rotY = glass_s16(glass_add_gen(G, ang4A, -255, 256));
+            }
+            /* the walk step (:149-151; see the DECOMP AMBIGUITY note) */
+            var_s5 = var_s5 + ((GLASS_ABS((var_s5 * c->step) / var_s1) + sp24) >> 2);
+        }
+        var_s7 = var_s7 + ((GLASS_ABS((var_s7 * c->step) / c->halfW) + sp24) >> 2);
+    }
+}
+
+/* ---- sharedFunc_800CD1F8_0_s01, the ADVANCE half — 1:1 (glass.c:181-271) */
+static void glass_advance(Glass *G, int idx, int32_t dt) {
+    GlassPart *p = &G->p[idx];
+    int32_t sizeSq;
+
+    if (p->flags & 0x80) {
+        /* HOLD: the frozen spawn pose, the timer runs down (:181-212) */
+        p->timerSpin = (uint16_t)GLASS_CLAMP_LOW((int32_t)p->timerSpin - dt, 0);
+        sizeSq = GLASS_SQUARE((int32_t)(p->flags - 0x80) >> 4);
+        if (p->timerSpin == 0) {
+            p->flags = (uint8_t)(p->flags + 0x80);     /* bit 7 clears, k survives */
+            /* the spin word: bit 7 / bit 15 = the sign of the velocity heading
+             * vs the spawn angle, bits 0-6 / 8-14 = the rates (:193-210)       */
+            int32_t spin = ((int32_t)(r2_ratan2(p->vy, p->vz) - p->rotX) > 0) << 7;
+            spin |= ((int32_t)(r2_ratan2(p->vx, p->vz) - p->rotY) > 0) ? 0x8000 : 0;
+            p->timerSpin = (uint16_t)spin;
+            int32_t m = glass_mag2_q6(p->vz, p->vx);
+            int32_t t1 = m >> 2, t3 = m >> 3;
+            if (t1 > 0) {
+                uint32_t add = (uint32_t)GLASS_CLAMP_HIGH(m + (glass_rand16(G) % t1) - t3, 0x7FFF) / 256u;
+                p->timerSpin = (uint16_t)(p->timerSpin + add);
+            }
+            m = glass_mag2_q6(p->vx, p->vz);
+            t1 = m >> 2;
+            t3 = m >> 3;
+            if (t1 > 0) {
+                uint32_t add = (uint32_t)GLASS_CLAMP_HIGH(m + (glass_rand16(G) % t1) - t3, 0x7FFF) / 256u;
+                p->timerSpin = (uint16_t)(p->timerSpin + (add << 8));
+            }
+        }
+    } else {
+        /* FLY (:213-271). The drag heading is ratan2(field_0.s_0.field_0,
+         * field_4.s_0.field_0) (:215) = the shard's POSITION x/z (relative
+         * to the break origin), NOT its velocity — the constant-magnitude
+         * deceleration points along the radial from the pane centre        */
+        int32_t heading = r2_ratan2(p->x, p->z);
+        sizeSq = GLASS_SQUARE((int32_t)p->flags >> 4);
+        int32_t mag = ((sizeSq + 7) * 4096 * 3 / 2) / 28;   /* (k*k + 7) * Q12(1.5f) / 28 */
+        int32_t dec = GLASS_Q12_MULT_PRECISE(dt, GLASS_Q12_MULT(mag, sh_sin_q12(heading)));
+        if (p->vx > 0)      p->vx = glass_s16(GLASS_CLAMP_LOW((int32_t)p->vx - dec, 0));
+        else if (p->vx < 0) p->vx = glass_s16(GLASS_MIN((int32_t)p->vx - dec, 0));
+        dec = GLASS_Q12_MULT_PRECISE(dt, GLASS_Q12_MULT(mag, sh_cos_q12(heading)));
+        if (p->vz > 0)      p->vz = glass_s16(GLASS_CLAMP_LOW((int32_t)p->vz - dec, 0));
+        else if (p->vz < 0) p->vz = glass_s16(GLASS_MIN((int32_t)p->vz - dec, 0));
+
+        int32_t grav = (G->gravity * ((int32_t)(p->flags >> 4) + 9)) >> 4;
+        p->vy = glass_s16(GLASS_CLAMP_HIGH((int32_t)p->vy + grav, 0x7FFF));
+        p->x = glass_s16((int32_t)p->x + GLASS_Q12_MULT_PRECISE(dt, p->vx));
+        p->y = glass_s16((int32_t)p->y + GLASS_Q12_MULT_PRECISE(dt, p->vy));
+        p->z = glass_s16((int32_t)p->z + GLASS_Q12_MULT_PRECISE(dt, p->vz));
+
+        if (p->timerSpin & (1 << 7))
+            p->rotX = glass_s16((int32_t)p->rotX + GLASS_Q12_MULT_PRECISE(dt, (p->timerSpin & 0x7F) << 7));
+        else
+            p->rotX = glass_s16((int32_t)p->rotX - GLASS_Q12_MULT_PRECISE(dt, (p->timerSpin & 0x7F) << 7));
+        if (p->timerSpin & (1 << 15))
+            p->rotY = glass_s16((int32_t)p->rotY + GLASS_Q12_MULT_PRECISE(dt, ((p->timerSpin >> 1) & 0x3F80)));
+        else
+            p->rotY = glass_s16((int32_t)p->rotY - GLASS_Q12_MULT_PRECISE(dt, ((p->timerSpin >> 1) & 0x3F80)));
+
+        /* Collision_SurfaceGet(x, z) (:263-270): the PoC carries no IPD
+         * collision mesh -> the Default-floor rule (floorType Default && y > 0
+         * kills; the engine queries the RELATIVE x/z, its own quirk). The
+         * non-default floorHeight < y rule needs the collision runtime. */
+        if (p->y > 0) {
+            p->type = 0;
+        }
+    }
+    p->sizeSq = sizeSq;
+}
+
+/* ---- the fused draw's LOCAL half (glass.c:273-326): the corners -----
+ * The UV cell comes from the flags (the collect reads them); the quad is
+ * the 2s x 2s square (±s, ±s, 0) rotated by (rotX, rotY) and translated by
+ * the sharedData origin, then + the shard position (the Q12->Q8 snap and
+ * the projection are the renderer's). Runs on the POST-advance state
+ * (the engine builds the prim after the advance, before the culls). */
+static void glass_draw_prep(Glass *G, int idx) {
+    GlassPart *p = &G->p[idx];
+    int rotM[9];
+    int rot[3] = { p->rotX, p->rotY, 0 };
+    sh1x_rot_matrix_zxy_neg(rot, rotM);
+    int32_t s = ((int32_t)(int16_t)G->emSize * (p->sizeSq + 4)) >> 4;
+    for (int i = 0; i < 4; i++) {
+        int32_t lx = (i & 1) ? s : -s;
+        int32_t ly = (i >= 2) ? -s : s;
+        int32_t rv[3];
+        glass_rt(rotM, lx, ly, 0, G->emX, 0, G->emZ, rv);
+        p->cx[i] = (int32_t)p->x + rv[0];
+        p->cy[i] = (int32_t)p->y + rv[1];
+        p->cz[i] = (int32_t)p->z + rv[2];
+    }
+}
+
+/* one 30 Hz engine frame: the event trigger (the cutscene's call), then the
+ * per-slot dispatch (func_8005E89C's loop order, buffer index 0..count-1) */
+static void glass_tick(Glass *G, int32_t dt, int32_t gravity) {
+    G->dt = dt;
+    G->gravity = gravity;
+    if (G->breakTick >= 0) {
+        if (G->breaksDone < G->nBreaks) {
+            int fireAt = G->breakTick + (G->breaksDone == 1 ? GLASS_BREAK2_DTICKS : 0);
+            if (G->ticksDone >= fireAt) {
+                glass_break(G, &G->cfg[G->breaksDone]);
+                G->breaksDone++;
+            }
+        }
+    }
+    int live = 0;
+    for (int i = 0; i < G->count; i++) {
+        GlassPart *p = &G->p[i];
+        p->draw = 0;
+        if (p->type == 0) continue;
+        glass_advance(G, i, dt);
+        /* the engine draws the slot it dispatched even when the advance
+         * killed it this frame (field_A = 0 after the dispatch)            */
+        glass_draw_prep(G, i);
+        p->draw = 1;
+        if (p->type != 0) live++;
+    }
+    G->liveCount = live;
+}
+
+/* ---- boot / reset / sync (the fire's 30 Hz grid discipline) ----------- */
+static unsigned g_glassSeed = GLASS_SEED_DEFAULT;
+static double  g_glassBreakT = 0.0;        /* --glass-break (seconds)          */
+static int     g_glassAtSet = 0;           /* --glass-at (debug origin shift)  */
+static float   g_glassAt[3];               /* glTF metres                       */
+
+static void glass_reset(Glass *G) {
+    memset(G->p, 0, sizeof(G->p));
+    G->activeCount = 0;
+    G->emX = G->emZ = G->emSize = 0;
+    G->rngSeed     = g_glassSeed;
+    G->ticksDone   = 0;
+    G->lastTickT   = 0;
+    G->breaksDone  = 0;
+    G->breakTick   = (int)floor(g_glassBreakT * 30.0 + 1e-9);
+    if (G->breakTick < 0) G->breakTick = 0;
+    G->liveCount   = 0;
+    G->dt = 0;
+    G->gravity = 0;
+    /* the verbatim break calls; the debug origin shift moves the pane (and
+     * its normal point) so a room without the cafe chunk can stage it     */
+    G->nBreaks = G->overlay == 1 ? 1 : 2;
+    const GlassBreakCfg *src = G->overlay == 1 ? kGlassBreakMap7S01 : kGlassBreakMap0S01;
+    for (int b = 0; b < G->nBreaks; b++) G->cfg[b] = src[b];
+    if (g_glassAtSet) {
+        /* glTF (X, Y, Z) -> the decomp frame (x, -y, -z); the shift is the
+         * debug origin minus the verbatim break-1 origin                      */
+        int32_t tx = (int32_t)(g_glassAt[0] * 4096.0f) - src[0].ox;
+        int32_t ty = (int32_t)(-g_glassAt[1] * 4096.0f) - src[0].oy;
+        int32_t tz = (int32_t)(-g_glassAt[2] * 4096.0f) - src[0].oz;
+        for (int b = 0; b < G->nBreaks; b++) {
+            G->cfg[b].ox += tx; G->cfg[b].oy += ty; G->cfg[b].oz += tz;
+            G->cfg[b].nx += tx; G->cfg[b].ny += ty; G->cfg[b].nz += tz;
+        }
+    }
+}
+
+static void glass_init(Glass *G, int overlay) {
+    memset(G, 0, sizeof(*G));
+    G->overlay = overlay;
+    G->count   = overlay == 1 ? GLASS_COUNT_MAP7_S01 : GLASS_COUNT_MAP0_S01;
+    G->enabled = 1;
+    glass_reset(G);
+}
+
+static void glass_sync_live(Glass *G, double t) {
+    int target = (int)floor(t * 30.0 + 1e-9);
+    if (target < 0) target = 0;
+    if (target < G->ticksDone || t < G->lastTickT - 1e-9) {
+        glass_reset(G);                   /* backward jump: re-simulate (the event re-fires) */
+    }
+    while (G->ticksDone < target) {
+        glass_tick(G, GLASS_TS30, GLASS_GRAVITY30);
+        G->ticksDone++;
+    }
+    G->lastTickT = t;
+}
+
+/* the engine's V_BLANKS_MAX stall frame: ONE update with dt = 273 */
+static void glass_sync_live_stall(Glass *G, double t) {
+    glass_tick(G, GLASS_TS30_STALL, GLASS_GRAVITY_STALL);
+    G->ticksDone += 2;
+    G->lastTickT  = t;
+}

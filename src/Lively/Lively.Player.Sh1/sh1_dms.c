@@ -1,0 +1,556 @@
+/* ==================================================================== */
+/* W80 — THE DMS CUTSCENE SYSTEM                                          */
+/*                                                                        */
+/* The verbatim port of silent-hill-decomp src/bodyprog/chara/dms.c +     */
+/* include/bodyprog/formats/dms.h (the .DMS camera/actor-keyframe         */
+/* container of every scripted cutscene), plus the PoC player that        */
+/* rides the CUTSCENE_LOADER_DESIGN.md §4/§6 contract: the engine reads    */
+/* the rip's ANIM folder .DMS files DIRECTLY (no SH1X schema change — the design      */
+/* doc's "the PoC operates directly here / ANIM/OPEN.DMS parsed by the    */
+/* dms.c port" architecture).                                            */
+/*                                                                        */
+/* What a DMS is (validated on all 44 rip files): a 44-byte header        */
+/* (segments @0x08 REL, origin Q23.8 meters @0x0C, characterEntries        */
+/* @0x18 REL, the camera entry "%CAM" INLINE @0x1C), s_DmsEntry[16]      */
+/* (s16 keyframeCount, u8 holdRangeCount, name[4], holdRanges REL,        */
+/* keyframes REL), s_DmsSegment[4] (startFrameIdx, frameCount @30fps),    */
+/* s_DmsHoldRange[6] (startFrameIdx, endFrameIdx, keyframeIdx — the       */
+/* playback-frame compression: frames inside a range FREEZE at the        */
+/* mapped keyframe and cost zero timeline frames),                        */
+/* s_DmsKeyframeCharacter[12] (position Q7.8, rotation Q3.12) and         */
+/* s_DmsKeyframeCamera[16] (positionTarget Q7.8, lookAtTarget Q7.8,       */
+/* unusedAngle q3_12, projectionDistance — the raw GTE screen distance    */
+/* SetGeomScreen consumes, 224 = the 53.1301 deg NTSC default).            */
+/*                                                                        */
+/* The playback pipeline is the decomp's own integer Q19.12 math           */
+/* VERBATIM (dms.c:54-323), cited per function; Q12_MULT_PRECISE is the    */
+/* fixed_point.h 64-bit-intermediate form, Q12_ANGLE_NORM_S the            */
+/* <<20>>20 sign-extend.                                                  */
+/* ==================================================================== */
+
+/* ---- the Q12 primitives (fixed_point.h, verbatim semantics) ----------- */
+#define DMS_Q12_SHIFT 12
+#define DMS_Q12(x) ((int32_t)((x) * (float)(1 << DMS_Q12_SHIFT)))
+#define DMS_Q12_MULT_PRECISE(a, b) \
+    ((int32_t)(((int64_t)(a) * (int64_t)(b)) >> DMS_Q12_SHIFT))
+#define DMS_Q12_FRACT(x) ((x) & 0xFFF)
+#define DMS_Q8_TO_Q12(x) ((int32_t)((uint32_t)(x) << (DMS_Q12_SHIFT - 8)))
+/* ^ VERBATIM Q8_TO_Q12 (fixed_point.h:359) is ((x) << 4); the uint32_t cast
+ * only spells the MIPS sll wrap the host compiler would do anyway — the
+ * shift of a NEGATIVE Q8 position (a camera below the origin) is UB in
+ * ISO C, and the bit pattern is identical mod 2^32 (UBSan-clean). */
+#define DMS_FP_FROM(x, shift) ((x) >> (shift))
+/* W81-a3: the engine's s32 add wraps on MIPS (dms.c:115-117/164-171 compute
+ * kf + origin in int); the uint32_t intermediate spells that wrap without the
+ * ISO-C signed-overflow UB — same idiom as DMS_Q8_TO_Q12/Q12_ANGLE_NORM_S. A
+ * hostile file with origin near INT32_MAX would otherwise trip UBSan
+ * (verified: origin.vz = 0x7FFFFFFF + a positive kf raised "signed integer
+ * overflow" at the old `pos[i] + d->origin[i]` sites). */
+#define DMS_S32_ADD(a, b) ((int32_t)((uint32_t)(a) + (uint32_t)(b)))
+#define DMS_Q12_ANGLE_NORM_S(angle) \
+    ((int32_t)((((uint32_t)(angle)) & 0xFFFu) << 20) >> 20)
+/* ^ VERBATIM Q12_ANGLE_NORM_S (fixed_point.h:489) is (((angle) << 20) >> 20)
+ * — on the s32 target the <<20 DISCARDS the high bits and the >>20
+ * sign-extends from bit 11, i.e. the effective semantics are
+ * sext12(angle & 0xFFF): +2048 wraps to -2048 (the engine's own
+ * +180deg/-180deg seam — AMUSE1 HERO ary sits exactly on it; verified
+ * by dms_crosscheck.py's exact-32-bit Python model). The uint32_t mask
+ * spells the same wrap without the ISO-C UB of shifting a negative/
+ * overflowing int left. */
+/* g_DeltaTime at the in-game rate: Q12_MULT(526 hblanks, 1063 scale) >> 12
+ * = 136 per 30 Hz tick (game_main.c:130-134,292: 15780 hblanks/s / 30 = 526
+ * per tick; 526*1063>>12 = 136; 1052 is the 4-vblank STALL cap -> 273, the
+ * v43 E-09-4 stall tick, which the PoC's 2x-tick stall frame mirrors). The
+ * PoC's 1/30 tick converts to the same 136 (truncation, TO_FIXED). */
+#define DMS_DT_Q12(dt) ((int32_t)((dt) * (float)(1 << DMS_Q12_SHIFT)))
+
+typedef enum {
+    DmsSegmentState_Interpolating = 0,
+    DmsSegmentState_SingleFrame,
+    DmsSegmentState_Ending
+} e_DmsSegmentState;
+
+/* ---- the on-disc view (offsets stay FILE-relative, exactly as stored —
+ * the decomp relocates them with Dms_HeaderFixOffsets into FS_BUFFER_n;
+ * the PoC never mutates the file) -------------------------------------- */
+typedef struct {
+    int32_t startFrameIdx, frameCount;    /* s_DmsSegment */
+} DmsSegment;
+
+typedef struct {
+    int32_t startFrameIdx, endFrameIdx, keyframeIdx;  /* s_DmsHoldRange */
+} DmsHoldRange;
+
+typedef struct {
+    int32_t  keyframeCount;               /* s_DmsEntry.keyframeCount       */
+    int32_t  holdRangeCount;              /* s_DmsEntry.holdRangeCount      */
+    char     name[5];                     /* s_DmsEntry.name[4] + NUL       */
+    uint32_t holdOff;                     /* s_DmsEntry.holdRanges (REL)    */
+    uint32_t kfOff;                       /* s_DmsEntry.keyframes (REL)    */
+} DmsEntryView;
+
+#define DMS_MAX_CHARAS 16
+#define DMS_MAX_SEGS   64
+
+typedef struct {
+    uint8_t *buf;                         /* the whole file (malloc'd)       */
+    size_t   size;
+    int32_t  origin[3];                   /* s_DmsHeader.origin, Q23.8 raw   */
+    DmsSegment segs[DMS_MAX_SEGS];       /* parsed copies                   */
+    int        segCount;
+    DmsEntryView charas[DMS_MAX_CHARAS]; /* characterEntries (capped)       */
+    int        charaCount;
+    DmsEntryView camera;                 /* the INLINE cameraEntry "%CAM"   */
+    int32_t   totalFrames;               /* last segment end (playback fr)  */
+    char      path[512];
+} Sh1Dms;
+
+/* 64-bit-safe file-bounds check: off + need <= size WITHOUT the 32-bit
+ * wrap the naive `off + n*elem > size` test suffers (the on-disc REL
+ * offsets are u32 — a garbage file can carry 0xFFFFFFFF, which wraps the
+ * 32-bit sum to a small value and PASSES; found by `--cutscene
+ * HB_BASE.ANM` segfault at W80 verification: its ANM header bytes decode
+ * as segments @0xFFFFFFFF + 68 -> 67). */
+static int dms_fits(uint32_t off, size_t need, size_t size) {
+    return (size_t)off + need <= size;
+}
+
+static void dms_entry_view_init(DmsEntryView *e, const uint8_t *buf, size_t size,
+                               uint32_t entryOff, int isCamera) {
+    memset(e, 0, sizeof(*e));
+    e->keyframeCount = (int16_t)(buf[entryOff] | (buf[entryOff + 1] << 8));
+    e->holdRangeCount = buf[entryOff + 2];
+    memcpy(e->name, buf + entryOff + 4, 4);
+    e->name[4] = 0;
+    e->holdOff = buf[entryOff + 8] | (buf[entryOff + 9] << 8) |
+                 ((uint32_t)buf[entryOff + 10] << 16) |
+                 ((uint32_t)buf[entryOff + 11] << 24);
+    e->kfOff = buf[entryOff + 12] | (buf[entryOff + 13] << 8) |
+               ((uint32_t)buf[entryOff + 14] << 16) |
+               ((uint32_t)buf[entryOff + 15] << 24);
+    (void)size; (void)isCamera;
+}
+
+/* Load + validate one DMS. Bounds-checked with clean errors (never a
+ * crash, never a traceback — the camera_roads.py parse_dms discipline).
+ * Every one of the 44 rip files passes: each offset chain closes at
+ * exactly EOF (see cutscene_findings.md §2). */
+static int sh1_dms_load(Sh1Dms *d, const char *path) {
+    memset(d, 0, sizeof(*d));
+    snprintf(d->path, sizeof(d->path), "%s", path);
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "cutscene: cannot open %s\n", path); return 0; }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0x2C) { fclose(f); fprintf(stderr, "cutscene: %s: not a DMS file "
+            "(%ld B < the 44 B header + inline camera entry)\n", path, sz); return 0; }
+    d->buf = (uint8_t *)malloc((size_t)sz);
+    if (!d->buf) { fclose(f); fprintf(stderr, "cutscene: out of memory\n"); return 0; }
+    if (fread(d->buf, 1, (size_t)sz, f) != (size_t)sz) {
+        fclose(f); free(d->buf); d->buf = NULL;
+        fprintf(stderr, "cutscene: %s: short read\n", path); return 0;
+    }
+    fclose(f);
+    d->size = (size_t)sz;
+    const uint8_t *b = d->buf;
+
+    /* the inline camera entry is tagged "%CAM" (dms.h:36 name[4] — every
+     * one of the 44 rip files carries it at 0x1C+4): the cheap format
+     * gate that rejects ANMs/other binaries with a CLEAN error. The tag
+     * is copied out BEFORE the free (the message must not read the
+     * freed buffer). */
+    char camTag[5];
+    memcpy(camTag, b + 0x1C + 4, 4);
+    camTag[4] = 0;
+    if (memcmp(camTag, "%CAM", 4) != 0) {
+        free(d->buf); d->buf = NULL;
+        fprintf(stderr, "cutscene: %s: not a DMS file (the inline camera "
+                "entry tag is '%s', expected \"%%CAM\")\n", path, camTag);
+        return 0;
+    }
+    int chrN = b[1], segN = b[2];
+    if (chrN > DMS_MAX_CHARAS) {
+        free(d->buf); d->buf = NULL;
+        fprintf(stderr, "cutscene: %s: %d character entries (cap %d)\n",
+                path, chrN, DMS_MAX_CHARAS);
+        return 0;
+    }
+    if (segN > DMS_MAX_SEGS) {
+        free(d->buf); d->buf = NULL;
+        fprintf(stderr, "cutscene: %s: %d segments (cap %d)\n",
+                path, segN, DMS_MAX_SEGS);
+        return 0;
+    }
+    uint32_t segOff = b[8] | (b[9] << 8) | ((uint32_t)b[10] << 16) |
+                      ((uint32_t)b[11] << 24);
+    if (!dms_fits(segOff, 4u * (size_t)segN, d->size)) {
+        free(d->buf); d->buf = NULL;
+        fprintf(stderr, "cutscene: %s: %d segments @0x%x overrun the %zu B file\n",
+                path, segN, segOff, d->size);
+        return 0;
+    }
+    uint32_t ceOff = b[24] | (b[25] << 8) | ((uint32_t)b[26] << 16) |
+                     ((uint32_t)b[27] << 24);
+    if (!dms_fits(ceOff, 16u * (size_t)chrN, d->size)) {
+        free(d->buf); d->buf = NULL;
+        fprintf(stderr, "cutscene: %s: %d character entries @0x%x overrun the "
+                "%zu B file\n", path, chrN, ceOff, d->size);
+        return 0;
+    }
+    for (int i = 0; i < 3; i++)
+        d->origin[i] = (int32_t)(b[12 + 4 * i] | (b[13 + 4 * i] << 8) |
+                       ((uint32_t)b[14 + 4 * i] << 16) |
+                       ((uint32_t)b[15 + 4 * i] << 24));
+    d->segCount = segN;
+    d->totalFrames = 0;
+    for (int i = 0; i < segN; i++) {
+        int32_t s = (int16_t)(b[segOff + 4 * i] | (b[segOff + 4 * i + 1] << 8));
+        int32_t c = (int16_t)(b[segOff + 4 * i + 2] | (b[segOff + 4 * i + 3] << 8));
+        d->segs[i].startFrameIdx = s;
+        d->segs[i].frameCount = c;
+        int32_t end = s + c;
+        if (end > d->totalFrames) d->totalFrames = end;
+    }
+    /* the camera entry is INLINE at 0x1C (dms.h:64 — a value member of the
+     * header, not a pointer); its own holdRanges/keyframes are REL offsets */
+    dms_entry_view_init(&d->camera, b, d->size, 0x1C, 1);
+    d->charaCount = chrN;
+    for (int i = 0; i < chrN; i++)
+        dms_entry_view_init(&d->charas[i], b, d->size, ceOff + 16u * (uint32_t)i, 0);
+    /* validate every entry's arrays fit the file (kf 12 B chara / 16 B cam) */
+    const DmsEntryView *all[DMS_MAX_CHARAS + 1];
+    int nAll = 0;
+    all[nAll++] = &d->camera;
+    for (int i = 0; i < chrN; i++) all[nAll++] = &d->charas[i];
+    for (int i = 0; i < nAll; i++) {
+        const DmsEntryView *e = all[i];
+        if (e->keyframeCount < 1) {
+            /* every real entry has >= 1 keyframe (corpus min = 1); 0 would
+             * make the kf_idx_get clamp produce -1 and read BEFORE kfOff. */
+            free(d->buf); d->buf = NULL;
+            fprintf(stderr, "cutscene: %s: entry '%s' has %d keyframes "
+                    "(corpus min is 1)\n", path, e->name, e->keyframeCount);
+            return 0;
+        }
+        if (!dms_fits(e->holdOff, 6u * (size_t)e->holdRangeCount, d->size)) {
+            free(d->buf); d->buf = NULL;
+            fprintf(stderr, "cutscene: %s: entry '%s' hold ranges @0x%x overrun "
+                    "the %zu B file\n", path, e->name, e->holdOff, d->size);
+            return 0;
+        }
+        int kfSz = (i == 0) ? 16 : 12;   /* [0] is the camera (16 B kf) */
+        if (!dms_fits(e->kfOff, (size_t)kfSz * (size_t)e->keyframeCount,
+                      d->size)) {
+            free(d->buf); d->buf = NULL;
+            fprintf(stderr, "cutscene: %s: entry '%s' keyframes @0x%x overrun "
+                    "the %zu B file\n", path, e->name, e->kfOff, d->size);
+            return 0;
+        }
+    }
+    printf("[cutscene] %s: %d segments, %d playback frames (%.2f s @30), "
+           "origin (%.2f, %.2f, %.2f) m (engine Y-down), camera %d kf / %d holds, "
+           "%d actor%s:",
+           d->path, d->segCount, d->totalFrames, d->totalFrames / 30.0,
+           d->origin[0] / 256.0, d->origin[1] / 256.0, d->origin[2] / 256.0,
+           d->camera.keyframeCount, d->camera.holdRangeCount, chrN,
+           chrN == 1 ? "" : "s");
+    for (int i = 0; i < chrN; i++)
+        printf(" %s(%d kf/%d holds)", d->charas[i].name,
+               d->charas[i].keyframeCount, d->charas[i].holdRangeCount);
+    printf("\n");
+    return 1;
+}
+
+static void sh1_dms_free(Sh1Dms *d) {
+    free(d->buf);
+    d->buf = NULL;
+}
+
+/* ---- the verbatim sampling pipeline (dms.c:256-323) ------------------- */
+
+/* dms.c:285-318 — walk the hold ranges: freeze inside, compress after. */
+static int32_t dms_keyframe_idx_get(int32_t frameIdx, const DmsEntryView *e,
+                                    const uint8_t *buf) {
+    int32_t keyframeIdx = frameIdx;
+    for (int32_t i = 0; i < e->holdRangeCount; i++) {
+        const uint8_t *p = buf + e->holdOff + 6u * (uint32_t)i;
+        int32_t s = (int16_t)(p[0] | (p[1] << 8));
+        int32_t t = (int16_t)(p[2] | (p[3] << 8));
+        int32_t k = (int16_t)(p[4] | (p[5] << 8));
+        if (frameIdx < s) break;
+        if (frameIdx <= t) { keyframeIdx = k; break; }
+        keyframeIdx -= t - s;
+    }
+    if (keyframeIdx < 0) keyframeIdx = 0;
+    if (keyframeIdx > e->keyframeCount - 1) keyframeIdx = e->keyframeCount - 1;
+    return keyframeIdx;
+}
+
+/* dms.c:256-283 — Interpolating / SingleFrame / Ending at the segment ends. */
+static e_DmsSegmentState dms_segment_state_get(int32_t timeQ12, const Sh1Dms *d) {
+    int32_t frameIdx = DMS_FP_FROM(timeQ12, DMS_Q12_SHIFT);
+    for (int i = 0; i < d->segCount; i++) {
+        int32_t end = d->segs[i].startFrameIdx + d->segs[i].frameCount;
+        if (frameIdx != end - 1) continue;
+        return d->segs[i].frameCount > 1 ? DmsSegmentState_Ending
+                                         : DmsSegmentState_SingleFrame;
+    }
+    return DmsSegmentState_Interpolating;
+}
+
+/* dms.c:220-254 — the playback frame -> keyframe pair + alpha. */
+static void dms_keyframe_interp_get(int32_t *prevKeyframeIdx, int32_t *nextKeyframeIdx,
+                                    int32_t *alphaQ12, int32_t timeQ12,
+                                    const DmsEntryView *e, const Sh1Dms *d) {
+    int32_t prevFrameIdx = 0, nextFrameIdx = 0;
+    switch (dms_segment_state_get(timeQ12, d)) {
+    case DmsSegmentState_Interpolating:
+        prevFrameIdx = DMS_FP_FROM(timeQ12, DMS_Q12_SHIFT);
+        nextFrameIdx = prevFrameIdx + 1;
+        *alphaQ12 = DMS_Q12_FRACT(timeQ12);
+        break;
+    case DmsSegmentState_SingleFrame:
+        prevFrameIdx = DMS_FP_FROM(timeQ12, DMS_Q12_SHIFT);
+        nextFrameIdx = prevFrameIdx;
+        *alphaQ12 = 0;
+        break;
+    case DmsSegmentState_Ending:
+        prevFrameIdx = DMS_FP_FROM(timeQ12, DMS_Q12_SHIFT) - 1;
+        nextFrameIdx = prevFrameIdx + 1;
+        *alphaQ12 = DMS_Q12_FRACT(timeQ12) + DMS_Q12(1.0f);
+        break;
+    }
+    *prevKeyframeIdx = dms_keyframe_idx_get(prevFrameIdx, e, d->buf);
+    *nextKeyframeIdx = dms_keyframe_idx_get(nextFrameIdx, e, d->buf);
+}
+
+/* dms.c:320-323 — normalized Q3.12 shortest-arc lerp. */
+static int32_t dms_angle_lerp(int32_t from, int32_t to, int32_t alphaQ12) {
+    int32_t d = to - from;
+    d = DMS_Q12_ANGLE_NORM_S(d);
+    return DMS_Q12_ANGLE_NORM_S(DMS_Q12_MULT_PRECISE(d, alphaQ12) + from);
+}
+
+static int16_t dms_rd_s16(const uint8_t *p, int i) {
+    const uint8_t *q = p + 2 * i;
+    return (int16_t)(q[0] | (q[1] << 8));
+}
+
+/* W81-a3: the decomp's interpolate results are STORED through the s16 fields
+ * of s_DmsKeyframeCharacter/s_DmsKeyframeCamera (SVECTOR3, types.h:55-60;
+ * projectionDistance is q3_12 = s16, types.h:20) — i.e. every result is
+ * truncated to s16 on the way out (dms.c:130-137/204-215 assign the lerped
+ * int into those fields). For in-range values this is a no-op (Interpolating
+ * stays inside [min(a,c), max(a,c)] ⊂ s16); only the Ending-state
+ * extrapolation (alpha ∈ (4096, 8191]) can exceed s16 and then the engine
+ * WRAPS — the uint16_t intermediate spells that wrap without the ISO-C
+ * out-of-range-conversion UB, same idiom as DMS_Q8_TO_Q12 above. Verified
+ * byte-identical on OPEN/AMUSE1/PARK (the 3-file corpus never overflows). */
+#define DMS_S16_STORE(v) ((int32_t)(int16_t)(uint16_t)(v))
+
+/* dms.c:125-138 — the character keyframe lerp (Q8 positions, Q3.12 rot). */
+static void dms_character_keyframe_interpolate(int32_t posOut[3], int32_t rotOut[3],
+                                               const uint8_t *k0, const uint8_t *k1,
+                                               int32_t alphaQ12) {
+    for (int i = 0; i < 3; i++) {
+        int32_t a = dms_rd_s16(k0, i), c = dms_rd_s16(k1, i);
+        posOut[i] = DMS_S16_STORE(a + DMS_Q12_MULT_PRECISE(c - a, alphaQ12));
+        int32_t ra = dms_rd_s16(k0, 3 + i), rc = dms_rd_s16(k1, 3 + i);
+        rotOut[i] = dms_angle_lerp(ra, rc, alphaQ12);
+    }
+}
+
+/* dms.c:95-123 — Dms_CharacterTransformGetByIdx: the actor's world TRS.
+ * pos out Q19.12 meters (engine Y-down), rot Q3.12. */
+static void dms_character_transform_get_by_idx(int32_t posQ12[3], int32_t rotQ12[3],
+                                               int charaIdx, int32_t timeQ12,
+                                               const Sh1Dms *d) {
+    const DmsEntryView *e = &d->charas[charaIdx];
+    int32_t prevIdx, nextIdx, alphaQ12;
+    dms_keyframe_interp_get(&prevIdx, &nextIdx, &alphaQ12, timeQ12, e, d);
+    const uint8_t *k0 = d->buf + e->kfOff + 12u * (uint32_t)prevIdx;
+    const uint8_t *k1 = d->buf + e->kfOff + 12u * (uint32_t)nextIdx;
+    int32_t pos[3], rot[3];
+    dms_character_keyframe_interpolate(pos, rot, k0, k1, alphaQ12);
+    /* dms.c:115-117: Q8_TO_Q12(kf + origin) — the origin is ADDED at raw Q8
+     * (the keyframe and the origin share the Q8 unit), then shifted Q12. */
+    for (int i = 0; i < 3; i++)
+        posQ12[i] = DMS_Q8_TO_Q12(DMS_S32_ADD(pos[i], d->origin[i]));
+    for (int i = 0; i < 3; i++) rotQ12[i] = rot[i];
+}
+
+/* dms.c:199-218 — the camera keyframe lerp; returns the lerped
+ * projectionDistance (the raw SetGeomScreen value). */
+static int32_t dms_camera_keyframe_lerp(int32_t posOut[3], int32_t lookOut[3],
+                                        int32_t *unusedAngle, int32_t *projOut,
+                                        const uint8_t *k0, const uint8_t *k1,
+                                        int32_t alphaQ12) {
+    for (int i = 0; i < 3; i++) {
+        int32_t a = dms_rd_s16(k0, i), c = dms_rd_s16(k1, i);
+        posOut[i] = DMS_S16_STORE(a + DMS_Q12_MULT_PRECISE(c - a, alphaQ12));
+        a = dms_rd_s16(k0, 3 + i); c = dms_rd_s16(k1, 3 + i);
+        lookOut[i] = DMS_S16_STORE(a + DMS_Q12_MULT_PRECISE(c - a, alphaQ12));
+    }
+    *unusedAngle = dms_angle_lerp(dms_rd_s16(k0, 6), dms_rd_s16(k1, 6), alphaQ12);
+    int32_t p0 = dms_rd_s16(k0, 7), p1 = dms_rd_s16(k1, 7);
+    *projOut = DMS_S16_STORE(p0 + DMS_Q12_MULT_PRECISE(p1 - p0, alphaQ12));
+    return *projOut;
+}
+
+/* dms.c:145-182 — Dms_CameraTargetsGet: the per-tick camera targets.
+ * pos/look out Q19.12 meters (engine Y-down); returns projectionDistance. */
+static int32_t dms_camera_targets_get(int32_t posQ12[3], int32_t lookQ12[3],
+                                      int32_t timeQ12, const Sh1Dms *d) {
+    const DmsEntryView *e = &d->camera;
+    int32_t prevIdx, nextIdx, alphaQ12;
+    dms_keyframe_interp_get(&prevIdx, &nextIdx, &alphaQ12, timeQ12, e, d);
+    const uint8_t *k0 = d->buf + e->kfOff + 16u * (uint32_t)prevIdx;
+    const uint8_t *k1 = d->buf + e->kfOff + 16u * (uint32_t)nextIdx;
+    int32_t pos[3], look[3], unusedAngle, proj;
+    dms_camera_keyframe_lerp(pos, look, &unusedAngle, &proj, k0, k1, alphaQ12);
+    /* dms.c:164-171: the origin added at raw Q8, then shifted Q12. */
+    for (int i = 0; i < 3; i++) {
+        posQ12[i] = DMS_Q8_TO_Q12(DMS_S32_ADD(pos[i], d->origin[i]));
+        lookQ12[i] = DMS_Q8_TO_Q12(DMS_S32_ADD(look[i], d->origin[i]));
+    }
+    return proj;
+}
+
+/* dms.c:79-93 — Dms_CharacterGetIdxByName (4-char strncmp). */
+static int dms_character_get_idx_by_name(const char *name, const Sh1Dms *d) {
+    for (int i = 0; i < d->charaCount; i++)
+        if (!strncmp(name, d->charas[i].name, 4)) return i;
+    return -1;
+}
+
+/* dms.c:54-93 — Dms_CharacterTransformGet (by NAME, the drivers' own API):
+ * returns the engine's zero + debug-text state when the name is absent
+ * (the PoC returns the caller-visible zero TRS, NO_VALUE stays detectable
+ * via the return code). */
+static int dms_character_transform_get(int32_t posQ12[3], int32_t rotQ12[3],
+                                        const char *name, int32_t timeQ12,
+                                        const Sh1Dms *d) {
+    int idx = dms_character_get_idx_by_name(name, d);
+    if (idx < 0) {
+        for (int i = 0; i < 3; i++) { posQ12[i] = 0; rotQ12[i] = 0; }
+        return 0;   /* "NAME doesn't exist in dms." (Text_Debug_Draw) */
+    }
+    dms_character_transform_get_by_idx(posQ12, rotQ12, idx, timeQ12, d);
+    return 1;
+}
+
+/* ---- the player (the g_Cutscene_Timer driver) --------------------------
+ * The engine: g_Cutscene_Timer += Q12_MULT_PRECISE(g_DeltaTime, Q12(rate))
+ * clamped MIN(timer, stepEnd) per event step (map0_s00_2.c:142 etc.), the
+ * per-step rates 10x/8x/5x/4x/1x being state-machine constants. The PoC
+ * exposes the rate directly (--cutscene-rate); the timer stays the engine's
+ * own Q19.12 playback-frame counter. */
+typedef struct Sh1DmsPlayer {
+    Sh1Dms   dms;
+    int32_t  timerQ12;      /* g_Cutscene_Timer (playback frames, Q19.12) */
+    int32_t  rateQ12;       /* Q12(rate) — playback frames per second     */
+    int      ended;         /* timer >= the last segment's end           */
+} Sh1DmsPlayer;
+
+/* the singleton --cutscene player (sh1_main.c boots it; the LiveApp copies
+ * the ovr struct — the player must outlive every copy's ->cut pointer) */
+Sh1DmsPlayer g_cutPlayer;
+
+static void sh1_dms_player_init(Sh1DmsPlayer *p, double rate) {
+    /* NOTE: does NOT touch p->dms — the caller loads the file INTO it
+     * first (sh1_main.c: sh1_dms_load(&p->dms, ...) THEN init). Only the
+     * playback state is initialized. */
+    p->timerQ12 = 0;
+    p->ended = 0;
+    p->rateQ12 = (int32_t)(rate * (double)(1 << DMS_Q12_SHIFT));
+    if (p->rateQ12 < 1) p->rateQ12 = 1;    /* 0 would freeze the cutscene */
+}
+
+/* one game tick (dt seconds — 1/30 in lockstep; 0 = hold, the paused/scrub
+ * path): the engine's own accumulation + the MIN(timer, end) clamp. */
+static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
+    if (dt <= 0.0) return;                 /* Anim_TimestepGet: unlocked only */
+    int32_t dtQ12 = DMS_DT_Q12(dt);
+    int32_t end = DMS_Q12(p->dms.totalFrames);
+    p->timerQ12 += DMS_Q12_MULT_PRECISE(dtQ12, p->rateQ12);
+    if (p->timerQ12 >= end) { p->timerQ12 = end; p->ended = 1; }
+    if (p->timerQ12 < 0) p->timerQ12 = 0;
+}
+
+/* The render camera: DMS engine frame (Y-down, meters Q12) -> the PoC's
+ * GLB frame (x, -y, -z — the camera_roads.py axis map) + fovDeg =
+ * 2*atan(112/projDist) (the 224-line NTSC progressive half-height; the
+ * projDist goes to SetGeomScreen VERBATIM in the engine — camera_roads.py
+ * dms_fov_deg, the same conversion). projDist <= 0 never occurs in the rip
+ * (corpus min 127, AMUSE2; all 44 files positive) but a CORRUPT-but-loading
+ * file could produce one, and 2*atan(112/negative) is NaN fov — the
+ * 53.1301 deg NTSC default is the documented fallback. */
+static void sh1_dms_player_apply(const Sh1DmsPlayer *p, CamOverrideFixed *ovr) {
+    int32_t pos[3], look[3];
+    int32_t proj = dms_camera_targets_get(pos, look, p->timerQ12, &p->dms);
+    ovr->eye.x    = (float)pos[0]  / 4096.0f;
+    ovr->eye.y    = -(float)pos[1] / 4096.0f;
+    ovr->eye.z    = -(float)pos[2] / 4096.0f;
+    ovr->target.x = (float)look[0] / 4096.0f;
+    ovr->target.y = -(float)look[1] / 4096.0f;
+    ovr->target.z = -(float)look[2] / 4096.0f;
+    ovr->fovDeg = (proj > 0)
+        ? (float)(2.0 * atan(112.0 / (double)proj) * 180.0 / M_PI)
+        : 53.1301f;
+}
+
+/* ---- the CSV audit (the design doc §6 "--dump audit ... mirroring the
+ * engine's --cam-dump practice") — one row per (playback frame x actor):
+ * frame, playback t, the DMS camera sample, then the actor's TRS. Engine
+ * frame throughout (Y-down); rotations in Q3.12 degrees. */
+static int sh1_dms_dump_csv(const Sh1Dms *d, const char *path) {
+    FILE *fp = fopen(path, "w");
+    if (!fp) { fprintf(stderr, "cannot write %s\n", path); return 0; }
+    fprintf(fp, "# DMS %s — %d segments, %d playback frames (%.2f s @30), "
+            "origin (%.2f,%.2f,%.2f) m engine Y-down\n",
+            d->path, d->segCount, d->totalFrames, d->totalFrames / 30.0,
+            d->origin[0] / 256.0, d->origin[1] / 256.0, d->origin[2] / 256.0);
+    fprintf(fp, "# camera projDist = the raw SetGeomScreen value "
+            "(224 = the 53.1301 deg NTSC default); fovDeg = 2*atan(112/proj)\n");
+    fprintf(fp, "frame,time_s,cam_px,cam_py,cam_pz,cam_lx,cam_ly,cam_lz,"
+                "projDist,fovDeg,actor,ax,ay,az,arx_deg,ary_deg,arz_deg\n");
+    for (int32_t frame = 0; frame <= d->totalFrames; frame++) {
+        int32_t t = DMS_Q12(frame);
+        int32_t pos[3], look[3];
+        int32_t proj = dms_camera_targets_get(pos, look, t, d);
+        double fov = proj > 0 ? 2.0 * atan(112.0 / (double)proj) * 180.0 / M_PI
+                              : 53.1301;
+        for (int a = 0; a < d->charaCount; a++) {
+            int32_t cp[3], cr[3];
+            /* the by-NAME call — the drivers' own API (e.g. "HERO"/"MSB"/
+             * "LIGH(T)" — Dms_CharacterTransformGet, dms.c:54-77). W81-a8:
+             * the name is looked up in the SAME table it came from, so it
+             * can never miss — but the lookup resolves the FIRST 4-char
+             * match (strncmp 4 — the on-disc format has no uniqueness
+             * constraint), so a file whose entries share a name would
+             * emit the FIRST entry's TRS under every duplicate's row;
+             * fall back to the by-index call for those (a is always
+             * valid) so the row keeps reporting THIS entry's TRS — the
+             * dump's own one-row-per-actor contract. */
+            if (dms_character_get_idx_by_name(d->charas[a].name, d) == a) {
+                dms_character_transform_get(cp, cr, d->charas[a].name, t, d);
+            } else {
+                dms_character_transform_get_by_idx(cp, cr, a, t, d);
+            }
+            fprintf(fp, "%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%d,%.4f,%s,"
+                        "%.6f,%.6f,%.6f,%.4f,%.4f,%.4f\n",
+                    frame, frame / 30.0,
+                    pos[0] / 4096.0, pos[1] / 4096.0, pos[2] / 4096.0,
+                    look[0] / 4096.0, look[1] / 4096.0, look[2] / 4096.0,
+                    proj, fov, d->charas[a].name,
+                    cp[0] / 4096.0, cp[1] / 4096.0, cp[2] / 4096.0,
+                    cr[0] * 360.0 / 4096.0, cr[1] * 360.0 / 4096.0,
+                    cr[2] * 360.0 / 4096.0);
+        }
+    }
+    fclose(fp);
+    printf("cutscene-dump: %d frames x %d actor%s -> %s\n",
+           d->totalFrames + 1, d->charaCount, d->charaCount == 1 ? "" : "s", path);
+    return 1;
+}

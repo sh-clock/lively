@@ -122,8 +122,10 @@ static int32_t sh1_gte_ir_clamp(int32_t v, int lm)
 }
 
 /* PushSZ — gte.cpp:382-399: SZ3 = clamp(value, 0, 0xFFFF). (The SZ0..2   */
-/* FIFO shift :395-397 only moves the depth history; SZ3 — the only SZ the */
-/* game reads on this path, via gte_stsz3 — is the value itself.)         */
+/* FIFO shift :395-397 only moves the depth history; gte_stsz3 reads back    */
+/* SZ1..SZ3 (swc2 $17/$18/$19, inline_c.h:1048-1054) — for the RTPT trio  */
+/* those ARE the three consecutive per-vertex outputs, so this value is     */
+/* what the game's read-back returns.)                                      */
 static uint32_t sh1_gte_push_sz(int32_t v)
 {
     if (v < 0)      return 0;

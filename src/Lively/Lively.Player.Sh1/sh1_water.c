@@ -501,10 +501,26 @@ static void fx_blit_wsheet_gt4(Frame *fb, const int sx[4], const int sy[4],
 /* v39: project one school-water world point with the MESH pipeline
  * (render_frame's mat4_perspective + mat4_view_from_quat -> NDC -> fb,
  * the SAME math sh_tvpaint_project uses) so the water quads composite
- * EXACTLY over the courtyard floor geometry at any authored fov. */
-static int sh_wspr_project(const mat4 *mvp, const mat4 *view,
+ * EXACTLY over the courtyard floor geometry at any authored fov.
+ * W80-a3: with G (the GTE fixed-point transform ON) the projection is
+ * the console's OWN rtps of the world point (gte_rtps_world — the
+ * integer SXY2 + the Q8 SZ3; map5_s00.c:181-185 stsxy3c / water.c:626-
+ * 629), and NO cull runs here: the engine draws EVERY strip quad
+ * unconditionally (water.c:657-700 addPrims — the v39-A3 note; a
+ * behind/at-camera corner is SZ3 = 0 + PushSXY saturation, the w77
+ * no-near-clip stretch). The float cw/depth guards below run ONLY on
+ * the --modern path, where the NDC divide cannot survive them. */
+static int sh_wspr_project(const ShGteView *G, const mat4 *mvp, const mat4 *view,
                             float wx, float wy, float wz, Frame *fb,
                             float *sx, float *sy, float *zm) {
+    if (G) {
+        int32_t sx2, sy2, sz3;
+        gte_rtps_world(&sx2, &sy2, &sz3, G, wx, wy, wz);
+        *sx = (GTE_SCREEN_CX + (float)sx2) * ((float)fb->w / 320.0f);
+        *sy = (GTE_SCREEN_CY + (float)sy2) * ((float)fb->h / 224.0f);
+        *zm = (float)sz3 * (1.0f / 256.0f);
+        return 1;
+    }
     float cx = mvp->m[0]*wx + mvp->m[4]*wy + mvp->m[8]*wz  + mvp->m[12];
     float cy = mvp->m[1]*wx + mvp->m[5]*wy + mvp->m[9]*wz  + mvp->m[13];
     float cw = mvp->m[3]*wx + mvp->m[7]*wy + mvp->m[11]*wz + mvp->m[15];
@@ -571,6 +587,17 @@ static void sh1x_school_water_draw(Frame *fb, const Renderer *R,
     mat4 view = mat4_view_from_quat(cam->pos, cam->q);
     mat4 proj = mat4_perspective(cam->fovDeg, aspect, 0.05f, 100.0f);
     mat4 mvp = mat4_mul(&proj, &view);
+    /* W80-a3: the fixed-point world->view state for the strip/droplet
+     * projections — the SAME camera registers gte_rtps_world feeds (built
+     * from THIS camera, the same form render_frame builds; the console
+     * projects the water rows/corners through the world view matrix,
+     * water.c:626-629 / map5_s00.c:181-185). W80-c: the gate is the
+     * renderer's own PS1 flag — --modern keeps the float projections. */
+    ShGteView wGteView, *wGte = NULL;
+    if (R->opts.ps1) {
+        gte_build_view(&wGteView, &view, &cam->pos, 112.0f * proj.m[5]);
+        wGte = &wGteView;
+    }
     const float cullX = 200.0f * (float)fb->w / 320.0f;
     const float cullY = 160.0f * (float)fb->h / 224.0f;
 
@@ -753,7 +780,7 @@ static void sh1x_school_water_draw(Frame *fb, const Renderer *R,
                     int rk = (c & 1) ? 1 : 0;
                     float px, py, zm;
                     /* game Q12 -> engine meters (x, -y, -z)/4096        */
-                    if (!sh_wspr_project(&mvp, &view,
+                    if (!sh_wspr_project(wGte, &mvp, &view,
                             rowsX[rj][rk] / 4096.0f,
                             -rowsYm[rj][rk] / 4096.0f,
                             -rowsZ[rj][rk] / 4096.0f,
@@ -764,8 +791,11 @@ static void sh1x_school_water_draw(Frame *fb, const Renderer *R,
                      * saturation the JS WATER_VERT twin already carries;
                      * the C twin's sh_wspr_project path had NEITHER (raw
                      * floats, then RT-scale (int) truncs). Snap like
-                     * every other projected call site. */
-                    if (R->opts.ps1)
+                     * every other projected call site. W80-a3: with G the
+                     * projection IS the console's own rtps (integer SXY2
+                     * already on the engine lattice — the snap is the
+                     * --modern companion). */
+                    if (!wGte && R->opts.ps1)
                         gte_snap_screen(&px, &py, R->enginePixScale,
                                         R->enginePixScaleY);
                     sxq[c] = (int)px;
@@ -987,7 +1017,7 @@ static void sh1x_school_water_draw(Frame *fb, const Renderer *R,
         float zq[4];
         for (int c = 0; c < 4; c++) {
             float px, py, zm;
-            if (!sh_wspr_project(&mvp, &view, xv[c] / 4096.0f,
+            if (!sh_wspr_project(wGte, &mvp, &view, xv[c] / 4096.0f,
                                  -yv[c] / 4096.0f, -zv[c] / 4096.0f,
                                  fb, &px, &py, &zm)) { vis = 0; break; }
             sxq[c] = (int)px;
@@ -1115,6 +1145,25 @@ static void sh1x_water_fx_draw(Frame *fb, const Renderer *R,
                       ? 0 : 8;   /* Q12(-92.0)= -376832, Q12(0.5)=2048,
                                    Q12(8.1)=33177 (truncating TO_FIXED) */
             mat4 view = mat4_view_from_quat(cam->pos, cam->q);
+            /* W81-a2 (MED): the console projects EVERY ripple corner through
+             * gte_rtpt (map5_s00.c:181-185 gte_ldv3c/rtpt/stsxy3c + stsz3 —
+             * the site gte_rtps_world's own banner cites) — under R->opts.ps1
+             * the fixed-point ShGteView is built the same way
+             * sh1x_school_water_draw builds its own (the same camera, the
+             * same 112*proj[1][1] H), and the mesh/sprite corners below run
+             * the console's own rtps (integer SXY2 + Q8 SZ3); the float
+             * emulation (the w5/w8 F16 family form) stays the --modern
+             * path. Keeps ONE frame from mixing GTE-quantized and float
+             * projections under --ps1 (the ripple OT buckets and the
+             * dsum-based culls now read the console's own integers). */
+            ShGteView rgv, *rg = NULL;
+            if (R->opts.ps1) {
+                float aspect = (float)fb->w / (float)fb->h;
+                mat4 proj = mat4_perspective(cam->fovDeg, aspect,
+                                             0.05f, 100.0f);
+                gte_build_view(&rgv, &view, &cam->pos, 112.0f * proj.m[5]);
+                rg = &rgv;
+            }
             /* V43 E-14-2: the mesh/sprite projections below are ENGINE px
              * (the GTE 320x224 screen) — scale to fb px with the SAME
              * factors the sibling FX use (the glint blit: fb->w/320,
@@ -1156,6 +1205,24 @@ static void sh1x_water_fx_draw(Frame *fb, const Renderer *R,
                     for (int k = 0; k < 4; k++) {
                         /* engine (x, y-down 0.5, z) -> glTF (x, -y, -z) */
                         float gx = wx[k], gy = -0.5f, gz = -wzE[k];
+                        if (rg) {
+                            /* W81-a2: the console's own rtps of the corner
+                             * (map5_s00.c:181-185) — the PushSXY int pair
+                             * (already the [-1024,1023] saturation) + the
+                             * Q8 SZ3; NO cw/depth guard (the engine's own
+                             * sp78<=0 / >>3>=OT per-quad cull below is the
+                             * test — a behind corner is SZ3 0 -> dropped
+                             * there, the w77 no-near-clip stretch). */
+                            int32_t sx2, sy2, sz3;
+                            gte_rtps_world(&sx2, &sy2, &sz3, rg, gx, gy, gz);
+                            float dz = (float)sz3 * (1.0f / 256.0f);
+                            if (k == 0) d0 = dz;  /* sp78[i][j], cull corner */
+                            dsum += dz;
+                            if (k == 0) { m0xe = sx2; m0ye = sy2; }
+                            sxq[k] = (int)(sx2 * fxpX) + (int)(fb->w / 2);
+                            syq[k] = (int)(sy2 * fxpY) + (int)(fb->h / 2);
+                            continue;
+                        }
                         float px = view.m[0] * gx + view.m[4] * gy + view.m[8] * gz + view.m[12];
                         float py = view.m[1] * gx + view.m[5] * gy + view.m[9] * gz + view.m[13];
                         float pz = view.m[2] * gx + view.m[6] * gy + view.m[10] * gz + view.m[14];
@@ -1173,8 +1240,9 @@ static void sh1x_water_fx_draw(Frame *fb, const Renderer *R,
                         if (mqx < -1024) mqx = -1024; else if (mqx > 1023) mqx = 1023;
                         /* V48 (W-audit B): engine y-DOWN screen — negate
                          * the glTF view py (the ripple mesh + sprites are
-                         * the same FX family; latent: no ripple room in
-                         * the current GLB corpus, fixed for parity)   */
+                         * the same FX family; the "no ripple room" note is
+                         * STALE — waterRipple ships in DR0000/DR01FE/DR0100/
+                         * DRFD00 and the draw runs from the gate region) */
                         int mqy = (int)floorf(-py * iv);
                         if (mqy < -1024) mqy = -1024; else if (mqy > 1023) mqy = 1023;
                         if (k == 0) { m0xe = mqx; m0ye = mqy; }
@@ -1252,6 +1320,23 @@ static void sh1x_water_fx_draw(Frame *fb, const Renderer *R,
                 float wzE[4] = { ez + sM, ez + sM, ez - sM, ez - sM };
                 for (int k = 0; k < 4; k++) {
                     float gx = wx[k], gy = -0.5f, gz = -wzE[k];
+                    if (rg) {
+                        /* W81-a2: the console's own rtps of the corner
+                         * (map5_s00.c:127-131 gte_ldv0/rtps/stsxy -> the
+                         * field_144 SXY the ±200/±160 cull reads) — the
+                         * PushSXY int pair + the Q8 SZ3; no cw/depth guard
+                         * (the sprite's own z cull below is the test). */
+                        int32_t sx2, sy2, sz3;
+                        gte_rtps_world(&sx2, &sy2, &sz3, rg, gx, gy, gz);
+                        dsum += (float)sz3 * (1.0f / 256.0f);
+                        sxq[k] = (int)(sx2 * fxpX) + (int)(fb->w / 2);
+                        syq[k] = (int)(sy2 * fxpY) + (int)(fb->h / 2);
+                        if (k == 3) {
+                            pxi3 = sx2;   /* engine px — the ±200/±160 cull */
+                            pyi3 = sy2;
+                        }
+                        continue;
+                    }
                     float px = view.m[0] * gx + view.m[4] * gy + view.m[8] * gz + view.m[12];
                     float py = view.m[1] * gx + view.m[5] * gy + view.m[9] * gz + view.m[13];
                     float pz = view.m[2] * gx + view.m[6] * gy + view.m[10] * gz + view.m[14];
@@ -1425,10 +1510,26 @@ typedef struct {
 
 static int g_tvpaint_pad;   /* D_800DB924.pad — the flicker counter (s16)  */
 
-/* project one corner: world (glTF m) -> RVert (snapped when ps1) */
-static int sh_tvpaint_project(const mat4 *viewProj, const mat4 *view,
+/* project one corner: world (glTF m) -> RVert (snapped when ps1).
+ * W80-a3: with G the projection is the console's own RotTransPers
+ * (gte_rtps_world — the integer SXY2 + Q8 SZ3; the engine projects every
+ * TV corner this way, map4_s03.c func_800D88C8:1290-1292), so NO per-
+ * corner cull runs here (the engine's own cull is the max-corner test
+ * the collect applies); the float guards run only on --modern. */
+static int sh_tvpaint_project(const ShGteView *G, const mat4 *viewProj,
+                              const mat4 *view,
                               float wx, float wy, float wz,
                               Frame *fb, const Renderer *R, RVert *out) {
+    if (G) {
+        int32_t sx2, sy2, sz3;
+        gte_rtps_world(&sx2, &sy2, &sz3, G, wx, wy, wz);
+        out->sx = (GTE_SCREEN_CX + (float)sx2) * R->enginePixScale;
+        out->sy = (GTE_SCREEN_CY + (float)sy2) * R->enginePixScaleY;
+        out->z = (float)sz3 * (1.0f / 256.0f);
+        out->vcol[0] = out->vcol[1] = out->vcol[2] = 0;   /* set by caller */
+        out->ocol[0] = out->ocol[1] = out->ocol[2] = 0;
+        return 1;
+    }
     float cx = viewProj->m[0]*wx + viewProj->m[4]*wy + viewProj->m[8]*wz  + viewProj->m[12];
     float cy = viewProj->m[1]*wx + viewProj->m[5]*wy + viewProj->m[9]*wz  + viewProj->m[13];
     float cw = viewProj->m[3]*wx + viewProj->m[7]*wy + viewProj->m[11]*wz + viewProj->m[15];
@@ -1453,7 +1554,8 @@ static int sh_tvpaint_project(const mat4 *viewProj, const mat4 *view,
  * engine's map-update-before-WorldGfx_Draw order, game_sys_states.c:172
  * vs :189). nTvq/maxTvq: the side array; the return is always 0 — the
  * pushed PostEnt count rides *nPost (the sole caller ignores it). */
-static int sh_tvpaint_collect(const Sh1x *sx, const mat4 *viewProj,
+static int sh_tvpaint_collect(const ShGteView *G, const Sh1x *sx,
+                              const mat4 *viewProj,
                               const mat4 *view, Frame *fb, const Renderer *R,
                               PostEnt *post, int *nPost, int *seq,
                               TvQuad *tvq, int *nTvq, int maxTvq,
@@ -1524,7 +1626,7 @@ static int sh_tvpaint_collect(const Sh1x *sx, const mat4 *viewProj,
             RVert rv[4];
             int ok = 1;
             for (int c = 0; c < 4; c++) {
-                if (!sh_tvpaint_project(viewProj, view, wx[c], wy[c], wz[c],
+                if (!sh_tvpaint_project(G, viewProj, view, wx[c], wy[c], wz[c],
                                         fb, R, &rv[c])) { ok = 0; break; }
                 if (getenv("FOGPOC_TVPDBG") && si < 2 && c == 0)
                     fprintf(stderr, "TVPDBG si=%d c0 proj=(%.1f,%.1f,z=%.2f) "
@@ -1533,7 +1635,20 @@ static int sh_tvpaint_collect(const Sh1x *sx, const mat4 *viewProj,
                 rv[c].vcol[0] = rv[c].vcol[1] = rv[c].vcol[2] = var_s2;
                 rv[c].ocol[0] = rv[c].ocol[1] = rv[c].ocol[2] = 0;
             }
-            if (!ok) continue;
+            if (G) {
+                /* W80-a3 — the engine's own TV cull (func_800D88C8:1294-
+                 * 1302): the MAX corner's (SZ3&~3)>>3 bucket must land in
+                 * (0, ORDERING_TABLE_SIZE-1); under G every corner's
+                 * rv.z is the exact Q8 SZ3/256, so the max recovers the
+                 * console's own integers. The float path keeps the
+                 * per-corner guards (ok). */
+                int maxSz = 0;
+                for (int c = 0; c < 4; c++) {
+                    int s = (int)floorf(rv[c].z * 256.0f);
+                    if (s > maxSz) maxSz = s;
+                }
+                if (!((maxSz >> 3) > 0 && (maxSz >> 3) < 2047)) continue;
+            } else if (!ok) continue;
             if (getenv("FOGPOC_TVPDBG") && si < 2)
                 fprintf(stderr, "TVPDBG si=%d st=%d u0=%d u1=%d v0=%d v1=%d "
                         "A=(%d,%d,%d) B=(%d,%d,%d) proj=(%.1f,%.1f,z=%.2f)\n",
@@ -1844,6 +1959,14 @@ static int sh_f2i_sat(float v) {
     return (int)v;                           /* in range: truncate toward 0 */
 }
 
+/* W80 (MapDataRun): the SH1X.mapData debug overlay (src/sh1_mapdata.c,
+ * the component below sh1_hud.c in the unity TU — the same fwd-decl
+ * pattern as fx_water_tile_update in sh1_scene.c). Draws the collision
+ * trigger rects / speed zones / map points / spawn instances on top of
+ * the rendered frame (a debug layer, not engine draw order). */
+static void sh1_mapdata_debug_draw(Frame *fb, const Renderer *R,
+                                   const CamPose *cam, const mat4 *vp);
+
 static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
     const Scene *sc = R->sc;
     if (g_lightDump && R->env) {
@@ -1937,9 +2060,18 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
      * proj[1][1] = 112 / tan(fov/2) engine px (224 at fov 53.1301). Feeds
      * Gfx_BillboardDraw's 1/OTZ sprite half-sizes (transform_item2).     */
     const float geomScreenH = 112.0f * proj.m[5];
+    /* W80-c — the fixed-point world->view state for the GTE transform (the
+     * game's GsWSMATRIX + SetGeomScreen registers, built by gte_build_view
+     * in sh1_render.c). THE GATE is the renderer's own PS1 flag (ON by
+     * default): --modern keeps the legacy float raster path. */
+    ShGteView gteView, *gteViewP = NULL;
+    if (R->opts.ps1) {
+        gte_build_view(&gteView, &view, &cam->pos, geomScreenH);
+        gteViewP = &gteView;
+    }
     for (int i = 0; i < nItems; i++) {
         transform_item2(R, &sc->item[i], &view, &viewProj,
-                        xv + sc->item[i].vbase, NULL, geomScreenH);
+                        xv + sc->item[i].vbase, NULL, geomScreenH, gteViewP);
         if (R->fpDump && i == 0) {
             const DrawItem *it = &sc->item[i];
             for (int k = 0; k < it->vcount && k < 6; k++) {
@@ -1954,6 +2086,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
             }
         }
     }
+    gte_cmp_report();   /* W80-a: the FOGPOC_GTECMP per-frame summary */
 
     /* Gfx_MeshDraw field_1C — the per-prim far cull limit (Q8):
      * fog enabled -> MIN(0x79C << (otShift+2), fog.farDistance); fog
@@ -2029,7 +2162,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
     TvQuad tvq[24];
     int nTvq = 0;
     if (R->dbgItem < 0) {
-        sh_tvpaint_collect(&sc->sh1x, &viewProj, &view, fb, R,
+        sh_tvpaint_collect(gteViewP, &sc->sh1x, &viewProj, &view, fb, R,
                            post, &nPost, &seq, tvq, &nTvq, 24,
                            nQuadMax + SNOW_COUNT_MAX + 1);
     }
@@ -2049,18 +2182,35 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
             float wx = sh_particle_pos_q8_snap((float)(S->boxX + p->pos[0])) * (1.0f / 4096.0f);
             float wy = S->datumM - sh_particle_pos_q8_snap((float)(p->pos[1])) * (1.0f / 4096.0f);
             float wz = sh_particle_pos_q8_snap((float)(S->boxZ + p->pos[2])) * (1.0f / 4096.0f);
+            /* W80-a3: the flake center — the console's own rtps
+             * (particle.c:2024-2032: gte_ldv0(Q12_TO_Q8(p)), gte_rtps,
+             * gte_stsxy, gte_stszotz) with the world view matrix
+             * (particle.c:879-885): the integer SXY2 center-relative +
+             * the Q8 SZ3; NO cw/depth guard (the engine has none — the
+             * zHalf bucket cull below is its own test; a behind-camera
+             * flake is SZ3 = 0 -> zHalf = 0 -> dropped there). The float
+             * path keeps its guards + the ps1 snap. */
+            float sx, sy, depth;
+            if (gteViewP) {
+                int32_t sx2, sy2, sz3;
+                gte_rtps_world(&sx2, &sy2, &sz3, gteViewP, wx, wy, wz);
+                sx = (GTE_SCREEN_CX + (float)sx2) * R->enginePixScale;
+                sy = (GTE_SCREEN_CY + (float)sy2) * R->enginePixScaleY;
+                depth = (float)sz3 * (1.0f / 256.0f);
+            } else {
             float cx = viewProj.m[0]*wx + viewProj.m[4]*wy + viewProj.m[8]*wz  + viewProj.m[12];
             float cy = viewProj.m[1]*wx + viewProj.m[5]*wy + viewProj.m[9]*wz  + viewProj.m[13];
             float cw = viewProj.m[3]*wx + viewProj.m[7]*wy + viewProj.m[11]*wz + viewProj.m[15];
             if (cw <= 1e-6f) continue;
             float vz = view.m[2]*wx + view.m[6]*wy + view.m[10]*wz + view.m[14];
-            float depth = -vz;
+            depth = -vz;
             if (depth <= 0.05f) continue;
             float ndcX = cx / cw, ndcY = cy / cw;
-            float sx = (ndcX + 1.0f) * 0.5f * (float)fb->w;
-            float sy = (1.0f - (ndcY + 1.0f) * 0.5f) * (float)fb->h;
+            sx = (ndcX + 1.0f) * 0.5f * (float)fb->w;
+            sy = (1.0f - (ndcY + 1.0f) * 0.5f) * (float)fb->h;
             if (R->opts.ps1)
                 gte_snap_screen(&sx, &sy, R->enginePixScale, R->enginePixScaleY);
+            }
 
             /* GTE: SZ = Q8 view depth (256/m); OTZ (stszotz) = SZ>>2 = 64/m.
              * V44 (D-2): every step of the engine chain TRUNCATES —
@@ -2156,7 +2306,24 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
             float ty = S->datumM - sh_particle_pos_q8_snap((float)(p->pos1[1])) * (1.0f / 4096.0f);
             float tz = sh_particle_pos_q8_snap((float)(S->boxZ + p->pos1[2])) * (1.0f / 4096.0f);
             /* project the TAIL first (the engine's first rtps — its OTZ
-             * becomes the depth), then the HEAD                              */
+             * becomes the depth), then the HEAD. W80-a3: with G both are
+             * the console's own rtps pair (particle.c:2780-2795 — the
+             * two gte_ldv0/gte_rtps/gte_stsxy of the streak; NO cw/
+             * depth guard: the engine's own per-branch zHalf culls below
+             * are the tests, SZ3 = 0 -> zHalf = 0 -> dropped). The float
+             * path keeps its guards + the ps1 snap. */
+            float tsx, tsy, hsx, hsy, tDepth, hDepth;
+            if (gteViewP) {
+                int32_t sx2, sy2, sz3;
+                gte_rtps_world(&sx2, &sy2, &sz3, gteViewP, tx, ty, tz);
+                tsx = (GTE_SCREEN_CX + (float)sx2) * R->enginePixScale;
+                tsy = (GTE_SCREEN_CY + (float)sy2) * R->enginePixScaleY;
+                tDepth = (float)sz3 * (1.0f / 256.0f);
+                gte_rtps_world(&sx2, &sy2, &sz3, gteViewP, hx, hy, hz);
+                hsx = (GTE_SCREEN_CX + (float)sx2) * R->enginePixScale;
+                hsy = (GTE_SCREEN_CY + (float)sy2) * R->enginePixScaleY;
+                hDepth = (float)sz3 * (1.0f / 256.0f);
+            } else {
             float tcx = viewProj.m[0]*tx + viewProj.m[4]*ty + viewProj.m[8]*tz  + viewProj.m[12];
             float tcy = viewProj.m[1]*tx + viewProj.m[5]*ty + viewProj.m[9]*tz  + viewProj.m[13];
             float tcw = viewProj.m[3]*tx + viewProj.m[7]*ty + viewProj.m[11]*tz + viewProj.m[15];
@@ -2166,15 +2333,16 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
             if (tcw <= 1e-6f || hcw <= 1e-6f) continue;
             float tvz = view.m[2]*tx + view.m[6]*ty + view.m[10]*tz + view.m[14];
             float hvz = view.m[2]*hx + view.m[6]*hy + view.m[10]*hz + view.m[14];
-            float tDepth = -tvz, hDepth = -hvz;
+            tDepth = -tvz; hDepth = -hvz;
             if (tDepth <= 0.05f || hDepth <= 0.05f) continue;
-            float tsx = ((tcx / tcw) + 1.0f) * 0.5f * (float)fb->w;
-            float tsy = (1.0f - ((tcy / tcw) + 1.0f) * 0.5f) * (float)fb->h;
-            float hsx = ((hcx / hcw) + 1.0f) * 0.5f * (float)fb->w;
-            float hsy = (1.0f - ((hcy / hcw) + 1.0f) * 0.5f) * (float)fb->h;
+            tsx = ((tcx / tcw) + 1.0f) * 0.5f * (float)fb->w;
+            tsy = (1.0f - ((tcy / tcw) + 1.0f) * 0.5f) * (float)fb->h;
+            hsx = ((hcx / hcw) + 1.0f) * 0.5f * (float)fb->w;
+            hsy = (1.0f - ((hcy / hcw) + 1.0f) * 0.5f) * (float)fb->h;
             if (R->opts.ps1)
                 gte_snap_screen(&tsx, &tsy, R->enginePixScale, R->enginePixScaleY),
                 gte_snap_screen(&hsx, &hsy, R->enginePixScale, R->enginePixScaleY);
+            }
             /* GTE SZ = Q8 view depth; OTZ (stszotz) = SZ>>2 -> 64/m; the
              * engine's STREAK/DRIP depth comes from the FIRST projection
              * (the tail); the SPLASH overrides bucket/clut/depth with its
@@ -2235,10 +2403,26 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                     /* V44 (D-2 companion): the engine projects the corners
                      * as Q12_TO_Q8(position0.vx -/+ colorComp) etc.
                      * (particle.c:2907-2921) — snap the corner Q12 to the
-                     * Q8 lattice first (see sh_particle_pos_q8_snap)       */
+                     * Q8 lattice first (see sh_particle_pos_q8_snap).
+                     * W80-a3: with G each corner is the console's own
+                     * rtps (the engine's 4 gte_ldv0/gte_rtps/gte_stsxy,
+                     * particle.c:2907-2932) — NO per-corner cw guard (the
+                     * engine's cull is the corner-0 zHalf test below);
+                     * the float path keeps its guards + the ps1 snap. */
                     float wx = sh_particle_pos_q8_snap((float)(S->boxX + p->pos[0] + sgn[k][0] * c)) * (1.0f / 4096.0f);
                     float wy = hy;   /* the engine uses pos.vy for all 4 */
                     float wz = sh_particle_pos_q8_snap((float)(S->boxZ + p->pos[2] + sgn[k][1] * c)) * (1.0f / 4096.0f);
+                    if (gteViewP) {
+                        int32_t sx2, sy2, sz3;
+                        gte_rtps_world(&sx2, &sy2, &sz3, gteViewP, wx, wy, wz);
+                        if (k == 0)
+                            cDepth = (float)sz3 * (1.0f / 256.0f);
+                        cx[k] = (int)((GTE_SCREEN_CX + (float)sx2)
+                                      * R->enginePixScale);
+                        cy[k] = (int)((GTE_SCREEN_CY + (float)sy2)
+                                      * R->enginePixScaleY);
+                        continue;
+                    }
                     if (k == 0) {
                         /* v43 (E-11-3/E-16-3) engine :2911-2919 — corner 0
                          * is the splash's FIRST rtps; its stszotz is the
@@ -2334,23 +2518,44 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
             float wx = sh_particle_pos_q8_snap((float)p->wx) * (1.0f / 4096.0f);
             float wy = -sh_particle_pos_q8_snap((float)p->vy) * (1.0f / 4096.0f);
             float wz = -sh_particle_pos_q8_snap((float)p->wz) * (1.0f / 4096.0f);
+            /* W80-a3: with G the center is the console's own rtps
+             * (fire.c:280-284/:396-400 — gte_ldv0/gte_rtps/gte_stsxy/
+             * gte_stsz, then the SZ<=0 / SZ>>3>=OT / |sxy|>200,160 culls
+             * verbatim) — the integer SXY2 + the Q8 SZ3 feed the culls
+             * directly (no cw/depth guard: SZ3 = 0 fails the SZ <= 0
+             * cull itself); the float path keeps its guards + the ps1
+             * snap. */
+            float sx, sy, depth;
+            int ex, ey, rx, ry, SZ;
+            if (gteViewP) {
+                int32_t sx2, sy2, sz3;
+                gte_rtps_world(&sx2, &sy2, &sz3, gteViewP, wx, wy, wz);
+                ex = (int)GTE_SCREEN_CX + sx2;   /* absolute engine px  */
+                ey = (int)GTE_SCREEN_CY + sy2;
+                rx = sx2; ry = sy2;               /* center-relative    */
+                sx = (float)ex * scaleX;
+                sy = (float)ey * scaleY;
+                SZ = sz3;
+                depth = (float)sz3 * (1.0f / 256.0f);
+            } else {
             float cx = viewProj.m[0]*wx + viewProj.m[4]*wy + viewProj.m[8]*wz  + viewProj.m[12];
             float cy = viewProj.m[1]*wx + viewProj.m[5]*wy + viewProj.m[9]*wz  + viewProj.m[13];
             float cw = viewProj.m[3]*wx + viewProj.m[7]*wy + viewProj.m[11]*wz + viewProj.m[15];
             if (cw <= 1e-6f) continue;
             float vz = view.m[2]*wx + view.m[6]*wy + view.m[10]*wz + view.m[14];
-            float depth = -vz;
+            depth = -vz;
             if (depth <= 0.05f) continue;
-            float sx = (cx / cw + 1.0f) * 0.5f * (float)fb->w;
-            float sy = (1.0f - (cy / cw + 1.0f) * 0.5f) * (float)fb->h;
+            sx = (cx / cw + 1.0f) * 0.5f * (float)fb->w;
+            sy = (1.0f - (cy / cw + 1.0f) * 0.5f) * (float)fb->h;
             if (R->opts.ps1)
                 gte_snap_screen(&sx, &sy, R->enginePixScale, R->enginePixScaleY);
             /* the GTE integer sXY (absolute engine px) and its
              * center-relative form (the fire culls compare the latter) */
-            int ex = (int)floorf(sx / scaleX);
-            int ey = (int)floorf(sy / scaleY);
-            int rx = ex - 160, ry = ey - 112;
-            int SZ = (int)floorf(depth * 256.0f);     /* gte_stsz: Q8 depth */
+            ex = (int)floorf(sx / scaleX);
+            ey = (int)floorf(sy / scaleY);
+            rx = ex - 160; ry = ey - 112;
+            SZ = (int)floorf(depth * 256.0f);     /* gte_stsz: Q8 depth */
+            }
             nFireCand++;
             if (SZ <= 0 || (SZ >> 3) >= FIRE_OT_SIZE) { nFireCull++; continue; }
             if (rx > 200 || rx < -200 || ry > 160 || ry < -160) { nFireCull++; continue; }
@@ -2445,6 +2650,102 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
         if (R->snowDump)
             fprintf(R->snowDump, "fire frame: live=%d candidates=%d culled=%d drawn=%d\n",
                     F->activeCount, nFireCand, nFireCull, nFireCand - nFireCull);
+    }
+
+    /* ---- W82: collect the GLASS family (glass.c sharedFunc_800CD1F8_0_s01,
+     * the projection + cull + OT half of the fused advance/draw; the corners
+     * were built by the tick — glass_draw_prep). The engine feeds the GTE
+     * the Q12->Q8-snapped world corner (gte_ldv3c/rtpt + ldv0/rtps), takes
+     * the depth as the MEAN of the four SZ (field_1C4), culls on SZ <= 0 /
+     * SZ>>3 >= ORDERING_TABLE_SIZE / |corner-3 sxy| > 200 / 160 (only the
+     * 4th corner — verbatim), buckets at max(SZ - 0x1800, 0) >> 3 and colors
+     * the prim with func_80055A90's dpcl output (worldTintColor x fog ramp
+     * at the mean depth, the 128<<5 light scale). Added AFTER the fire
+     * (the same func_8005E89C slot loop, buffer order) and BEFORE the mesh
+     * quads; the quad rides the fire blit with sheet 1 (GLASS.TIM, ABR-1). */
+    int nGlassCand = 0, nGlassCull = 0;
+    if (R->glass && R->glass->enabled && R->dbgItem < 0) {
+        const Glass *Gl = R->glass;
+        float scaleX = R->enginePixScale > 1e-6f ? R->enginePixScale : 1.0f;
+        float scaleY = R->enginePixScaleY > 1e-6f ? R->enginePixScaleY : 1.0f;
+        for (int i = 0; i < Gl->count && nPost < nPostCap; i++) {
+            const GlassPart *p = &Gl->p[i];
+            if (!p->draw) continue;
+            int32_t sx2[4], sy2[4], sz3[4];
+            int ok = 1;
+            for (int c = 0; c < 4; c++) {
+                /* the decomp-frame Q12 corner -> the Q8 lattice (Q12_TO_Q8,
+                 * >> 4) -> the glTF point (x, -y, -z): exact multiples of
+                 * 1/256, so gte_rtps_world's floorf(x * 256) recovers them */
+                float gx = (float)(p->cx[c] >> 4) * (1.0f / 256.0f);
+                float gy = -(float)(p->cy[c] >> 4) * (1.0f / 256.0f);
+                float gz = -(float)(p->cz[c] >> 4) * (1.0f / 256.0f);
+                if (gteViewP) {
+                    gte_rtps_world(&sx2[c], &sy2[c], &sz3[c], gteViewP, gx, gy, gz);
+                    continue;
+                }
+                float cx = viewProj.m[0]*gx + viewProj.m[4]*gy + viewProj.m[8]*gz  + viewProj.m[12];
+                float cy = viewProj.m[1]*gx + viewProj.m[5]*gy + viewProj.m[9]*gz  + viewProj.m[13];
+                float cw = viewProj.m[3]*gx + viewProj.m[7]*gy + viewProj.m[11]*gz + viewProj.m[15];
+                if (cw <= 1e-6f) { ok = 0; break; }
+                float vz = view.m[2]*gx + view.m[6]*gy + view.m[10]*gz + view.m[14];
+                float depth = -vz;
+                if (depth <= 0.05f) { ok = 0; break; }
+                float sx = (cx / cw + 1.0f) * 0.5f * (float)fb->w;
+                float sy = (1.0f - (cy / cw + 1.0f) * 0.5f) * (float)fb->h;
+                if (R->opts.ps1)
+                    gte_snap_screen(&sx, &sy, R->enginePixScale, R->enginePixScaleY);
+                sx2[c] = (int)floorf(sx / scaleX) - 160;   /* center-relative */
+                sy2[c] = (int)floorf(sy / scaleY) - 112;
+                sz3[c] = (int)floorf(depth * 256.0f);      /* gte_stsz: Q8     */
+            }
+            if (!ok) continue;
+            nGlassCand++;
+            int32_t szAvg = (sz3[0] + sz3[1] + sz3[2] + sz3[3]) >> 2;
+            if (szAvg <= 0 || (szAvg >> 3) >= GLASS_OT_SIZE) { nGlassCull++; continue; }
+            if (GLASS_ABS(sx2[3]) > 200 || GLASS_ABS(sy2[3]) > 160) { nGlassCull++; continue; }
+
+            PostEnt pe;
+            memset(&pe, 0, sizeof(pe));
+            int32_t bucket = (szAvg - 0x1800) >= 0 ? (szAvg - 0x1800) >> 3 : 0;
+            pe.bucket = (int)bucket; pe.seq = seq++; pe.kind = 7; pe.item = -1; pe.tri0 = -1; pe.ntri = 0;
+            FireDraw *fd = &pe.fdraw;
+            fd->sheet = 1;                                   /* the GLASS sheet    */
+            fd->clutRow = 0;                                 /* clut 0x000E, row 0 */
+            fd->ablend = 1;                                  /* tpage 0x2D ABR-1   */
+            fd->depth = (float)szAvg * (1.0f / 256.0f);
+            fd->x0 = (int)floorf((float)(160 + sx2[0]) * scaleX); fd->y0 = (int)floorf((float)(112 + sy2[0]) * scaleY);
+            fd->x1 = (int)floorf((float)(160 + sx2[1]) * scaleX); fd->y1 = (int)floorf((float)(112 + sy2[1]) * scaleY);
+            fd->x2 = (int)floorf((float)(160 + sx2[2]) * scaleX); fd->y2 = (int)floorf((float)(112 + sy2[2]) * scaleY);
+            fd->x3 = (int)floorf((float)(160 + sx2[3]) * scaleX); fd->y3 = (int)floorf((float)(112 + sy2[3]) * scaleY);
+            /* the 16x16 cell: column = r & 3, row = (r >> 2) & 3 */
+            int gu = (p->flags & 3) * 16;
+            int gv = ((p->flags >> 2) & 3) * 16;
+            fd->u0 = gu;      fd->v0 = gv;
+            fd->u1 = gu + 15; fd->v1 = gv;
+            fd->u2 = gu;      fd->v2 = gv + 15;
+            fd->u3 = gu + 15; fd->v3 = gv + 15;
+            /* func_80055A90's SECOND (dpcl) color: worldTintColor modulated by
+             * the fog ramp at the mean depth, light scale 128 << 5 */
+            if (R->env && R->fog) {
+                int ramp = engine_fog_vertex(R->fog, (int)szAvg) << 4;
+                fd->primR = gte_dpcl_fc0(R->env->worldTintColor[0], 128 << 5, ramp);
+                fd->primG = gte_dpcl_fc0(R->env->worldTintColor[1], 128 << 5, ramp);
+                fd->primB = gte_dpcl_fc0(R->env->worldTintColor[2], 128 << 5, ramp);
+            } else {
+                fd->primR = fd->primG = fd->primB = 128;
+            }
+            post[nPost++] = pe; nFlake++;
+            if (R->snowDump)
+                fprintf(R->snowDump, "glass i=%d flags=%d size=%d pos=(%d,%d,%d) vel=(%d,%d,%d) rot=(%d,%d) "
+                        "spin=%u corners=(%d,%d)(%d,%d)(%d,%d)(%d,%d) sz=%d bucket=%d uv=(%d,%d) prim=%d,%d,%d\n",
+                        i, p->flags, p->sizeSq, p->x, p->y, p->z, p->vx, p->vy, p->vz, p->rotX, p->rotY,
+                        p->timerSpin, sx2[0], sy2[0], sx2[1], sy2[1], sx2[2], sy2[2], sx2[3], sy2[3],
+                        (int)szAvg, (int)bucket, gu, gv, fd->primR, fd->primG, fd->primB);
+        }
+        if (R->snowDump)
+            fprintf(R->snowDump, "glass frame: live=%d candidates=%d culled=%d drawn=%d breaks=%d\n",
+                    Gl->liveCount, nGlassCand, nGlassCull, nGlassCand - nGlassCull, Gl->breaksDone);
     }
 
     /* ---- v14/v15: collect the QUADS (ALL materials) as per-quad OT entries --
@@ -2980,7 +3281,8 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
          * non-raw polygon dither). The GPU has no depth buffer — the
          * blitters are ordered by THIS walk (the OT) alone.            */
         if (post[bi].kind == 7) {           /* W77: the fire quad */
-            fire_blit_quad(fb, &post[bi].fdraw, R->opts.ps1, R->dither);
+            fire_blit_quad(fb, &post[bi].fdraw, R->opts.ps1, R->dither,
+                           R->enginePixScale, R->enginePixScaleY);
             continue;
         }
         if (post[bi].kind == 1) {
@@ -3284,6 +3586,12 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
             rgb[i * 3 + 2] = (uint8_t)((b << 3) | (b >> 2));
         }
     }
+    /* ---- W80 (MapDataRun): the SH1X.mapData debug overlay ----------------
+     * ON TOP of everything (a debug layer — the trigger rects / speed
+     * zones / map points / spawn instances at the decomp world positions;
+     * --map-data-debug gates it, src/sh1_mapdata.c). */
+    sh1_mapdata_debug_draw(fb, R, cam, &viewProj);
+
     g_dbgFrame++;                    /* v18 diagnostics (light dump) */
     free(sh1xItemMask);              /* v24 window mask (NULL when off) */
 }
