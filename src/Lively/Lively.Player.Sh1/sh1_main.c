@@ -2161,6 +2161,19 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                     camdat_free((Camdat *)A->cd);
                     memcpy((Scene *)A->R.sc, &nsc, sizeof(nsc));
                     memcpy((Camdat *)A->cd, &ncd, sizeof(ncd));
+                    /* W87-K (aim 6): the app restart path merges the room's
+                     * present mapLink neighbors right after scene_load_glb,
+                     * BEFORE snow_init builds the ground over the assembled
+                     * scene (main()'s boot site — the sh1x_load_neighbors
+                     * block under scene_load_glb). This switch claims "full
+                     * reload like the app restart path", so the same merge
+                     * runs at the same point in the order: silent no-op
+                     * when the neighbor GLBs are absent, exactly like a
+                     * fresh boot of the room. (scene_merge reallocs the
+                     * destination arrays and frees the neighbor shell, so
+                     * the next switch's scene_free handles the merged
+                     * items identically to the boot path's shutdown.)    */
+                    sh1x_load_neighbors((Scene *)A->R.sc, path);
                     A->track = &A->cd->tracks[A->cd->activeTrack];
                     A->play.t = 0; A->play.sessionT = 0;
                     A->play.speed = 1.0;
