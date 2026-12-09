@@ -2197,6 +2197,18 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                     camdat_free((Camdat *)A->cd);
                     memcpy((Scene *)A->R.sc, &nsc, sizeof(nsc));
                     memcpy((Camdat *)A->cd, &ncd, sizeof(ncd));
+                    /* W89-j (mapdata parity): the --map-data-debug plane
+                     * anchor — the boot site captures the MAIN room's own
+                     * bmin.y BEFORE the neighbor merge (sh1_main.c boot,
+                     * the W80 MapDataRun note in sh1_mapdata.c:797-803: a
+                     * merged neighbor at another level would sink the
+                     * overlay plane under the room). The switch never
+                     * re-captured it, so a live scene switch left the
+                     * overlay plane at the PREVIOUS room's floor — a
+                     * fresh boot of the switched room re-derives it. Same
+                     * point in the order as the boot: after the swap,
+                     * BEFORE sh1x_load_neighbors extends the bounds. */
+                    g_mapdataPlaneY = ((Scene *)A->R.sc)->bounds.bmin.y;
                     /* W87-K (aim 6): the app restart path merges the room's
                      * present mapLink neighbors right after scene_load_glb,
                      * BEFORE snow_init builds the ground over the assembled
@@ -2467,6 +2479,16 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                         g_tvpaint_pad = 0;
                         g_flaresys.nowEffRate = 0;
                         sh1x_water_ripple_spawn((Sh1x *)&ns->sh1x);
+                        /* W89-j (mapdata parity): the chara spawn exec —
+                         * the boot site runs Game_NpcRoomInitSpawn's slot
+                         * derivation on every map load (sh1_main.c boot,
+                         * right after the ripple spawn); the switch loaded
+                         * a parse-fresh Scene whose nSpawnInst is 0, so
+                         * the overlay's actor markers vanished until an
+                         * app restart. Re-run it at the same point in the
+                         * order (the exec is deterministic — no RNG draw,
+                         * unlike the ripple spawn above it).            */
+                        sh1x_mapdata_spawn_exec(&ns->sh1x);
                         /* S26 audit C2-1: the waterRefract sheet override is
                          * ONE-WAY — sh1x_load re-overrides g_drWaveIdx/Clut
                          * only when the NEW room carries the payload; a
@@ -2522,6 +2544,15 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                                 g_userLightAheadM = nc->lightAhead;
                                 if (nc->hasLightRot) {
                                     g_userLightHasRot = 1;
+                                    g_userLightRotGlbDefault = 0;  /* W89-j:
+                                     * an AUTHORED rot — the boot's camdat
+                                     * fold leaves the W54 flag at its 0
+                                     * init; the switch must re-derive it
+                                     * (room A's GLB default rot may have
+                                     * set it to 1, and rotIsAuthored
+                                     * (sh1_billboard.c:428) would then
+                                     * misread the authored rot as the
+                                     * overridable default) */
                                     g_userLightRot[0] = nc->lightRot[0];
                                     g_userLightRot[1] = nc->lightRot[1];
                                     g_userLightRot[2] = nc->lightRot[2];
@@ -2582,6 +2613,14 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                          * world light still folds the scene's GLB rot. */
                         if (!g_userLightHasRot && ns->sh1x.hasUserLight) {
                             g_userLightHasRot = 1;
+                            g_userLightRotGlbDefault = 1;  /* W89-j: the
+                             * boot's extras fold marks the GLB rot the
+                             * UNBIASED DEFAULT (W54, sh1_main.c boot:
+                             * "g_userLightRotGlbDefault = 1"); the switch
+                             * fold omitted it, so after an authored-rot
+                             * room the GLB default read as AUTHORED and
+                             * the beam-toward-viewer heuristic was
+                             * wrongly suppressed (sh1_billboard.c:428) */
                             g_userLightRot[0] = ns->sh1x.userLightRot[0];
                             g_userLightRot[1] = ns->sh1x.userLightRot[1];
                             g_userLightRot[2] = ns->sh1x.userLightRot[2];
