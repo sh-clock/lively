@@ -653,17 +653,17 @@
     ]
    },
    "fogon": true,
-   "nighton": false,
-   "flashlighton": false,
+   "nighton": true,
+   "flashlighton": true,
    "env": {
     "pair": [
-     2,
-     2
+     7,
+     4
     ],
-    "weatherTarget": 2,
+    "weatherTarget": 1,
     "bootWeather": -1,
     "lensFlare": 0,
-    "flashlightOn": false,
+    "flashlightOn": true,
     "psxWobble": true,
     "dither": true,
     "particles": true,

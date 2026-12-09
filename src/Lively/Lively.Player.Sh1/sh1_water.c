@@ -165,26 +165,27 @@ static void fx_water_tile_update(int ctr) {
     }
 }
 
-/* the static sel tiles: the DR_WAVE right-half content tiles (u 64..95 /
- * u 96..127 at v 0..31). HONESTY NOTE (audit V32-C): the engine's
- * ripple/mesh read window (u 224..255, v 160..255) sits on TPAGE-FIELD
- * pages 11/13-col x~704-832 while func_8008E5B4 writes page col 13
- * (832,224) — the write does NOT feed the read rows on hardware; the
- * three sel rows are populated by the map-load VRAM uploads whose exact
- * content is NOT on disc. The PoC renders sel 0/1 = the DR_WAVE content
- * tiles and sel 2 = the func_8008E5B4 animated tile as a VISIBLE
- * STAND-IN (a documented deviation — NOT the hardware VRAM topology,
- * chosen so the water-shimmer scroll is observable in the PoC). */
-static void fx_water_static_tile(int sel, unsigned char out[32][32][3]) {
-    int ux = (sel == 0) ? 64 : 96;       /* right-half content tiles */
+/* W87-A: the sel tiles — the ENGINE content: the map5_s00 ripple prims
+ * read tpage 43 (mesh, clut word 0x0293 = CLUT(304,10)) / tpage 75
+ * (sprites, clut word 19 = CLUT(304,0)) at u 224..255, v 160+(sel<<5)..+31
+ * — the boot-loaded BLD.TIM strip (b_konami.c:43
+ * Map_EffectTexturesLoad(NO_VALUE) via D_800A9084 data.c:112
+ * {tPage{0,11}, clut (304,0)}); VRAM persists into the sewer (the
+ * DR_WAVE upload targets page 13, page 11 untouched). The content IS on
+ * disc — the V32-C "not on disc" DR_WAVE stand-in was STALE (the
+ * ipd2gltf.py waterRefract consumers note already carried the correct
+ * chain). Emits the RAW 15-bit texels: the 0x0000 clut entries are the
+ * PSX transparent holes on the semi-trans prims (30% of the window —
+ * sprite row 0: nibbles 14+15; mesh row 10: nibble 15 only, 14=0x8002
+ * draws) — fx_blit_water_quad gates on the value. mesh=1 -> BLD clut
+ * row 10, mesh=0 -> row 0. */
+static void fx_water_static_tile(int sel, int mesh,
+                                 unsigned short out[32][32]) {
+    const unsigned short *pal =
+            g_bldRippleClut[mesh ? 1 : 0];
     for (int y = 0; y < 32; y++)
-        for (int x = 0; x < 32; x++) {
-            unsigned idx = g_drWaveIdx[y][ux + x];
-            unsigned short c = g_drWaveClut[0][idx];
-            out[y][x][0] = (unsigned char)((c & 31) << 3);
-            out[y][x][1] = (unsigned char)(((c >> 5) & 31) << 3);
-            out[y][x][2] = (unsigned char)(((c >> 10) & 31) << 3);
-        }
+        for (int x = 0; x < 32; x++)
+            out[y][x] = pal[g_bldRippleIdx[sel * 32 + y][x]];
 }
 
 /* V44 (A-2): the engine water OT bucket's far edge — (((zQ8 + bias)>>3)
@@ -200,18 +201,22 @@ static float sh_water_ot_gate(float depthM, int biasQ8) {
     return (float)((((zq8 + biasQ8) >> 3) + 1) * 8) / 256.0f;
 }
 
-/* the water quad rasterizer: a world-space POLY_FT4 sampling a 32x32 RGB
- * tile through an affine UV map. The prim color modulation = the snow
+/* the water quad rasterizer: a world-space POLY_FT4 sampling a 32x32
+ * 15-bit tile (raw CLUT halfwords; 0x0000 = the PSX transparent hole)
+ * through an affine UV map. The prim color modulation = the snow
  * rule (F5 = t5*prim8>>7 — the verified BG_ETC particle path); the FB
  * blend = the engine's TPAGE ABR bits (getTPage libgpu.h:259-261):
  * mode 1 ADDITIVE (B5+F5 clamp 31 — the MESH tpage 43 and the DROPLET
  * tpage 45) / mode 2 SUBTRACTIVE (B5-F5 clamp 0 — the SPRITE tpage 75).
- * v32.1 (audit V32-C): v32 used average everywhere — WRONG. */
+ * v32.1 (audit V32-C): v32 used average everywhere — WRONG.
+ * W87-A: the hole rule — the BLD ripple tiles' nibble 14/15 entries are
+ * 0x0000 (a fully transparent texel on hardware; swanstation
+ * gpu_sw_backend.cpp:124 `if (texture_color.bits == 0) return;`). */
 static void fx_blit_water_quad(Frame *fb, const int sx[4], const int sy[4],
-                               const unsigned char tile[32][32][3],
+                               const unsigned short tile[32][32],
                                int u0, int v0, int u1, int v1,
                                int primR, int primG, int primB, int abr,
-                               float depthM) {
+                               float depthM, int quantize, int dither) {
     /* v37 (W1-5): depthM = the prim's own projected depth in meters (<0 =
      * no gate). The engine OT-inserts every water prim at its own bucket
      * ((zQ8+128)>>3, map5_s00.c:166) — occluded by nearer opaque
@@ -289,10 +294,26 @@ static void fx_blit_water_quad(Frame *fb, const int sx[4], const int sy[4],
             size_t pi = (size_t)py * fb->w + px;
             if (depthM > 0.0f && fb->z && fb->z[pi] < depthM)
                 continue;               /* occluded by nearer opaque geometry */
-            /* flat FT4 modulation (the snow rule), then the ABR blend */
-            int fr = (tile[v][u][0] >> 3) * primR >> 7;
-            int fg = (tile[v][u][1] >> 3) * primG >> 7;
-            int fbv = (tile[v][u][2] >> 3) * primB >> 7;
+            /* flat FT4 modulation (the snow rule), then the ABR blend;
+             * the 0x0000 hole first (W87-A — see the banner)            */
+            unsigned short tc = tile[v][u];
+            if ((tc & 0x7FFF) == 0) continue;
+            /* W88-h (item 8, dither): the engine's water prims are
+             * textured non-raw polygons drawn with DTE ON (dtd=1 on every
+             * SetDrawMode; GsInitGraph2 dith=1 at boot), so the modulated
+             * foreground goes through the ordered dither LUT BEFORE the
+             * ABR blend (swanstation gpu_sw_backend.cpp:133-139) — the
+             * same W79 form as the snow/rain/fire blitters. */
+            int fr, fg, fbv;
+            if (quantize) {
+                fr  = quantize8(((int)(tc & 31u) * primR) >> 4, dither, px, py) >> 3;
+                fg  = quantize8(((int)((tc >> 5) & 31u) * primG) >> 4, dither, px, py) >> 3;
+                fbv = quantize8(((int)((tc >> 10) & 31u) * primB) >> 4, dither, px, py) >> 3;
+            } else {
+                fr  = ((int)(tc & 31u) * primR) >> 7;
+                fg  = ((int)((tc >> 5) & 31u) * primG) >> 7;
+                fbv = ((int)((tc >> 10) & 31u) * primB) >> 7;
+            }
             if (fr > 31) fr = 31;
             if (fg > 31) fg = 31;
             if (fbv > 31) fbv = 31;
@@ -353,7 +374,8 @@ static unsigned short sh_wspr_texel(int clutRow, int u, int v) {
 static void fx_blit_wsheet_q4(Frame *fb, const int sx[4], const int sy[4],
                               int clutRow, int u0, int v0, int u1, int v1,
                               const int cr[4], const int cg[4],
-                              const int cb[4], float depthM) {
+                              const int cb[4], float depthM,
+                              int quantize, int dither) {
     int mnx = sx[0], mxx = sx[0], mny = sy[0], mxy = sy[0];
     for (int i = 1; i < 4; i++) {
         if (sx[i] < mnx) mnx = sx[i];
@@ -445,12 +467,20 @@ static void fx_blit_wsheet_q4(Frame *fb, const int sx[4], const int sy[4],
             int pb = (int)((double)cb[ai] +
                     (double)(cb[1] - cb[ai]) * a +
                     (double)(cb[ci] - cb[ai]) * b + 0.5);
-            int fr = ((int)(tc & 31u) * pr) >> 7;
-            int fg = (int)(((tc >> 5) & 31u) * pg) >> 7;
-            int fbv = (int)(((tc >> 10) & 31u) * pb) >> 7;
-            if (fr > 31) fr = 31;
-            if (fg > 31) fg = 31;
-            if (fbv > 31) fbv = 31;
+            /* W88-h (item 8, dither): same LUT form as the water quad. */
+            int fr, fg, fbv;
+            if (quantize) {
+                fr  = quantize8(((int)(tc & 31u) * pr) >> 4, dither, px, py) >> 3;
+                fg  = quantize8((int)(((tc >> 5) & 31u) * pg) >> 4, dither, px, py) >> 3;
+                fbv = quantize8((int)(((tc >> 10) & 31u) * pb) >> 4, dither, px, py) >> 3;
+            } else {
+                fr = ((int)(tc & 31u) * pr) >> 7;
+                fg = (int)(((tc >> 5) & 31u) * pg) >> 7;
+                fbv = (int)(((tc >> 10) & 31u) * pb) >> 7;
+                if (fr > 31) fr = 31;
+                if (fg > 31) fg = 31;
+                if (fbv > 31) fbv = 31;
+            }
             uint8_t *p = fb->rgb + pi * 3;
             int orr = (p[0] >> 3) + fr; if (orr > 31) orr = 31;
             int ogg = (p[1] >> 3) + fg; if (ogg > 31) ogg = 31;
@@ -474,12 +504,12 @@ static void fx_blit_wsheet_q4(Frame *fb, const int sx[4], const int sy[4],
 static void fx_blit_wsheet_ft4(Frame *fb, const int sx[4], const int sy[4],
                                int clutRow, int u0, int v0, int u1, int v1,
                                int primR, int primG, int primB,
-                               float depthM) {
+                               float depthM, int quantize, int dither) {
     const int cr[4] = { primR, primR, primR, primR };
     const int cg[4] = { primG, primG, primG, primG };
     const int cb[4] = { primB, primB, primB, primB };
     fx_blit_wsheet_q4(fb, sx, sy, clutRow, u0, v0, u1, v1,
-                      cr, cg, cb, depthM);
+                      cr, cg, cb, depthM, quantize, dither);
 }
 
 /* v39: the WATER-sheet GT4 blit — per-corner GOURAUD colors (the strip
@@ -493,9 +523,10 @@ static void fx_blit_wsheet_ft4(Frame *fb, const int sx[4], const int sy[4],
 static void fx_blit_wsheet_gt4(Frame *fb, const int sx[4], const int sy[4],
                                int clutRow, int u0, int v0, int u1, int v1,
                                const int cr[4], const int cg[4],
-                               const int cb[4], float depthM) {
+                               const int cb[4], float depthM,
+                               int quantize, int dither) {
     fx_blit_wsheet_q4(fb, sx, sy, clutRow, u0, v0, u1, v1,
-                      cr, cg, cb, depthM);
+                      cr, cg, cb, depthM, quantize, dither);
 }
 
 /* v39: project one school-water world point with the MESH pipeline
@@ -820,7 +851,8 @@ static void sh1x_school_water_draw(Frame *fb, const Renderer *R,
                                     * the far-edge gate, not the plain
                                     * own depth (the v37 gate under-
                                     * occluded: near-side only).          */
-                                   sh_water_ot_gate(avgZ, 0x100));
+                                   sh_water_ot_gate(avgZ, 0x100),
+                                   R->opts.ps1, R->dither);
             }
         }
     }
@@ -1057,7 +1089,8 @@ static void sh1x_school_water_draw(Frame *fb, const Renderer *R,
          * old v37 gate fed the plain own depth (under-occlusion).     */
         fx_blit_wsheet_ft4(fb, sxq, syq, 0, u0, vv0, u1, vv0 + v17D,
                            br, br, br,
-                           sh_water_ot_gate((float)f160 / 256.0f, 0x100));
+                           sh_water_ot_gate((float)f160 / 256.0f, 0x100),
+                           R->opts.ps1, R->dither);
     }
 }
 
@@ -1125,22 +1158,14 @@ static void sh1x_water_fx_draw(Frame *fb, const Renderer *R,
              * g_Particle_Buffer[idx].field_C.s_1.field_2, the MESH
              * particle's own value (field_B=0), NOT sprite 0's.     */
             int sel = a->wrSel[12];
-            unsigned char tile[32][32][3];
-            /* v41 (A-5): the lazy first-composite gate the material view
-             * already runs (fx_water_live_rgba) — g_waterTileRGB is static
-             * zero-init and ONLY fx_water_tile_update writes it, so an
-             * ungated sel-2 read before the first pass sampled BLACK (and
-             * the per-shot reset clears g_waterTileEverUpdated but NOT
-             * g_waterTileRGB — a multi-shot sel-2 read could sample the
-             * STALE previous-shot composite through this path while the
-             * material view recomputes). Mirrors the material site:
-             * composite(0).  */
-            if (sel == 2) {
-                if (!g_waterTileEverUpdated)
-                    fx_water_tile_update(0);
-                memcpy(tile, g_waterTileRGB, sizeof(tile));
-            }
-            else fx_water_static_tile(sel, tile);
+            unsigned short tile[32][32];
+            /* W87-A: the sel tile = the ENGINE content (the boot-loaded
+             * BLD.TIM strip through the MESH clut word 0x0293 =
+             * CLUT(304,10) — map5_s00.c:227; see fx_water_static_tile's
+             * banner). The old sel-2 = the live-composite STAND-IN branch
+             * (v41 A-5) is superseded: all three sel values read the BLD
+             * window v 160+(sel<<5), exactly like the hardware.        */
+            fx_water_static_tile(sel, 1, tile);
             int brt = (sh_light_query_pos(R->env, -376832, 2048, 33177) < 129)
                       ? 0 : 8;   /* Q12(-92.0)= -376832, Q12(0.5)=2048,
                                    Q12(8.1)=33177 (truncating TO_FIXED) */
@@ -1283,7 +1308,8 @@ static void sh1x_water_fx_draw(Frame *fb, const Renderer *R,
                     fx_blit_water_quad(fb, sxq, syq, tile,
                                        8 * mj, 8 * mi, 8 * mj + 7, 8 * mi + 7,
                                        brt, 0, 0, 1,
-                                       sh_water_ot_gate(dsum * 0.25f, 128));
+                                       sh_water_ot_gate(dsum * 0.25f, 128),
+                                       R->opts.ps1, R->dither);
                                        /* mesh: tpage 43 = ADD; prim color
                                        (field_160, 0, 0) r-only — map5_s00.c:
                                        223-224 (v32.3 audit fix: g was brt) */
@@ -1300,15 +1326,11 @@ static void sh1x_water_fx_draw(Frame *fb, const Renderer *R,
              * bucket bound (map5_s00.c:135-143).                        */
             for (int q = 0; q < 12; q++) {
                 int st = a->wrSel[q];
-                unsigned char rtile[32][32][3];
-                /* v41 (A-5): the same lazy first-composite gate as the
-                 * mesh site above + the two material views.             */
-                if (st == 2) {
-                    if (!g_waterTileEverUpdated)
-                        fx_water_tile_update(0);
-                    memcpy(rtile, g_waterTileRGB, sizeof(rtile));
-                }
-                else fx_water_static_tile(st, rtile);
+                unsigned short rtile[32][32];
+                /* W87-A: the ENGINE content (the BLD strip through the
+                 * SPRITE clut word 19 = CLUT(304,0) — map5_s00.c:160; the
+                 * old sel-2 live-composite stand-in superseded).         */
+                fx_water_static_tile(st, 0, rtile);
                 float sM = (float)a->wrT[q] * 1.5f / 4096.0f;
                 float ex = (float)a->wrX[q] / 4096.0f;
                 float ez = (float)a->wrZ[q] / 4096.0f;
@@ -1383,15 +1405,14 @@ static void sh1x_water_fx_draw(Frame *fb, const Renderer *R,
                                     * engine OT bucket (zQ8+128)>>3 (map5_s00.
                                     * c:167) — the 0.5 m far-shift's far
                                     * edge, not the plain own depth.       */
-                                   sh_water_ot_gate(dsum * 0.25f, 128));
+                                   sh_water_ot_gate(dsum * 0.25f, 128),
+                                   R->opts.ps1, R->dither);
             }
             if (getenv("FOGPOC_WATERDBG")) {
                 fprintf(stderr, "WATERDBG sel=%d t[]=", sel);
                 for (int q = 0; q < 12; q++)
                     fprintf(stderr, "%s%d", q ? "," : "", a->wrT[q]);
-                fprintf(stderr, " tileRGB(0,0)=(%d,%d,%d)\n",
-                        g_waterTileRGB[0][0][0],
-                        g_waterTileRGB[0][0][1], g_waterTileRGB[0][0][2]);
+                fprintf(stderr, " meshTile15(0,0)=0x%04X\n", tile[0][0]);
             }
         }
         else if (a->driver == 22) {  /* the school waterfall — water.c
@@ -3645,12 +3666,13 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                 if (fp->kind == 2)
                     fx_water_glint_blit(fb, fp->x[0], fp->y[0],
                                         fp->c[0][0], fp->c[1][0],
-                                        fp->c[2][0]);
+                                        fp->c[2][0], R->opts.ps1, R->dither);
                 else
                     fx_blit_gouraud_tri(fb, fp->x[0], fp->y[0], fp->c[0],
                                        fp->x[1], fp->y[1], fp->c[1],
                                        fp->x[2], fp->y[2], fp->c[2],
-                                       fp->kind, fp->depthM);
+                                       fp->kind, fp->depthM,
+                                       R->opts.ps1, R->dither);
             }
             continue;
         }
@@ -3887,6 +3909,13 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
      * before the brightness overlay (the engine draws the water
      * particles in the env-effect dispatch, over geometry). */
     sh1x_water_fx_draw(fb, R, cam);
+    /* W87-B: the LIGHT OVERLAY under stage — the 48 subtractive G4
+     * rings + the 16 F4 border edges (engine org[1], light_overlap.c:
+     * 368-387 under the tpages[0] SUBTRACTIVE DR) — painted OVER the
+     * flare's front-OT sprites and the water fx (the engine's bucket-1
+     * chain draws them after the sprites), UNDER the brightness G4
+     * and the additive fans (bucket 0). */
+    fx_light_overlap_under(fb, R, cam);
     if (getenv("FOGPOC_FXDBG"))
         fprintf(stderr, "[fx] field_0=%d lensFlareInt=%d lightModeGate=%d "
                 "fi=%d spotInt=%d nowRate=%d tgt=%d sync=%d angZ=%d scrL=(%d,%d,%d)\n",
@@ -3919,6 +3948,11 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
             rgb[i * 3 + 2] = (uint8_t)((b << 3) | (b >> 2));
         }
     }
+    /* W87-B: the LIGHT OVERLAY fan stage — the 16 additive G3 fans
+     * (engine org[0] under the tpages[1] ADDITIVE DR — the bucket-0
+     * TAIL of the OT walk: painted LAST, over everything incl. the
+     * brightness G4, light_overlap.c:351-360). */
+    fx_light_overlap_fans(fb, R, cam);
     /* ---- W80 (MapDataRun): the SH1X.mapData debug overlay ----------------
      * ON TOP of everything (a debug layer — the trigger rects / speed
      * zones / map points / spawn instances at the decomp world positions;

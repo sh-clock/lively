@@ -57,7 +57,7 @@
 /*              the GLASS sheet at cell ((field_B & 3) * 16,             */
 /*              ((field_B >> 2) & 3) * 16), clut 0x000E = VRAM (224, 0), */
 /*              tpage 0x002D = texture page 13 (VRAM x 832), ABR-1 =     */
-/*              B + F/2, 4bpp (glass.c:273-280 — the packed UV/tpage      */
+/*              B + F, 4bpp — the W87-c correction (glass.c:273-280 —    */
 /*              stores decoded; the v0 bits ride the 0x3000 term of the  */
 /*              u0 store, NOT the clut). The quad is a 2s x 2s square   */
 /*              in the pane's local XY plane, rotated by the shard's    */
@@ -394,7 +394,13 @@ static void glass_advance(Glass *G, int idx, int32_t dt) {
             int32_t spin = ((int32_t)(r2_ratan2(p->vy, p->vz) - p->rotX) > 0) << 7;
             spin |= ((int32_t)(r2_ratan2(p->vx, p->vz) - p->rotY) > 0) ? 0x8000 : 0;
             p->timerSpin = (uint16_t)spin;
-            int32_t m = glass_mag2_q6(p->vz, p->vx);
+            /* W87-c FIX: the engine's FIRST rate mag is
+             * Math_Vector2MagCalcSafeQ6(field_C.s_0.field_2, field_10.s_0.field_0)
+             * = mag(vy, vz) — the YZ-plane speed (glass.c:196-198), feeding
+             * the LOW byte (the rotX spin rate). The W82 port wrote
+             * mag(vz, vx) — the XZ-plane speed — feeding the rotX rate the
+             * same magnitude the rotY rate gets one line below. */
+            int32_t m = glass_mag2_q6(p->vy, p->vz);
             int32_t t1 = m >> 2, t3 = m >> 3;
             if (t1 > 0) {
                 uint32_t add = (uint32_t)GLASS_CLAMP_HIGH(m + (glass_rand16(G) % t1) - t3, 0x7FFF) / 256u;

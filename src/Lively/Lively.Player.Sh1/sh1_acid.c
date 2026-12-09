@@ -50,7 +50,7 @@
 /*                glob at org[(SZ - 0x20) >> 3] (:117-159):              */
 /*                  pass 1  RGB (c>>2)^3, clut 0x000E (VRAM (224,0)),    */
 /*                          tpage 0x002D (page 13 = VRAM x 832, ABR-1 =   */
-/*                          B + F/2, 4bpp)                                */
+/*                          B + F, 4bpp — the W87-c correction)           */
 /*                  pass 2  the same packet, RGB (c,c,c), clut 78         */
 /*                          (0x004E = VRAM (224,1)), tpage 77 (0x004D:    */
 /*                          page 13, ABR-2 = B - F)                       */

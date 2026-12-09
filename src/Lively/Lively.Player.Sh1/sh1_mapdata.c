@@ -244,7 +244,7 @@ static unsigned sh1x_ct_pack(int end, int x, int z, int szx, int szz, int h) {
                       ((z   & 0x3FF) << 11) |
                       ((szx & 0xF)   << 21) |
                       ((szz & 0xF)   << 25) |
-                      ((h   & 0x7)   << 29));
+                      ((unsigned)(h & 0x7) << 29));
 }
 static int sh1x_ct_end(unsigned raw)     { return (int)(raw & 1u); }
 static int sh1x_ct_x(unsigned raw) {   /* 10-bit two's complement */

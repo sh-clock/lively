@@ -1,5 +1,18 @@
 /* ==================================================================== */
-/* v31: tvNoise — the town-center TV state machine (map4_s03.c)         */
+/* v36 NOTE (W87-F doc fix): the v31 "BLOCKED" banner below is HISTORY */
+/* — the screen-quad paint HAS shipped since v36. The corner tables     */
+/* D_800DB7D4 / D_800DB7E4[3][3] / the 16-entry TIM-slot window table    */
+/* D_800DB874 were decoded VERBATIM from the compiled overlay            */
+/* VIN/MAP4_S03.BIN (load base g_OvlDynamic = 0x800C9578) — emitted as   */
+/* _TV_PAINT_SCREENS/_TV_PAINT_STYLES + the SH1X.tvPaint block          */
+/* (tools/ipd2gltf.py:457-496, _tv_paint_extras :750). The paint itself */
+/* is sh_tvpaint_collect (src/sh1_water.c — func_800D88C8: the GTE       */
+/* corner projections, the cross-wired corner pairs func_800D761C, the */
+/* 188/164/(pad&0xB) flicker, the LCG UV windows) sampling TV1/2/3.TIM  */
+/* through src/tv_tim_data.h (tools/extract_tv_tim.py regenerates it    */
+/* byte-identical — W87-F verified). THIS file owns the LCG + the       */
+/* master/channel state machine.                                        */
+/* ==================================================================== */
 /* VERBATIM port of the LCG (func_800D7394:405-413), the master/channel */
 /* state machine (func_800D7808:561-578 over D_800E0698.field_0), the   */
 /* per-state sub-walks (func_800D78F4:608-678 state 1, func_800D7AE0:   */
@@ -9,13 +22,11 @@
 /* (field_8[9], the D_800DB7D4-bound 3x3-subdivided one,                */
 /* func_800D7548:472).                                                  */
 /*                                                                      */
-/* BLOCKED (documented): the SCREEN QUAD PAINT — func_800D88C8          */
-/* (map4_s03.c:1252-1409) draws POLY_FT4 noise quads with LCG-driven UV */
-/* windows over the screen corner tables D_800DB7D4 / D_800DB7E4[3][3]  */
-/* plus the TIM-slot window table D_800DB874[]; these tables are        */
-/* EXTERN-ONLY in the decomp repo (include/maps/map4/map4_s03.h:       */
-/* 149-170 — symbol addresses only, contents NOT dumped), so the noise */
-/* UVs cannot be painted. The state machine below still ticks exactly,  */
+/* v31 HISTORY (superseded by the v36 VIN decode above, kept for the  */
+/* record): the SCREEN QUAD PAINT was initially data-blocked —          */
+/* func_800D88C8's tables are EXTERN-ONLY in the decomp repo          */
+/* (include/maps/map4/map4_s03.h:149-170 — symbol addresses only,     */
+/* contents NOT dumped). The state machine below still ticks exactly,  */
 /* advancing tvChannel/tvTimer/tvSub with the engine's duration math,    */
 /* and tvSlot cycles the TIM-slot index (the TV1/2/3.TIM slot->TIM      */
 /* binding itself is part of the blocked D_800DB874 data). The engine   */
@@ -784,7 +795,7 @@ static void sh1x_anims_tick(Sh1x *sx, double dt, const v3 *camGltf) {
             g_sh1xLightFlicker = (float)inten / 4096.0f;
             break;
         }
-        case 13:  /* carouselSpin master — map6_s04_2.c:3553-3554:
+        case 13:  /* carouselSpin master — map6_s04_2.c:3550-3551:
                     * D_800ED5B6 = (dt*(D_800EBA30+D_800ED5B4)+m)&0xFFF;
                     * engine-fresh both speeds are 0 (static carousel);
                     * --anims-demo uses the post-Cybil D_800ED5B4=-122. */
@@ -1223,7 +1234,8 @@ static void sh1x_anims_reset(Sh1x *sx) {
  * sin; wrong texture, wrong blend, no depth gate.) Screen extents: ±24
  * in the 320-wide frame, ±48 in the 224-high frame (W1-15). */
 static void fx_water_glint_blit(Frame *fb, int px0, int py0,
-                                int r0, int g0, int b0) {
+                                int r0, int g0, int b0,
+                                int quantize, int dither) {
     float scaleX = (float)fb->w / 320.0f;
     float scaleY = (float)fb->h / 224.0f;
     int x0 = (int)(fb->w / 2) + (int)((px0 - 24) * scaleX);
@@ -1273,9 +1285,20 @@ static void fx_water_glint_blit(Frame *fb, int px0, int py0,
             unsigned idx = (unsigned)(g_drWaveIdx[tv][tu] & 0xFu);
             unsigned short tc = g_drWaveClut[1][idx];
             uint8_t *p = fb->rgb + pi * 3;
-            int Fr = ((int)(tc & 31u) * r0) >> 7;
-            int Fg = (int)(((tc >> 5) & 31u) * g0) >> 7;
-            int Fb = (int)(((tc >> 10) & 31u) * b0) >> 7;
+            /* W88-h (item 8, dither): the modulated foreground through
+             * the ordered dither LUT (swanstation gpu_sw_backend.cpp:
+             * 133-139) before the ABR-1 add — the glint is a textured
+             * non-raw polygon with DTE ON like every engine prim. */
+            int Fr, Fg, Fb;
+            if (quantize) {
+                Fr = quantize8(((int)(tc & 31u) * r0) >> 4, dither, xx, yy) >> 3;
+                Fg = quantize8((int)(((tc >> 5) & 31u) * g0) >> 4, dither, xx, yy) >> 3;
+                Fb = quantize8((int)(((tc >> 10) & 31u) * b0) >> 4, dither, xx, yy) >> 3;
+            } else {
+                Fr = ((int)(tc & 31u) * r0) >> 7;
+                Fg = (int)(((tc >> 5) & 31u) * g0) >> 7;
+                Fb = (int)(((tc >> 10) & 31u) * b0) >> 7;
+            }
             int rr5 = (p[0] >> 3) + Fr; if (rr5 > 31) rr5 = 31;
             int gg5 = (p[1] >> 3) + Fg; if (gg5 > 31) gg5 = 31;
             int bb5 = (p[2] >> 3) + Fb; if (bb5 > 31) bb5 = 31;
@@ -1976,3 +1999,316 @@ static int fx_water_zone_collect(Frame *fb, const Renderer *R,
     return g_nFxPrims;
 }
 
+
+/* ==================================================================== */
+/* W87-B — THE LIGHT OVERLAP OVERLAY (the "cone of light").              */
+/* WorldEnvRender_LightOverlapDraw + LightOverlapPolysDraw +             */
+/* WorldEnvRender_LightScreenInfoGet/PositionGet — decomp                 */
+/* src/bodyprog/world/light_overlap.c:176-405 (VERBATIM math; the        */
+/* session-10 scope note at sh1_env.c "the overlap OVERLAY itself is     */
+/* excluded" is hereby CLOSED — Aim 4 "ALL lens effects").               */
+/*                                                                      */
+/* ENGINE structure (all screen-space, center-relative ENGINE px):        */
+/*  - Gate: g_WorldEnvRenderWork.enableTintLightOverlap (set per tick    */
+/*    by WorldEnv_Apply -> WorldEnvRender_WorldLightTintSet,            */
+/*    effects.c:918; the blend's func_8003FE04 flag — the PoC's          */
+/*    env->cur.effectsInfo.enableTintLightOverlap, sh_blend_overlap).  */
+/*    Drawn for EVERY light mode (None/Spot/Directional) — only preset  */
+/*    5's tints carry it in the 21-preset table.                         */
+/*  - radius = (Q12_MULT_ALT(intensity,500)<<10)/vz, then               */
+/*    radius*(Q12(3)-Q12_MULT(depthScale, cos(ang_z)))/Q12(4);           */
+/*    depthScale = vz < Q12(0.25) ? Q12(1) : Q12(1024)/vz                */
+/*    (light_overlap.c:296-303; Q12_MULT_ALT = (a*b)/4096 TRUNC,        */
+/*    fixed_point.h:187-189).                                           */
+/*  - ringRadii = [2,4,7,10]/10 * radius; the ring CENTERS shift along   */
+/*    the light's screen direction (cos(ang_xy), sin(ang_xy)) by         */
+/*    sin(ang_z) (the beam seen side-on stretches the spot).            */
+/*  - 4 rings of 17 points, j*Q12_ANGLE(22.5deg) = j*256, vertex CLAMP   */
+/*    [-1024,1023] (the GPU 11-bit signed range).                       */
+/*  - PRIMS (Init, light_overlap.c:45-122 + Draw :351-387):              */
+/*      16 POLY_G3 fans  — center lightColor (pointLightTint), ring-0    */
+/*          corners black — at org[0] under the tpages[1] DR_TPAGE      */
+/*          (BlendMode_ADDITIVE) = ADDITIVE, drawn LAST of all buckets  */
+/*          (over everything incl. the brightness G4).                  */
+/*      3*16 POLY_G4 rings — ringColors = {black, worldTint/3,           */
+/*          worldTint*2/3, worldTint} gradient (WorldLightTintParamSet, */
+/*          :131-139) — at org[1] under tpages[0] (BlendMode_           */
+/*          SUBTRACTIVE) = SUBTRACTIVE, over the flare's front sprites. */
+/*      16 POLY_F4 edges — flat worldTint, joining ring-3's points to    */
+/*          the screen BORDER 16-gon (edgePoints, :53-74: gsScreenWidth */
+/*          320 / gsScreenHeight 224 halves) — SUBTRACTIVE at org[1].   */
+/*  - PoC layering (the engine's bucket walk N..2 -> 1 -> 0): the        */
+/*    under stage (rings+edges) paints after the flare sprites          */
+/*    (fx_pass) + the water fx; the fan stage paints after the           */
+/*    brightness overlay — both wired in render_frame's tail.           */
+/* ==================================================================== */
+
+/* Q12_MULT_ALT(a, b) = (a*b)/Q12(1.0f) — TRUNCATING division (C ints: */
+/* toward zero), NOT the >>12 floor of Q12_MULT (fixed_point.h:183-189). */
+static int fx_q12_mult_alt(int a, int b) {
+    return (a * b) / 4096;
+}
+
+/* the shared per-frame overlay geometry (computed by the UNDER stage,
+ * consumed by the FAN stage — the engine computes both in ONE draw)   */
+typedef struct {
+    int on;
+    int sx, sy;                 /* the light's screen pos (engine px) */
+    int ringRadii[4];
+    int cx[4], cy[4];           /* ring centers (engine px)           */
+    int px[4][17], py[4][17];   /* ring points (CLAMPed, engine px)    */
+    int fanCol[3];              /* lightColor = pointLightTint         */
+    int ringCol[4][3];          /* black, wt/3, 2wt/3, wt              */
+} FxOverlapGeom;
+static FxOverlapGeom g_fxOv;
+
+/* WorldEnvRender_LightScreenInfoGet (light_overlap.c:178-207) — the
+ * OVERLAY's OWN screen info. Unlike the flare exec (whose Gate 2 kills
+ * the whole branch at vz <= proj/2), the overlay CONSUMES the CLAMPED
+ * position: LightScreenPositionGet (:253-276) projects the point
+ * CLAMPED to the vz = scr_z/2 (=112 Q8) plane ALONG THE BEAM when the
+ * light is nearer than half the geom screen distance. The pos is
+ * Q12->Q8 quantized (coord.workm.t = Q12_TO_Q8(pos), :193-195) and the
+ * projection is INTEGER division ((tmp*scr_z)/vz, :271-273 — C trunc).
+ * The angles (AngleGet, :209-249) run BEFORE the clamp on the TRUE
+ * view pos/dir — the same math fx_lens_exec carries (V48: the engine
+ * view frame is the T=diag(1,-1,-1) reflection of the PoC glTF view;
+ * ang_xy needs the negated normal y, ang_z is frame-invariant).       */
+static void fx_overlap_geom_build(const Renderer *R, const CamPose *cam) {
+    const ShEnv *env = R->env;
+    const ShLight *L = &env->light;
+    memset(&g_fxOv, 0, sizeof(g_fxOv));
+    if (!env->cur.effectsInfo.enableTintLightOverlap) return;
+    fx_light_anchor(&R->sc->sh1x, cam);   /* the ONE shared light anchor */
+    /* world pos (Q12, glTF) -> the engine Q8 grid (>>4 floor) — the
+     * coord.workm.t = Q12_TO_Q8(pos) quantize happens BEFORE the view
+     * transform (light_overlap.c:193-195); the PoC view matrix is float
+     * METERS, so carry the Q8-grid value as meters (q8/256)            */
+    float pxm = (float)(g_fxLightPos[0] >> 4) * (1.0f / 256.0f);
+    float pym = (float)(g_fxLightPos[1] >> 4) * (1.0f / 256.0f);
+    float pzm = (float)(g_fxLightPos[2] >> 4) * (1.0f / 256.0f);
+    mat4 view = mat4_view_from_quat(cam->pos, cam->q);
+    float vx = view.m[0] * pxm + view.m[4] * pym + view.m[8] * pzm
+               + view.m[12];
+    float vy = view.m[1] * pxm + view.m[5] * pym + view.m[9] * pzm
+               + view.m[13];
+    float vz = view.m[2] * pxm + view.m[6] * pym + view.m[10] * pzm
+               + view.m[14];
+    /* NOTE: NO d>0 guard — the engine's overlay does NOT bail for a
+     * light behind the camera: the PositionGet CLAMP branch extrapolates
+     * the point to the vz=112 plane ALONG THE BEAM (:253-268), which for
+     * a behind-light lands far off-screen (the vertex CLAMPs bound the
+     * geometry). fx_lens_exec's `d > 0.05` early-out is the FLARE's own
+     * Gate-2 structure — NOT part of the overlay path.                  */
+    {
+        /* the angles on the UNCLAMPED view pos/dir (engine frame)      */
+        float dwx = (float)L->dir[0] * (1.0f / 4096.0f);
+        float dwy = (float)L->dir[1] * (1.0f / 4096.0f);
+        float dwz = (float)L->dir[2] * (1.0f / 4096.0f);
+        float dxv = view.m[0] * dwx + view.m[4] * dwy + view.m[8] * dwz;
+        float dyv = view.m[1] * dwx + view.m[5] * dwy + view.m[9] * dwz;
+        float dzv = view.m[2] * dwx + view.m[6] * dwy + view.m[10] * dwz;
+        /* engine view coords: (vx, -vy, -vz) — the V48 axis map
+         * (engine view +z = forward = the NEGATED glTF view z)          */
+        int evx = (int)(vx * 256.0f), evy = (int)(-vy * 256.0f);
+        int evz = (int)(-vz * 256.0f);
+        int edx = (int)(dxv * 4096.0f), edy = (int)(-dyv * 4096.0f),
+            edz = (int)(dzv * 4096.0f);
+        /* ---- the clamp branch (LightScreenPositionGet :253-276) ---- */
+        int tvx, tvy, tvz;
+        if (112 < evz) {
+            tvx = evx; tvy = evy; tvz = evz;
+        } else {
+            int tvecz = (edz != 0) ? edz : 1;   /* :259-264 the vz==0->1 */
+            tvz = 112;
+            tvx = ((112 - evz) * edx) / tvecz + evx;
+            tvy = ((112 - evz) * edy) / tvecz + evy;
+        }
+        /* angles BEFORE the clamp (AngleGet on the true pos/dir) —
+         * computed in the glTF view frame with the V48 negations     */
+        float nl = sqrtf(vx * vx + vy * vy + vz * vz) + 1e-9f;
+        float nd = sqrtf(dxv * dxv + dyv * dyv + dzv * dzv) + 1e-9f;
+        float ox = vx / nl, oy = vy / nl, oz = vz / nl;
+        float lxv = dxv / nd, lyv = dyv / nd, lzv = dzv / nd;
+        float pxn = oy * lzv - oz * lyv;
+        float pyn = oz * lxv - ox * lzv;
+        float pzn = ox * lyv - oy * lxv;
+        float pn = sqrtf(pxn * pxn + pyn * pyn + pzn * pzn) + 1e-9f;
+        pxn /= pn; pyn /= pn; pzn /= pn;
+        int angXY = (fx_q12_angle(atan2f(-pyn, pxn) * (180.0f / (float)M_PI))
+                     - fx_q12_angle(90.0f)) & 4095;
+        float cosz = ox * lxv + oy * lyv + oz * lzv;
+        float rx = pyn * oz - pzn * oy;
+        float ry = pzn * ox - pxn * oz;
+        float rz = pxn * oy - pyn * ox;
+        float sinz = lxv * rx + lyv * ry + lzv * rz;
+        int angZ = fx_q12_angle(atan2f(sinz, cosz) * (180.0f / (float)M_PI))
+                   & 4095;
+        /* ---- LightOverlapPolysDraw (:296-349) — VERBATIM ---------- */
+        int depthScale;
+        if (tvz < 1024)                    /* vz < Q12(0.25) */
+            depthScale = 4096;              /* Q12(1.0f)                */
+        else
+            depthScale = 4194304 / tvz;    /* Q12(1024.0f) / vz (trunc)*/
+        int radius = (fx_q12_mult_alt(L->intensity, 500) << 10) / tvz;
+        /* W87-B fix: the engine divides by Q12(4.0f) = 16384 — the
+         * predecessor's port carried 4096 (4<<10, a 10-bit shift slip),
+         * making every ring 4x too large (radius 1716 vs the engine's
+         * 429 at the same inputs — FOGPOC_OVDBG before/after evidence).
+         * The factor (Q12(3)-ds*cosZ)/Q12(4) is a [0,1]-ish FRACTION of
+         * radius1 ("Halves in size as the light turns away", :302).      */
+        radius = (radius * (12288 -
+                            (int)(((int64_t)depthScale *
+                                   (int64_t)sh_math_cos(angZ)) >> 12)))
+                 / 16384;
+        int rr[4];
+        rr[0] = (radius * 2) / 10;
+        rr[1] = (radius * 4) / 10;
+        rr[2] = (radius * 7) / 10;
+        rr[3] = radius;
+        int aXyCos = sh_math_cos(angXY), aXySin = sh_math_sin(angXY);
+        int aZSin = sh_math_sin(angZ);
+        int sx = (tvx * 224) / tvz;        /* ((tmp*scr_z)/vz, :271)  */
+        int sy = (tvy * 224) / tvz;
+        for (int i = 0; i < 4; i++) {
+            /* engine: Q12(radius - (rr>>1))/radius — a 0 radius (the
+             * mid-blend intensity->0 transient, e.g. pair {5,2} +
+             * --lensflare 0: fade in [3413,4096) has mode enum-2 + the
+             * Default lightWeight=0 branch WHILE the tints stay non-zero
+             * — PROBED: "[ov2] I=0 field0=2 flareType=0 fade=3808", the
+             * render died in this division) is a MIPS div-by-zero =
+             * UNPREDICTABLE on hardware; the C port guards it. The guard
+             * is OUTPUT-IDENTICAL to the engine: with radius=0, rr[i]=0
+             * so every downstream product carries a 0 factor (ccx =
+             * mult(mult(mult(0, centerScale), cos), sin) = 0 however the
+             * hardware's garbage centerScale reads) — the rings collapse
+             * onto the light pos either way.                              */
+            int centerScale = radius ?
+                (radius - (rr[i] >> 1)) * 4096 / radius : 0;
+            int ccx = fx_q12_mult_alt(
+                fx_q12_mult_alt(fx_q12_mult_alt(rr[i], centerScale), aXyCos),
+                aZSin);
+            int ccy = fx_q12_mult_alt(
+                fx_q12_mult_alt(fx_q12_mult_alt(rr[i], centerScale), aXySin),
+                aZSin);
+            g_fxOv.cx[i] = sx + ccx;
+            g_fxOv.cy[i] = sy + ccy;
+            g_fxOv.ringRadii[i] = rr[i];
+            for (int j = 0; j < 17; j++) {
+                int pc = sh_math_cos(j * 256);   /* j*Q12_ANGLE(22.5)   */
+                int ps = sh_math_sin(j * 256);
+                int ppx = fx_q12_mult_alt(rr[i], pc) + g_fxOv.cx[i];
+                int ppy = fx_q12_mult_alt(rr[i], ps) + g_fxOv.cy[i];
+                g_fxOv.px[i][j] = ppx < -1024 ? -1024 : (ppx > 1023 ? 1023 : ppx);
+                g_fxOv.py[i][j] = ppy < -1024 ? -1024 : (ppy > 1023 ? 1023 : ppy);
+            }
+        }
+        g_fxOv.sx = sx;
+        g_fxOv.sy = sy;
+        /* the colors (WorldEnvRender_WorldLightTintParamSet, :131-139):
+         * ringColors = {black, worldTint/3, worldTint*2/3, worldTint};
+         * lightColor = pointLightTint (the G3 fan's center)            */
+        int wtR = env->cur.effectsInfo.worldTint8[0];
+        int wtG = env->cur.effectsInfo.worldTint8[1];
+        int wtB = env->cur.effectsInfo.worldTint8[2];
+        g_fxOv.ringCol[0][0] = 0; g_fxOv.ringCol[0][1] = 0;
+        g_fxOv.ringCol[0][2] = 0;
+        g_fxOv.ringCol[1][0] = wtR / 3; g_fxOv.ringCol[1][1] = wtG / 3;
+        g_fxOv.ringCol[1][2] = wtB / 3;
+        g_fxOv.ringCol[2][0] = (wtR * 2) / 3;
+        g_fxOv.ringCol[2][1] = (wtG * 2) / 3;
+        g_fxOv.ringCol[2][2] = (wtB * 2) / 3;
+        g_fxOv.ringCol[3][0] = wtR; g_fxOv.ringCol[3][1] = wtG;
+        g_fxOv.ringCol[3][2] = wtB;
+        g_fxOv.fanCol[0] = env->cur.effectsInfo.pointLightTint[0];
+        g_fxOv.fanCol[1] = env->cur.effectsInfo.pointLightTint[1];
+        g_fxOv.fanCol[2] = env->cur.effectsInfo.pointLightTint[2];
+        g_fxOv.on = 1;
+        if (getenv("FOGPOC_OVDBG"))
+            fprintf(stderr, "[ov] light=(%d,%d) vz=%d radius=%d "
+                    "rr=(%d,%d,%d,%d) angZ=%d tint=(%d,%d,%d)\n",
+                    g_fxOv.sx, g_fxOv.sy, tvz, radius, rr[0], rr[1],
+                    rr[2], rr[3], angZ, g_fxOv.fanCol[0],
+                    g_fxOv.fanCol[1], g_fxOv.fanCol[2]);
+    }
+}
+
+/* the UNDER stage — the 48 subtractive G4 rings + the 16 subtractive
+ * F4 border edges (engine org[1]; painted OVER the flare front sprites,
+ * under the brightness overlay). Called after fx_pass + the water fx.  */
+static void fx_light_overlap_under(Frame *fb, const Renderer *R,
+                                   const CamPose *cam) {
+    fx_overlap_geom_build(R, cam);
+    if (!g_fxOv.on) return;
+    const float fxX = (float)fb->w / 320.0f;
+    const float fxY = (float)fb->h / 224.0f;
+    #define OV_PX(v) ((int)((v) * fxX) + (int)(fb->w / 2))
+    #define OV_PY(v) ((int)((v) * fxY) + (int)(fb->h / 2))
+    /* the 3x16 G4 rings: (P0,P1,P2,P3) = (ring i j, ring i j+1,
+     * ring i+1 j, ring i+1 j+1); r0/r1 = ringCol[i], r2/r3 =
+     * ringCol[i+1] (:368-379) — GPU quad split (v0,v1,v2)+(v1,v2,v3)   */
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 16; j++) {
+            int x0 = OV_PX(g_fxOv.px[i][j]),     y0 = OV_PY(g_fxOv.py[i][j]);
+            int x1 = OV_PX(g_fxOv.px[i][j + 1]), y1 = OV_PY(g_fxOv.py[i][j + 1]);
+            int x2 = OV_PX(g_fxOv.px[i + 1][j]), y2 = OV_PY(g_fxOv.py[i + 1][j]);
+            int x3 = OV_PX(g_fxOv.px[i + 1][j + 1]),
+                y3 = OV_PY(g_fxOv.py[i + 1][j + 1]);
+            fx_blit_gouraud_tri(fb, x0, y0, g_fxOv.ringCol[i],
+                                x1, y1, g_fxOv.ringCol[i],
+                                x2, y2, g_fxOv.ringCol[i + 1], 2, -1.0, R->opts.ps1, R->dither);
+            fx_blit_gouraud_tri(fb, x1, y1, g_fxOv.ringCol[i],
+                                x2, y2, g_fxOv.ringCol[i + 1],
+                                x3, y3, g_fxOv.ringCol[i + 1], 2, -1.0, R->opts.ps1, R->dither);
+        }
+    }
+    /* the 16 F4 border edges: (ring3 j, ring3 j+1, border j,
+     * border j+1) FLAT worldTint (Init :88-92 x2/x3 + Draw :356-359)  */
+    {
+        static const int edgePts[17][2] = {   /* Init :53-74 (320x224) */
+            { 160,    0}, { 160,   56}, { 160,  112}, {  80,  112},
+            {   0,  112}, { -80,  112}, {-160,  112}, {-160,   56},
+            {-160,    0}, {-160,  -56}, {-160, -112}, { -80, -112},
+            {   0, -112}, {  80, -112}, { 160, -112}, { 160,  -56},
+            { 160,    0}
+        };
+        for (int j = 0; j < 16; j++) {
+            int x0 = OV_PX(g_fxOv.px[3][j]),     y0 = OV_PY(g_fxOv.py[3][j]);
+            int x1 = OV_PX(g_fxOv.px[3][j + 1]), y1 = OV_PY(g_fxOv.py[3][j + 1]);
+            int x2 = OV_PX(edgePts[j][0]),       y2 = OV_PY(edgePts[j][1]);
+            int x3 = OV_PX(edgePts[j + 1][0]),   y3 = OV_PY(edgePts[j + 1][1]);
+            fx_blit_gouraud_tri(fb, x0, y0, g_fxOv.ringCol[3],
+                                x1, y1, g_fxOv.ringCol[3],
+                                x2, y2, g_fxOv.ringCol[3], 2, -1.0, R->opts.ps1, R->dither);
+            fx_blit_gouraud_tri(fb, x1, y1, g_fxOv.ringCol[3],
+                                x2, y2, g_fxOv.ringCol[3],
+                                x3, y3, g_fxOv.ringCol[3], 2, -1.0, R->opts.ps1, R->dither);
+        }
+    }
+    #undef OV_PX
+    #undef OV_PY
+}
+
+/* the FAN stage — the 16 additive G3 fans (center lightColor -> ring-0
+ * black; engine org[0] under tpages[1] = BlendMode_ADDITIVE — the
+ * bucket-0 tail = painted over everything incl. the brightness G4).
+ * Called AFTER the brightness overlay.                               */
+static void fx_light_overlap_fans(Frame *fb, const Renderer *R,
+                                 const CamPose *cam) {
+    (void)R; (void)cam;
+    if (!g_fxOv.on) return;
+    const float fxX = (float)fb->w / 320.0f;
+    const float fxY = (float)fb->h / 224.0f;
+    #define OV_PX(v) ((int)((v) * fxX) + (int)(fb->w / 2))
+    #define OV_PY(v) ((int)((v) * fxY) + (int)(fb->h / 2))
+    int cX = OV_PX(g_fxOv.sx), cY = OV_PY(g_fxOv.sy);
+    const int black[3] = { 0, 0, 0 };
+    for (int j = 0; j < 16; j++) {
+        fx_blit_gouraud_tri(fb, cX, cY, g_fxOv.fanCol,
+                            OV_PX(g_fxOv.px[0][j]), OV_PY(g_fxOv.py[0][j]),
+                            black, OV_PX(g_fxOv.px[0][j + 1]),
+                            OV_PY(g_fxOv.py[0][j + 1]), black, 1, -1.0, R->opts.ps1, R->dither);
+    }
+    #undef OV_PX
+    #undef OV_PY
+}

@@ -53,10 +53,13 @@
  *                                     255, max(0,192-(age>>6)), 128
  *              i.e. NOT additive (the task brief's assumption) — the
  *              verbatim tpages above are ported as the blend modes.
- *              FIRE.TIM is not in this repo's input/ set: the compiled-in
- *              sheet is the documented FALLBACK (fire_tim_data.h,
- *              tools/extract_fire_tim.py); SH1X.fireTex EXTRAs override
- *              it at load (the waterTex contract).
+ *              FIRE.TIM is the VERBATIM disc sheet since W87
+ *              (sh1_assets/TIM/FIRE.TIM, regenerated into fire_tim_data.h
+ *              by tools/extract_fire_tim.py; the pre-W87 header was the
+ *              documented procedural FALLBACK); SH1X.fireTex EXTRAs
+ *              override it at load (the waterTex contract — the emitted
+ *              block is byte-faithful to the header, so the override is
+ *              a no-op for the authentic TIM).
  *   boot       the PoC has no cutscene scripting, so all three rooms boot
  *              the engine's OWN sustained mode field_1 == 0 (the MAP1_S05
  *              revisit path: Savegame_EventFlagGet(EventFlag_130) ->

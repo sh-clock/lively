@@ -5088,6 +5088,25 @@ int main(int argc, char **argv) {
          * envAnimsDemo value is IGNORED (parsed for compatibility, never
          * folded). The schema doc + editor stop emitting the field. */
     }
+    /* W87-V2 (the camtrack audit's REAL-BUT-UNFIXED-2): the camdat ACTIVE
+     * track's RESOLVED fixCam boots the SAME GLB room camera --fixcam
+     * boots, so it must carry that camera's own flare into the SAME W76
+     * tier — the game reads the flare from the active road camera
+     * (Vc_LensFlareTypeGet: `return vcWork.cur_near_road.road_p->
+     * lens_flare;` vc_main.c:107-110; the 4-bit e_LensFlareType field,
+     * structs.h:61). Pre-fix the resolve path (camdat_resolve_fixcams)
+     * wrote only position/aim/fovDeg, so the camdat consumer of camera N
+     * booted the Default flare (ambient-only) while --fixcam N booted the
+     * camera's own preset — HP0101 zone 13 (Preset2): --fixcam 0 ->
+     * spotInt 2457 vs camdat fixCam:0 -> spotInt 0. Only when the camera
+     * actually boots FROM the track: no --fixcam (the CLI's chosen camera
+     * already set its flare above) and no --vcam (the per-frame road read
+     * owns the flare there, the tier below). Authored tiers keep their
+     * precedence: the CLI --lensflare and the camdat env lensFlare both
+     * land ABOVE this (lensFlareType >= 0 blocks it).                      */
+    if (fixcamLensFlare < 0 && !vcamOn && track->fixCam >= 0 &&
+        track->fixCam < sc.sh1x.camFixCount)
+        fixcamLensFlare = sc.sh1x.camFixed[track->fixCam].lensFlareIdx;
     /* W76: the --fixcam camera's own per-zone flare (the game reads it
      * from the active road, vc_main.c:108-111) — below the CLI and the
      * camdat's authored env flare, above the engine default 0. Outside the
@@ -5493,9 +5512,24 @@ int main(int argc, char **argv) {
          * selection; the `!= 2` guard above is a v8 CLI-only quirk — there
          * recipe 2 stays the map0 default). Mirrors the editor exactly:
          * settings/current/target sync + rainGravity 30 + snowTypeEnable
-         * + weatherTick 0 + the re-armed transition lock + SnowInitialize. */
-        particle_environment_set(&A.snow, cd.envBootWeather,
-                       sc.sh1x.hasEnv ? sc.sh1x.envField16 : 1);
+         * + weatherTick 0 + the re-armed transition lock + SnowInitialize.
+         * W88 (the weather compile gate, the engine side): the env row's
+         * recipe is a DERIVED DEFAULT — when its family is not compiled
+         * for the LOADED room's overlay (particle.c:64-73: the barebones
+         * system spawns nothing), the in-game boot is recipe 0 (the same
+         * rule as the v33 S20 GLB arm below). The explicit --weather N
+         * CLI arm above stays raw — a deliberate user override wins. */
+        {
+            int recipe = cd.envBootWeather;
+            if (sc.sh1x.envParticleCompile >= 0) {
+                int fam = (recipe >= 1 && recipe <= 4) ? 1 :
+                          ((recipe >= 5 && recipe <= 8) ? 2 : 0);
+                if (fam == 0 || !(sc.sh1x.envParticleCompile & fam))
+                    recipe = 0;
+            }
+            particle_environment_set(&A.snow, recipe,
+                           sc.sh1x.hasEnv ? sc.sh1x.envField16 : 1);
+        }
         A.snow.weatherSettings = (uint16_t)(A.snow.weatherBits >> 12);
         A.snow.weatherCurrent = A.snow.weatherBits;
         A.snow.weatherTarget = A.snow.weatherBits;

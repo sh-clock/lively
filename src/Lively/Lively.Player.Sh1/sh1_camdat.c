@@ -383,12 +383,25 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
         if (t->sizeX < 0.05f) t->sizeX = 0.05f;
         t->sizeZ = (float)jnum(raw, "sizeZ", 3.0);
         if (t->sizeZ < 0.05f) t->sizeZ = 0.05f;
-        {   /* lanes = clamp(Math.round(num(raw.lanes,3)) || 2, 2, 64) */
+        {   /* lanes = clamp(Math.round(num(raw.lanes,3)) || 2, 2, 64)
+             * (camtrack.html:1564526). W87-E2: the round result must be
+             * clamped IN DOUBLE before the int cast — the twin never
+             * narrows first (clamp() runs on Math.round's number). A
+             * hostile non-finite/huge lanes (1e999 -> strtod inf via the
+             * parser's e/E charset; 1e10 > INT_MAX) hit the (int) cast as
+             * formal UB (C11 6.3.1.4 — the same class the v40 E-F1 / w62-B
+             * F3 --cam fixes closed): x86 reads the integer-indefinite
+             * INT_MIN, which the low clamp turned into 2 LANES, while the
+             * JS twin clamps Infinity to 64 — a twin divergence in the
+             * hostile class, next to the W86-d fixCam isFinite fix above.
+             * clamp-before-cast: identical for every in-range value (the
+             * round-half-away form), 2/64 for the out-of-range edges.  */
             double lv = jnum(raw, "lanes", 3.0);
-            int lanes = (int)(lv >= 0 ? lv + 0.5 : lv - 0.5);  /* Math.round */
-            if (lanes == 0) lanes = 2;                          /* || 2 */
-            if (lanes < 2) lanes = 2;
-            if (lanes > 64) lanes = 64;
+            double lr = lv >= 0 ? lv + 0.5 : lv - 0.5;  /* Math.round */
+            int lanes;
+            if (!(lr >= 2.0))      lanes = 2;   /* round<2 / 0 (|| 2) / NaN */
+            else if (lr >= 64.0)   lanes = 64;  /* +inf / huge (the hi clamp) */
+            else                   lanes = (int)lr;   /* in range: no UB */
             t->lanes = lanes;
         }
         t->speedMS = (float)jnum(raw, "speedMS", 1.0);

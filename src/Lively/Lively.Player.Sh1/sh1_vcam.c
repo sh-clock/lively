@@ -44,9 +44,19 @@
 #define VC_ANGF(deg)      ((int32_t)((float)(deg) / 360.0f * 4096.0f))
 #define VC_Q8_CLAMPED(x)  VC_CLAMP((int32_t)((float)(x) * 256.0f), 0, 255)
 #define VC_Q8_ANGLEF(deg) VC_Q8_CLAMPED((float)(deg) / 360.0f)
-#define VC_Q4_TO_Q12(x)   ((int32_t)(x) << 8)
+/* W87-E2 (UBSAN): the decomp's Q4_TO_Q12/Q8_TO_Q12 are raw << shifts
+ * (fixed_point.h:335-360) — the Q4/Q8 fields they feed are SIGNED (road
+ * rects on the negative-coordinate maps: THRF9FD lim_rd.min_hx = -248 m =
+ * Q4 -3968), and a left shift of a negative s32 is UB in ISO C (C11
+ * 6.5.7; UBSAN -fsanitize=undefined fires on every --vcam render of such
+ * a room: sh1_vcam.c:563-570 rd/sw loads read -176/-144/-333...). The
+ * PoC's own doctrine for the exact same class (the Q12_ANGLE_NORM_S note
+ * below + R2_ANGNORM, sh1_playback_selfview.c:165): the unsigned-shift
+ * idiom keeps the engine's exact wrap bit pattern, defined on every
+ * host — byte-identical output on every validated build.             */
+#define VC_Q4_TO_Q12(x)   ((int32_t)((uint32_t)(int32_t)(x) << 8))
 #define VC_Q12_TO_Q4(x)   ((int32_t)(x) >> 8)
-#define VC_Q8_TO_Q12(x)   ((int32_t)(x) << 4)
+#define VC_Q8_TO_Q12(x)   ((int32_t)((uint32_t)(int32_t)(x) << 4))
 #define VC_Q12_TO_Q8(x)   ((int32_t)(x) >> 4)
 /* Q12_ANGLE_FROM_Q8(angle) (fixed_point.h:471) = (q3_12)Q8_TO_Q12(angle) =
  * (q3_12)((angle) << (Q12_SHIFT - Q8_SHIFT)) = (q3_12)((s8)angle << 4):
@@ -54,7 +64,11 @@
  * scaled 256 -> 4096. (W84 fix: the W82 port shifted by 8 — the Q8_SHIFT
  * value, not the Q12-Q8 difference — which folded every table angle onto a
  * multiple of 256: FIX_ANG 337.5/296.72 deg read as 0/67.5 deg.)          */
-#define VC_Q12_ANGLE_FROM_Q8(a) ((int32_t)(int8_t)(a) << 4)   /* (q3_12)Q8_TO_Q12(angle) */
+/* W87-E2 (UBSAN): the (s8)angle << 4 can shift a NEGATIVE q0_8 (table
+ * fix_ang bytes 128..255 are the 180..354 deg angles — e.g. 208 = -48 ->
+ * the HP0001 z18 FIX_ANG 296.72 deg); the unsigned idiom again — same
+ * wrap bit pattern, defined everywhere. */
+#define VC_Q12_ANGLE_FROM_Q8(a) ((int32_t)((uint32_t)(int8_t)(a) << 4))   /* (q3_12)Q8_TO_Q12(angle) */
 #define VC_FP_FROM(x, shift) ((x) >> (shift))
 #define VC_MIN(a, b)      (((a) < (b)) ? (a) : (b))
 #define VC_MAX(a, b)      (((a) > (b)) ? (a) : (b))
@@ -857,7 +871,7 @@ static int32_t vc_ret_far_watch_rate(int far_watch_button_prs_f, int32_t cur_cam
                     int32_t railDistX = w_p->chara_pos.vx - w_p->through_door.rail_sta_pos[0];
                     int32_t railDistZ = w_p->chara_pos.vz - w_p->through_door.rail_sta_pos[2];
                     int32_t d = w_p->chara_eye_ang_y - vc_ratan2(railDistX, railDistZ);
-                    int32_t abs_ofs_ang_y = (((int32_t)d << 20) < 0) ? -vc_angle_normalize(d) : vc_angle_normalize(d);
+                    int32_t abs_ofs_ang_y = (((uint32_t)d & 0x800) != 0) ? -vc_angle_normalize(d) : vc_angle_normalize(d);   /* the decomp's `(d << 20) < 0` sign test (vc_main.c:603) — bit 11 of d, not d < 0; the raw shift of a negative is UB in ISO C (W87-E2), the bit test is the exact engine semantics */
                     far_watch_rate = (far_watch_rate * (VC_Q12F(0.1945f) - abs_ofs_ang_y)) / VC_Q12F(0.1945f);
                     if (far_watch_rate < 0) far_watch_rate = 0;
                 }
@@ -2043,7 +2057,7 @@ CamPose vcam_tick_pose(Sh1Vcam *V, v3 feetGlb, v3 fwdGlb) {
         int32_t dist = vc_ret_3d_length(px - V->prevPosQ12[0], py - V->prevPosQ12[1], pz - V->prevPosQ12[2]);
         V->mvSpd = (int32_t)((int64_t)dist * 4096 / g_vc_delta_time);
         int32_t dyaw = vc_angle_normalize(yaw - V->prevYaw);
-        V->angSpd = (int32_t)(((int64_t)dyaw << 12) / g_vc_delta_time);
+        V->angSpd = (int32_t)(((int64_t)dyaw * 4096) / g_vc_delta_time);   /* << 12 of a negative dyaw is UB (W87-E2); the multiply is the same Q12 scale */
     }
     /* vcMoveAndSetCamera's normal-play inputs (vc_util.c:131-147): top =
      * feet - 1.7, bottom = feet (ev_cam_rate 0), head = the head bone
@@ -2158,11 +2172,23 @@ void vcam_report(const Sh1Vcam *V, FILE *out) {
     float lx = V->camGlb[0] + 4.0f * V->pose.forward.x;
     float ly = V->camGlb[1] + 4.0f * V->pose.forward.y;
     float lz = V->camGlb[2] + 4.0f * V->pose.forward.z;
+    /* W87-E2: cam_tgt = the camera TARGET position (cam_tgt_pos, the
+     * spring's destination) in GLB metres — the convergence oracle. The
+     * camera itself rests inside the spring's own stopping radius
+     * (tgt_r = Q12(0.1) in vwRenewalXZVelocityToTargetPos, vc_main.c:2580:
+     * the to_tgt_dist cap hits 0 within 0.1 m of the target), so the
+     * settled camera (tools/camera_roads.py) is the TARGET's fixed point
+     * and cam_pos can legitimately sit up to ~0.11 m short of it (the
+     * DR01FE zone-11 chase: tgt 45.1016 vs cam 45.2031, exactly the dead
+     * zone + the Q12 velocity truncation).                                          */
     fprintf(out, "vcam: ticks=%d smooth=%s road=%d cam_mv=%s flare=%d cam=(%.4f,%.4f,%.4f) "
-                 "look4=(%.4f,%.4f,%.4f) watch_tgt=(%.4f,%.4f,%.4f) fov=53.1301",
+                 "look4=(%.4f,%.4f,%.4f) watch_tgt=(%.4f,%.4f,%.4f) cam_tgt=(%.4f,%.4f,%.4f) fov=53.1301",
             V->ticks, V->smoothF == VC_MV_SETTLE ? "settle" : "chase", V->roadIdx, V->camMvName,
             V->lensFlare, V->camGlb[0], V->camGlb[1], V->camGlb[2],
-            lx, ly, lz, V->watchGlb[0], V->watchGlb[1], V->watchGlb[2]);
+            lx, ly, lz, V->watchGlb[0], V->watchGlb[1], V->watchGlb[2],
+            (float)(vc_work.cam_tgt_pos.vx / 4096.0),
+            (float)(-vc_work.cam_tgt_pos.vy / 4096.0),
+            (float)(-vc_work.cam_tgt_pos.vz / 4096.0));
     /* W84: the live move type (the rail is not a road type), the far-watch
      * rate and the through-door rail state (GLB metres for the rail pose)   */
     fprintf(out, " mv_now=%s far_watch=%.3f rail=%s",

@@ -168,6 +168,10 @@ static void glb_walk_node(Glb *g, const JValue *nodes, int nodeIdx, mat4 parent,
                       depth + 1, path, pathLen + 1);
 }
 
+/* W88: defined later in the unity build (sh1_render.c) — the anim
+ * bind-cache reset every NEW Scene instance must perform */
+static void sh1x_anims_bind_scene_reset(void);
+
 /* full GLB -> Scene load. Returns 1 on success. */
 static int scene_load_glb_q(Scene *s, const char *path, int quiet);
 static int scene_load_glb(Scene *s, const char *path) {
@@ -369,6 +373,16 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
 
     /* v24: the SH1X container (before glb_close frees the JSON) */
     sh1x_load(&s->sh1x, g.json, quiet);
+
+    /* W88 (the Android settings-change animation freeze): a NEW Scene
+     * instance drops the render-side anim-bind cache — the guard is keyed
+     * by the Scene POINTER, and an in-process engine restart (the Android
+     * wallpaper's stop()/start()) reuses the address, so without this
+     * reset the fresh scene's items never bound (animIdx stayed -1 and
+     * every propAnim froze at its authored pose). Every load (the main
+     * room + the mapLink neighbors) happens before the first draw, so the
+     * reset can never race an already-applied frame. */
+    sh1x_anims_bind_scene_reset();
 
     glb_close(&g);
     return 1;

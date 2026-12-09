@@ -138,6 +138,10 @@
  * tiles; extracted by tools/extract_dr_wave_tim.py. */
 #include "dr_wave_data.h"
 #include "water_tim_data.h"
+/* W87-A: BLD.TIM's waterRipple sel tiles (the map5_s00 ripple prims read the
+ * boot-loaded BLD strip at page 11 x 704, u 224..255 v 160..255 — see
+ * tools/extract_bld_ripple_tim.py; the sprite/mesh clut rows 0/10). */
+#include "bld_ripple_data.h"
 #include "tv_tim_data.h"
 /* W77: the FIRE.TIM effect sheet (the fire particle family, fire.c) — the
  * 192x136 4bpp sheet uploaded at VRAM (832,120) + the 2 CLUT rows

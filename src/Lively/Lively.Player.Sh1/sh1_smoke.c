@@ -96,7 +96,7 @@
 /*                the prim (:111-114): u 224..255, v 160 + 32*field_B ..  */
 /*                +31 (the THREE 32x32 puffs), clut 0x0113 (VRAM (304,    */
 /*                4)), tpage 0x002B (texture page 11 = VRAM x 704, ABR-1  */
-/*                = B + F/2, 4bpp).                                       */
+/*                = B + F, 4bpp — the W87-c correction).                 */
 /*   RNG        the GLOBAL kernel RNG (main/rng.c LCG) — the same fixed  */
 /*              seed stand-in as the fire/glass/snow (--smoke-seed). The  */
 /*              slot loop order (buffer index) fixes the stream.          */
@@ -152,7 +152,13 @@
 #define SMOKE_Q12F(f)          ((int32_t)((float)(f) * 4096.0f))  /* TO_FIXED trunc */
 #define SMOKE_Q12_MULT(a, b)   ((int32_t)(uint32_t)(((uint64_t)(uint32_t)(a) * (uint64_t)(uint32_t)(b)) & 0xFFFFFFFFu) >> 12)
 #define SMOKE_Q12_MULT_PRECISE(a, b) ((int32_t)(((int64_t)(a) * (int64_t)(b)) >> 12))
-#define SMOKE_Q12_DIV(a, b)    ((((a) << 12)) / (b))             /* FP_DIVIDE */
+/* W87-V1: the << 12 on a possibly-NEGATIVE Q12 numerator is UB in C99
+ * (48ee7c9 fixed the seeded-age site at :274; the SAME negative difference
+ * (field_6 - field_8 = -2048 on the current-corpus SC0102) reaches this
+ * macro's single other call site — smoke_rise's respawn gate :308. MIPS
+ * sll wraps two's-complement-defined; the * 4096 form is bit-identical
+ * for every in-range value, defined for the negative case.) */
+#define SMOKE_Q12_DIV(a, b)    ((((a) * 4096)) / (b))            /* FP_DIVIDE */
 #define SMOKE_Q12_TO_Q8(x)     ((x) >> 4)
 #define SMOKE_SQUARE(x)        ((x) * (x))
 #define SMOKE_MIN(a, b)        (((a) < (b)) ? (a) : (b))
@@ -270,8 +276,11 @@ static void smoke_start(Smoke *S) {
 
         p->type = SMOKE_TYPE_RISE;
         /* ((TO_FIXED(field_6 - field_8, 12) / field_C) * count) / field_4 —
-         * the seeded age, count = the REMAINING count */
-        p->age  = (((int32_t)(S->cfg.field_6 - S->cfg.field_8) << 12) / (int32_t)S->cfg.field_C)
+         * the seeded age, count = the REMAINING count. (W87-D: the << 12
+         * on the possibly-NEGATIVE Q12 difference is UB in C99 — replaced
+         * by * 4096, bit-identical for every in-range value incl. the
+         * two's-complement wrap the engine's own sll performs.) */
+        p->age  = (((int32_t)(S->cfg.field_6 - S->cfg.field_8) * 4096) / (int32_t)S->cfg.field_C)
                   * count / (int32_t)S->cfg.field_4;
         p->draw = 0;
 
@@ -335,9 +344,12 @@ static void smoke_puff_advance(Smoke *S, int idx, int32_t dt) {
     p->vz += SMOKE_Q12_MULT(ts1, sh_sin_q12(heading));
     p->age += SMOKE_MAX(ts1, 0);
 
-    /* the column-traverse rate (:150-153) */
+    /* the column-traverse rate (:150-153) — the numerator can be negative
+     * (a back-dissipate dt·field_C on the current-corpus SC0102); MIPS sll
+     * wraps defined-ly, the * 4096 form is bit-identical and defined (the
+     * 48ee7c9 / W87-V1 macro discipline) */
     int32_t denom = SMOKE_Q12_MULT(sh_cos_q12(c->field_10), c->field_6) - (int32_t)c->field_8;
-    int32_t rate  = denom != 0 ? (SMOKE_Q12_MULT_PRECISE(dt, c->field_C) << 12) / denom : 0;
+    int32_t rate  = denom != 0 ? (SMOKE_Q12_MULT_PRECISE(dt, c->field_C) * 4096) / denom : 0;
     p->age += SMOKE_CLAMP_LOW(rate, 0);
 
     /* the death / respawn (:155-167) — no draw either way */
