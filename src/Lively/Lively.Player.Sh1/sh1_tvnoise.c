@@ -1248,16 +1248,17 @@ static void fx_water_glint_blit(Frame *fb, int px0, int py0,
     for (int yy = by0; yy < by1; yy++)
         for (int xx = bx0; xx < bx1; xx++) {
             size_t pi = (size_t)yy * fb->w + xx;
-            /* OT bucket 641 = mesh-rule zQ8 [5128,5136) = [20.03125,
-             * 20.0625) m — occluded wherever
-             * the painter walk left NEARER opaque geometry (fb->z).
-             * V41 C-3: the exact gate is the bucket's FAR edge
-             * 642*8/256 = 20.0625 m — meshes AddPrim'd into the SAME
-             * bucket (before the glint, WorldGfx order objects ->
-             * chunks -> 2dEffects, draw.c:431-446) draw AFTER it and
-             * cover it too. The old 19.53125 was the ripple-rule
-             * inversion (641*8-128 = 5000).                         */
-            if (fb->z && fb->z[pi] < 20.0625f) continue;
+            /* W89 (item 3 of the W88 §9 list): NO per-pixel depth gate.
+             * The glint rides the PostEnt OT walk at its FIXED bucket
+             * 641 = mesh-rule zQ8 [5128,5136) = [20.03125, 20.0625) m
+             * (the engine's glint AddPrim — lens_flare.c:683,
+             * AddPrim(g_OrderingTable0[...].org + 641, poly); the ring
+             * pairs' spD0 = &ot[641] at :723) — the
+             * whole-prim OT order is the engine's only occlusion rule
+             * (the GPU has no per-pixel depth test: swanstation
+             * gpu_sw_backend.cpp DrawSpan :360-402). The retired
+             * V41 C-3 far-edge 20.0625 form was a per-pixel fb->z gate
+             * the hardware never had.                                  */
             /* affine sprite UVs — the ENGINE window axes (V43 E-14-1):
              * the FT4 corners are u0=64 u1=64 u2=127 u3=127 (u runs
              * top->bottom, the 96-px quad height) and v0=31 v1=0 v2=31
@@ -1568,13 +1569,16 @@ static void fx_lens_exec(Frame *fb, const Renderer *R, const CamPose *cam) {
  * higher add-seq paints FIRST = BELOW — so each bucket paints g3
  * UNDER g4 (the pre-V44 code emitted g3 first = lower seq = painted
  * ON TOP, inverted vs the engine).
- * The depth gates keep the OT-bucket far-edge form (20.0625 m / 20.0 m —
- * V41 C-3). */
+ * W89 (item 3 of the W88 §9 list): NO per-pixel depth gate — the ring
+ * pair / the glint ride the PostEnt OT walk at their FIXED buckets
+ * (641/639) exactly like the engine's addPrim'd chain; the retired
+ * V41 C-3 far-edge forms (20.0625/20.0) were per-pixel fb->z gates the
+ * GPU never had (swanstation gpu_sw_backend.cpp DrawSpan :360-402 — no
+ * depth test). */
 typedef struct {
     int kind;              /* 0 = opaque G-tri, 1 = semi G-tri, 2 = glint  */
     int x[3], y[3];        /* the tri corners / the glint center (kind 2)  */
     int c[3][3];           /* per-vertex colors / (r,g,b) (kind 2)        */
-    float depthM;          /* the OT-bucket far-edge depth gate            */
 } FxPrim;
 static FxPrim g_fxPrims[64];
 static int g_nFxPrims;
@@ -1584,8 +1588,7 @@ static int fx_emit_prim(PostEnt *post, int *nPost, int *seq, int maxPost,
                         int bucket, int semi,
                         int x0, int y0, const int c0[3],
                         int x1, int y1, const int c1[3],
-                        int x2, int y2, const int c2[3],
-                        float depthM) {
+                        int x2, int y2, const int c2[3]) {
     if (*nPost >= maxPost || g_nFxPrims >= 64) return 0;
     FxPrim *p = &g_fxPrims[g_nFxPrims];
     p->kind = semi;
@@ -1595,7 +1598,6 @@ static int fx_emit_prim(PostEnt *post, int *nPost, int *seq, int maxPost,
     memcpy(p->c[0], c0, 3 * sizeof(int));
     memcpy(p->c[1], c1, 3 * sizeof(int));
     memcpy(p->c[2], c2, 3 * sizeof(int));
-    p->depthM = depthM;
     int idx = g_nFxPrims++;
     PostEnt pe;
     memset(&pe, 0, sizeof(pe));
@@ -1615,7 +1617,6 @@ static int fx_emit_glint(PostEnt *post, int *nPost, int *seq, int maxPost,
     p->kind = 2;
     p->x[0] = px; p->y[0] = py;
     p->c[0][0] = r; p->c[1][0] = g; p->c[2][0] = b;
-    p->depthM = 20.0625f;
     int idx = g_nFxPrims++;
     PostEnt pe;
     memset(&pe, 0, sizeof(pe));
@@ -1915,22 +1916,19 @@ static int fx_water_zone_collect(Frame *fb, const Renderer *R,
                             const int g4s3[3] = { 0, 0, 0 };     /* P3 */
                             const int g3s1[3] = { 4, 8, 4 };     /* P0 */
                             const int g3s2[3] = { 4, 8, 4 };     /* P1 */
-                            /* v37 (W1-5): both ring pairs depth-gated at
-                             * their OT buckets — opaque pair 641, semi
-                             * pair 639. V41 C-3: the buckets are MESH-rule
-                             * (insert (maxSZ>>otShift)>>2 = SZ>>3, otShift
-                             * 1, bodyprog_80056D8C.c:855): bucket 641 =
-                             * zQ8 [5128,5136) = [20.03125, 20.0625) m,
-                             * bucket 639 = [5112,5120) = [19.96875,
-                             * 20.0) m. The old 19.53125/19.46875 pairs
-                             * inverted the RIPPLE rule (z+128)>>3
-                             * (map5_s00.c:167: 641*8-128 = 5000) — wrong
-                             * rule for constants competing against mesh
-                             * geometry. Exact gates = the far bucket edge
-                             * (same-bucket meshes cover too): 642*8/256 =
-                             * 20.0625 m and 640*8/256 = 20.0 m. Covered
-                             * by NEARER opaque geometry exactly like the
-                             * engine's OT walk. */
+                            /* v37 (W1-5): both ring pairs ride the OT
+                             * walk at their buckets — opaque pair 641,
+                             * semi pair 639. V41 C-3: the buckets are
+                             * MESH-rule (insert (maxSZ>>otShift)>>2 =
+                             * SZ>>3, otShift 1, bodyprog_80056D8C.c:855):
+                             * bucket 641 = zQ8 [5128,5136) = [20.03125,
+                             * 20.0625) m, bucket 639 = [5112,5120) =
+                             * [19.96875, 20.0) m. W89 (item 3): the
+                             * per-pixel fb->z gates (20.0625/20.0) are
+                             * RETIRED — the OT walk's whole-prim order
+                             * is the engine's only occlusion rule.
+                             * Covered by NEARER-bucket prims exactly like
+                             * the engine's OT walk. */
                             /* g4[0] OPAQUE (20,18,12)/(20,18,12)/(4,4,4)/(4,4,4)
                              * — emitted FIRST (V44 A-3: the engine's add
                              * order, lens_flare.c:812) so the g3 below
@@ -1939,14 +1937,12 @@ static int fx_water_zone_collect(Frame *fb, const Renderer *R,
                                          641, 0,
                                          sxp[0], syp[0], g4o0,
                                          sxp[1], syp[1], g4o1,
-                                         sxp[2], syp[2], g4o2,
-                                         20.0625f);
+                                         sxp[2], syp[2], g4o2);
                             fx_emit_prim(post, nPost, seq, maxPost,
                                          641, 0,
                                          sxp[1], syp[1], g4o1,
                                          sxp[2], syp[2], g4o2,
-                                         sxp[3], syp[3], g4o3,
-                                         20.0625f);
+                                         sxp[3], syp[3], g4o3);
                             /* g3[0] OPAQUE (C,P0,P1) (24,22,12) — UNDER:
                              * emitted AFTER g4[0] (AddPrim(spD0,g4[0])
                              * then AddPrim(spD0,g3[0]), lens_flare.c:812-
@@ -1957,22 +1953,19 @@ static int fx_water_zone_collect(Frame *fb, const Renderer *R,
                                              641, 0,
                                              cScx, cScy, g3o0,
                                              sxp[0], syp[0], g4o1,
-                                             sxp[1], syp[1], g4o1,
-                                             20.0625f);
+                                             sxp[1], syp[1], g4o1);
                             /* g4[1] SEMI (4,8,4)/(4,8,4)/(0,0,0)/(0,0,0)
                              * — emitted FIRST (V44 A-3, lens_flare.c:814) */
                             fx_emit_prim(post, nPost, seq, maxPost,
                                          639, 1,
                                          sxp[0], syp[0], g4s0,
                                          sxp[1], syp[1], g4s1,
-                                         sxp[2], syp[2], g4s2,
-                                         20.0f);
+                                         sxp[2], syp[2], g4s2);
                             fx_emit_prim(post, nPost, seq, maxPost,
                                          639, 1,
                                          sxp[1], syp[1], g4s1,
                                          sxp[2], syp[2], g4s2,
-                                         sxp[3], syp[3], g4s3,
-                                         20.0f);
+                                         sxp[3], syp[3], g4s3);
                             /* g3[1] SEMI (C,P0,P1) (8,8,4)/(4,8,4)/(4,8,4) — UNDER:
                              * emitted AFTER g4[1] (AddPrim(spD4,g4[1])
                              * then AddPrim(spD4,g3[1]), lens_flare.c:814-
@@ -1982,8 +1975,7 @@ static int fx_water_zone_collect(Frame *fb, const Renderer *R,
                                              639, 1,
                                              cScx, cScy, g3s0,
                                              sxp[0], syp[0], g3s1,
-                                             sxp[1], syp[1], g3s2,
-                                             20.0f);
+                                             sxp[1], syp[1], g3s2);
                         }
                     }
                 }
@@ -2256,10 +2248,10 @@ static void fx_light_overlap_under(Frame *fb, const Renderer *R,
                 y3 = OV_PY(g_fxOv.py[i + 1][j + 1]);
             fx_blit_gouraud_tri(fb, x0, y0, g_fxOv.ringCol[i],
                                 x1, y1, g_fxOv.ringCol[i],
-                                x2, y2, g_fxOv.ringCol[i + 1], 2, -1.0, R->opts.ps1, R->dither);
+                                x2, y2, g_fxOv.ringCol[i + 1], 2, R->opts.ps1, R->dither);
             fx_blit_gouraud_tri(fb, x1, y1, g_fxOv.ringCol[i],
                                 x2, y2, g_fxOv.ringCol[i + 1],
-                                x3, y3, g_fxOv.ringCol[i + 1], 2, -1.0, R->opts.ps1, R->dither);
+                                x3, y3, g_fxOv.ringCol[i + 1], 2, R->opts.ps1, R->dither);
         }
     }
     /* the 16 F4 border edges: (ring3 j, ring3 j+1, border j,
@@ -2279,10 +2271,10 @@ static void fx_light_overlap_under(Frame *fb, const Renderer *R,
             int x3 = OV_PX(edgePts[j + 1][0]),   y3 = OV_PY(edgePts[j + 1][1]);
             fx_blit_gouraud_tri(fb, x0, y0, g_fxOv.ringCol[3],
                                 x1, y1, g_fxOv.ringCol[3],
-                                x2, y2, g_fxOv.ringCol[3], 2, -1.0, R->opts.ps1, R->dither);
+                                x2, y2, g_fxOv.ringCol[3], 2, R->opts.ps1, R->dither);
             fx_blit_gouraud_tri(fb, x1, y1, g_fxOv.ringCol[3],
                                 x2, y2, g_fxOv.ringCol[3],
-                                x3, y3, g_fxOv.ringCol[3], 2, -1.0, R->opts.ps1, R->dither);
+                                x3, y3, g_fxOv.ringCol[3], 2, R->opts.ps1, R->dither);
         }
     }
     #undef OV_PX
@@ -2307,7 +2299,7 @@ static void fx_light_overlap_fans(Frame *fb, const Renderer *R,
         fx_blit_gouraud_tri(fb, cX, cY, g_fxOv.fanCol,
                             OV_PX(g_fxOv.px[0][j]), OV_PY(g_fxOv.py[0][j]),
                             black, OV_PX(g_fxOv.px[0][j + 1]),
-                            OV_PY(g_fxOv.py[0][j + 1]), black, 1, -1.0, R->opts.ps1, R->dither);
+                            OV_PY(g_fxOv.py[0][j + 1]), black, 1, R->opts.ps1, R->dither);
     }
     #undef OV_PX
     #undef OV_PY

@@ -145,15 +145,23 @@ static void fx_blit_sprite_quad(
     Frame *fb, int x0, int y0, int x1, int y1, int x2, int y2, int x3, int y3,
     const unsigned char *idx_plane, int sw, int sh,
     const unsigned short clut[16], int primR, int primG, int primB,
-    float zGate, int sprAbr, int quantize, int dither) {
+    int sprAbr, int quantize, int dither) {
     /* rasterize the (possibly rotated) sprite quad: affine UV via edge
      * walk — same approach as raster_tri but on the sprite plane, in
      * PoC pixels (engine px scale fb->w/320).
-     * V42 C-2 (PR #51, gate re-derived): zGate > 0 = the engine's
-     * occluded-branch OT placement (lens_flare.c:338-349/364-375) — a
-     * pixel covered by NEARER opaque geometry (fb->z < zGate, the
-     * fx_blit_gouraud_tri depthM far-edge convention) is skipped.
-     * zGate <= 0 = front_ot (ungated — painted over everything). */
+     * W89 (item 3 of the W88 §9 list): NO per-pixel depth gate. The GPU
+     * has no per-pixel depth (swanstation gpu_sw_backend.cpp DrawSpan
+     * :360-402 — no depth test); the engine orders whole prims by OT
+     * bucket alone. The flare sprites ride front_ot = org[1] (the
+     * engine's lens_flare.c:328 `front_ot = &g_OrderingTable0[...].
+     * org[1]`; the visible-branch core quads AddPrim there :345/:371,
+     * quad 3 + the streaks/ghosts unconditionally :399/:447/:464/:479/
+     * :494) = drawn LAST over everything; the PoC paints them in
+     * fx_pass AFTER the OT walk (the same front-slot layering). The
+     * retired V42 C-2 zGate (every caller passed <= 0 — dead since the
+     * V53 carrier-body model mapped the engine's occluded branch to a
+     * no-op) was a per-pixel fb->z draw gate this class never had on
+     * hardware. */
     int minX = x0, maxX = x0, minY = y0, maxY = y0;
     int xs[4] = { x0, x1, x2, x3 }, ys[4] = { y0, y1, y2, y3 };
     for (int i = 1; i < 4; i++) {
@@ -295,8 +303,6 @@ static void fx_blit_sprite_quad(
                 if (fbv > 31) fbv = 31;
             }
             size_t pi = (size_t)py * fb->w + px;
-            if (zGate > 0.0f && fb->z && fb->z[pi] < zGate)
-                continue;              /* V42 C-2: the occluded branch */
             uint8_t *bp = fb->rgb + pi * 3;
             int or5, og5, ob5;
             if (sprAbr == 2) {  /* tpage 76 ABR 2: B5-F5 clamp 0 (B-F) */
@@ -336,12 +342,15 @@ static void fx_blit_sprite_quad(
 static void fx_blit_gouraud_tri(Frame *fb, int x0, int y0, const int c0[3],
                                 int x1, int y1, const int c1[3],
                                 int x2, int y2, const int c2[3], int semi,
-                                float depthM, int quantize, int dither) {
-    /* v37 (W1-5): depthM = the prim's OT bucket depth in meters (<0 = no
-     * gate); the engine OT-sorts these prims (bucket 641/639 — they are
-     * occluded by any NEARER opaque geometry); the PoC painter walk
-     * leaves fb->z = the nearest opaque quad's depth per pixel. */
-    (void)0;
+                                int quantize, int dither) {
+    /* W89 (item 3 of the W88 §9 list): NO per-pixel depth gate. The
+     * engine OT-sorts these prims — the caustic ring rides FIXED buckets
+     * 641 (the opaque pair) / 639 (the semi pair), lens_flare.c:817-820
+     * — and the GPU draws the OT far->near with no per-pixel depth test
+     * (swanstation gpu_sw_backend.cpp DrawSpan :360-402); occlusion is
+     * the whole-prim bucket order alone (these prims ride the walk as
+     * PostEnt kind 6 since v43). The retired v37 (W1-5) depthM was a
+     * per-pixel fb->z gate the hardware never had. */
     int mnx = x0, mxx = x0, mny = y0, mxy = y0;
     if (x1 < mnx) mnx = x1;
     if (x1 > mxx) mxx = x1;
@@ -384,8 +393,6 @@ static void fx_blit_gouraud_tri(Frame *fb, int x0, int y0, const int c0[3],
             double f2 = (double)(x1 - x0) * (by - y0) - (double)(y1 - y0) * (bx - x0);
             double c0w = f0 / tot, c1w = f1 / tot, c2w = f2 / tot;
             size_t pi = (size_t)yy * fb->w + xx;
-            if (depthM > 0.0f && fb->z && fb->z[pi] < depthM)
-                continue;               /* occluded by nearer opaque geometry */
             uint8_t *p = fb->rgb + pi * 3;
             /* per-channel u8 interpolation -> 5-bit store               */
             for (int ch = 0; ch < 3; ch++) {

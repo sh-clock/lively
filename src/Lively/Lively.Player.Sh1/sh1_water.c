@@ -188,19 +188,6 @@ static void fx_water_static_tile(int sel, int mesh,
             out[y][x] = pal[g_bldRippleIdx[sel * 32 + y][x]];
 }
 
-/* V44 (A-2): the engine water OT bucket's far edge — (((zQ8 + bias)>>3)
- * + 1)*8 Q8 in metres. The engine OT-inserts every water prim at the
- * BIASED bucket (zQ8+128)>>3 (map5_s00.c:167/234) / ((zQ8+0x100)>>3)
- * (water.c:439/698) while the meshes insert at their plain (SZ>>3)
- * bucket (bodyprog_80056D8C.c:855, otShift=1) — so a mesh hides the
- * water iff meshBucket <= waterBucket, i.e. opaque geometry up to
- * B+8 Q8 (0.53125 m / 1.03125 m) FARTHER than the water prim still
- * paints over it. The C-3/#35 far-edge gate, per-prim bucket form. */
-static float sh_water_ot_gate(float depthM, int biasQ8) {
-    int zq8 = (int)(depthM * 256.0f);
-    return (float)((((zq8 + biasQ8) >> 3) + 1) * 8) / 256.0f;
-}
-
 /* the water quad rasterizer: a world-space POLY_FT4 sampling a 32x32
  * 15-bit tile (raw CLUT halfwords; 0x0000 = the PSX transparent hole)
  * through an affine UV map. The prim color modulation = the snow
@@ -216,11 +203,15 @@ static void fx_blit_water_quad(Frame *fb, const int sx[4], const int sy[4],
                                const unsigned short tile[32][32],
                                int u0, int v0, int u1, int v1,
                                int primR, int primG, int primB, int abr,
-                               float depthM, int quantize, int dither) {
-    /* v37 (W1-5): depthM = the prim's own projected depth in meters (<0 =
-     * no gate). The engine OT-inserts every water prim at its own bucket
-     * ((zQ8+128)>>3, map5_s00.c:166) — occluded by nearer opaque
-     * geometry; fb->z carries the painter walk's nearest opaque depth. */
+                               int quantize, int dither) {
+    /* W89 (item 3 of the W88 §9 list): NO per-pixel depth gate. The
+     * engine OT-inserts every water prim at its own BIASED bucket —
+     * the ripple mesh/sprites at ((avgQ8+128)>>3, map5_s00.c:167/:234)
+     * — and the GPU orders whole prims by bucket with no per-pixel
+     * depth test (swanstation gpu_sw_backend.cpp DrawSpan :360-402);
+     * these quads now ride the PostEnt walk (kind 8) at that bucket.
+     * The retired v37 (W1-5) depthM was a per-pixel fb->z gate the
+     * hardware never had. */
     int mnx = sx[0], mxx = sx[0], mny = sy[0], mxy = sy[0];
     for (int i = 1; i < 4; i++) {
         if (sx[i] < mnx) mnx = sx[i];
@@ -292,8 +283,6 @@ static void fx_blit_water_quad(Frame *fb, const int sx[4], const int sy[4],
             int v = v0 + (int)((v1 - v0) * vb);
             if (u < 0 || u > 31 || v < 0 || v > 31) continue;
             size_t pi = (size_t)py * fb->w + px;
-            if (depthM > 0.0f && fb->z && fb->z[pi] < depthM)
-                continue;               /* occluded by nearer opaque geometry */
             /* flat FT4 modulation (the snow rule), then the ABR blend;
              * the 0x0000 hole first (W87-A — see the banner)            */
             unsigned short tc = tile[v][u];
@@ -374,8 +363,17 @@ static unsigned short sh_wspr_texel(int clutRow, int u, int v) {
 static void fx_blit_wsheet_q4(Frame *fb, const int sx[4], const int sy[4],
                               int clutRow, int u0, int v0, int u1, int v1,
                               const int cr[4], const int cg[4],
-                              const int cb[4], float depthM,
+                              const int cb[4],
                               int quantize, int dither) {
+    /* W89 (item 3 of the W88 §9 list): NO per-pixel depth gate. The
+     * engine OT-inserts the school water at its own BIASED bucket —
+     * the strips at (((4-corner sum)>>2)+0x100)>>3 (water.c:698), the
+     * droplets at ((avgQ8+0x100)>>3) (water.c:439) — and the GPU
+     * orders whole prims by bucket with no per-pixel depth test
+     * (swanstation gpu_sw_backend.cpp DrawSpan :360-402); these quads
+     * now ride the PostEnt walk (kind 9) at that bucket. The retired
+     * v37/V44 depthM was a per-pixel fb->z gate the hardware never
+     * had. */
     int mnx = sx[0], mxx = sx[0], mny = sy[0], mxy = sy[0];
     for (int i = 1; i < 4; i++) {
         if (sx[i] < mnx) mnx = sx[i];
@@ -452,8 +450,6 @@ static void fx_blit_wsheet_q4(Frame *fb, const int sx[4], const int sy[4],
                     (double)(cv[ci] - cv[ai]) * b);
             if (u < 0 || u > 127 || v < 0 || v > 127) continue;
             size_t pi = (size_t)py * fb->w + px;
-            if (depthM > 0.0f && fb->z && fb->z[pi] < depthM)
-                continue;
             unsigned short tc = sh_wspr_texel(clutRow, u, v);
             if ((tc & 0x7FFF) == 0) continue;   /* the PS1 0x0000 hole    */
             /* the Gouraud corner modulation (0..255 corners) — the SAME
@@ -492,41 +488,84 @@ static void fx_blit_wsheet_q4(Frame *fb, const int sx[4], const int sy[4],
     }
 }
 
-/* v39: the WATER-sheet FT4 blit — affine UV over the 128x128 sheet, a
- * flat prim color (the setRGB0 modulation), TPAGE-45 ABR-1 ADDITIVE
- * (B5+F5 clamp 31). Corner order = the POLY_FT4's (u0,v0)(u1,v1)
- * (u2,v2)(u3,v3): u spans corner0->corner1, v spans corner0->corner2.
- * depthM = the prim's OWN projected depth — the engine's established
- * water-family painter gate (v37 W1-5; the game's own OT bucket bias
- * (z+0x100)>>3, water.c:439, is documented at the call sites).
- * v43 (E-15-1): the flat color rides the q4 quad-triangle rasterizer
- * (a constant corner set interpolates to itself on both triangles). */
-static void fx_blit_wsheet_ft4(Frame *fb, const int sx[4], const int sy[4],
-                               int clutRow, int u0, int v0, int u1, int v1,
-                               int primR, int primG, int primB,
-                               float depthM, int quantize, int dither) {
-    const int cr[4] = { primR, primR, primR, primR };
-    const int cg[4] = { primG, primG, primG, primG };
-    const int cb[4] = { primB, primB, primB, primB };
-    fx_blit_wsheet_q4(fb, sx, sy, clutRow, u0, v0, u1, v1,
-                      cr, cg, cb, depthM, quantize, dither);
+/* W89 (item 3 of the W88 §9 list): the water-FX OT entries — the
+ * water sheet/sprite prims COLLECT before the walk (the engine adds
+ * them in func_8005E89C — game_sys_states.c:184, AFTER the weather
+ * update at :168 and BEFORE WorldGfx_Draw's mesh chunks at :186)
+ * and PAINT at their
+ * OT buckets inside the PostEnt walk, ordered against the meshes and
+ * every other family by the engine's whole-prim bucket rule. Two
+ * entry kinds (see the walk loop):
+ *   kind 8 = the DR water-ripple mesh/sprite quad (fx_blit_water_quad
+ *            through the recomputed BLD tile) — bucket
+ *            (avgQ8+128)>>3 (map5_s00.c:167/:234, VERBATIM);
+ *   kind 9 = the school water sheet quad (fx_blit_wsheet_q4, the
+ *            gouraud corners stored per entry — a flat droplet prim
+ *            stores four equal corners, the v39 ft4 form) — bucket
+ *            (avgQ8+0x100)>>3 (water.c:439/:698, VERBATIM).
+ * The superseded fx_blit_wsheet_ft4/gt4 wrappers (v39) are gone: the
+ * collect stores the corner colors and the paint goes straight to
+ * fx_blit_wsheet_q4 (the ft4 = the q4 with a constant corner set,
+ * v43 E-15-1). */
+typedef struct {
+    int sx[4], sy[4];
+    int u0, v0, u1, v1;
+    int sel, mesh;         /* the BLD tile = fx_water_static_tile args  */
+    int r, g, b;
+    int abr;               /* 1 = B+F (mesh tpage 43) / 2 = B-F (sprite tpage 75) */
+} FxWaterQuad;
+static FxWaterQuad g_fxWater[40];   /* 16 mesh + 12 sprites + headroom */
+static int g_nFxWater;
+
+typedef struct {
+    int sx[4], sy[4];
+    int clutRow;
+    int u0, v0, u1, v1;
+    int cr[4], cg[4], cb[4];
+} FxSheetQuad;
+static FxSheetQuad g_fxSheet[72];   /* strips 3x15 + droplets 16 + headroom */
+static int g_nFxSheet;
+
+/* emit one kind-8 ripple quad at the engine's biased bucket */
+static int fx_emit_water(PostEnt *post, int *nPost, int *seq, int maxPost,
+                         int bucket, const int sx[4], const int sy[4],
+                         int u0, int v0, int u1, int v1,
+                         int sel, int mesh, int r, int g, int b, int abr) {
+    if (*nPost >= maxPost || g_nFxWater >= 40) return 0;
+    FxWaterQuad *w = &g_fxWater[g_nFxWater];
+    for (int i = 0; i < 4; i++) { w->sx[i] = sx[i]; w->sy[i] = sy[i]; }
+    w->u0 = u0; w->v0 = v0; w->u1 = u1; w->v1 = v1;
+    w->sel = sel; w->mesh = mesh;
+    w->r = r; w->g = g; w->b = b; w->abr = abr;
+    int idx = g_nFxWater++;
+    PostEnt pe;
+    memset(&pe, 0, sizeof(pe));
+    pe.bucket = bucket; pe.seq = (*seq)++;
+    pe.kind = 8; pe.item = -1; pe.tri0 = idx; pe.ntri = 0;
+    post[(*nPost)++] = pe;
+    return 1;
 }
 
-/* v39: the WATER-sheet GT4 blit — per-corner GOURAUD colors (the strip
- * quads' setRGB0..3, water.c:688-691), additive, the same affine
- * discipline as the FT4 (the PS1 GTE raster is affine — no per-fragment
- * perspective division). v43 (E-15-1): the corner colors interpolate
- * PER TRIANGLE over the GPU's own (v0,v1,v2)+(v2,v1,v3) split (each
- * triangle's color DDA is set up from its own 3 corners on hardware) —
- * the old bilinear-over-parallelogram form also leaned on the fabricated
- * corner-3 position. */
-static void fx_blit_wsheet_gt4(Frame *fb, const int sx[4], const int sy[4],
-                               int clutRow, int u0, int v0, int u1, int v1,
-                               const int cr[4], const int cg[4],
-                               const int cb[4], float depthM,
-                               int quantize, int dither) {
-    fx_blit_wsheet_q4(fb, sx, sy, clutRow, u0, v0, u1, v1,
-                      cr, cg, cb, depthM, quantize, dither);
+/* emit one kind-9 water-sheet quad at the engine's biased bucket */
+static int fx_emit_sheet(PostEnt *post, int *nPost, int *seq, int maxPost,
+                         int bucket, const int sx[4], const int sy[4],
+                         int clutRow, int u0, int v0, int u1, int v1,
+                         const int cr[4], const int cg[4], const int cb[4]) {
+    if (*nPost >= maxPost || g_nFxSheet >= 72) return 0;
+    FxSheetQuad *w = &g_fxSheet[g_nFxSheet];
+    for (int i = 0; i < 4; i++) {
+        w->sx[i] = sx[i]; w->sy[i] = sy[i];
+        w->cr[i] = cr[i]; w->cg[i] = cg[i]; w->cb[i] = cb[i];
+    }
+    w->clutRow = clutRow;
+    w->u0 = u0; w->v0 = v0; w->u1 = u1; w->v1 = v1;
+    int idx = g_nFxSheet++;
+    PostEnt pe;
+    memset(&pe, 0, sizeof(pe));
+    pe.bucket = bucket; pe.seq = (*seq)++;
+    pe.kind = 9; pe.item = -1; pe.tri0 = idx; pe.ntri = 0;
+    post[(*nPost)++] = pe;
+    return 1;
 }
 
 /* v39: project one school-water world point with the MESH pipeline
@@ -610,7 +649,9 @@ static int sh_div_ds(int num, int denom) {
 }
 
 static void sh1x_school_water_draw(Frame *fb, const Renderer *R,
-                                    const CamPose *cam, Sh1xPropAnim *a) {
+                                    const CamPose *cam, Sh1xPropAnim *a,
+                                    PostEnt *post, int *nPost, int *seq,
+                                    int maxPost) {
     if (!a->seeded || !a->wfHasStream) return;
     if (getenv("FOGPOC_NOWATER")) return;  /* the A/B kill switch */
     sh_watertex_default();        /* the compiled-in sheet if no EXTRAs */
@@ -844,15 +885,19 @@ static void sh1x_school_water_draw(Frame *fb, const Renderer *R,
                 cr[1] = cg[1] = cb[1] = rowsB[k][1];
                 cr[2] = cg[2] = cb[2] = rowsB[k + 1][0];
                 cr[3] = cg[3] = cb[3] = rowsB[k + 1][1];
-                fx_blit_wsheet_gt4(fb, sxq, syq, 1, 64, vNear, 95,
-                                   vNear + vSpan, cr, cg, cb,
-                                   /* V44 (A-2): the engine OT bucket is
-                                    * ((avg4zQ8 + 0x100)>>3) (water.c:698) —
-                                    * the far-edge gate, not the plain
-                                    * own depth (the v37 gate under-
-                                    * occluded: near-side only).          */
-                                   sh_water_ot_gate(avgZ, 0x100),
-                                   R->opts.ps1, R->dither);
+                fx_emit_sheet(post, nPost, seq, maxPost,
+                              /* W89 (item 3): the strip rides the OT
+                               * walk (kind 9) at the engine's bucket
+                               * (((4-corner sum)>>2)+0x100)>>3
+                               * (water.c:698, VERBATIM) — the collect's
+                               * avgZ is the 4-corner mean (meters); no
+                               * per-pixel gate (the retired V44 far-
+                               * edge form under-occluded near-side
+                               * only — the engine's rule is the
+                               * whole-prim bucket order).          */
+                              (((int)(avgZ * 256.0f) + 0x100) >> 3),
+                              sxq, syq, 1, 64, vNear, 95,
+                              vNear + vSpan, cr, cg, cb);
             }
         }
     }
@@ -1087,26 +1132,44 @@ static void sh1x_school_water_draw(Frame *fb, const Renderer *R,
          * NOT "slot granularity"), so opaque geometry up to B+8 Q8 =
          * 1.03125 m FARTHER than the droplet still paints over it. The
          * old v37 gate fed the plain own depth (under-occlusion).     */
-        fx_blit_wsheet_ft4(fb, sxq, syq, 0, u0, vv0, u1, vv0 + v17D,
-                           br, br, br,
-                           sh_water_ot_gate((float)f160 / 256.0f, 0x100),
-                           R->opts.ps1, R->dither);
+        {
+            /* W89 (item 3): the droplet rides the OT walk (kind 9) at
+             * the engine's bucket ((avgQ8 + 0x100)>>3) (water.c:439,
+             * VERBATIM; f160 IS the GTE 4-corner avg Q8) — the v39 ft4
+             * form = the q4 with a constant corner set (v43 E-15-1). */
+            const int dr[4] = { br, br, br, br };
+            fx_emit_sheet(post, nPost, seq, maxPost,
+                          ((f160 + 0x100) >> 3),
+                          sxq, syq, 0, u0, vv0, u1, vv0 + v17D,
+                          dr, dr, dr);
+        }
     }
 }
 
-/* the water FX draw pass — the map5_s00 waterRipple (mesh + 12 ripple
+/* the water FX collect — the map5_s00 waterRipple (mesh + 12 ripple
  * sprites, func_800CB25C VERBATIM math) + the map1_s02 waterfall
  * droplets. GATE (map5_s00.c:72-84): player.vx > Q12(-80) -> off,
  * player.vz < Q12(0) -> off, flashlightAllowed && darkness -> off —
  * the PoC camera stands in for the player (no player entity; the
- * engine-frame coordinates via the glTF axis map: engine z = -glTF z). */
-static void sh1x_water_fx_draw(Frame *fb, const Renderer *R,
-                               const CamPose *cam) {
+ * engine-frame coordinates via the glTF axis map: engine z = -glTF z).
+ * W89 (item 3 of the W88 §9 list): the pass COLLECTS into the PostEnt
+ * OT (kinds 8/9) at the engine's biased water buckets — it runs BEFORE
+ * the walk (the engine's func_8005E89C phase, game_sys_states.c:184)
+ * and the prims paint INSIDE the walk; the retired v26 form painted
+ * them AFTER the walk through per-pixel fb->z gates the GPU never
+ * had. */
+static void sh1x_water_fx_collect(Frame *fb, const Renderer *R,
+                                   const CamPose *cam,
+                                   PostEnt *post, int *nPost, int *seq,
+                                   int maxPost) {
     /* the anims' live state (wrT walk, seeded flags) is runtime state —
      * the same mutation sh1x_anims_tick performs through Sh1x*; R's
      * const covers the render inputs, the scene anim state is mutable  */
     Sh1x *sx = (Sh1x *)&R->sc->sh1x;
     if (!sx || !R->env) return;
+    g_nFxWater = 0;   /* W89: fresh entry pools per frame (the walk's
+                         tri0 bounds read these counts after the collect) */
+    g_nFxSheet = 0;
     int drew = 0;
     for (int i = 0; i < sx->nAnims; i++) {
         Sh1xPropAnim *a = &sx->anims[i];
@@ -1298,21 +1361,25 @@ static void sh1x_water_fx_draw(Frame *fb, const Renderer *R,
                         if (m0x > 200 || m0x < -200 ||
                             m0y > 160 || m0y < -160) continue;
                     }
-                    /* V44 (A-2): the engine OT bucket ((zQ8+128)>>3,
-                     * map5_s00.c:234) — the +128 Q8 = 0.5 m = 16-bucket
-                     * far-shift's far edge (meshes insert at their plain
-                     * (SZ>>3) bucket, bodyprog_80056D8C.c:855, so opaque
-                     * geometry up to 0.53125 m FARTHER still covers the
-                     * mesh quad — the v37 "nearer only" gate under-
-                     * occluded).                                              */
-                    fx_blit_water_quad(fb, sxq, syq, tile,
-                                       8 * mj, 8 * mi, 8 * mj + 7, 8 * mi + 7,
-                                       brt, 0, 0, 1,
-                                       sh_water_ot_gate(dsum * 0.25f, 128),
-                                       R->opts.ps1, R->dither);
-                                       /* mesh: tpage 43 = ADD; prim color
-                                       (field_160, 0, 0) r-only — map5_s00.c:
-                                       223-224 (v32.3 audit fix: g was brt) */
+                    /* V44 (A-2) + W89 (item 3): the engine OT bucket
+                     * ((avgQ8+128)>>3, map5_s00.c:234) — the +128 Q8 =
+                     * 0.5 m = 16-bucket far-shift (meshes insert at
+                     * their plain (SZ>>3) bucket, bodyprog_80056D8C.c:
+                     * 855, so opaque geometry up to 0.53125 m FARTHER
+                     * still covers the mesh quad — the v37 "nearer only"
+                     * gate under-occluded). The mesh quad now rides the
+                     * OT walk (kind 8) at that bucket — field_158 = the
+                     * >>2 4-corner mean, map5_s00.c:232, VERBATIM — no
+                     * per-pixel gate; the BLD tile is recomputed at
+                     * paint time from (sel, mesh).
+                     * mesh: tpage 43 = ADD; prim color (field_160, 0, 0)
+                     * r-only — map5_s00.c:223-224 (v32.3 audit fix: g
+                     * was brt). */
+                    fx_emit_water(post, nPost, seq, maxPost,
+                                  (((int)(dsum * 0.25f * 256.0f) + 128) >> 3),
+                                  sxq, syq,
+                                  8 * mj, 8 * mi, 8 * mj + 7, 8 * mi + 7,
+                                  sel, 1, brt, 0, 0, 1);
                 }
             }
             /* the 12 ripple sprites (func_800CB25C:96-164): quad at
@@ -1326,11 +1393,11 @@ static void sh1x_water_fx_draw(Frame *fb, const Renderer *R,
              * bucket bound (map5_s00.c:135-143).                        */
             for (int q = 0; q < 12; q++) {
                 int st = a->wrSel[q];
-                unsigned short rtile[32][32];
                 /* W87-A: the ENGINE content (the BLD strip through the
                  * SPRITE clut word 19 = CLUT(304,0) — map5_s00.c:160; the
-                 * old sel-2 live-composite stand-in superseded).         */
-                fx_water_static_tile(st, 0, rtile);
+                 * old sel-2 live-composite stand-in superseded). W89: the
+                 * tile is recomputed at paint time from (st, 0) by the
+                 * kind-8 entry (fx_water_static_tile is pure).         */
                 float sM = (float)a->wrT[q] * 1.5f / 4096.0f;
                 float ex = (float)a->wrX[q] / 4096.0f;
                 float ez = (float)a->wrZ[q] / 4096.0f;
@@ -1399,14 +1466,14 @@ static void sh1x_water_fx_draw(Frame *fb, const Renderer *R,
                 int b = ((4096 - a->wrT[q]) * 32) >> 12;
                 if (b < 0) b = 0;
                 if (b > 16) b = 16;
-                fx_blit_water_quad(fb, sxq, syq, rtile, 0, 0, 31, 31,
-                                   b, b, b, 2,
-                                   /* sprite: tpage 75 = SUB; V44 (A-2): the
-                                    * engine OT bucket (zQ8+128)>>3 (map5_s00.
-                                    * c:167) — the 0.5 m far-shift's far
-                                    * edge, not the plain own depth.       */
-                                   sh_water_ot_gate(dsum * 0.25f, 128),
-                                   R->opts.ps1, R->dither);
+                /* W89 (item 3): the sprite rides the OT walk (kind 8)
+                 * at the engine's bucket ((avgQ8+128)>>3) (map5_s00.c:167
+                 * VERBATIM; field_148.vx = the >>2 4-corner mean, :134) —
+                 * no per-pixel gate; sprite: tpage 75 = SUB. */
+                fx_emit_water(post, nPost, seq, maxPost,
+                              (((int)(dsum * 0.25f * 256.0f) + 128) >> 3),
+                              sxq, syq, 0, 0, 31, 31,
+                              st, 0, b, b, b, 2);
             }
             if (getenv("FOGPOC_WATERDBG")) {
                 fprintf(stderr, "WATERDBG sel=%d t[]=", sel);
@@ -1419,7 +1486,7 @@ static void sh1x_water_fx_draw(Frame *fb, const Renderer *R,
                                       * 109-711 (v39: the VERBATIM surface
                                       * strips + droplets; see
                                       * sh1x_school_water_draw)          */
-            sh1x_school_water_draw(fb, R, cam, a);
+            sh1x_school_water_draw(fb, R, cam, a, post, nPost, seq, maxPost);
         }
     }
     (void)sx;
@@ -2257,10 +2324,12 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
         nAcidSmokeCap += ACID_COUNT_MAX * 36;
     if (R->smoke && R->smoke->enabled)
         nAcidSmokeCap += SMOKE_COUNT_MAX;
+    /* W89 (item 3): +112 for the water-FX OT entries (40 kind-8 ripple
+     * quads + 72 kind-9 sheet quads = the g_fxWater/g_fxSheet caps). */
     PostEnt *post = (PostEnt *)malloc(sizeof(PostEnt) *
                                       (size_t)(nQuadMax + SNOW_COUNT_MAX + FIRE_COUNT_MAX +
-                                               nAcidSmokeCap + 65));
-    int nPostCap = nQuadMax + SNOW_COUNT_MAX + FIRE_COUNT_MAX + nAcidSmokeCap + 65;
+                                               nAcidSmokeCap + 65 + 112));
+    int nPostCap = nQuadMax + SNOW_COUNT_MAX + FIRE_COUNT_MAX + nAcidSmokeCap + 65 + 112;
     int nPost = 0, seq = 0;
     int nFlake = 0;
     const Snow *S = R->snow;
@@ -2614,11 +2683,31 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
         if (R->snowDump) fprintf(R->snowDump, "frame end nFlake=%d\n", nFlake);
     }
 
+    /* W89 (item 3 of the W88 §9 list): the water-FX collect — the
+     * engine adds this family in func_8005E89C (game_sys_states.c:184,
+     * right after the weather update at :168): the map5_s00 waterRipple
+     * rides the map-overlay func_90 slot (env_effects.c:639, case 32 ->
+     * func_800CB25C), the school-water sheets + the waterfall droplets
+     * ride the water.c drawers (water.c:439/:698) of the same dispatch
+     * — so on an OT bucket tie the LIFO walk draws the LATER-AddPrim'd
+     * weather/mesh prims FIRST (below) and the water fx LAST (on top),
+     * exactly like the engine's AddPrim chain order (first-added draws
+     * last = on top — postent_cmp's seq DESC, the TV comment above).
+     * The v26 form painted this family AFTER the whole walk through
+     * per-pixel fb->z gates; it now rides the walk at the engine's
+     * biased water buckets (see fx_emit_water/fx_emit_sheet). Within
+     * func_8005E89C the dispatch order is the room's effect-list order
+     * (env_effects.c:560-653); no corpus room carries both water and
+     * fire, so the water/fire interleave below never ties in practice. */
+    if (R->dbgItem < 0) {
+        sh1x_water_fx_collect(fb, R, cam, post, &nPost, &seq, nPostCap);
+    }
+
     /* ---- W77: collect the FIRE family (fire.c func_64 / func_68, the
      * projection + size + OT half of the fused advance/draw). The engine
      * adds these prims in func_8005E89C AFTER the weather particle update
      * and BEFORE WorldGfx_Draw's mesh quads (game_sys_states.c:171, 184-189),
-     * so the seq order is TV -> flakes -> fire -> mesh. Projection: the
+     * so the seq order is TV -> flakes -> water -> fire -> mesh. Projection: the
      * particle world Q12 snaps to the Q8 lattice first (the engine's
      * gte_ldv0 input is Q12_TO_Q8(sp12C) — sh_particle_pos_q8_snap), the
      * center snaps on the GTE integer grid (gte_snap_screen), SZ = stsz =
@@ -3529,10 +3618,21 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                      * camera anchor carries SZ3 = 0 (the PS1 stretch) ->
                      * OTZ 0 -> the `> 32' test drops the quad, exactly the
                      * engine's RotTransPers verdict. Non-cluster MASK quads
-                     * (no 48/20-vertex leaf layout) are not Gfx_BillboardDraw
-                     * packets; they keep the v11 corner mean (documented
-                     * residual — the engine's STP mesh path buckets on the
-                     * MAX vertex SZ, which the OPAQUE branch below uses). */
+                     * (no 48/20-vertex leaf layout — and 48/20 quads whose
+                     * indices never yield a (vi&3)==3 corner: cluster
+                     * layouts without the converter's per-quad
+                     * [top,right,left,bottom] emission, e.g. the
+                     * tree-canopy clusters)
+                     * are not Gfx_BillboardDraw packets; W89 (item 4 of the
+                     * W88 §9 list) buckets them on the MAX vertex SZ —
+                     * the engine's STP mesh path, Gfx_MeshDraw
+                     * bodyprog_80056D8C.c:707-734 (per-quad MAX(SZ_0..3)
+                     * over field_18C[], `<= 0 -> continue', `<= 32 -> 32',
+                     * `> field_1C -> continue') — replacing the v11 corner
+                     * MEAN (the mean sat under the MAX corner, layering
+                     * these quads too near against the geometry they
+                     * overlap). The OPAQUE branch below uses the same
+                     * MAX rule since v15. */
                     float cz = 0.0f;
                     int bbAnchor = -1;
                     if (it->vcount == 48 || it->vcount == 20) {
@@ -3542,8 +3642,16 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                     if (bbAnchor >= 0) {
                         cz = xv[it->vbase + bbAnchor].z;
                     } else {
-                        for (int q = 0; q < nv; q++) cz += xv[it->vbase + vi[q]].z;
-                        cz /= (float)nv;
+                        /* W89 (item 4): the MAX vertex SZ — Gfx_MeshDraw's
+                         * per-quad rule (bodyprog_80056D8C.c:707-718:
+                         * field_18 = field_18C[idx0..3] with the three
+                         * keep-the-max ifs). A behind corner carries
+                         * SZ3 = 0 (the w77 stretch) and never wins the
+                         * MAX — exactly the engine's gte_stsz3 FIFO. */
+                        for (int q = 0; q < nv; q++) {
+                            float zq = xv[it->vbase + vi[q]].z;
+                            if (zq > cz) cz = zq;
+                        }
                     }
                     int cq8 = sh_f2i_sat(floorf(cz * 256.0f));  /* V44 D-3: RotTransPers OTZ<<2 truncates (billboard.c:263-266); v6 (W63): the defined saturated conversion. w77: a behind anchor is the SZ3 = 0 saturation (z = 0, transform_item2), no sentinel is left to overflow */
                     int cq6 = cq8 >> 2;                 /* Q8 -> Q6 (Q6>>1 == Q8>>3) */
@@ -3621,7 +3729,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
      * 'lens effect above the water'). */
     fx_lens_exec(fb, R, cam);
     fx_water_zone_collect(fb, R, cam, post, &nPost, &seq,
-                          nQuadMax + SNOW_COUNT_MAX + 65);
+                          nQuadMax + SNOW_COUNT_MAX + 65 + 112);
 
     /* OT walk: bucket DESC (far -> near), LIFO within a bucket (seq DESC) */
     qsort(post, (size_t)nPost, sizeof(PostEnt), postent_cmp);
@@ -3671,8 +3779,29 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                     fx_blit_gouraud_tri(fb, fp->x[0], fp->y[0], fp->c[0],
                                        fp->x[1], fp->y[1], fp->c[1],
                                        fp->x[2], fp->y[2], fp->c[2],
-                                       fp->kind, fp->depthM,
-                                       R->opts.ps1, R->dither);
+                                       fp->kind, R->opts.ps1, R->dither);
+            }
+            continue;
+        }
+        if (post[bi].kind == 8) {  /* W89: the DR ripple mesh/sprite quad */
+            if (post[bi].tri0 >= 0 && post[bi].tri0 < g_nFxWater) {
+                const FxWaterQuad *w = &g_fxWater[post[bi].tri0];
+                unsigned short tile[32][32];
+                fx_water_static_tile(w->sel, w->mesh, tile);
+                fx_blit_water_quad(fb, w->sx, w->sy, tile,
+                                   w->u0, w->v0, w->u1, w->v1,
+                                   w->r, w->g, w->b, w->abr,
+                                   R->opts.ps1, R->dither);
+            }
+            continue;
+        }
+        if (post[bi].kind == 9) {  /* W89: the school water sheet quad */
+            if (post[bi].tri0 >= 0 && post[bi].tri0 < g_nFxSheet) {
+                const FxSheetQuad *w = &g_fxSheet[post[bi].tri0];
+                fx_blit_wsheet_q4(fb, w->sx, w->sy, w->clutRow,
+                                  w->u0, w->v0, w->u1, w->v1,
+                                  w->cr, w->cg, w->cb,
+                                  R->opts.ps1, R->dither);
             }
             continue;
         }
@@ -3899,16 +4028,16 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
      * the sprites at the FRONT OT slots (org[1], depth_ot+7). In the PoC
      * the whole flare paint happens here — after the mesh OT walk, before
      * the brightness overlay — which preserves the engine's LAYERING
-     * (flare sprites paint OVER the scene). Water shimmer quads ride
-     * org[641]/org[639] = behind the brightness overlay, over geometry:
-     * drawn here as well (the PoC OT is depth-sorted only for meshes).
+     * (flare sprites paint OVER the scene).
+     * W89 (item 3 of the W88 §9 list): the WATER half no longer paints
+     * here. The caustic ring/glint ride the walk at their fixed buckets
+     * 641/639 (kind 6, v43) and the ripple/sheet prims at their biased
+     * water buckets (kinds 8/9, collected in the func_8005E89C phase) —
+     * ordered against the meshes by the engine's whole-prim OT rule, no
+     * per-pixel fb->z gates. Only the FLARE sprites remain a post-walk
+     * paint = the engine's front slot (org[1] chain, lens_flare.c:328).
      * All gated by the GLB's SH1X v3 fields (absent = off).            */
     fx_pass(fb, R, cam);
-    /* v32 (S18): the water FX pass (the map5_s00 ripple mesh/sprites +
-     * the map1_s02 waterfall droplets) — drawn after the flare pass,
-     * before the brightness overlay (the engine draws the water
-     * particles in the env-effect dispatch, over geometry). */
-    sh1x_water_fx_draw(fb, R, cam);
     /* W87-B: the LIGHT OVERLAY under stage — the 48 subtractive G4
      * rings + the 16 F4 border edges (engine org[1], light_overlap.c:
      * 368-387 under the tpages[0] SUBTRACTIVE DR) — painted OVER the

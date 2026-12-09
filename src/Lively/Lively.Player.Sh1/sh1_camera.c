@@ -41,7 +41,16 @@ static double cam_angle_at(double t, double a0, double w, double dir,
     /* pingPong */
     double k = floor(x / span);
     double r = x - k * span;
-    return (fmod(fmod((long long)k, 2.0) + 2.0, 2.0) == 0.0) ? min + r : max - r;
+    /* W89-C: the twin's parity test is the NUMBER k % 2 (camtrack.html:6698
+     * `((k % 2) + 2) % 2 === 0` — JS % on a number = fmod, no narrowing).
+     * The old (long long)k cast is UB for |k| >= 2^63 (C11 6.3.1.4 — a
+     * hostile bounded track: yawSpeedDegS 1e30 over a 1e-7-deg span puts
+     * k ~ 1e37; the same W63-f2/W87-E2 float-cast-overflow class) while
+     * the pure-double fmod is defined everywhere and is the exact JS
+     * semantics: identical for every in-range k (k is integral, fmod
+     * returns its exact parity; any integer-valued double >= 2^53 is an
+     * even multiple of 2 -> fmod 0, both forms).                      */
+    return (fmod(fmod(k, 2.0) + 2.0, 2.0) == 0.0) ? min + r : max - r;
 }
 
 /* ---- uniform Catmull-Rom + arc-length table (camdat constants) -------- */

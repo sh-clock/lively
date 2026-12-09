@@ -200,6 +200,59 @@ static void frame_interlace_weave_release(Frame *out) {
     out->rgb = NULL; out->z = NULL;
 }
 
+/* ---- W89: THE COMBINED 480i + 4:3 PRESENTATION (--interlace --aspect43) ----
+ * W80 fixed the field geometry (the block above); this block derives the
+ * 4:3 pixel geometry of its three PNG outputs — the residual the W80
+ * landing documented ("combining them needs its own 480i resampler",
+ * sh1_main.c) is closed by it.
+ *
+ * THE DISPLAYED IMAGE IS THE WEAVE. Swanstation's interlaced scanout never
+ * presents a lone field: CopyOut15Bit(interlaced=true) writes each VSync's
+ * field into a DOUBLE-HEIGHT display texture at the field's own parity
+ * rows — `dst_ptr = m_display_texture_buffer.data() + (field != 0 ?
+ * dst_stride : 0)` (gpu_sw.cpp:340), `rows = height >> interlaced_shift`
+ * with `dst_stride <<= interlaced_shift` (:350-351) — and the CRTC sizes
+ * that texture at the visible raster DOUBLED: `cs.display_height =
+ * (vertical_visible_end - vertical_visible_start) << height_shift`
+ * (gpu.cpp:714-715; the NTSC active raster is 240 lines — gpu.h:55
+ * NTSC_VERTICAL_ACTIVE_START 16 / NTSC_VERTICAL_ACTIVE_END 256 — so the
+ * 480i texture is 480 rows). The host stretches the whole texture into
+ * the window (host_display.cpp:86-138 CalculateDrawRect), whose aspect is
+ * the Native/Auto (visible/NTSC_ACTIVE)*(4/3) = 4:3 (gpu.cpp:513-539).
+ * The image on the emulated 4:3 screen is therefore exactly the PoC's
+ * 448-row weave — both fields at their VRAM-row parity — filling the 4:3
+ * raster (the W78 "content fills the canvas" convention, the same choice
+ * the 224-row progressive presentation made).
+ *
+ * THE PIXEL GEOMETRY (two PARs, one resampler):
+ *   weave: w x 2h = 320x448 storage over the 4:3 raster ->
+ *          PAR = (4/3)/(320/448) = 1.8667 — every VRAM pixel 1.8667x
+ *          WIDER than tall: exactly HALF the height of the 240p pixel
+ *          (0.9333 = (4/3)/(320/224); the same column width, one
+ *          scanline instead of the double-strike pair). At the default
+ *          640x480 canvas: x 640/320 = 2.0, y 480/448 = 1.0714.
+ *   field: the 224-line scanout is a full-raster image (every other VRAM
+ *          row — gpu_sw.cpp:592-609), so it presents at the 240p PAR
+ *          0.9333: the exact W78 mapping (x 2.0 / y 2.1428 at 640x480).
+ * frame_scale_nearest is SIZE-driven (out (X,Y) <- src (floor(X*w/outW),
+ * floor(Y*h/outH))), so feeding it the field and the weave Frames IS the
+ * field-geometry-aware 480i resampler — the geometry lives in the sizes.
+ *
+ * THE STATIC IDENTITY (the exactness proof): two passes with identical
+ * content put frame row i on weave rows 2i and 2i+1, and
+ * floor(floor(Y*448/480)/2) = floor(Y*224/480) (floor(floor(2x)/2) =
+ * floor(x)) — so the combined weave presentation of a static pair is
+ * PIXEL-IDENTICAL to the plain W78 presentation of the same frame. A
+ * static two-shot run must md5-match a plain --aspect43 shot (the W89
+ * verification does exactly that).
+ *
+ * (The game's wider 480i screens present through the same size-driven
+ * mapping at their own PAR — the 640x448 Konami logo (b_konami.c:33) at
+ * (4/3)/(640/448) = 0.9333, the 512x448 credits (credits.c:215) at
+ * (4/3)/(512/448) = 1.1667; the PoC's engine raster is 320x224, so its
+ * weave is always the 320x448 item-screen geometry, item_screens_2.c:
+ * 115-117 Screen_Init(SCREEN_WIDTH, true) over the 448-row buffer.)    */
+
 typedef struct {
     int ps1;            /* GTE integer snap + affine UV + 15-bit   */
     int dither;         /* ordered dither when quantizing     */

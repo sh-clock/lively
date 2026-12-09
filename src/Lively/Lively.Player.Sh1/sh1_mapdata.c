@@ -488,7 +488,15 @@ static void sh1x_mapdata_parse(Sh1x *sx, const JValue *sh) {
             if (o->charaId > 0) {
                 o->charaIdEffective = o->charaId;
             } else {
-                const char *g = md->groupIds[o->group < SH1X_MAX_CHARA_GROUPS
+                /* W89-e: the group index guard must reject NEGATIVES too —
+                 * a hostile GLB's charaSpawns[].group of -1 passed the old
+                 * `group < SH1X_MAX_CHARA_GROUPS` test and read
+                 * groupIds[-1] (an OOB read INSIDE Sh1xMapData — garbage
+                 * chars, then sh1x_chara_id's -1 -> 0; the W72 hostile-GLB
+                 * guard class). The ripper only emits 0/1 (the [2][16]
+                 * charaSpawnInfos flattening), so no real file changes. */
+                const char *g = md->groupIds[(o->group >= 0 &&
+                                              o->group < SH1X_MAX_CHARA_GROUPS)
                                                  ? o->group : 0];
                 int gid = sh1x_chara_id(g);
                 o->charaIdEffective = (signed char)(gid < 0 ? 0 : gid);

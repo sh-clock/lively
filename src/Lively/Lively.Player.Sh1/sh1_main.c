@@ -31,10 +31,36 @@ static int g_interlace = 0;                 /* W80: the 480i presentation
  * frame, also written as the 448-row weave `<base>_480i.png` (the
  * emulator's interlaced output).  The displayed-field parity toggles
  * per written frame (gpu.cpp:933-937), so a two-shot run at
- * consecutive engine ticks renders the odd/even pair; two flags stay
- * mutually exclusive (--aspect43 presents the 240p pixel aspect,
- * --interlace the 480i field geometry — combining them needs its own
- * 480i resampler, out of this wave's scope).                      */
+ * consecutive engine ticks renders the odd/even pair.  W89: the flags
+ * now COMBINE — with --aspect43 every interlace PNG goes through the
+ * 4:3 resampler (the fields at the 240p pixel aspect 0.9333, the weave
+ * at the 480i pixel aspect (4/3)/(320/448) = 1.8667 — the emulator's
+ * double-height interlaced display texture stretched to the 4:3
+ * window; the full derivation at the W89 block, sh1_raster.c).       */
+/* W89: write ONE presented PNG — `src` nearest-scaled onto the
+ * g_presentW x g_presentH 4:3 canvas by the W78 resampler. Under
+ * --interlace the src is the field scanout (the 240p pixel aspect) or
+ * the 448-row weave (the 480i pixel aspect) — the size-driven mapping
+ * IS the field geometry (the W89 block, sh1_raster.c). Falls back to
+ * the raw src on allocation/scale failure (the W80-a2 contract).   */
+static int write_presented_png(const char *path, const Frame *src) {
+    uint8_t *rgb = (uint8_t *)malloc((size_t)g_presentW * (size_t)g_presentH * 3);
+    if (!rgb) {
+        fprintf(stderr, "present: out of memory for the %dx%d 4:3 canvas\n",
+                g_presentW, g_presentH);
+        return write_png_rgb(path, src->rgb, src->w, src->h);
+    }
+    if (!frame_scale_nearest(src, g_presentW, g_presentH, rgb)) {   /* W80-a2 */
+        fprintf(stderr, "present: 4:3 scale failed (%dx%d <- %dx%d) — "
+                "writing the raw render\n", g_presentW, g_presentH, src->w, src->h);
+        free(rgb);
+        return write_png_rgb(path, src->rgb, src->w, src->h);
+    }
+    int ok = write_png_rgb(path, rgb, g_presentW, g_presentH);
+    free(rgb);
+    return ok;
+}
+
 static int write_frame_png(const char *path, const Frame *fb) {
     if (g_interlace) {
         int field = frame_interlace_blit(fb);
@@ -55,7 +81,13 @@ static int write_frame_png(const char *path, const Frame *fb) {
         }
         snprintf(fpath, sizeof(fpath), "%s_%s.png", base,
                  field ? "odd" : "even");
-        int ok = write_png_rgb(fpath, fld.rgb, fld.w, fld.h);
+        /* W89: combined mode — the field presents at the 240p pixel
+         * aspect (a 224-line scanout is a full-raster image; the same
+         * mapping as --aspect43 alone, so a static pair md5-matches a
+         * plain W78 shot) */
+        int ok = (g_presentW > 0 && g_presentH > 0)
+            ? write_presented_png(fpath, &fld)
+            : write_png_rgb(fpath, fld.rgb, fld.w, fld.h);
         free(fld.rgb); free(fld.z);
         if (!ok) { fprintf(stderr, "failed to write %s\n", fpath); return 0; }
         if (field == 0) {
@@ -66,7 +98,13 @@ static int write_frame_png(const char *path, const Frame *fb) {
             Frame wv;
             if (frame_interlace_weave(&wv)) {
                 snprintf(fpath, sizeof(fpath), "%s_480i.png", base);
-                ok = write_png_rgb(fpath, wv.rgb, wv.w, wv.h);
+                /* W89: combined mode — the weave presents at the 480i
+                 * pixel aspect (4/3)/(320/448) = 1.8667, the emulator's
+                 * double-height interlaced display texture stretched to
+                 * the 4:3 window (the W89 block, sh1_raster.c) */
+                ok = (g_presentW > 0 && g_presentH > 0)
+                    ? write_presented_png(fpath, &wv)
+                    : write_png_rgb(fpath, wv.rgb, wv.w, wv.h);
                 frame_interlace_weave_release(&wv);
                 if (!ok) { fprintf(stderr, "failed to write %s\n", fpath); return 0; }
             }
@@ -75,21 +113,7 @@ static int write_frame_png(const char *path, const Frame *fb) {
     }
     if (g_presentW <= 0 || g_presentH <= 0)
         return write_png_rgb(path, fb->rgb, fb->w, fb->h);
-    uint8_t *rgb = (uint8_t *)malloc((size_t)g_presentW * (size_t)g_presentH * 3);
-    if (!rgb) {
-        fprintf(stderr, "present: out of memory for the %dx%d 4:3 canvas\n",
-                g_presentW, g_presentH);
-        return 0;
-    }
-    if (!frame_scale_nearest(fb, g_presentW, g_presentH, rgb)) {   /* W80-a2 */
-        fprintf(stderr, "present: 4:3 scale failed (%dx%d <- %dx%d) — "
-                "writing the raw render\n", g_presentW, g_presentH, fb->w, fb->h);
-        free(rgb);
-        return write_png_rgb(path, fb->rgb, fb->w, fb->h);
-    }
-    int ok = write_png_rgb(path, rgb, g_presentW, g_presentH);
-    free(rgb);
-    return ok;
+    return write_presented_png(path, fb);   /* W78 */
 }
 
 /* the 32bpp presentation for the window backend that cannot stretch (the
@@ -3088,12 +3112,11 @@ int main(int argc, char **argv) {
              * render (320x224 shown square-pixel, or 640x360 16:9) is the
              * NON-authentic presentation and stays available.            */
             aspect43 = 1;
-            if (g_interlace) {
-                fprintf(stderr, "--aspect43 and --interlace are mutually exclusive "
-                        "(the 240p pixel aspect vs the 480i field geometry; "
-                        "a combined 480i 4:3 resampler is out of scope)\n");
-                return 1;
-            }
+            /* W89: --aspect43 + --interlace now COMBINE (the 480i 4:3
+             * resampler — the fields present at the 240p pixel aspect,
+             * the 448-row weave at the 480i pixel aspect 1.8667; the
+             * derivation at the W89 block, sh1_raster.c). The old
+             * mutual exclusion ("out of this wave's scope") is gone. */
             if (i + 1 < argc && isdigit((unsigned char)argv[i + 1][0])) {
                 if (!cli_int(argv[++i], &presentW)) {            /* V41 (E-8) */
                     fprintf(stderr, "bad --aspect43 width (not a number: '%s')\n", argv[i]);
@@ -3119,14 +3142,11 @@ int main(int argc, char **argv) {
              * `<base>_even.png` / `<base>_odd.png` (every other VRAM row,
              * named by the drawn field's parity); each even-field pass
              * completes a full interlaced frame, also written as the
-             * 448-row weave `<base>_480i.png`. See the full model +
-             * citations at frame_interlace_blit (sh1_raster.c). */
-            if (aspect43) {
-                fprintf(stderr, "--aspect43 and --interlace are mutually exclusive "
-                        "(the 240p pixel aspect vs the 480i field geometry; "
-                        "a combined 480i 4:3 resampler is out of scope)\n");
-                return 1;
-            }
+             * 448-row weave `<base>_480i.png`. Two shots at consecutive
+             * ticks render the ODD/EVEN pair; W89: COMBINES with
+             * --aspect43 (every interlace PNG presented onto the 4:3
+             * canvas — the weave at the 480i pixel aspect). See the full
+             * model + citations at frame_interlace_blit (sh1_raster.c). */
             g_interlace = 1;
         }
         else if (!strcmp(a, "--ps1") || !strcmp(a, "--wobble")) {
@@ -4043,7 +4063,11 @@ int main(int argc, char **argv) {
                    "                   2.0, y 480/224 = 2.1428), or W x W*3/4 (W a\n"
                    "                   multiple of 4). Applies to --shot/--r2shot/\n"
                    "                   --save-final/the S key AND the realtime window\n"
-                   "                   (default client 960x720)\n"
+                   "                   (default client 960x720). W89: COMBINES with\n"
+                   "                   --interlace — every interlace PNG presented\n"
+                   "                   onto the 4:3 canvas (the fields at the 240p\n"
+                   "                   pixel aspect, the 448-row weave at the 480i\n"
+                   "                   pixel aspect (4/3)/(320/448) = 1.8667)\n"
                    "  --interlace       W80: THE AUTHENTIC 480i INTERLACED PRESENTATION\n"
                    "                   (OPT-IN — the rooms are progressive 240p,\n"
                    "                   game_main.c:81). SH1's interlaced screens (the\n"
@@ -4061,8 +4085,14 @@ int main(int argc, char **argv) {
                    "                   and each even-field pass completes the\n"
                    "                   448-row interlaced frame, also written as\n"
                    "                   <base>_480i.png. Two shots at consecutive\n"
-                   "                   ticks render the ODD/EVEN pair; mutually\n"
-                   "                   exclusive with --aspect43\n"
+                   "                   ticks render the ODD/EVEN pair; W89:\n"
+                   "                   COMBINES with --aspect43 — the fields\n"
+                   "                   present at the 240p pixel aspect (the same\n"
+                   "                   mapping as --aspect43 alone), the weave at\n"
+                   "                   the 480i pixel aspect (4/3)/(320/448) =\n"
+                   "                   1.8667 (x 2.0 / y 1.0714 at 640x480 — the\n"
+                   "                   emulator's double-height interlaced display\n"
+                   "                   texture stretched to the 4:3 window)\n"
                    "  --ps1            PSX look (ON by default): the GTE fixed-point\n"
                    "                   vertex transform (the console's own\n"
                    "                   arithmetic: UNR reciprocal + s16 1.3.12\n"
@@ -4276,22 +4306,40 @@ int main(int argc, char **argv) {
         printf("note: --far-watch/--door-rail run the per-tick camera (--vcam implied)\n");
     }
 
-    /* ---- W78: resolve --aspect43 — the authentic PS1 4:3 presentation ----
-     * The render locks to the engine-native raster (the flag's contract:
-     * it presents the 320x224 frame); a conflicting explicit --res is a
-     * clean error (never a silent override). The 4:3 canvas is width x
-     * width*3/4 (640x480 by default). The window default becomes 4:3 too
-     * (960x720: the backends stretch the frame to the client rect — x3.0 /
-     * y3.214, the same pixel aspect as the PNG); an explicit non-4:3
-     * --window-size is kept and reported (the frame follows the client). */
-    if (aspect43) {
-        if (resExplicit && (w != 320 || h != 224)) {
+    /* ---- W78/W80/W89: resolve the presentation flags ----
+     * Both --aspect43 and --interlace lock the render to the engine-native
+     * 320x224 raster (the PS1 framebuffer); a conflicting explicit --res is
+     * a clean error — checked ONCE here against the CLI value, BEFORE
+     * either block forces w/h (with both flags given, the --aspect43
+     * wording applies: it is the flag that presents). The two flags now
+     * COMBINE (W89): the 4:3 resampler presents every interlace PNG.
+     *
+     * W78 --aspect43: the 4:3 canvas is width x width*3/4 (640x480 by
+     * default). The window default becomes 4:3 too (960x720: the backends
+     * stretch the frame to the client rect — x3.0 / y3.214, the same
+     * pixel aspect as the PNG); an explicit non-4:3 --window-size is kept
+     * and reported (the frame follows the client).
+     *
+     * W80 --interlace: the interlaced presentation renders the
+     * engine-native 320x224 raster (the game's own interlaced screens
+     * draw the 448-row framebuffer as 224-line fields — the projection
+     * geometry stays the room's own). The 320x448 weave is the interlaced
+     * frame geometry (VRAM rows 32..479); the field PNGs are the
+     * per-VSync displays.                                          */
+    if ((aspect43 || g_interlace) && resExplicit && (w != 320 || h != 224)) {
+        if (aspect43) {
             fprintf(stderr, "bad --aspect43 with --res %dx%d: the 4:3 presentation "
                     "renders the engine-native 320x224 raster (the PS1 framebuffer) "
                     "and scales ONLY the presentation — drop --res (a --res render "
                     "is the NON-authentic presentation)\n", w, h);
-            return 1;
+        } else {
+            fprintf(stderr, "bad --interlace with --res %dx%d: the 480i presentation "
+                    "renders the engine-native 320x224 raster and presents the "
+                    "interlaced field pair — drop --res\n", w, h);
         }
+        return 1;
+    }
+    if (aspect43) {
         w = 320; h = 224;
         g_presentW = presentW;
         g_presentH = presentW * 3 / 4;
@@ -4310,21 +4358,7 @@ int main(int argc, char **argv) {
                (4.0 / 3.0) / (320.0 / 224.0), (240.0 / 224.0 - 1.0) * 100.0,
                winW, winH);
     }
-
-    /* ---- W80: resolve --interlace — the authentic 480i presentation ----
-     * Like --aspect43 the interlaced presentation renders the
-     * engine-native 320x224 raster (the game's own interlaced screens
-     * draw the 448-row framebuffer as 224-line fields — the projection
-     * geometry stays the room's own); a conflicting explicit --res is
-     * a clean error. The 320x448 weave is the interlaced frame geometry
-     * (VRAM rows 32..479); the field PNGs are the per-VSync displays. */
     if (g_interlace) {
-        if (resExplicit && (w != 320 || h != 224)) {
-            fprintf(stderr, "bad --interlace with --res %dx%d: the 480i presentation "
-                    "renders the engine-native 320x224 raster and presents the "
-                    "interlaced field pair — drop --res\n", w, h);
-            return 1;
-        }
         w = 320; h = 224;
         frame_interlace_reset();
         printf("[interlace] W80: the authentic 480i presentation — render 320x224 "
@@ -4333,6 +4367,28 @@ int main(int argc, char **argv) {
                "every-other-row scanout, swanstation gpu.cpp:933-957 / gpu_sw."
                "cpp:344-360/:592-609); each even-field pass completes the "
                "448-row interlaced frame (<base>_480i.png)\n");
+        if (g_presentW > 0 && g_presentH > 0) {
+            /* W89: the combined 480i + 4:3 presentation. The fields
+             * present at the 240p pixel aspect (a 224-line scanout is a
+             * full-raster image — the same mapping as --aspect43 alone);
+             * the weave at the 480i pixel aspect (4/3)/(320/448) = 1.8667
+             * — each VRAM row one scanline, exactly half the height of
+             * the 240p pixel. The weave is what the emulator's 4:3
+             * window shows (the double-height interlaced display
+             * texture, gpu_sw.cpp:337-360 + gpu.cpp:714-715; the W89
+             * block, sh1_raster.c, has the full derivation).            */
+            printf("[interlace+aspect43] W89: the combined 480i 4:3 presentation — "
+                   "fields %dx%d <- 320x224 (x%.4f / y%.4f, pixel aspect 0.9333), "
+                   "weave %dx%d <- 320x448 (x%.4f / y%.4f, pixel aspect "
+                   "(4/3)/(320/448) = %.4f — the 480i pixels are half as tall as "
+                   "the 240p ones); a static field pair md5-matches the plain "
+                   "--aspect43 presentation of the same frame\n",
+                   g_presentW, g_presentH,
+                   (double)g_presentW / 320.0, (double)g_presentH / 224.0,
+                   g_presentW, g_presentH,
+                   (double)g_presentW / 320.0, (double)g_presentH / 448.0,
+                   (4.0 / 3.0) / (320.0 / 448.0));
+        }
     }
 
     /* ---- v8: --listmodes — the complete world-mode inventory ---- */
@@ -5510,12 +5566,31 @@ int main(int argc, char **argv) {
          * v49 and the mesh light ignored it; the unified ONE-light anchor
          * resolves it ONCE here, engine->glTF flip (x,-y,-z) as the old
          * anchor did). The EXTRAs stay the UNBIASED verbatim attribs on
-         * the GLB side; this is the consumer-side resolution.          */
+         * the GLB side; this is the consumer-side resolution.
+         * W89-f (fx audit): the ENGINE quantizes the local offset onto the
+         * s16 Q8 lattice BEFORE the bone-frame rotation — Gfx_Flashlight
+         * PositionUpdate's bone branch (bodyprog_80055028.c:265-274):
+         * tempSvec = Q12_TO_Q8(posX/Y/Z) (the Q12 literal >>4), then the
+         * rotated result stores Q8_TO_Q12 (<<4). Game_FlashlightAttribsSet's
+         * Q12(-0.08f/-0.28f/0.12f) = (-327,-1146,491) therefore lands on the
+         * exact (-21,-72,30) Q8 lattice the SH_HARRY_OFF_GLTF default
+         * constants carry (sh1_env.c:729-733) — the GLB emits the verbatim
+         * float attribs in EVERY room (ipd2gltf.py:7293), so resolving them
+         * through the SAME chain (TO_FIXED trunc -> >>4 floor -> the
+         * (x,-y,-z) axis flip) keeps the anchor on the engine lattice; the
+         * pre-W89 raw-float form left it 0.5-1 Q8 count (2-3 mm) off for
+         * every rendered room. */
         if (!g_userLightHasOffset && sc.sh1x.hasUserLight) {
             g_userLightHasOffset = 1;
-            g_userLightOffset[0] = sc.sh1x.userLightOffset[0];
-            g_userLightOffset[1] = -sc.sh1x.userLightOffset[1];
-            g_userLightOffset[2] = -sc.sh1x.userLightOffset[2];
+            g_userLightOffset[0] =
+                (float)(((int)(sc.sh1x.userLightOffset[0] * 4096.0f)) >> 4)
+                * (1.0f / 256.0f);
+            g_userLightOffset[1] =
+                -(float)(((int)(sc.sh1x.userLightOffset[1] * 4096.0f)) >> 4)
+                * (1.0f / 256.0f);
+            g_userLightOffset[2] =
+                -(float)(((int)(sc.sh1x.userLightOffset[2] * 4096.0f)) >> 4)
+                * (1.0f / 256.0f);
         }
         sh_env_set_pair(&A.env, bootPair0, bootPair1);
         /* v9: mode-selection state — cursor at the boot pair; HUD default on */
@@ -5589,11 +5664,24 @@ int main(int argc, char **argv) {
     /* ---- engine snow/rain particles (map0_s00 / maps/particle.c 1:1) ---- */
     snow_init(&A.snow, &sc, track);
     /* v8: --weather N — the map-load recipe (Particle_EnvironmentSet(N,
-     * field_16=1) + the SystemUpdate case-0 sync + SnowInitialize): the
+     * field_16) + the SystemUpdate case-0 sync + SnowInitialize): the
      * INSTANT boot weather. (The W key runs the engine's full runtime
      * event recipe — map6_s00.c:184-186: EnvironmentSet(2,127) + the
-     * case-0 re-sync + SnowInit + D0B18 — with the sine cross-fade.)   */
-    if (bootWeather >= 0 && bootWeather != 2) {
+     * case-0 re-sync + SnowInit + D0B18 — with the sine cross-fade.)
+     * W89-e: the old `&& bootWeather != 2` skip was a v8 CLI-only quirk
+     * ("recipe 2 stays the map0 default") that DROPPED the arg1 side
+     * effect on a field16 != 1 room — the SAME class the W63 f1 fix
+     * removed from the S20 arm below (load_screen.c:36 applies
+     * particleEnviromentSet(field_17, field_16) UNCONDITIONALLY, and this
+     * CLI arm already passes the room's own envField16 for every other
+     * recipe). On ER03FD (f16=3 -> drawCase 3, the amber {64,32,16}
+     * SnowColor flake path) `--weather 2` — asking for exactly the room's
+     * own recipe — booted the map0 packing (2,1) -> drawCase 1 (the gray
+     * fog-graded path) and RENDERED DIFFERENTLY from the plain no-flag
+     * boot (A/B 506 pixel-bytes at t=3, --no-camdat-env); with the guard
+     * dropped the two boots are byte-identical, and field16==1 rooms
+     * (THRF9FD) are unchanged (snow_init's default IS (2,1)).   */
+    if (bootWeather >= 0) {
         particle_environment_set(&A.snow, bootWeather,
                        sc.sh1x.hasEnv ? sc.sh1x.envField16 : 1);
         A.snow.weatherSettings = (uint16_t)(A.snow.weatherBits >> 12);
@@ -6316,7 +6404,10 @@ int main(int argc, char **argv) {
         }
         printf("wrote %s (t=%.3f%s%s)\n", out, shots[i].t,
                ovr.useFixed ? " fixed-cam" : "",
-               g_presentW > 0 ? ", presented 4:3 (320x224 raster)" : "");
+               g_interlace ?
+                   (g_presentW > 0 ? ", presented 4:3 (480i fields+weave)" :
+                                    ", 480i fields+weave") :
+                   (g_presentW > 0 ? ", presented 4:3 (320x224 raster)" : ""));
         if (vcamOn) vcam_report(vcam_global(), stdout);   /* W82 audit line */
     }
     if (fpDump) fclose(fpDump);

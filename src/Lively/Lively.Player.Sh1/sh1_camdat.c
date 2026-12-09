@@ -256,10 +256,29 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
     snprintf(t->name, sizeof(t->name), "%s", jstr(raw, "name", ""));
     /* v31 (audit D-2): the per-track weatherTarget (the camtrack editor's
      * trackToJSON writes it; sanitizeTrack clamps 0..8 like the model-level
-     * env one). Absent (or non-number) -> -1: no weather transition.  */
+     * env one). Absent (or non-number) -> -1: no weather transition.
+     * W89-C (the W87-H REAL-BUT-UNFIXED-1 engine fix, the W86-d fixCam
+     * class): the editor twin's gate is present + typeof number + isFinite
+     * (camtrack.html:7393-7394
+     * `tr.weatherTarget = raw.weatherTarget != null &&
+     *    typeof raw.weatherTarget === 'number' && isFinite(raw.weatherTarget)
+     *    ? Math.max(-1, Math.min(8, raw.weatherTarget | 0)) : null`) — a
+     * hand-edited "weatherTarget": 1e999 (JSON -> strtod inf, JV_NUM) is
+     * DROPPED there (the track inherits models[].env.weatherTarget) while
+     * the old JV_NUM-only gate took it: jint32(inf) = js_toint32(inf) = 0
+     * (the ECMA-262 ToInt32 rule, sh1_json.c:288-296) clamped to 0, so the
+     * engine armed a D0B18(0) transition-to-NONE against the SAME file the
+     * editor previews with the inherited env weather. Drop the non-finite
+     * exactly like the fixCam isFinite rule below (well-formed camdats
+     * never carry it; finite values map identically). NOTE: the ENV-level
+     * weatherTarget has NO isFinite on EITHER side (the editor's
+     * sanitizeEnv num() gate is typeof-number only, camtrack.html:7286;
+     * both coerce inf to 0) — parity holds there; the track-level field
+     * is the only divergent one.                                        */
     t->weatherTarget = -1;
     if (jget(raw, "weatherTarget") &&
-        jget(raw, "weatherTarget")->type == JV_NUM) {
+        jget(raw, "weatherTarget")->type == JV_NUM &&
+        isfinite(jget(raw, "weatherTarget")->num)) {
         int v = jint32(raw, "weatherTarget", -1);
         /* V53: -1 = no transition (the absent semantics, kept for a
          * present -1 too — the same rule as the env-level field)     */

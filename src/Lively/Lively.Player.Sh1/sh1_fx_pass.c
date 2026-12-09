@@ -18,9 +18,12 @@ static void fx_pass(Frame *fb, const Renderer *R, const CamPose *cam) {
      * to fx_lens_exec/fx_water_zone_collect — called BEFORE the OT walk
      * exactly like the engine (shLensFlareExec runs INSIDE WorldGfx_
      * 2dEffectsDraw, draw.c:431-446, before the GPU walk). fx_pass now
-     * paints only the POST-WALK half: the fb->z occlusion probe, the
-     * rate easing and shLensFlareDraw's sprites (the FRONT OT slots —
-     * drawn LAST over everything). */
+     * paints only the POST-WALK half: the fb->z occlusion probe (the
+     * engine's VRAM readback model — the ONE fb->z read that remains;
+     * the per-pixel DRAW gates are retired, W89 item 3 of the W88 §9
+     * list), the rate easing and shLensFlareDraw's sprites (the FRONT
+     * OT slots — drawn LAST over everything, the engine's org[1]
+     * chain, lens_flare.c:328). */
     const int scale = fb->w / 320 > 0 ? fb->w / 320 : 1;
     /* V43 E-14-3: the vertical factor is fb->h/224 — the flare-sprite
      * screen Ys are ENGINE 224-row px (shLensFlareEffect_Draw's
@@ -128,8 +131,11 @@ static void fx_pass(Frame *fb, const Renderer *R, const CamPose *cam) {
      * own in-game behavior for the emulated object (Harry's flashlight:
      * the flare only when center_visible — the >=75deg seed +
      * readback chain) is preserved exactly. Quad 3 + the ghosts +
-     * streaks are rate-scaled (0 when not visible) — unaffected. */
-    float flareGate = -1.0f;               /* visible: paint in front  */
+     * streaks are rate-scaled (0 when not visible) — unaffected.
+     * W89 (item 3): with the per-pixel gates retired, ALL the flare
+     * sprites paint at the front slot (the engine's org[1] chain,
+     * lens_flare.c:328 — the PoC's post-walk fx_pass position, the
+     * same layering over the OT-walked scene). */
     if (!visF) {
         /* V53: the occluded branch does not draw (see above); quad 3 +
          * the ghosts/streaks below stay rate-scaled (front_ot through
@@ -154,7 +160,7 @@ static void fx_pass(Frame *fb, const Renderer *R, const CamPose *cam) {
             FX_TO_PX(scrX + ox - half), FX_TO_PY(scrY + oy + half),
             FX_TO_PX(scrX + ox + half), FX_TO_PY(scrY + oy + half),
             (const unsigned char *)kFlareCore, 64, 64, kFlareClutCore,
-            prim, prim, prim, flareGate, 1, R->opts.ps1, R->dither);
+            prim, prim, prim, 1, R->opts.ps1, R->dither);
     }
     /* core quad 2: fixed color 0x10, half-size 11 (lens_flare.c:338-365) */
     fx_blit_sprite_quad(fb,
@@ -163,7 +169,7 @@ static void fx_pass(Frame *fb, const Renderer *R, const CamPose *cam) {
         FX_TO_PX(scrX - 11), FX_TO_PY(scrY + 11),
         FX_TO_PX(scrX + 11), FX_TO_PY(scrY + 11),
         (const unsigned char *)kFlareCore, 64, 64, kFlareClutCore,
-        0x10, 0x10, 0x10, flareGate, 1, R->opts.ps1, R->dither);
+        0x10, 0x10, 0x10, 1, R->opts.ps1, R->dither);
     }   /* V53: end of the visible-branch core quads                   */
     /* core quad 3 (lens_flare.c:367-396): grey min(rate*2,1)*48, offset
      * hensin*9/2? engine FP_MULTIPLY(hensin, 9, Q12_SHIFT-1) = h*9/2   */
@@ -179,7 +185,7 @@ static void fx_pass(Frame *fb, const Renderer *R, const CamPose *cam) {
             FX_TO_PX(scrX + ox - half), FX_TO_PY(scrY + oy + half),
             FX_TO_PX(scrX + ox + half), FX_TO_PY(scrY + oy + half),
             (const unsigned char *)kFlareCore, 64, 64, kFlareClutCore,
-            prim, prim, prim, 0.0f, 1, R->opts.ps1, R->dither);
+            prim, prim, prim, 1, R->opts.ps1, R->dither);
     }
 
     if (nowRate != 0) {
@@ -220,7 +226,7 @@ static void fx_pass(Frame *fb, const Renderer *R, const CamPose *cam) {
             fx_blit_sprite_quad(fb, cxp[0], cyp[0], cxp[1], cyp[1],
                                 cxp[2], cyp[2], cxp[3], cyp[3],
                                 (const unsigned char *)kFlareStreak, 32, 32,
-                                kFlareClutStreak, prim, prim, prim, 0.0f, 1,
+                                kFlareClutStreak, prim, prim, prim, 1,
                                 R->opts.ps1, R->dither);
         }
 
@@ -238,7 +244,7 @@ static void fx_pass(Frame *fb, const Renderer *R, const CamPose *cam) {
                 FX_TO_PX(px + half), FX_TO_PY(py + half),
                 (const unsigned char *)kFlareGhost, 64, 64, kFlareClutGhost,
                 fx_q12_mul(nowRate, 32), fx_q12_mul(nowRate, 48),
-                fx_q12_mul(nowRate, 32), 0.0f, 1, R->opts.ps1, R->dither);
+                fx_q12_mul(nowRate, 32), 1, R->opts.ps1, R->dither);
         }
         /* ghost 2 (lens_flare.c:462-475): RGB ((u32)now*7)>>9,
          * ((u32)now*19)>>11, Q12_MULT(now,24) — M1: the v30 blue had the
@@ -258,7 +264,7 @@ static void fx_pass(Frame *fb, const Renderer *R, const CamPose *cam) {
                 FX_TO_PX(px - half), FX_TO_PY(py + half),
                 FX_TO_PX(px + half), FX_TO_PY(py + half),
                 (const unsigned char *)kFlareGhost, 64, 64, kFlareClutGhost,
-                r, g, b, 0.0f, 1, R->opts.ps1, R->dither);
+                r, g, b, 1, R->opts.ps1, R->dither);
         }
         /* ghost 3 (lens_flare.c:477-487): RGB (u32)now>>6,
          * Q12_MULT(now,24), ((u32)now*47)>>11 — M1: the v30 green had
@@ -277,11 +283,12 @@ static void fx_pass(Frame *fb, const Renderer *R, const CamPose *cam) {
                 FX_TO_PX(scrX - 10), FX_TO_PY(scrY + 10),
                 FX_TO_PX(scrX + 10), FX_TO_PY(scrY + 10),
                 (const unsigned char *)kFlareGhost3, 64, 64, kFlareClutCore,
-                r, g, b, 0.0f, 2, R->opts.ps1, R->dither);
+                r, g, b, 2, R->opts.ps1, R->dither);
         }
     }
-    /* V42 C-2: visF now drives the occluded-branch depth gate above
-     * (the engine's 3-way core-quad placement) — no longer discarded. */
+    /* W89 (item 3): visF decides only WHICH sprites the engine draws
+     * (the V53 carrier-body model); no depth gate exists anywhere in
+     * the flare chain any more. */
     #undef FX_TO_PX
     #undef FX_TO_PY
 }

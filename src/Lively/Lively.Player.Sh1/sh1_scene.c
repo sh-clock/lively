@@ -1537,11 +1537,10 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                 /* W89 F-F hardening: clamp lensFlareIdx to the engine's
                  * e_LensFlareType range 0..5 (0 Default | 1 Custom |
                  * 2..5 Preset1..4 — the enum the --lensflare CLI guards,
-                 * sh1_main.c:3232-3239: out-of-range is rejected there;
-                 * a hand-edited GLB must not flow an out-of-range type
-                 * past this parse, so out-of-range folds to 0 like the
-                 * CLI's "bad --lensflare (0..5)" reject -> Default).
-                 * The PoC twin commit: 11dcd45 (audit/w89-otwalk). */
+                 * sh1_main.c:1847-1853: out-of-range is rejected there;
+                 * a hand-edited GLB must not index past the flare tables
+                 * here, so out-of-range folds to 0 like the CLI's "bad
+                 * --lensflare (0..5)" reject -> Default). */
                 fc->lensFlareIdx = jint(c, "lensFlareIdx", 0);
                 if (fc->lensFlareIdx < 0 || fc->lensFlareIdx > 5)
                     fc->lensFlareIdx = 0;
