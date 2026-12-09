@@ -2222,6 +2222,24 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                      * the next switch's scene_free handles the merged
                      * items identically to the boot path's shutdown.)    */
                     sh1x_load_neighbors((Scene *)A->R.sc, path);
+                    /* W89-j (fixCam parity): the boot resolves the new
+                     * camdat's per-track fixCam references against the
+                     * BOOTED GLB's SH1X.cameras right after both loads
+                     * (sh1_main.c boot: camdat_resolve_fixcams patches
+                     * position/yaw/pitch/fov IN PLACE — "called by the
+                     * boot paths right after the scene AND the camdat
+                     * are loaded ... so every track is patched in
+                     * place", sh1_camdat.c:684-700). The switch binds a
+                     * NEW camdat to a NEW room and never re-resolved, so
+                     * a fixCam track kept its AUTHORED fallback fields
+                     * instead of the game's own fixed-angle camera —
+                     * switch != fresh boot of the room (latent on the
+                     * shipped corpus: its camdat carries 0 fixCam
+                     * tracks; live for any camdat the editor exports
+                     * fixCam refs into). Same point in the order as the
+                     * boot: after the load, before the track pointer. */
+                    camdat_resolve_fixcams((Camdat *)A->cd,
+                                           &((Scene *)A->R.sc)->sh1x);
                     A->track = &A->cd->tracks[A->cd->activeTrack];
                     A->play.t = 0; A->play.sessionT = 0;
                     A->play.speed = 1.0;
