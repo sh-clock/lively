@@ -10,6 +10,27 @@
  * TV LCG noise, MOVACHES translate) + USER LIGHT (the programmable
  * flashlight — engine-native free-world light via NULL bone coords).
  *
+ * THE CUSTOM FLARE PATH IS UNMODELED (W89-f, audit/w88/worldobjects.md
+ * §6.3 item 3). In the game, LensFlareType_Custom (1) is the CUTSCENE-
+ * driven flare: func_8003F4DC (effects.c:493-570) takes the light DIRECTION
+ * from g_SysWork.lightRotation (the Custom rot, :532) and the light
+ * POSITION from a BONE — `*lightBoneCoord = sysWork->lensFlareBoneCoord;`
+ * (:516; game.h:391, GsCOORDINATE2*) — which the cutscene/flashlight setup
+ * points at Harry's bone (Game_FlashlightAttribsSet, effects.c:211-219:
+ * lensFlareBoneCoord = playerBoneCoords[HarryBone_Root], lightRotation =
+ * (-15 deg, 0, 0)) and which event scripts NULL/redirect at runtime (e.g.
+ * the Ouroboros stand map7_s02_2.c:1841-1842; NULL-road fallback
+ * screen/data.c:29 `.lens_flare = LensFlareType_Custom`). The PoC
+ * models the DIRECTION half only — the verbatim -15 deg,0,0 constant in
+ * the Custom default (sh1_billboard.c:380-381) and the authored beam of
+ * the --userlight / camdat light.rot free-world light, which is the
+ * CURRENT STAND-IN for the whole Custom path (the position half rides the
+ * cutscene/CHARA loader work; no bone follows a character here). The
+ * schema-side contract is documented in tools/camtrack.html's doc string
+ * (the CUSTOM FLARE PATH paragraph) — authors wanting a Custom-flavored
+ * light today author it as a per-track/model lensFlare preset or a
+ * --userlight world pose, NOT as a bone-following Custom (1).
+ *
  * All features are GATED by the GLB's SH1X v3 extras: absent fields =
  * feature off, the pre-v26 render unchanged (the graceful no-op
  * contract, docs/SH1X_EXTRAS_V3_FX.md).

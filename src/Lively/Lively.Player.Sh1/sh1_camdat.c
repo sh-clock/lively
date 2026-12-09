@@ -56,6 +56,22 @@ typedef struct {
      * the model-level env.weatherTarget boots, when this track becomes
      * the active one.                                                */
     int weatherTarget;
+    /* W89-f (the §6.3 item 2 spec, audit/w88/worldobjects.md:608-613):
+     * the PER-TRACK LENS FLARE (tracks[].lensFlare). Before this the
+     * camdat schema had no per-track flare at all — only the model env
+     * (models[].env.lensFlare, parsed at :553-557 below) and the IMPLICIT
+     * fixCam inheritance (PR#328, sh1_main.c: the ACTIVE track's resolved
+     * fixCam carries its room camera's own flare); an author could not
+     * INTENTIONALLY author a per-track flare. -1 = absent (the fixCam
+     * inheritance tier stands, exactly as before); else 0..5 (the
+     * e_LensFlareType domain, view/enums.h:6-13: 0 Default, 1 Custom,
+     * 2..5 Preset1..4). Engine tier ladder (highest first): the CLI
+     * --lensflare > this per-track field > the model env lensFlare >
+     * the PR#328 fixCam inheritance > the --vcam per-frame road read >
+     * the engine default 0 — the weatherTarget v31 house style (the
+     * track is more specific than the model env; the CLI beats every
+     * authored camdat tier, the documented editor precedence).        */
+    int lensFlare;
     /* v50 (W70): the per-track GAME fixed-camera reference — the index
      * into the booted GLB's SH1X.cameras.fixedAngles (the decomp
      * g_MapOverlayHdr.cameraPaths tables). Absent -> -1 (the authored
@@ -250,6 +266,21 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
         if (v < -1) v = -1;
         if (v > 8) v = 8;                          /* clamp -1..8 */
         t->weatherTarget = v;
+    }
+    /* W89-f: the per-track lens flare — the parse mirrors the model env
+     * one VERBATIM (the :553-557 form: JV_NUM gate, clamp 0..5, absent
+     * -> -1). Like the per-track weatherTarget pair (JS :7393 isFinite /
+     * C JV_NUM — the B-4 domain note, camtrack.html:7390-7392), the JS
+     * twin's sanitizer additionally requires isFinite, so a hostile
+     * non-finite lensFlare (JSON 1e999 -> strtod inf) reads as ABSENT in
+     * the editor twin and clamps-to-0 here (js_toint32(inf)=0) — the
+     * documented weatherTarget-class divergence, kept by design.     */
+    t->lensFlare = -1;
+    if (jget(raw, "lensFlare") && jget(raw, "lensFlare")->type == JV_NUM) {
+        int v = jint32(raw, "lensFlare", -1);
+        if (v < 0) v = 0;
+        if (v > 5) v = 5;                          /* clamp 0..5 */
+        t->lensFlare = v;
     }
     /* v50 (W70): the per-track fixCam reference (see the CamTrack field
      * comment; sanitizeTrack-twin: present + number -> int, absent -> -1;

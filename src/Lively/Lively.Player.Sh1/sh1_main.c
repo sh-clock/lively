@@ -5026,6 +5026,13 @@ int main(int argc, char **argv) {
         printf(", speed %.4f deg/s)\n", track->speedDegS);
     else
         printf(")\n");
+    /* W89-f: the track's own lens flare tier slot — the authored value
+     * (0..5) or the inheritance marker, printed next to the RESOLVED
+     * ladder verdict in the engine env print below (:5758's
+     * `lensFlare=%d`, A.env.lensFlareType — the audit doc's "the engine
+     * print reports the resolved flare"). */
+    printf("  track lensFlare: %d%s\n", track->lensFlare,
+           track->lensFlare >= 0 ? " (authored per-track)" : " (inherit)");
     printf("camera: camtrack.html reference — evalTrack + turn filter "
            "(160 deg/s slerp, snap on seek/jump/pause), t wraps at %.4f s\n",
            camtrack_cycle_duration(track));
@@ -5053,6 +5060,40 @@ int main(int argc, char **argv) {
     if (bootWeatherTarget < 0 && track->weatherTarget >= 0 &&
         !camdatAuto && !camdatEnvOff)
         bootWeatherTarget = track->weatherTarget;
+    /* W89-f (the §6.3 item 2 spec, PoC audit/w89-flareschema 2aef2d5): the
+     * PER-TRACK LENS FLARE of the ACTIVE track (tracks[].lensFlare, parsed
+     * sh1_camdat.c camdat_load_track — the clamp mirrors the env-level
+     * parse :553-557). Before this, an author could only get a per-track
+     * flare through the IMPLICIT fixCam inheritance (PR#328, the tier
+     * below at :5107-5109); now an authored 0..5 on the track wins over
+     * that inheritance. TIER LADDER, highest first (every fold below keeps
+     * the `lensFlareType < 0` guard, so a higher tier already resolved
+     * blocks every lower one):
+     *   1. the CLI --lensflare N (V41 E-10 — URL/CLI params override the
+     *      saved env, the editor's own documented precedence)
+     *   2. THIS fold: the ACTIVE track's authored lensFlare (more
+     *      specific than the model env — the track is what becomes live;
+     *      the same slot/rule as the v31 weatherTarget above). Absent
+     *      (-1) leaves the ladder open for the tiers below.
+     *   3. the model env lensFlare (:5115 — cd.envLensFlare, folded only
+     *      when this fold left lensFlareType < 0)
+     *   4. the PR#328 fixCam inheritance tier (:5149-5157 — the ACTIVE
+     *      track's resolved fixCam carrying its room camera's own flare,
+     *      or the --fixcam boot flare) — deliberately BELOW every
+     *      authored tier (its own comment at :5152-5156: "below the CLI
+     *      and the camdat's authored env flare"), and OUTSIDE the
+     *      camdat-env gates so --no-camdat-env keeps the game camera's
+     *      own flare
+     *   5. the --vcam per-frame road read (:5163, Vc_LensFlareTypeGet)
+     *   6. the engine default 0 (Default = ambient-only, :5169)
+     * The per-track fold rides the SAME auto/envOff gates as the v31
+     * weatherTarget above (W74-a2 F1): the flare is authored env content
+     * — a NON-matching auto camdat's track is not authored for this room,
+     * and --no-camdat-env (the room-original boot) suppresses it while
+     * the UNGATED game-truth tier 4 still carries the camera's flare. */
+    if (lensFlareType < 0 && track->lensFlare >= 0 &&
+        !camdatAuto && !camdatEnvOff)
+        lensFlareType = track->lensFlare;
     if (cd.hasEnv && !camdatAuto && !camdatEnvOff) {
         if (psxForced < 0 && cd.envPsxWobble >= 0) {
             opts.ps1 = cd.envPsxWobble ? 1 : 0;          /* 0 = --modern    */
@@ -5102,16 +5143,17 @@ int main(int argc, char **argv) {
      * actually boots FROM the track: no --fixcam (the CLI's chosen camera
      * already set its flare above) and no --vcam (the per-frame road read
      * owns the flare there, the tier below). Authored tiers keep their
-     * precedence: the CLI --lensflare and the camdat env lensFlare both
-     * land ABOVE this (lensFlareType >= 0 blocks it).                      */
+     * precedence: the CLI --lensflare, the W89-f per-track lensFlare fold
+     * (:5087-5089) and the camdat env lensFlare all land ABOVE this
+     * (lensFlareType >= 0 blocks it).                      */
     if (fixcamLensFlare < 0 && !vcamOn && track->fixCam >= 0 &&
         track->fixCam < sc.sh1x.camFixCount)
         fixcamLensFlare = sc.sh1x.camFixed[track->fixCam].lensFlareIdx;
     /* W76: the --fixcam camera's own per-zone flare (the game reads it
-     * from the active road, vc_main.c:108-111) — below the CLI and the
-     * camdat's authored env flare, above the engine default 0. Outside the
-     * camdat-env block so --no-camdat-env (the room-original boot) still
-     * carries the game camera's flare. */
+     * from the active road, vc_main.c:108-111) — below the CLI, the W89-f
+     * per-track lensFlare and the camdat's authored env flare, above the
+     * engine default 0. Outside the camdat-env block so --no-camdat-env
+     * (the room-original boot) still carries the game camera's flare. */
     if (lensFlareType < 0 && fixcamLensFlare >= 0)
         lensFlareType = fixcamLensFlare;
     /* W82 (camsys): with --vcam the game's own per-frame road read
