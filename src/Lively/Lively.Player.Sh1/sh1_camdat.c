@@ -269,14 +269,16 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
     }
     /* W89-f: the per-track lens flare — the parse mirrors the model env
      * one VERBATIM (the :553-557 form: JV_NUM gate, clamp 0..5, absent
-     * -> -1). Like the per-track weatherTarget pair (JS :7393 isFinite /
-     * C JV_NUM — the B-4 domain note, camtrack.html:7390-7392), the JS
-     * twin's sanitizer additionally requires isFinite, so a hostile
-     * non-finite lensFlare (JSON 1e999 -> strtod inf) reads as ABSENT in
-     * the editor twin and clamps-to-0 here (js_toint32(inf)=0) — the
-     * documented weatherTarget-class divergence, kept by design.     */
+     * -> -1). W89-f amendment (VerE/VerI, the w89-c weatherTarget class):
+     * the JS twin's sanitizer requires isFinite (camtrack.html:7486-7487)
+     * — a hostile non-finite lensFlare (JSON 1e999 -> strtod inf) must read
+     * as ABSENT here too (the old JV_NUM-only gate took it: js_toint32(inf)
+     * = 0 clamped to 0 = Default, against the same file the editor drops).
+     * The env-level lensFlare (:553-557) stays JV_NUM on BOTH sides (the
+     * B-4 domain note) — parity holds there, as with weatherTarget env. */
     t->lensFlare = -1;
-    if (jget(raw, "lensFlare") && jget(raw, "lensFlare")->type == JV_NUM) {
+    if (jget(raw, "lensFlare") && jget(raw, "lensFlare")->type == JV_NUM &&
+        isfinite(jget(raw, "lensFlare")->num)) {
         int v = jint32(raw, "lensFlare", -1);
         if (v < 0) v = 0;
         if (v > 5) v = 5;                          /* clamp 0..5 */
