@@ -953,6 +953,12 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
                  * --dither the engine dithers the fg LUT only, never the
                  * subtracted result — the old form did the latter).     */
                 const uint8_t *bg = fb->rgb + pi * 3;
+                if (getenv("FOGPOC_SUBDBG")) {
+                    static int subcnt = 0;
+                    if (subcnt < 12)
+                        fprintf(stderr, "[sub] x=%d y=%d tr=%d tg=%d tb=%d bg=(%d,%d,%d) vr=%d\n",
+                                x, y, tr, tg, tb, bg[0], bg[1], bg[2], vr), subcnt++;
+                }
                 if (quantize) {
                     int f5r = quantize8(((tr >> 3) * vr) >> 4, dither, x, y) >> 3;
                     int f5g = quantize8(((tg >> 3) * vg) >> 4, dither, x, y) >> 3;

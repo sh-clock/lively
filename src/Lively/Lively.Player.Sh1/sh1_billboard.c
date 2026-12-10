@@ -408,53 +408,36 @@ static void sh_env_update_pose(ShEnv *env, v3 camPos, Quat camQ) {
      * constant stays the no-author default). THE ANGLE DISTINCTION: the
      * light AIM is independent of the camera's own orientation.         */
     v3 d;
-    /* W54: the WATER-FRAMING default beam. When the mode-0 anchor parks
-     * the light AT the water plane (the V53 fixed-cam water-plane hit or
-     * a water-level look-at target) and no aim is authored, the engine's
-     * angle-gated water reflection (func_8008E794: sin(clamp(angZ-40deg,
-     * <=90deg)); scr_l_ang_z = the angle between the eye->light ray and
-     * the BEAM, light_overlap.c:178-234) only fires when the beam faces
-     * back across the water toward the viewer — the classic SH1 sewer
-     * shot: Harry aims his flashlight down at the water toward the fixed
-     * camera and the reflection blooms. A camera-forward beam at a
-     * look-down camera keeps angZ ~20-35deg -> sin(clamp(<0)) = 0 -> the
-     * glint stays black and the dapple tiles subtract over nothing (the
-     * owner's report: the underwater ripple texture looked missing).
-     * The default for a water-level anchor therefore aims from the light
-     * toward the VIEWER (the camera projected to the water band), the
-     * framing the engine's own gate encodes; authored rots/camdat lights
-     * and non-water anchors keep the verbatim -15deg camera-forward.  */
+    /* W90c: the beamTowardViewer default (W54/W59) REMOVED — it was an
+     * INVENTED aim (the beam from the light toward the viewer's shore),
+     * not the verbatim engine behavior. The real game's flashlight is
+     * camera-mounted: Gfx_FlashlightPositionUpdate (0x800554C4) sets
+     * direction = the camera/bone frame * beamCamLocal (the lightRotation
+     * -15deg pitch verbatim), i.e. the beam points where the CAMERA
+     * FACES, pitched down 15deg. At the water shots that keeps angZ at
+     * ~20-35deg -> the glint gate sin(clamp(angZ-40deg)) = 0 -> the glint
+     * stays BLACK — exactly the reference photos (no specular sparkles;
+     * the glint's mirror point projects below the frame) — and the FLARE
+     * rate collapses (shLensFlareMakeEffectTargetRate's ang_z table
+     * starts at 75deg; below it clamps to Q12(0.15) — no saturated
+     * starburst). The POOL on the water is then the func_8008EA68 ring
+     * composite: the anchor light+0.7*beam lands IN FRAME (the warm
+     * (20,18,12) opaque G4 + the G3 wedges at bucket 641 UNDER the
+     * subtractive water-floor dapple at 640, the semi (4,8,4) pair at
+     * 639 OVER it) — the dappled olive pool the refs show. The W54
+     * back-aim had pushed the ring anchor toward the camera (below the
+     * frame) chasing a glint bloom the real game never shows.
+     * The W54 rationale ("the dapple tiles subtract over nothing") was
+     * misdiagnosed: with the verbatim forward beam the ring's opaque
+     * base sits UNDER the floor quads, so the dapple subtracts over IT.
+     * (The W59 note's owner-report workaround is hereby reverted to the
+     * verbatim camera-forward default; authored rots/camdat lights and
+     * the world mode keep their own paths below.)                       */
     int beamTowardViewer = 0;
     int rotIsAuthored = g_userLightHasRot && !g_userLightRotGlbDefault;
-    if (!rotIsAuthored && g_userLightMode == 0 &&
-        g_waterPlaneY > -1e8f) {
-        float wy[3];
-        sh_user_light_world_pos(camPos, camQ, wy);
-        float dy = wy[1] - g_waterPlaneY;
-        /* W59: the beam descends from the SHORE anchor (up to 6 m above
-         * the water — the walkway rail) toward the viewer's shore, the
-         * classic aim-across-the-water the angle gate encodes. */
-        if (dy > 0.05f && dy < 6.0f) {
-            /* the beam target: the midpoint between the light and the
-             * viewer's shore position, riding just above the surface —
-             * the beam DESCENDS toward the viewer across the water (the
-             * reference geometry: the pool forms where the beam meets
-             * the surface between Harry and the camera; a straight-at-
-             * the-camera aim over-drives the flare rate at angZ~165deg) */
-            float cx2 = camPos.x, cz2 = camPos.z;
-            float tx = (wy[0] + cx2) * 0.5f, tz = (wy[2] + cz2) * 0.5f;
-            float ty = g_waterPlaneY + 0.3f;
-            float bx = tx - wy[0], by = ty - wy[1], bz = tz - wy[2];
-            float bl = (float)sqrt((double)bx*bx + (double)by*by + (double)bz*bz);
-            if (bl > 1e-3f) {
-                bx /= bl; by /= bl; bz /= bl;
-                if (by > -0.95f) {   /* never a pure vertical beam */
-                    d.x = bx * 4096.0f; d.y = by * 4096.0f; d.z = bz * 4096.0f;
-                    beamTowardViewer = 1;
-                }
-            }
-        }
-    }
+    /* W90c: the W54/W59 water-framing back-aim computation is REMOVED
+     * (see the block comment above) — the mode-0 default is the verbatim
+     * camera-forward beam below. */
     if (rotIsAuthored) {
         int dirOut[3];
         sh_light_dir_from_rot(g_userLightRot[0], g_userLightRot[1], dirOut);

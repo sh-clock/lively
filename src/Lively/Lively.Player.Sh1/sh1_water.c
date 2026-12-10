@@ -60,6 +60,23 @@ static void fx_water_live_rgba(void) {
      * view is the engine path for every waterLive model. */
     if (!g_waterTileEverUpdated)
         fx_water_tile_update(0);
+    if (getenv("FOGPOC_TILEDBG")) {
+        static int dumped = 0;
+        if (!dumped) {
+            int mn = 255, mx = 0, mnT = 255, mxT = 0;
+            for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) {
+                int v = g_waterTileRGB[y][x][0];
+                if (v < mn) { mn = v; }
+                if (v > mx) { mx = v; }
+                v = g_waterTile15[y][x] & 31;
+                if (v < mnT) { mnT = v; }
+                if (v > mxT) { mxT = v; }
+            }
+            fprintf(stderr, "[tile] rgb min=%d max=%d | 15bit-r5 min=%d max=%d | everUpdated=%d\n",
+                    mn, mx, mnT, mxT, g_waterTileEverUpdated);
+            dumped = 1;
+        }
+    }
     for (int y = 0; y < 32; y++)
         for (int x = 0; x < 32; x++) {
             unsigned char *d = g_waterLiveRGBA + ((size_t)y * 32 + x) * 4;
@@ -3769,6 +3786,16 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
             continue;
         }
         if (post[bi].kind == 6) {           /* v43: the water ring/glint */
+            if (getenv("FOGPOC_KIND6DBG")) {
+                static int k6 = 0;
+                const FxPrim *fp0 = &g_fxPrims[post[bi].tri0];
+                if (k6 < 6)
+                    fprintf(stderr, "[k6] idx=%d kind=%d bucket=%d xy=(%d,%d)(%d,%d) rgb=(%d,%d,%d)\n",
+                            post[bi].tri0, fp0->kind, post[bi].bucket,
+                            fp0->x[0], fp0->y[0], fp0->x[1], fp0->y[1],
+                            fp0->c[0][0], fp0->c[0][1], fp0->c[0][2]);
+                k6++;
+            }
             if (post[bi].tri0 >= 0 && post[bi].tri0 < g_nFxPrims) {
                 const FxPrim *fp = &g_fxPrims[post[bi].tri0];
                 if (fp->kind == 2)
@@ -3968,9 +3995,10 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                  * view. */
                 if (getenv("FOGPOC_WFLDBG")) {
                     static int cnt = 0;
-                    fprintf(stderr, "WFLDBG[%d] item=%d name=%s buf=%d vcol=(%d,%d,%d) z=%.2f\n",
+                    fprintf(stderr, "WFLDBG[%d] item=%d name=%s buf=%d vcol=(%d,%d,%d) z=%.2f uv=(%.4f,%.4f)(%.4f,%.4f) uvTile=%d\n",
                             cnt, post[bi].item, it->name, it->buffer,
-                            a->vcol[0], a->vcol[1], a->vcol[2], a->z);
+                            a->vcol[0], a->vcol[1], a->vcol[2], a->z,
+                            a->u, a->v, b->u, b->v, m->waterLiveUvTile);
                     cnt++;
                 }
                 RVert ra = *a, rb = *b, rc = *c;

@@ -1887,6 +1887,15 @@ static int fx_water_zone_collect(Frame *fb, const Renderer *R,
                             sxp[k] = (int)(rex * fxpX) + (int)(fb->w / 2);
                             syp[k] = (int)(rey * fxpY) + (int)(fb->h / 2);
                         }
+                        if (getenv("FOGPOC_RINGDBG"))
+                            fprintf(stderr, "[ring] seg=%d vis=%d ctr=(%d,%d) "
+                                    "corners=(%d,%d)(%d,%d)(%d,%d)(%d,%d) "
+                                    "light=(%.2f,%.2f,%.2f) posY=%.2f "
+                                    "yawDeg=%.1f\n",
+                                    i, vis, cScx, cScy,
+                                    sxp[0], syp[0], sxp[1], syp[1],
+                                    sxp[2], syp[2], sxp[3], syp[3],
+                                    lx, ly, lz, posY, yawDeg);
                         if (vis) {
                             /* the engine's per-segment polys
                              * (lens_flare.c:762-791; GPU quad split
@@ -2070,7 +2079,17 @@ static void fx_overlap_geom_build(const Renderer *R, const CamPose *cam) {
     const ShEnv *env = R->env;
     const ShLight *L = &env->light;
     memset(&g_fxOv, 0, sizeof(g_fxOv));
-    if (!env->cur.effectsInfo.enableTintLightOverlap) return;
+    if (!env->cur.effectsInfo.enableTintLightOverlap) {
+        if (getenv("FOGPOC_OVDBG"))
+            fprintf(stderr, "[ov] OFF plt=(%d,%d,%d) wt8=(%d,%d,%d)\n",
+                    env->cur.effectsInfo.pointLightTint[0],
+                    env->cur.effectsInfo.pointLightTint[1],
+                    env->cur.effectsInfo.pointLightTint[2],
+                    env->cur.effectsInfo.worldTint8[0],
+                    env->cur.effectsInfo.worldTint8[1],
+                    env->cur.effectsInfo.worldTint8[2]);
+        return;
+    }
     fx_light_anchor(&R->sc->sh1x, cam);   /* the ONE shared light anchor */
     /* world pos (Q12, glTF) -> the engine Q8 grid (>>4 floor) — the
      * coord.workm.t = Q12_TO_Q8(pos) quantize happens BEFORE the view
