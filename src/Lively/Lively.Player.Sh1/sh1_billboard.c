@@ -582,6 +582,10 @@ static void sh_env_update_pose(ShEnv *env, v3 camPos, Quat camQ) {
     }
 }
 
+/* W90c: the in-game brightness option (0..7; settings_reset.c:19 default 3)
+ * — see the WorldEnv_Apply knob comment at its use below (--brightness N). */
+static int g_cfgBrightness = 3;
+
 static void sh_env_tick(ShEnv *env, int dtQ12, v3 camPos, Quat camQ) {
     /* v49: the LINE light's travel clock — the camtrack twin rides
      * state.t, its FRAME clock (t += min(dt,0.1)*rate, tickPlayback
@@ -694,9 +698,21 @@ static void sh_env_tick(ShEnv *env, int dtQ12, v3 camPos, Quat camQ) {
     }
     env->isFogEnabled = cur->effectsInfo.field_E != 0;
     {
-        /* brightness = CLAMP(Q12_MULT(brightnessIntensity, cfg.brightness*8+4),
-         *                     Q8_CLAMPED(0), 255); default cfg.brightness = 3 */
-        int br = (int)(((int64_t)cur->brightnessIntensity * 28) >> 12);
+        /* W90c: the in-game BRIGHTNESS OPTION knob, VERBATIM.
+         * WorldEnv_Apply (effects.c:909-910):
+         *   temp_v1    = Q12_MULT(state->brightnessIntensity, (g_GameWork.config.brightness * 8) + 4);
+         *   brightness = CLAMP(temp_v1, Q8_CLAMPED(0.0f), Q8_CLAMPED(1.0f));
+         * g_GameWork.config.brightness = the Options screen's brightness
+         * slider, 0..7 (options.c:2056-2066; the W87 port baked the default
+         * 28 = 3*8+4 — settings_reset.c:19 `config.brightness = 3`). W90c
+         * makes the setting live: g_cfgBrightness (default 3, the game's
+         * own reset value) exposed as --brightness N so renders can match
+         * a capture made at any slider position. The G4 overlay color is
+         * the raw Q8 value 4..60; the GPU truncates to 5-bit at raster
+         * (28>>3 = 3, 36>>3 = 4 — the one-level step the refs' capture
+         * sits on: base 24@3 vs 33@4). */
+        int br = (int)(((int64_t)cur->brightnessIntensity *
+                        (g_cfgBrightness * 8 + 4)) >> 12);
         env->screenBrightness = clampi(br, 0, 255);
     }
     /* enum-0 pre-pass (Gfx_MeshDraw): field_8 = dpcs(tint, 4096 - wLI)

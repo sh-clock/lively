@@ -2201,3 +2201,94 @@ void vcam_report(const Sh1Vcam *V, FILE *out) {
                 V->railAngY * 360.0 / 4096.0, V->railDist / 4096.0);
     fprintf(out, "\n");
 }
+
+/* ====================================================================
+ * W90b — THE CUTSCENE DYNAMICS TICK (--cutscene-dynamics)
+ *
+ * THE ENGINE'S CUTSCENE CAMERA PATH (the map drivers' own wiring, e.g.
+ * map0_s00_2.c:229-232, map3_s00_2.c:457-461, map7_s01_2.c:388-393):
+ *   Dms_CharacterTransformGet(&HERO...)                     the actor TRS
+ *   vcChangeProjectionValue(Dms_CameraTargetsGet(&posT, &lookT, ...))  fov
+ *   vcUserCamTarget(&posT, NULL, true);   the camera target, warp = true
+ *   vcUserWatchTarget(&lookT, NULL, true); the watch target, warp = true
+ * then vcExecCamera (via the game tick) runs. With warp=true EVERY tick
+ * (the drivers' form) VC_WARP_CAM_F|VC_WARP_WATCH_F are re-armed per tick
+ * and the camera HARD-GLUES to the DMS targets — the velocity system never
+ * runs (vcRenewalCamData's warp branch). That is the DEFAULT --cutscene
+ * behavior (sh1_dms_player_apply, the W80 path).
+ *
+ * The --cutscene-dynamics OPT-IN rides the engine's own scripted-camera
+ * velocity machinery — the Event_CameraPosSet/Event_CameraLookAtSet form
+ * (events_util.c:570-713): those pass warp only on their START tick and
+ * default every movement parameter to cam_mv_prm_user {accel_xz 10,
+ * accel_y 3, max_spd_xz 6, max_spd_y 2} / deflt_watch_mv_prm {ang_accel_x
+ * 1.2, ang_accel_y 2.2, max_ang_spd_x 0.22, max_ang_spd_y 0.7} (the
+ * params vcUserCamTarget/vcUserWatchTarget install when passed NULL —
+ * vc_main.c:200-220). WARP ON THE FIRST TICK ONLY: the boot snaps the
+ * camera to the DMS start pose (no spring-up from a stale position),
+ * afterwards VC_USER_CAM_F|VC_USER_WATCH_F drive vcExecCamera's
+ * vcRenewalCamData spring + the vcRetNewAngSpdToTargetAng aim smoothing —
+ * the "camera rides the cam_mv_prm_user / deflt_watch_mv_prm velocity
+ * system" the DMS target stream feeds.
+ * ==================================================================== */
+
+/** vcUserCamTarget (vc_main.c:200-220, 0x80080CBC) — VERBATIM (the NULL
+ *  params install cam_mv_prm_user; the flag pair is the engine's own). */
+void vcam_user_cam_target(const int32_t posQ12[3], const VcCamMvParam *prm, int warp)
+{
+    vc_work.flags = (vc_work.flags & ~(uint32_t)(VC_USER_CAM_F | VC_WARP_CAM_F)) | VC_USER_CAM_F;
+    if (warp) vc_work.flags |= VC_WARP_CAM_F;
+    vc_work.cam_tgt_pos.vx = posQ12[0];
+    vc_work.cam_tgt_pos.vy = posQ12[1];
+    vc_work.cam_tgt_pos.vz = posQ12[2];
+    vc_work.user_cam_mv_prm = prm ? *prm : cam_mv_prm_user;
+}
+
+/** vcUserWatchTarget (vc_main.c:178-198, 0x80080C2C) — VERBATIM (the NULL
+ *  params install deflt_watch_mv_prm; watch_tgt_ang_z is reset like the
+ *  engine resets it). */
+void vcam_user_watch_target(const int32_t posQ12[3], const VcWatchMvParam *prm, int warp)
+{
+    vc_work.flags = (vc_work.flags & ~(uint32_t)(VC_USER_WATCH_F | VC_VISIBLE_CHARA_F)) | VC_USER_WATCH_F;
+    if (warp) vc_work.flags |= VC_WARP_WATCH_F;
+    vc_work.watch_tgt_pos.vx = posQ12[0];
+    vc_work.watch_tgt_pos.vy = posQ12[1];
+    vc_work.watch_tgt_pos.vz = posQ12[2];
+    vc_work.watch_tgt_ang_z = 0;
+    vc_work.user_watch_mv_prm = prm ? *prm : deflt_watch_mv_prm;
+}
+
+/* the cutscene runtime state (boot-once; NULL roads = the engine's fallback
+ * camera paths — the roads never matter under VC_USER_CAM_F) */
+static int g_cutDynBooted = 0;
+
+/** Boot the cutscene camera runtime: the map-load warp form
+ *  (vcSetFirstCamWork at the DMS start pose — the drivers' case-0
+ *  Fs_QueueStartRead/Dms_HeaderFixOffsets step then the first
+ *  vcUserCamTarget(warp) tick snaps everything). */
+void vcam_cutscene_boot(const int32_t camPosQ12[3])
+{
+    vc_init_system(NULL);
+    vc_start_camera_system();
+    vc_set_first_cam_work(camPosQ12, 0, 0);
+    g_cutDynBooted = 1;
+}
+
+/** One cutscene tick: set the DMS camera + watch targets (warp only on the
+ *  first tick), run vcExecCamera, and return the view as a CamPose. The
+ *  fovDeg stays the fixed 53.1301 — the caller overrides it from the DMS
+ *  projectionDistance (the drivers' own vcChangeProjectionValue). */
+int vcam_cutscene_tick(const int32_t camTgtQ12[3], const int32_t watchTgtQ12[3],
+                       int32_t dtQ12, int warp, CamPose *outPose)
+{
+    if (!g_cutDynBooted) return 0;
+    g_vc_delta_time = dtQ12;
+    vcam_user_cam_target(camTgtQ12, NULL, warp);
+    vcam_user_watch_target(watchTgtQ12, NULL, warp);
+    vc_exec_camera();
+    *outPose = vcam_pose_from_matrix(NULL);
+    return 1;
+}
+
+int vcam_cutscene_booted(void) { return g_cutDynBooted; }
+void vcam_cutscene_end(void)  { g_cutDynBooted = 0; }

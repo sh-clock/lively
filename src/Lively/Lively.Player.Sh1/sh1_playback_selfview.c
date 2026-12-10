@@ -25,6 +25,86 @@ typedef struct {
     TurnFilter turn;     /* the camera turn filter state */
 } Playback;
 
+/* ==================================================================== */
+/* W90b — the cutscene frame's engine side systems (the --cutscene path)  */
+/* ==================================================================== */
+/* the vcam cutscene API lives in sh1_vcam.c (included AFTER this file in
+ * the unity TU — the same forward-declaration discipline sh1_preview.c
+ * :57-59 uses for the vcam runtime) */
+void vcam_cutscene_boot(const int32_t camPosQ12[3]);
+int  vcam_cutscene_booted(void);
+int  vcam_cutscene_tick(const int32_t camTgtQ12[3], const int32_t watchTgtQ12[3],
+                        int32_t dtQ12, int warp, CamPose *outPose);
+
+/* the --cutscene-dynamics warp: armed at the boot (the map-load warp form
+ * of vcSetFirstCamWork + the drivers' first vcUserCamTarget(true) tick),
+ * spent on the FIRST dynamics tick — no spring-up from a stale position */
+static int s_cutDynWarp = 1;
+
+/* the DMS cutscene light's userLight takeover: the boot resolution (CLI
+ * --userlight/--userlightrot > camdat light > GLB EXTRAs > the constants,
+ * sh1_main.c) is snapshotted before the LIGH/L_IN stream drives the
+ * carrier, and restored when the cutscene ends — the drivers' own light
+ * only lives while the DMS timer runs. */
+static struct {
+    int   armed;               /* the DMS light drove the carrier          */
+    int   mode;                /* the boot g_userLightMode                 */
+    float world[3];            /* the boot g_userLightWorld                */
+    float rot[3];              /* the boot g_userLightRot                  */
+    int   hasRot;              /* the boot g_userLightHasRot               */
+    int   line;                /* the boot g_userLightLine                 */
+} s_cutLightBoot = { 0, 0, { 0, 0, 0 }, { -15.0f, 0.0f, 0.0f }, 0, 0 };
+
+/** One cutscene frame's light: sample the DMS LIGH/L_IN pair and drive the
+ *  6-DOF user light exactly like the map drivers (map7_s01_2.c:450-454):
+ *  position <- the LIGH entry (the NULL-bone world-light mode, the engine
+ *  mode 1); aim <- the VERBATIM -ratan2/ratan2 pair in the same Q3.12
+ *  domain func_8003F4DC consumes (the "Q12-angle Custom-branch aim" —
+ *  the angle-distinction beam, sh_light_dir_from_rot). The engine frame is
+ *  Y-down Q12 meters; the userLight carrier is glTF (x, -y, -z) meters
+ *  and degrees. */
+static void sh1_cutscene_light_tick(Sh1DmsPlayer *p)
+{
+    int32_t lp[3], lr[3], li[3], aim[3];
+    int have = sh1_dms_light_sample(p, lp, lr, li);
+    if (have & 1) {
+        if (!s_cutLightBoot.armed) {
+            s_cutLightBoot.armed  = 1;
+            s_cutLightBoot.mode    = g_userLightMode;
+            s_cutLightBoot.hasRot  = g_userLightHasRot;
+            s_cutLightBoot.line    = g_userLightLine;
+            for (int i = 0; i < 3; i++) {
+                s_cutLightBoot.world[i] = g_userLightWorld[i];
+                s_cutLightBoot.rot[i]   = g_userLightRot[i];
+            }
+        }
+        /* the engine's NULL-bone-coord path (Gfx_FlashlightPositionUpdate
+         * coord1==NULL, bodyprog_80055028.c:244-275): the raw world pose  */
+        g_userLightMode = 1;
+        g_userLightLine = 0;
+        g_userLightWorld[0] = (float)lp[0] / 4096.0f;
+        g_userLightWorld[1] = (float)-lp[1] / 4096.0f;
+        g_userLightWorld[2] = (float)-lp[2] / 4096.0f;
+        if (have & 2) {
+            sh1_dms_light_aim(lp, li, aim);
+            g_userLightHasRot  = 1;
+            g_userLightRot[0] = (float)aim[0] * 360.0f / 4096.0f;
+            g_userLightRot[1] = (float)aim[1] * 360.0f / 4096.0f;
+            g_userLightRot[2] = 0.0f;   /* lightRotation.vz = 0 (the driver form) */
+        }
+    } else if (s_cutLightBoot.armed && p->ended) {
+        /* the cutscene is over: restore the boot resolution */
+        s_cutLightBoot.armed = 0;
+        g_userLightMode   = s_cutLightBoot.mode;
+        g_userLightHasRot = s_cutLightBoot.hasRot;
+        g_userLightLine   = s_cutLightBoot.line;
+        for (int i = 0; i < 3; i++) {
+            g_userLightWorld[i] = s_cutLightBoot.world[i];
+            g_userLightRot[i]   = s_cutLightBoot.rot[i];
+        }
+    }
+}
+
 /* one playback frame: advances time + turn filter, returns the camera.
  * W80: the ovr is now MUTABLE — a --cutscene boot refreshes the override's
  * eye/target/fovDeg from the DMS player every tick (the DMS camera rides
@@ -63,9 +143,72 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
          * reads them. Every camera consumer (env light, snow, R2, the HUD)
          * keeps reading ovr->eye/target/fovDeg — the DMS camera is just a
          * per-tick-updating override. The apply is PURE, so it also runs at
-         * dt=0 (the boot frame / a held pose = the DMS sample at timer 0). */
+         * dt=0 (the boot frame / a held pose = the DMS sample at timer 0).
+         *
+         * W90b — the cutscene frame grew the engine's own per-frame side
+         * systems (the map driver's whole tick, not just the camera read):
+         * the CutsceneBorder + ScreenFade state machines (Screen_Cutscene-
+         * CameraStateUpdate game_sys_states.c:142 + Screen_FadeUpdate
+         * game_main.c:210 — one advance per game frame), the DMS cutscene
+         * LIGHT (the LIGH/L_IN entries -> the 6-DOF user light, the
+         * map7_s01_2.c:450-454 driver form), and the --cutscene-dynamics
+         * velocity path (the cam_mv_prm_user/deflt_watch_mv_prm system,
+         * warp on the first tick only — see sh1_vcam.c's W90b block).   */
         if (ovr->cut) {
             if (!P->paused && dt > 0) sh1_dms_player_step(ovr->cut, dt);
+            if (!P->paused && dt > 0) {
+                int32_t dtQ12 = (int32_t)(dt * 4096.0 + 0.5);  /* g_DeltaTime (136 @ 1/30, 273 @ the stall) */
+                sh1_cutscene_border_tick(dtQ12);
+                sh1_screen_fade_tick(dtQ12, 0);   /* Fs_QueueGetLength() = 0: nothing loads in the PoC */
+            }
+            /* the cutscene END: the drivers' default-step pattern — the
+             * letterbox fades out (CutsceneBorder_FadeOutStart, map3_s02_2.c:365
+             * / map0_s00_2.c:217's ScreenBorders form) once the timer clamps
+             * at the last segment end. The state-stabilized guard fires it
+             * ONCE (a re-trigger would re-arm FadeOutStart and pin the
+             * shade at full every tick). */
+            if (ovr->cut->ended) {
+                int bs = sh1_cutscene_border_state();
+                if (bs == CutsceneBorderState_FadeInStart  ||
+                    bs == CutsceneBorderState_FadingIn     ||
+                    bs == CutsceneBorderState_ForceShow    ||
+                    bs == CutsceneBorderState_Shown)
+                    sh1_cutscene_event_fade_cmd(1, 0, 2 /*ScreenBorders*/, 0);
+            }
+            sh1_cutscene_light_tick(ovr->cut);
+            if (ovr->cutDynamics) {
+                /* W90b --cutscene-dynamics: the camera rides the engine's
+                 * scripted-camera velocity system (vcUserCamTarget/
+                 * vcUserWatchTarget -> vcExecCamera), NOT the hard-glued
+                 * apply. The DMS targets are already in the ENGINE frame
+                 * (Q12, y-down) — the vcam runs natively there. */
+                int32_t camTgt[3], watchTgt[3];
+                int32_t proj = dms_camera_targets_get(camTgt, watchTgt,
+                                                      ovr->cut->timerQ12,
+                                                      &ovr->cut->dms);
+                if (!vcam_cutscene_booted())
+                    vcam_cutscene_boot(camTgt);
+                CamPose cp;
+                memset(&cp, 0, sizeof(cp));
+                if (!vcam_cutscene_tick(camTgt, watchTgt,
+                                        (int32_t)(dt * 4096.0 + 0.5),
+                                        s_cutDynWarp, &cp)) {
+                    /* never reached (booted above); keep the pure fallback */
+                    sh1_dms_player_apply(ovr->cut, ovr);
+                } else {
+                    s_cutDynWarp = 0;   /* warp on the FIRST tick only */
+                    /* the drivers' vcChangeProjectionValue(Dms_CameraTargetsGet):
+                     * projDist -> the PoC fov (2*atan(112/proj), the 224-line
+                     * progressive half-height) */
+                    cp.fovDeg = (proj > 0)
+                        ? (float)(2.0 * atan(112.0 / (double)proj) * 180.0 / M_PI)
+                        : 53.1301f;
+                    ovr->eye = cp.pos;
+                    ovr->target = cp.ev.lookAt;
+                    ovr->fovDeg = cp.fovDeg;
+                    return cp;
+                }
+            }
             sh1_dms_player_apply(ovr->cut, ovr);
         }
         /* fixed debug camera: the POSE bypasses the track, but the SESSION

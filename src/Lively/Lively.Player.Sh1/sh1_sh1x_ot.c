@@ -408,6 +408,26 @@ static void scene_free(Scene *s) {
  * engine's active-chunk set) and render STATIC (their own propAnims
  * are not driven — documented limitation for v27). */
 static int g_mapLinkLoad = 1;      /* --maplink 0 disables (regression A/B) */
+/* W90c: EXTRA mapLink search dirs (--maplink-dir PATH, repeatable, max
+ * 8). The engine's chunk grid attaches EVERY <tag><XX><ZZ>.IPD of the
+ * map (WorldMap_MakeGrid map.c:405-422) — the disc carries all rooms,
+ * and the consumer's file layout is the only limit. The default probe
+ * (the active GLB's own dir) is unchanged — the players' graceful
+ * no-op contract holds; the extra dirs let a full-corpus checkout
+ * (glbs_all) stream neighbors a per-room dir (glbs_anim) does not
+ * carry. A missing file in EVERY probed dir stays the silent no-op. */
+static char g_mapLinkDirs[8][512];
+static int  g_nMapLinkDirs = 0;
+int sh1x_maplink_dir_add(const char *path) {
+    if (!path || !*path || g_nMapLinkDirs >= 8) return g_nMapLinkDirs;
+    snprintf(g_mapLinkDirs[g_nMapLinkDirs], sizeof(g_mapLinkDirs[0]),
+             "%s", path);
+    /* strip a trailing '/' so <dir>/<room>.glb never doubles it */
+    size_t L = strlen(g_mapLinkDirs[g_nMapLinkDirs]);
+    if (L && g_mapLinkDirs[g_nMapLinkDirs][L-1] == '/')
+        g_mapLinkDirs[g_nMapLinkDirs][L-1] = 0;
+    return ++g_nMapLinkDirs;
+}
 
 static int scene_merge(Scene *dst, Scene *src) {
     if (!src || src->itemCount <= 0) return 0;
@@ -522,10 +542,19 @@ static int sh1x_load_neighbors(Scene *sc, const char *glbPath) {
     for (int n = 0; n < sc->sh1x.mapLink.nNbs; n++) {
         const Sh1xMapLinkNb *nb = &sc->sh1x.mapLink.nbs[n];
         char p[1024];
-        snprintf(p, sizeof(p), "%s/%s.glb", dir, nb->room);
-        FILE *f = fopen(p, "rb");       /* silent no-op when absent */
-        if (!f) continue;
-        fclose(f);
+        int found = 0;
+        /* W90c: probe the GLB's own dir first (the unchanged default —
+         * the players' shipped-set contract), then every --maplink-dir
+         * in order. First hit wins; none = the silent no-op.            */
+        for (int d = -1; d < g_nMapLinkDirs && !found; d++) {
+            const char *base = (d < 0) ? dir : g_mapLinkDirs[d];
+            snprintf(p, sizeof(p), "%s/%s.glb", base, nb->room);
+            FILE *f = fopen(p, "rb");   /* silent no-op when absent */
+            if (!f) continue;
+            fclose(f);
+            found = 1;
+        }
+        if (!found) continue;
         Scene *ns = (Scene *)calloc(1, sizeof(Scene));
         if (!scene_load_glb_q(ns, p, 1)) {  /* parse failure: silent skip */
             free(ns);

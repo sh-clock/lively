@@ -554,3 +554,137 @@ static int sh1_dms_dump_csv(const Sh1Dms *d, const char *path) {
            d->totalFrames + 1, d->charaCount, d->charaCount == 1 ? "" : "s", path);
     return 1;
 }
+
+/* ---- W90b: G3 — the DMS cutscene LIGHT entries (LIGH/L_IN) -------------
+ * The DMS files carry the cutscene's SCRIPTED LIGHT as two character
+ * entries, sampled by name through the drivers' own API (the 4-char
+ * strncmp of Dms_CharacterGetIdxByName, dms.c:54-93):
+ *   "LIGHT" (= the on-disc 4-char name "LIGH") — the light's world
+ *     position (the 6-DOF carrier: the s_DmsKeyframeCharacter position +
+ *     its own Q3.12 rotation, which the drivers leave unused);
+ *   "L_INT" (="L_IN") — the light's INTEREST: the world point the beam
+ *     aims at. THE VERBATIM AIM (map7_s01_2.c:450-454, the same lines in
+ *     map7_s02_2.c:584-589/:2247-2249, map3_s02_2.c:382-387, map4_s01_2.c:
+ *     664-666, map6_s01_2.c:600-602, map7_s03_3.c:5247-5252):
+ *       lightRotation.vx = -ratan2(l_int.vy - light.vy,
+ *                                  mag2D(l_int.vx - light.vx, l_int.vz - light.vz));
+ *       lightRotation.vy =  ratan2(l_int.vx - light.vx, l_int.vz - light.vz);
+ *       lightRotation.vz =  0;
+ *     i.e. the aim is a Q3.12-angle pair (4096 = 360 deg) aimed from the
+ *     LIGH position at the L_IN interest — pitch from the height delta
+ *     over the XZ distance (y-down engine frame), yaw from the XZ vector.
+ * 19 of the 44 rip DMS files carry LIGH (22 entries incl. AMUSE2's 224-key
+ * track); 19 carry L_IN (they pair, ENDC is the LIGH-only exception).
+ * sh1_dms_light_sample() returns the RAW pair (engine frame, Q12 m +
+ * Q3.12 rot); the aim math + the userLight wiring live with the playback
+ * tick (sh1_playback_selfview.c — the r2_ratan2 policy site).             */
+
+/** The raw cutscene-light sample: the LIGH entry's TRS + the L_IN interest
+ *  point, both in the ENGINE frame (Q19.12 m, y-down; rotations Q3.12).
+ *  Returns bit0 = "LIGH" present, bit1 = "L_INT" present (either absent ->
+ *  that output block is zeroed, the driver-visible "name doesn't exist"
+ *  zero state of Dms_CharacterTransformGet, dms.c:66-69). */
+int sh1_dms_light_sample(const Sh1DmsPlayer *p, int32_t posQ12[3],
+                         int32_t rotQ12[3], int32_t intQ12[3])
+{
+    int have = 0;
+    int32_t zero[3] = { 0, 0, 0 };
+    int32_t rot0[3];
+    int idxL = dms_character_get_idx_by_name("LIGHT", &p->dms);
+    int idxI = dms_character_get_idx_by_name("L_INT", &p->dms);
+    if (idxL >= 0) {
+        dms_character_transform_get_by_idx(posQ12, rotQ12, idxL, p->timerQ12, &p->dms);
+        have |= 1;
+    } else {
+        for (int i = 0; i < 3; i++) { posQ12[i] = 0; rotQ12[i] = 0; }
+    }
+    if (idxI >= 0) {
+        dms_character_transform_get_by_idx(intQ12, rot0, idxI, p->timerQ12, &p->dms);
+        have |= 2;
+    } else {
+        for (int i = 0; i < 3; i++) intQ12[i] = zero[i];
+    }
+    return have;
+}
+
+/* the aim math's magnitude term — Math_Vector2MagCalcSafeQ6 (the decomp's
+ * safe 2D magnitude the drivers pass the XZ delta through; the Q6-safe
+ * form's overflow guard only matters at the engine's 2^25 headroom, far
+ * beyond any cutscene light pair — the plain integer form is used here,
+ * documented at the caller) */
+static int32_t dms_vec2_mag(int32_t x, int32_t z) {
+    return (int32_t)(sqrt((double)x * (double)x + (double)z * (double)z) + 0.5);
+}
+
+/** The VERBATIM light aim from the LIGH/L_IN pair (map7_s01_2.c:450-454):
+ *  out rotQ12 = { -ratan2(dy, mag2D(dx,dz)), ratan2(dx, dz), 0 } — the
+ *  Q3.12-angle pair aimed at the interest. The PoC's ratan2 policy is the
+ *  atan2f-based form (the r2_ratan2 policy, sh1_playback_selfview.c:227-235
+ *  / sh1_vcam.c:133-137 — the engine's ratan2 is a BIOS table lookup in
+ *  the same 0..4095 range, signed-normalized here the same way). */
+static int32_t dms_ratan2_light(int32_t y, int32_t x) {
+    if (x == 0 && y == 0) return 0;
+    double a = atan2((double)y, (double)x);
+    int32_t r = (int32_t)(a / (M_PI * 2.0) * 4096.0);
+    while (r < -2048) r += 4096;
+    while (r > 2047) r -= 4096;
+    return r;
+}
+void sh1_dms_light_aim(const int32_t posQ12[3], const int32_t intQ12[3],
+                       int32_t rotOutQ12[3])
+{
+    int32_t dx = intQ12[0] - posQ12[0];
+    int32_t dy = intQ12[1] - posQ12[1];
+    int32_t dz = intQ12[2] - posQ12[2];
+    rotOutQ12[0] = -dms_ratan2_light(dy, dms_vec2_mag(dx, dz));
+    rotOutQ12[1] = dms_ratan2_light(dx, dz);
+    rotOutQ12[2] = 0;
+}
+
+/* ---- W90b: --cutscene-light-dump — the cutscene light-state audit ------
+ * Mirrors the --cutscene-dump practice (one row per playback frame; the
+ * engine frame throughout — Y-down Q12 positions printed as metres, the
+ * Q3.12 angles as both raw and degrees): which lights exist (LIGH/L_IN
+ * present bits), where they stand, and where they aim — the verbatim
+ * -ratan2/ratan2 aim + the light's own authored keyframe rotation (the
+ * DATA the drivers ignore, kept for the camdat Custom authoring).        */
+int sh1_dms_light_dump_csv(const Sh1Dms *d, const char *path)
+{
+    FILE *fp = fopen(path, "w");
+    if (!fp) { fprintf(stderr, "cannot write %s\n", path); return 0; }
+    int idxL = dms_character_get_idx_by_name("LIGHT", d);
+    int idxI = dms_character_get_idx_by_name("L_INT", d);
+    fprintf(fp, "# DMS %s — cutscene light entries: LIGH %s, L_INT %s\n",
+            d->path, idxL >= 0 ? "present" : "ABSENT",
+            idxI >= 0 ? "present" : "ABSENT");
+    fprintf(fp, "# aim = the verbatim map-driver form (map7_s01_2.c:450-454): "
+            "pitch = -ratan2(dy, mag2D(dx,dz)), yaw = ratan2(dx,dz), roll = 0\n");
+    fprintf(fp, "frame,time_s,ligh_px,ligh_py,ligh_pz,ligh_rx_deg,ligh_ry_deg,"
+                "ligh_rz_deg,lin_px,lin_py,lin_pz,"
+                "aim_pitch_q12,aim_yaw_q12,aim_pitch_deg,aim_yaw_deg\n");
+    for (int32_t frame = 0; frame <= d->totalFrames; frame++) {
+        int32_t t = DMS_Q12(frame);
+        int32_t lp[3] = { 0, 0, 0 }, lr[3] = { 0, 0, 0 }, li[3] = { 0, 0, 0 };
+        Sh1DmsPlayer tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.dms = *d;
+        tmp.timerQ12 = t;
+        int have = sh1_dms_light_sample(&tmp, lp, lr, li);
+        int32_t aim[3] = { 0, 0, 0 };
+        if (have == 3) sh1_dms_light_aim(lp, li, aim);
+        fprintf(fp, "%d,%.6f,%.6f,%.6f,%.6f,%.4f,%.4f,%.4f,%.6f,%.6f,%.6f,"
+                    "%d,%d,%.4f,%.4f\n",
+                frame, frame / 30.0,
+                lp[0] / 4096.0, lp[1] / 4096.0, lp[2] / 4096.0,
+                lr[0] * 360.0 / 4096.0, lr[1] * 360.0 / 4096.0,
+                lr[2] * 360.0 / 4096.0,
+                li[0] / 4096.0, li[1] / 4096.0, li[2] / 4096.0,
+                aim[0], aim[1],
+                aim[0] * 360.0 / 4096.0, aim[1] * 360.0 / 4096.0);
+    }
+    fclose(fp);
+    printf("cutscene-light-dump: %d frames (LIGH %s, L_IN %s) -> %s\n",
+           d->totalFrames + 1, idxL >= 0 ? "present" : "absent",
+           idxI >= 0 ? "present" : "absent", path);
+    return 1;
+}

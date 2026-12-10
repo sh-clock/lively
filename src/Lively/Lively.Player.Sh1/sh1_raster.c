@@ -363,6 +363,57 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
     /* accept BOTH windings (the glTF converter emits either order, matching
      * the engine's dual gte_nclip test which accepts a quad either way)     */
     RVert V0 = *vA, V1 = *vB, V2 = *vC;
+
+    /* w90e — THE GPU PACKET BOUNDARY: the 11-bit signed vertex wrap. The GP0
+     * polygon packet stores each vertex X/Y as s16 words, and the GPU reads
+     * the low 11 bits of EACH AXIS sign-extended (swanstation gpu_types.h:
+     * 129-134 GPUVertexPosition: BitField<uint32_t,int32_t,0,11> x /
+     * BitField<uint32_t,int32_t,16,11> y — BOTH axes 11-bit signed, loaded
+     * per vertex in gpu_sw.cpp:671-678 `GPUVertexPosition vp{word};
+     * vert->x = m_drawing_offset.x + vp.x` — the wrap happens at load, the
+     * drawing offset is added AFTER it). A coordinate outside [-1024,1023]
+     * therefore wraps by TWO'S-COMPLEMENT TRUNCATION of bit 10: the authored
+     * billboard diamond corner at center-relative x=+1066 (the CPU's
+     * `sxy.vx + temp_v1_4`, billboard.c:294-301, setXY4's s16 store) lands
+     * at 1066-2048 = -982 — the corner MIRRORS across the screen center and
+     * the sprite explodes, the notorious PS1 close-sprite blowup. GTE-fed
+     * mesh vertices NEVER wrap: PushSXY saturates SXY2 to [-1024,1023]
+     * before the store (gte.cpp:353-380 — the w77 no-near-clip stretch
+     * window; gte_snap_screen the float twin), so for every mesh/water
+     * quad this is the identity; only the CPU-AUTHORED screen-space quads
+     * (the w77 billboard sprite rebuild, sh1_render.c:1229-1268 — the ONE
+     * PoC family that authors packet coords in screen space) can exceed
+     * the window. The wrap runs on the ENGINE lattice (the packet's own
+     * integer, sx/engScale - the 160/112 center) BEFORE the w77
+     * size-limit test below, exactly the load-then-cull order of
+     * gpu_sw.cpp:671-678 -> :683-699 (bbox tick test) and the backend
+     * re-test gpu_sw_backend.cpp:452-455 (all on the wrapped+offset
+     * coords). The drawing-area clip below is the post-offset span clip
+     * (swanstation DrawSpan gpu_sw_backend.cpp:230-241: left<=x<=right,
+     * top<=y<=bottom, the engine's area {0,SCREEN_FRAMEBUFFER_Y_INTERLACED,
+     * 320,224}, screen/data.h:7-17 + draw.c:42-43 — the PoC's own FB). */
+    if (quantize && engScaleX > 0.5f && engScaleY > 0.5f) {
+        RVert *W[3] = { &V0, &V1, &V2 };
+        for (int k = 0; k < 3; k++) {
+            int rx = (int)lrintf(W[k]->sx / engScaleX) - 160;  /* packet X   */
+            int ry = (int)lrintf(W[k]->sy / engScaleY) - 112;  /* packet Y   */
+            int wx = ((rx & 0x7FF) ^ 0x400) - 0x400;   /* sext11 — the      */
+            int wy = ((ry & 0x7FF) ^ 0x400) - 0x400;   /* BitField load     */
+            if (wx != rx || wy != ry) {                /* wrapped: the GPU  */
+                W[k]->sx = (float)(160 + wx) * engScaleX; /* boundary fired */
+                W[k]->sy = (float)(112 + wy) * engScaleY;
+                if (getenv("FOGPOC_WRAPDBG"))
+                    fprintf(stderr, "[WRAPDBG] v%d (%d,%d) -> (%d,%d)\n",
+                            k, rx, ry, wx, wy);
+            }
+        }
+    }
+
+    /* the area/canonicalization runs on the POST-WRAP geometry — a wrapped
+     * corner can flip the winding (and degenerate a quad to area 0, which
+     * the hardware's own edge walker likewise draws as nothing) — exactly
+     * the console's load-then-rasterize order (the wrap at gpu_sw.cpp:
+     * 671-678 precedes the backend's y-sort, gpu_sw_backend.cpp:428-446). */
     float area = (V1.sx - V0.sx) * (V2.sy - V0.sy) - (V2.sx - V0.sx) * (V1.sy - V0.sy);
     if (area == 0.0f) return;
     if (area < 0.0f) {                     /* canonicalize to CCW in screen space */
@@ -992,3 +1043,499 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
     }
 }
 
+
+/* ==================================================================== */
+/* W90b — CUTSCENEBORDER + SCREENFADE (the verbatim UI state machines)   */
+/*                                                                      */
+/* The verbatim port of the decomp's letterbox-border + screen-fade      */
+/* pair that every DMS cutscene runs:                                   */
+/*   src/bodyprog/screen/cutscene_border.c  (Screen_CutsceneCameraState-*/
+/*     Update 0x800A46A0-class — the letterbox state machine)           */
+/*   src/bodyprog/screen/fade.c             (Screen_FadeUpdate          */
+/*     0x8003260C — the black/white fade state machine)                  */
+/*   include/bodyprog/screen/cutscene_border.h + fade.h (the state      */
+/*     enums, the SCREEN_FADE_STATUS packing and the trigger macros)    */
+/*   include/bodyprog/screen/data.h:11-54 (the screen constants),       */
+/*   include/psyq/libgpu.h:275-277 (_get_mode: dtd = bit 9)             */
+/*                                                                      */
+/* THE PRIMITIVES (the engine's own, cited field for field):             */
+/*   - the border = TWO semi-transparent POLY_G4s (code 0x3A = G4+STP,  */
+/*     cutscene_border.c:27-72 D_800A8EB0) under the DR_MODE            */
+/*     D_800A8E98 {0xE1000240} = _get_mode(dfe=0, dtd=1, tpage=64):     */
+/*     dither ON, tpage 64 = the semi-transparency bits 5-6 = 0b10 =    */
+/*     ABR-2 SUBTRACTIVE (B-F) — the "black" bars SUBTRACT the vertex   */
+/*     color, so shade 1.0 (color 255) = pitch black and the fade-in is  */
+/*     a darkening gradient. The bars: top rows [-112,-96], bottom rows */
+/*     [96, 112+224%2] of the 320x224 progressive framebuffer, full     */
+/*     320 width, outer edge color0 = shade>>4, inner edge color1 =     */
+/*     shade>>5 (forced 255 at full shade) — Screen_BlackBorderDraw.    */
+/*   - the fade = ONE semi-transparent TILE (code 0x62 = TILE+STP,      */
+/*     fade.c:25-28 D_800A8E74) at 2x screen size (-320,-224,640,448 —  */
+/*     it covers any draw-env offset), color = Q12_TO_Q8(progress),     */
+/*     under SetDrawMode(dr,0,1,32|64): WHITE fade = tpage 32 = ABR-1   */
+/*     ADDITIVE (B+F), BLACK fade = tpage 64 = ABR-2 SUBTRACTIVE (B-F)  */
+/*     — Screen_FadeDrawModeSet (fade.c:33-43).                         */
+/*   - THE UI-OT DRAW ORDER: both prims live on the UI ordering table   */
+/*     g_OtTags0[buffer] (16 buckets — a SEPARATE OT from the 3D        */
+/*     g_OrderingTable0): the border AddPrims at bucket [4]              */
+/*     (cutscene_border.c:174-177), the fade at bucket [5]              */
+/*     (fade.c:148-150), the debug/subtitle text at bucket [6] — the    */
+/*     engine draws border UNDER fade UNDER text, after the 3D OT walk  */
+/*     (GsDrawOt, game_main.c:300). The PoC hook (the end of            */
+/*     render_frame, before live_draw_overlay's HUD text) reproduces    */
+/*     exactly that layering.                                           */
+/*                                                                      */
+/* THE TICK RATES (verbatim): the border advances on g_DeltaTime         */
+/* (Q12_MULT_FLOAT_PRECISE(dt, 1.0) — full shade in 1.0 s), the fade on  */
+/* g_DeltaTimeRaw with the timestep table: the authored g_ScreenFade-    */
+/* Timestep if > 0, else Q12(3.0)/(Fs_QueueGetLength()+1) fading OUT /   */
+/* Q12(3.0) fading IN (fade.c:74-81/:116-123) — 1/3 s at an empty file  */
+/* queue. The PoC feeds the same Q12 tick dt to both (its fixed 30 Hz   */
+/* lockstep makes g_DeltaTime == g_DeltaTimeRaw = 136; the verbatim      */
+/* distinction is carried in the API names).                            */
+/*                                                                      */
+/* THE ENGINE SIDE EFFECTS (kept, documented): Screen_CutsceneCameraState-*/
+/* Update ALSO calls vcSetEvCamRate(g_Screen_BlackBorderShade) (the      */
+/* hero-bottom/far-watch camera gate, vc_util.c:75-78 — a no-op under    */
+/* the DMS driver's VC_USER_CAM_F|VC_USER_WATCH_F, which bypass          */
+/* vcMoveAndSetCamera's subj-chara path; the shade is carried in         */
+/* sh1_cutscene_ev_cam_rate() for the audits) and, while the border is   */
+/* drawn WITHOUT SysFlag_CutsceneActive, lerps the projection distance   */
+/* SCREEN_GEOM_DIST -> 377 by the shade (cutscene_border.c:179-182 — the  */
+/* plain-ScreenBorders variant's cinematic zoom; the CutsceneBorders    */
+/* variant that sets the flag — Event_ScreenFadeCmd fadeType 3,          */
+/* events_util.c:249-254 — keeps the cutscene's own projection). The    */
+/* --cutscene boot uses the CutsceneBorders variant, exactly like the   */
+/* map drivers' case-0 step.                                            */
+/* ==================================================================== */
+
+/* screen/data.h:11-54 (NTSC) — verbatim */
+#define CUT_SCREEN_WIDTH   320
+#define CUT_SCREEN_HEIGHT  240
+#define CUT_FB_H_PROGRESSIVE 224
+#define CUT_FB_EDGE_TOP    (-(CUT_FB_H_PROGRESSIVE / 2))        /* -112 */
+#define CUT_FB_EDGE_BOTTOM ((CUT_FB_H_PROGRESSIVE + 1) / 2)    /*  112 */
+#define CUT_GEOM_DIST      224    /* SCREEN_GEOM_DIST = gsScreenHeight (NTSC progressive) */
+/* cutscene_border.c:21-24 — the letterbox geometry */
+#define CUT_BORDER_TOP_OUTER_Y    CUT_FB_EDGE_TOP                /*  -112 */
+#define CUT_BORDER_TOP_INNER_Y    (-96)
+#define CUT_BORDER_BOTTOM_OUTER_Y CUT_FB_EDGE_BOTTOM             /*   112 */
+#define CUT_BORDER_BOTTOM_INNER_Y (96 + (CUT_FB_H_PROGRESSIVE % 2)) /* 96 */
+
+/** e_CutsceneBorderState (cutscene_border.h:5-17) — verbatim. */
+enum {
+    CutsceneBorderState_Reset        = 0,
+    CutsceneBorderState_None         = 1,
+    CutsceneBorderState_Active       = 1 << 4,
+    CutsceneBorderState_FadeInStart  = CutsceneBorderState_Active + 2,  /* 18 */
+    CutsceneBorderState_FadingIn     = CutsceneBorderState_Active + 3,  /* 19 */
+    CutsceneBorderState_ForceShow    = CutsceneBorderState_Active + 4,  /* 20 */
+    CutsceneBorderState_Shown        = CutsceneBorderState_Active + 5,  /* 21 */
+    CutsceneBorderState_FadeOutStart = CutsceneBorderState_Active + 6,  /* 22 */
+    CutsceneBorderState_FadingOut    = CutsceneBorderState_Active + 7   /* 23 */
+};
+
+/** e_ScreenFadeState (fade.h:5-15) — verbatim. */
+enum {
+    ScreenFadeState_Reset           = 0,
+    ScreenFadeState_None            = 1,
+    ScreenFadeState_FadeOutStart    = 2,
+    ScreenFadeState_FadeOutSteps    = 3,
+    ScreenFadeState_ResetTimestep   = 4,
+    ScreenFadeState_FadeOutComplete = 5,
+    ScreenFadeState_FadeInStart     = 6,
+    ScreenFadeState_FadeInSteps     = 7
+};
+
+/* the packed fade status (fade.h:23-42) — verbatim */
+#define CUT_SCREEN_FADE_STATUS(state, isWhite) \
+    ((state) | ((isWhite) ? (1 << 3) : 0))
+#define CUT_IS_SCREEN_FADE_WHITE(fadeStatus) \
+    ((fadeStatus) & (1 << 3))
+
+/* the PoC's SysWork stand-ins (only the two fields the machines touch) */
+#define q19_12_like int32_t   /* the decomp's q19_12 = s32 in Q19.12 */
+static int     g_SysWork_cutsceneBorderState = CutsceneBorderState_Reset;
+static int     g_SysWork_sysFlags_CutsceneActive = 0;   /* SysFlag_CutsceneActive */
+static int32_t g_Screen_BlackBorderShade = 0;           /* q19_12 */
+static int32_t g_Screen_FadeStatus = CUT_SCREEN_FADE_STATUS(ScreenFadeState_Reset, 0);
+static int32_t g_ScreenFadeTimestep = 0;                /* q19_12, 0 = the table */
+static int32_t g_Screen_FadeProgress = 0;               /* q19_12 */
+static int32_t g_Screen_PrevFadeProgressState = 0;      /* q19_12 */
+static int32_t g_Cut_EvCamRate = 0;   /* vcSetEvCamRate(shade) — the audit carrier */
+
+/* the draw stash: what the state machines drew THIS tick (the PoC renders
+ * the UI layer per OUTPUT frame; the engine's AddPrim queue is replaced by
+ * this stash + sh1_cutscene_ui_draw, same layering)                        */
+static struct {
+    int     borderActive;   /* the border switch reached an AddPrim state  */
+    int32_t color0, color1; /* the G4 vertex colors (Screen_BlackBorderDraw) */
+    int     fadeActive;     /* the fade switch reached an AddPrim state     */
+    int32_t fadeColor8;     /* the TILE color (Q12_TO_Q8(progress))         */
+    int     fadeWhite;      /* IS_SCREEN_FADE_WHITE — additive vs subtract  */
+} g_CutUiDraw = { 0, 0, 0, 0, 0, 0 };
+
+/* the plain-ScreenBorders projection zoom (cutscene_border.c:179-182):
+ * SCREEN_GEOM_DIST + Q12_MULT(377 - SCREEN_GEOM_DIST, shade) while a
+ * border is drawn WITHOUT SysFlag_CutsceneActive; 0 = not applied (the
+ * CutsceneBorders variant keeps the cutscene's own projection).        */
+static int32_t g_Cut_ProjDistNoFlag = 0;
+
+/* the Q12 clamps (fixed_point.h:303-320) — verbatim */
+#define CUT_Q12_CLAMPED_ONE (4096 - 1)   /* Q12_CLAMPED(1.0f) */
+#define CUT_Q8_CLAMPED_ONE (256 - 1)     /* Q8_CLAMPED(1.0f)  */
+
+/* ---- the trigger macros (cutscene_border.h:20-33, fade.h:48-77) — verbatim */
+#define CutsceneBorder_Reset() \
+    (g_SysWork_cutsceneBorderState = CutsceneBorderState_Reset)
+#define CutsceneBorder_ForceShow() \
+    (g_SysWork_cutsceneBorderState = CutsceneBorderState_ForceShow)
+#define CutsceneBorder_FadeInStart() \
+    (g_SysWork_cutsceneBorderState = CutsceneBorderState_FadeInStart)
+#define CutsceneBorder_FadeOutStart() \
+    (g_SysWork_cutsceneBorderState = CutsceneBorderState_FadeOutStart)
+#define Screen_FadeReset() \
+    (g_Screen_FadeStatus = CUT_SCREEN_FADE_STATUS(ScreenFadeState_Reset, 0))
+#define Screen_FadeTimestepReset() \
+    (g_Screen_FadeStatus = CUT_SCREEN_FADE_STATUS(ScreenFadeState_ResetTimestep, 0))
+#define Screen_IsFadeFinished() \
+    ((g_Screen_FadeStatus & 0x7) == ScreenFadeState_FadeOutComplete)
+#define Screen_IsFadeNone() \
+    (g_Screen_FadeStatus == CUT_SCREEN_FADE_STATUS(ScreenFadeState_None, 0))
+/** Screen_FadeStart(reset, fadeIn, isWhite) (fade.h:66-69) — verbatim. */
+static void Screen_FadeStart(int reset, int fadeIn, int isWhite) {
+    g_Screen_FadeStatus =
+        (((reset == 1 /*true*/) ? ScreenFadeState_FadeOutStart : ScreenFadeState_FadeOutSteps) +
+         ((fadeIn == 1 /*true*/) ? (1 << 2) : 0)) |
+        ((isWhite == 1 /*true*/) ? (1 << 3) : 0);
+}
+
+/** The border shade the tick draws with (Screen_BlackBorderDraw's inputs,
+ *  cutscene_border.c:85-110 — VERBATIM: color0 = shade>>4, color1 = shade>>5,
+ *  forced 255 at the exact full shade). */
+static void Screen_BlackBorderDraw_stash(q19_12_like color)
+{
+    q19_12_like color0, color1;
+    color0 = color >> 4;
+    color1 = color >> 5;
+    if (color == CUT_Q12_CLAMPED_ONE) color1 = CUT_Q8_CLAMPED_ONE;
+    g_CutUiDraw.color0 = color0;
+    g_CutUiDraw.color1 = color1;
+    g_CutUiDraw.borderActive = 1;
+}
+
+/** Screen_CutsceneCameraStateUpdate (cutscene_border.c:80-183) — VERBATIM
+ *  state machine (the AddPrim queue replaced by the draw stash; the
+ *  BgmStatusFlag_Pause gate and the g_ActiveBufferIdx double-buffer pair
+ *  have no PoC analog — single-buffered, never paused mid-cutscene).
+ *  dtQ12 = g_DeltaTime. Returns the shade actually carried this tick. */
+int32_t sh1_cutscene_border_tick(int32_t dtQ12)
+{
+    g_CutUiDraw.borderActive = 0;
+    g_Cut_EvCamRate = g_Screen_BlackBorderShade;   /* vcSetEvCamRate(shade) */
+
+    switch (g_SysWork_cutsceneBorderState)
+    {
+        case CutsceneBorderState_FadeInStart:
+            g_SysWork_cutsceneBorderState++;
+            /* fall through */
+
+        case CutsceneBorderState_FadingIn:
+            g_Screen_BlackBorderShade += (int32_t)(((int64_t)dtQ12 * 4096LL) >> 12);
+            if (g_Screen_BlackBorderShade >= CUT_Q12_CLAMPED_ONE)
+            {
+                g_Screen_BlackBorderShade = CUT_Q12_CLAMPED_ONE;
+                g_SysWork_cutsceneBorderState++;
+            }
+
+            Screen_BlackBorderDraw_stash(g_Screen_BlackBorderShade);
+            break;
+
+        case CutsceneBorderState_ForceShow:
+        case CutsceneBorderState_FadeOutStart:
+            g_Screen_BlackBorderShade = CUT_Q12_CLAMPED_ONE;
+            g_SysWork_cutsceneBorderState++;
+            /* fall through */
+
+        case CutsceneBorderState_Shown:
+            Screen_BlackBorderDraw_stash(g_Screen_BlackBorderShade);
+            break;
+
+        case CutsceneBorderState_FadingOut:
+            g_Screen_BlackBorderShade -= (int32_t)(((int64_t)dtQ12 * 4096LL) >> 12);
+            if (g_Screen_BlackBorderShade <= 0)
+            {
+                g_Screen_BlackBorderShade = 0;
+                CutsceneBorder_Reset();
+                return g_Screen_BlackBorderShade;
+            }
+
+            Screen_BlackBorderDraw_stash(g_Screen_BlackBorderShade);
+            break;
+
+        case CutsceneBorderState_Reset:
+            g_Screen_BlackBorderShade            = 0;
+            g_SysWork_cutsceneBorderState = CutsceneBorderState_None;
+            g_SysWork_sysFlags_CutsceneActive = 0;
+            return g_Screen_BlackBorderShade;
+
+        case CutsceneBorderState_None:
+            return g_Screen_BlackBorderShade;
+    }
+
+    /* the engine's plain-ScreenBorders projection zoom (cutscene_border.c:
+     * 179-182): while a border is drawn WITHOUT the cutscene flag, the
+     * projection distance lerps SCREEN_GEOM_DIST -> 377 by the shade.
+     * The --cutscene boot arms the CutsceneBorders variant (the flag set),
+     * so the DMS projection stands — mirrored here for the audits only. */
+    if (!g_SysWork_sysFlags_CutsceneActive)
+        g_Cut_ProjDistNoFlag = CUT_GEOM_DIST +
+            (int32_t)(((int64_t)(377 - CUT_GEOM_DIST) * (int64_t)g_Screen_BlackBorderShade) >> 12);
+    else
+        g_Cut_ProjDistNoFlag = 0;   /* not applied */
+    return g_Screen_BlackBorderShade;
+}
+
+/** Screen_FadeUpdate (fade.c:50-151) — VERBATIM state machine (queueLength =
+ *  Fs_QueueGetLength(); dtRawQ12 = g_DeltaTimeRaw). The TILE color + the
+ *  draw mode are stashed for the draw pass. */
+void sh1_screen_fade_tick(int32_t dtRawQ12, int queueLength)
+{
+    q19_12_like timestep;
+    g_CutUiDraw.fadeActive = 0;
+    g_Screen_PrevFadeProgressState = g_Screen_FadeProgress;
+
+    switch (g_Screen_FadeStatus)
+    {
+        case CUT_SCREEN_FADE_STATUS(ScreenFadeState_FadeOutStart, 0):
+        case CUT_SCREEN_FADE_STATUS(ScreenFadeState_FadeOutStart, 1):
+            g_Screen_FadeProgress = 0;
+            g_Screen_FadeStatus++;
+            /* fall through */
+
+        case CUT_SCREEN_FADE_STATUS(ScreenFadeState_FadeOutSteps, 0):
+        case CUT_SCREEN_FADE_STATUS(ScreenFadeState_FadeOutSteps, 1):
+            if (g_ScreenFadeTimestep > 0) timestep = g_ScreenFadeTimestep;
+            else                          timestep = (3 * 4096) / (queueLength + 1);
+
+            g_Screen_FadeProgress += (int32_t)(((int64_t)timestep * dtRawQ12) >> 12);
+            if (g_Screen_FadeProgress >= CUT_Q12_CLAMPED_ONE)
+            {
+                g_Screen_FadeProgress = CUT_Q12_CLAMPED_ONE;
+                g_Screen_FadeStatus++;
+            }
+
+            g_CutUiDraw.fadeColor8 = g_Screen_FadeProgress >> 4;
+            g_CutUiDraw.fadeWhite  = CUT_IS_SCREEN_FADE_WHITE(g_Screen_FadeStatus);
+            g_CutUiDraw.fadeActive = 1;
+            break;
+
+        case CUT_SCREEN_FADE_STATUS(ScreenFadeState_ResetTimestep, 0):
+        case CUT_SCREEN_FADE_STATUS(ScreenFadeState_ResetTimestep, 1):
+            g_ScreenFadeTimestep = 0;
+            /* fall through */
+
+        case CUT_SCREEN_FADE_STATUS(ScreenFadeState_FadeInStart, 0):
+        case CUT_SCREEN_FADE_STATUS(ScreenFadeState_FadeInStart, 1):
+            g_Screen_FadeProgress = CUT_Q12_CLAMPED_ONE;
+            g_Screen_FadeStatus++;
+            /* fall through */
+
+        case CUT_SCREEN_FADE_STATUS(ScreenFadeState_FadeOutComplete, 0):
+        case CUT_SCREEN_FADE_STATUS(ScreenFadeState_FadeOutComplete, 1):
+            g_CutUiDraw.fadeColor8 = g_Screen_FadeProgress >> 4;
+            g_CutUiDraw.fadeWhite  = CUT_IS_SCREEN_FADE_WHITE(g_Screen_FadeStatus);
+            g_CutUiDraw.fadeActive = 1;
+            break;
+
+        case CUT_SCREEN_FADE_STATUS(ScreenFadeState_FadeInSteps, 0):
+        case CUT_SCREEN_FADE_STATUS(ScreenFadeState_FadeInSteps, 1):
+            if (g_ScreenFadeTimestep > 0) timestep = g_ScreenFadeTimestep;
+            else                          timestep = 3 * 4096;
+
+            g_Screen_FadeProgress -= (int32_t)(((int64_t)timestep * dtRawQ12) >> 12);
+            if (g_Screen_FadeProgress <= 0)
+            {
+                g_Screen_FadeProgress = 0;
+                Screen_FadeReset();
+                return;
+            }
+
+            g_CutUiDraw.fadeColor8 = g_Screen_FadeProgress >> 4;
+            g_CutUiDraw.fadeWhite  = CUT_IS_SCREEN_FADE_WHITE(g_Screen_FadeStatus);
+            g_CutUiDraw.fadeActive = 1;
+            break;
+
+        case CUT_SCREEN_FADE_STATUS(ScreenFadeState_Reset, 0):
+            g_ScreenFadeTimestep  = 0;
+            g_Screen_FadeProgress = 0;
+            g_Screen_FadeStatus   = CUT_SCREEN_FADE_STATUS(ScreenFadeState_None, 0);
+            return;
+
+        case CUT_SCREEN_FADE_STATUS(ScreenFadeState_None, 0):
+            return;
+    }
+}
+
+/** The full UI reset (a cutscene boot or a mode leave): border -> None,
+ *  fade -> None — both machines' Reset flows. */
+void sh1_cutscene_ui_reset(void)
+{
+    g_SysWork_cutsceneBorderState = CutsceneBorderState_Reset;
+    g_Screen_BlackBorderShade = 0;
+    g_Screen_FadeStatus = CUT_SCREEN_FADE_STATUS(ScreenFadeState_Reset, 0);
+    g_ScreenFadeTimestep = 0;
+    g_Screen_FadeProgress = 0;
+    g_Screen_PrevFadeProgressState = 0;
+    g_Cut_EvCamRate = 0;
+    memset(&g_CutUiDraw, 0, sizeof(g_CutUiDraw));
+}
+
+/* ---- the audit reads (the dump + the focused test) -------------------- */
+int    sh1_cutscene_border_state(void)   { return g_SysWork_cutsceneBorderState; }
+int32_t sh1_cutscene_border_shade(void)  { return g_Screen_BlackBorderShade; }
+int32_t sh1_cutscene_fade_status(void)   { return g_Screen_FadeStatus; }
+int32_t sh1_cutscene_fade_progress(void) { return g_Screen_FadeProgress; }
+int32_t sh1_cutscene_fade_timestep(void) { return g_ScreenFadeTimestep; }
+int32_t sh1_cutscene_ev_cam_rate(void)   { return g_Cut_EvCamRate; }
+int     sh1_cutscene_sysflag_active(void){ return g_SysWork_sysFlags_CutsceneActive; }
+int32_t sh1_cutscene_border_color0(void){ return g_CutUiDraw.borderActive ? g_CutUiDraw.color0 : -1; }
+int32_t sh1_cutscene_border_color1(void){ return g_CutUiDraw.borderActive ? g_CutUiDraw.color1 : -1; }
+int32_t sh1_cutscene_fade_color8(void)   { return g_CutUiDraw.fadeActive ? g_CutUiDraw.fadeColor8 : -1; }
+int32_t sh1_cutscene_proj_dist_no_flag(void) { return g_Cut_ProjDistNoFlag; }
+
+/** Screen_FadeStart(reset, fadeIn, isWhite) (fade.h:66-69) — the verbatim
+ *  macro exposed for the engine's direct-call sites (warm_boot.c:141,
+ *  game_sys_states.c:80: Screen_FadeStart(true, true, false)). */
+void sh1_screen_fade_start(int reset, int fadeIn, int isWhite)
+{
+    Screen_FadeStart(reset, fadeIn, isWhite);
+}
+
+/** The Event_ScreenFadeCmd triggers the map drivers actually call
+ *  (events_util.c:215-298). The --cutscene boot uses the CutsceneBorders
+ *  START form (fadeType 3 + fadeOut=true) = CutsceneBorder_FadeInStart +
+ *  SysFlag_CutsceneActive; the end uses the drivers' default-step pattern
+ *  (CutsceneBorder_FadeOutStart, e.g. map3_s02_2.c:365). */
+void sh1_cutscene_event_fade_cmd(int cmdStart, int fadeOut, int fadeType,
+                                 int32_t fadeTimestep)
+{
+    if (!cmdStart) return;
+    if (fadeType != 2 /*ScreenBorders*/ && fadeType != 3 /*CutsceneBorders*/)
+        g_ScreenFadeTimestep = fadeTimestep;
+    if (fadeOut) {
+        if (fadeType == 0)      Screen_FadeStart(0, 0, 0);
+        else if (fadeType == 1) Screen_FadeStart(0, 0, 1);
+        else {
+            CutsceneBorder_FadeInStart();
+            if (fadeType == 3) g_SysWork_sysFlags_CutsceneActive = 1;
+        }
+    } else {
+        if (fadeType == 0)      Screen_FadeStart(0, 1, 0);
+        else if (fadeType == 1) Screen_FadeStart(0, 1, 1);
+        else                    CutsceneBorder_FadeOutStart();
+    }
+}
+/* the boot form the drivers' case-0 uses most: the letterbox snaps on
+ * (CutsceneBorder_ForceShow, e.g. map3_s00_2.c:158, map7_s01_2.c:139)    */
+void sh1_cutscene_border_force_show(void)
+{
+    CutsceneBorder_ForceShow();
+    g_SysWork_sysFlags_CutsceneActive = 1;
+}
+
+/* ---- the UI-OT draw (bucket 4 border, then bucket 5 fade) -------------- */
+
+/* the ABR-2 subtractive blend of one border bar row: PSX blends in 5-bit
+ * (dst5 - f5, clamped >= 0), the dither LUT applies to the PRIMITIVE
+ * color like the raster's own semi-trans veil (sh1_raster.c:704-713)      */
+static void cut_border_row(Frame *fb, int y, int y0, int y1,
+                           int c0, int c1, int dither)
+{
+    /* the G4 gradient across the bar: t = 0 at the color0 edge, 1 at the
+     * color1 edge (the PSX gouraud interpolation is linear in 8-bit vertex
+     * color space; both bars interpolate outer(color0) -> inner(color1)) */
+    int span = y1 - y0;
+    if (span < 1) span = 1;
+    int t = ((y - y0) * 256) / span;
+    if (t < 0) t = 0;
+    if (t > 256) t = 256;
+    int c = (c0 * (256 - t) + c1 * t) / 256;
+    for (int x = 0; x < fb->w; x++) {
+        uint8_t *p = fb->rgb + ((size_t)y * fb->w + x) * 3;
+        int f5r = quantize8(c, dither, x, y) >> 3;
+        int r5 = (p[0] >> 3) - f5r; if (r5 < 0) r5 = 0;
+        int g5 = (p[1] >> 3) - f5r; if (g5 < 0) g5 = 0;
+        int b5 = (p[2] >> 3) - f5r; if (b5 < 0) b5 = 0;
+        p[0] = (uint8_t)((r5 << 3) | (r5 >> 2));
+        p[1] = (uint8_t)((g5 << 3) | (g5 >> 2));
+        p[2] = (uint8_t)((b5 << 3) | (b5 >> 2));
+    }
+}
+
+/** Draw the stashed border + fade onto the frame — the engine's UI-OT
+ *  walk order: the border G4s (bucket 4) UNDER the fade TILE (bucket 5),
+ *  both after the 3D OT (the render_frame tail) and under the HUD text
+ *  (live_draw_overlay = the bucket-6 analog). The geometry is the
+ *  verbatim draw-env lattice (-160..160 x -112..112, center origin):
+ *  the PoC's native 320x224 framebuffer maps 1:1; other sizes scale
+ *  proportionally (the resampler's own discipline). */
+void sh1_cutscene_ui_draw(Frame *fb)
+{
+    if (!fb || !fb->rgb || fb->w < 1 || fb->h < 1) return;
+    int dither = 1;   /* both DR_MODEs ship dtd=1 (0xE1000240) */
+    if (g_CutUiDraw.borderActive) {
+        /* draw-env y -> fb row: row = y + 112, scaled to the fb height */
+        int top0 = 0, top1 = 0, bot0 = 0, bot1 = 0;
+        if (fb->w == CUT_SCREEN_WIDTH && fb->h == CUT_FB_H_PROGRESSIVE) {
+            top0 = CUT_BORDER_TOP_OUTER_Y + CUT_FB_H_PROGRESSIVE / 2;    /* 0  */
+            top1 = CUT_BORDER_TOP_INNER_Y + CUT_FB_H_PROGRESSIVE / 2;    /* 16 */
+            bot0 = CUT_BORDER_BOTTOM_INNER_Y + CUT_FB_H_PROGRESSIVE / 2; /* 208 */
+            bot1 = CUT_BORDER_BOTTOM_OUTER_Y + CUT_FB_H_PROGRESSIVE / 2; /* 224 */
+        } else {
+            /* proportional map (non-native fbs: the resampler pipeline) —
+             * the verbatim bar heights 16/224 of the framebuffer, edges
+             * flush with the fb rows                                       */
+            double s = (double)fb->h / (double)CUT_FB_H_PROGRESSIVE;
+            top0 = 0;
+            top1 = (int)((CUT_BORDER_TOP_INNER_Y - CUT_FB_EDGE_TOP) * s + 0.5);
+            bot0 = (int)((CUT_BORDER_BOTTOM_INNER_Y - CUT_FB_EDGE_TOP) * s + 0.5);
+            bot1 = fb->h;
+        }
+        if (top1 < 1) top1 = 1;
+        if (bot1 > fb->h) bot1 = fb->h;
+        if (bot0 > fb->h - 1) bot0 = fb->h - 1;
+        for (int y = top0; y < top1 && y < fb->h; y++)
+            cut_border_row(fb, y, top0, top1, (int)g_CutUiDraw.color0,
+                           (int)g_CutUiDraw.color1, dither);
+        for (int y = bot0; y < bot1 && y < fb->h; y++)
+            cut_border_row(fb, y, bot1, bot0, (int)g_CutUiDraw.color0,
+                           (int)g_CutUiDraw.color1, dither);
+    }
+    if (g_CutUiDraw.fadeActive) {
+        /* the TILE: full-screen, color = progress Q8. WHITE = ABR-1
+         * additive (B+F clamp 31), BLACK = ABR-2 subtractive (B-F clamp
+         * 0) — Screen_FadeDrawModeSet's tpage 32/64. The 2x TILE rect
+         * (fade.c:25-28) only exists to cover any draw offset; the PoC
+         * draws the screen rect. */
+        for (int y = 0; y < fb->h; y++) for (int x = 0; x < fb->w; x++) {
+            uint8_t *p = fb->rgb + ((size_t)y * fb->w + x) * 3;
+            int f5 = quantize8((int)g_CutUiDraw.fadeColor8, dither, x, y) >> 3;
+            if (g_CutUiDraw.fadeWhite) {
+                int r5 = (p[0] >> 3) + f5; if (r5 > 31) r5 = 31;
+                int g5 = (p[1] >> 3) + f5; if (g5 > 31) g5 = 31;
+                int b5 = (p[2] >> 3) + f5; if (b5 > 31) b5 = 31;
+                p[0] = (uint8_t)((r5 << 3) | (r5 >> 2));
+                p[1] = (uint8_t)((g5 << 3) | (g5 >> 2));
+                p[2] = (uint8_t)((b5 << 3) | (b5 >> 2));
+            } else {
+                int r5 = (p[0] >> 3) - f5; if (r5 < 0) r5 = 0;
+                int g5 = (p[1] >> 3) - f5; if (g5 < 0) g5 = 0;
+                int b5 = (p[2] >> 3) - f5; if (b5 < 0) b5 = 0;
+                p[0] = (uint8_t)((r5 << 3) | (r5 >> 2));
+                p[1] = (uint8_t)((g5 << 3) | (g5 >> 2));
+                p[2] = (uint8_t)((b5 << 3) | (b5 >> 2));
+            }
+        }
+    }
+}

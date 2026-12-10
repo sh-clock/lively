@@ -4082,6 +4082,13 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
      * TAIL of the OT walk: painted LAST, over everything incl. the
      * brightness G4, light_overlap.c:351-360). */
     fx_light_overlap_fans(fb, R, cam);
+    /* ---- W90b: the CUTSCENE UI layer (CutsceneBorder + ScreenFade) -----
+     * The engine's UI ordering table walk: the border G4s at g_OtTags0[4]
+     * (cutscene_border.c:174-177) and the fade TILE at [5] (fade.c:148-150)
+     * draw AFTER the whole 3D OT (GsDrawOt, game_main.c:300) and UNDER the
+     * bucket-6 text (the PoC's live_draw_overlay). Both are no-ops unless
+     * a --cutscene run armed them (the state machines stay None).          */
+    sh1_cutscene_ui_draw(fb);
     /* ---- W80 (MapDataRun): the SH1X.mapData debug overlay ----------------
      * ON TOP of everything (a debug layer — the trigger rects / speed
      * zones / map points / spawn instances at the decomp world positions;
