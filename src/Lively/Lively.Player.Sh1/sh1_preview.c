@@ -103,7 +103,8 @@ typedef enum {
     K_VIEW, K_R2TOGGLE,
     /* v49 (task 3): the runtime USER LIGHT — camera-like movement + aim */
     K_LFWD, K_LBACK, K_LLEFT, K_LRIGHT, K_LUP, K_LDOWN,
-    K_LPITUP, K_LPITDN, K_LYAWL, K_LYAWR
+    K_LPITUP, K_LPITDN, K_LYAWL, K_LYAWR,
+    K_X           /* W95: the ambient bed audio mute toggle */
 } LiveKey;
 
 /* v20 — THE ENGINE 30 Hz TICK LOCKSTEP (the night+flashlight FLICKER fix).

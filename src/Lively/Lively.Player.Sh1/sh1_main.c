@@ -230,6 +230,9 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
          * equals the fresh boot's for any later reader.                 */
         A->snow.weatherTick = 0;
         A->snow.transitionLock = 1;
+        /* W95: the ambient bed re-starts with the BOOT weather too (the
+         * fresh-session contract of the K_R restart). */
+        sh1_audio_bed_start(((g_bootWeatherBits >> 14) & 3u) & 2 ? 1 : 0);
         A->snow.weatherBits = g_bootWeatherBits;
         A->snow.weatherCurrent = A->snow.weatherBits;
         A->snow.weatherTarget = A->snow.weatherBits;
@@ -481,6 +484,10 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
     case K_B:
         A->snow.enabled ^= 1;
         if (A->snow.enabled) snow_reset(&A->snow);
+        break;
+    case K_X:     /* W95: the ambient bed audio mute toggle */
+        sh1_audio_mute(!sh1_audio_muted());
+        printf("[audio] %s\n", sh1_audio_muted() ? "MUTED" : "UNMUTED");
         break;
     case K_P:     /* PSX wobble: GTE fixed-point transform (+affine+15-bit) */
         A->R.opts.ps1 ^= 1; A->R.opts.linear ^= 1;
@@ -808,6 +815,7 @@ static LRESULT CALLBACK live_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         case 'M':         k = K_M;     break;  /* v4: fog         */
         case 'B':         k = K_B;     break;  /* v4: snow        */
         case 'P':         k = K_P;     break;
+        case 'X':         k = K_X;     break;  /* W95: audio mute */
         case 'D':         k = K_D;     break;  /* v15: dither */
         case 'N':         k = K_N;     break;  /* v4: night       */
         case 'S':         k = K_S;     break;
@@ -976,6 +984,7 @@ static LiveKey sdl_key(const unsigned char *ev) {
     if (sym == 'm' || sym == 'M') return K_M;   /* v4: fog (moved from F)   */
     if (sym == 'b' || sym == 'B') return K_B;   /* v4: snow (moved from N)  */
     if (sym == 'p' || sym == 'P') return K_P;
+    if (sym == 'x' || sym == 'X') return K_X;   /* W95: audio mute */
     if (sym == 'd' || sym == 'D') return K_D;   /* v15: dither */
     if (sym == 'n' || sym == 'N') return K_N;   /* v4: night sequence       */
     if (sym == 's' || sym == 'S') return K_S;
@@ -1044,6 +1053,12 @@ static int run_window_sdl(LiveApp *A, int winW, int winH) {
     if (!tex) return 0;
     printf("realtime: SDL2 window %dx%d (render %dx%d, engine fog+snow, camtrack camera)\n",
            winW, winH, A->fb.w, A->fb.h);
+    /* W95: the dynamic SDL2 audio device (the same dlopen contract as
+     * the window itself: absent SDL2 audio = a silent no-op). */
+    if (sh1_audio_device_open(44100))
+        printf("realtime: ambient bed audio ON (M mutes)\n");
+    else
+        printf("realtime: audio unavailable (no SDL2 audio device) — silent\n");
 
     double prev = now_sec(), statT = 0;
     int frames = 0, quit = 0;
@@ -1066,6 +1081,7 @@ static int run_window_sdl(LiveApp *A, int winW, int winH) {
     int rtTest = getenv("FOGPOC_RESTARTTEST") ? 1 : 0;
     int rtFired = 0;
     while (!quit) {
+        sh1_audio_tick();      /* W95: the ambient bed top-up (150 ms) */
         if (rtTest && !rtFired && r2testN == 60) {
             rtFired = 1;
             double before = A->play.sessionT;
@@ -1161,6 +1177,7 @@ static int run_window_sdl(LiveApp *A, int winW, int winH) {
         }
     }
     live_save_final(A);
+    sh1_audio_device_close();   /* W95: the SDL2 audio device */
     return 1;
 }
 
@@ -1207,6 +1224,7 @@ static LiveKey x11_key(unsigned long keysym) {
     if (keysym == 'r' || keysym == 'R') return K_R;
     if (keysym == 'f' || keysym == 'F') return K_F;   /* v4: flashlight */
     if (keysym == 'm' || keysym == 'M') return K_M;   /* v4: fog         */
+    if (keysym == 'x' || keysym == 'X') return K_X;   /* W95: audio mute */
     if (keysym == 'b' || keysym == 'B') return K_B;   /* v4: snow        */
     if (keysym == 'p' || keysym == 'P') return K_P;
     if (keysym == 'd' || keysym == 'D') return K_D; /* v15: dither */
@@ -3067,6 +3085,10 @@ int main(int argc, char **argv) {
     int hudOn = 1;                     /* v9: on-screen HUD (H toggles)            */
     int bootMenu = 0;                  /* v9: start with the mode browser open     */
     const char *envDumpPath = NULL;
+    const char *audioDumpPath = NULL;     /* W95: --audio-dump FILE.wav  */
+    double audioDumpSec = 5.0;            /* W95: --audio-dump seconds   */
+    int audioStatus = 0;                  /* W95: --audio-status         */
+    int audioMute = 0;                    /* W95: --mute                 */
     int benchmark = 0, benchFrames = 600;
     unsigned snowSeed = SNOW_SEED_DEFAULT;
     double duration = 0.0, maxFps = 30.0;   /* v22: the authentic 30 fps
@@ -3537,6 +3559,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--flashlight")) flashlightForced = 1;   /* v4 */
         else if (!strcmp(a, "--no-flashlight")) flashlightForced = 0;/* v4 */
         else if (!strcmp(a, "--env-dump") && i + 1 < argc) envDumpPath = argv[++i];
+        else if (!strcmp(a, "--audio-dump") && i + 1 < argc) audioDumpPath = argv[++i];
+        else if (!strcmp(a, "--audio-seconds") && i + 1 < argc) {
+            if (!cli_dbl(argv[++i], &audioDumpSec) || audioDumpSec <= 0 ||
+                audioDumpSec > 600) {
+                fprintf(stderr, "bad --audio-seconds\n"); return 2;
+            }
+        }
+        else if (!strcmp(a, "--audio-status")) audioStatus = 1;
+        else if (!strcmp(a, "--mute")) audioMute = 1;
         else if (!strcmp(a, "--nosnow")) { snowEnabled = 0; snowForced = 0; }
         else if (!strcmp(a, "--snow")) { snowEnabled = 1; snowForced = 1; }
         /* W77: the fire particle family (fire.c) — --fire force-enables it
@@ -6159,6 +6190,39 @@ int main(int argc, char **argv) {
      * warm-up draws consume the CLI seed from position 0, exactly like a
      * fresh process booted with that seed. */
     snow_reset_seed(&A.snow, snowSeed);
+    /* ---- W95 (the audio stack): start the room's ambient bed. The
+     * SH1X.audio parse already ran at the main scene load
+     * (scene_load_glb_q's !quiet arm, sh1_sh1x_ot.c); this is the boot
+     * START with the boot weather gate: the weatherDependent bed rows
+     * (the rain loops) play only while the boot weather class includes
+     * rain (particle.c:3740-3830: class = E0CB0>>14 — 0 none / 1 snow /
+     * 2 rain; & 2 = the rain-involved classes). */
+    {
+        int bclass = (int)((g_bootWeatherBits >> 14) & 3u);
+        sh1_audio_bed_start(bclass & 2 ? 1 : 0);
+        if (audioMute) sh1_audio_mute(1);
+        char astat[128];
+        sh1_audio_status(astat, (int)sizeof(astat));
+        printf("[audio] %s\n", astat);
+    }
+    /* W95: --audio-dump FILE — the DETERMINISTIC bed render (the same
+     * mixer the SDL device path uses; identical bytes on every platform
+     * — the md5 gate material). --audio-status prints and exits. */
+    if (audioStatus) {
+        char astat[128];
+        sh1_audio_status(astat, (int)sizeof(astat));
+        printf("%s\n", astat);
+        return 0;
+    }
+    if (audioDumpPath) {
+        int n = sh1_audio_dump(audioDumpPath, (float)audioDumpSec);
+        if (n > 0)
+            printf("[audio] dumped %d frames (%.2f s) to %s\n", n,
+                   (float)n / 44100.0f, audioDumpPath);
+        else
+            printf("[audio] nothing to dump (no playable bed)\n");
+        return 0;
+    }
     /* ---- W77: the FIRE particle family (src/maps/common/particles/fire.c,
      * the MAP1_S05 / MAP3_S05 / MAP4_S01 boiler fires). Gated on the GLB's
      * SH1X.envEffects.effectTexFlag containing "Fire" (the --env-fx refresh

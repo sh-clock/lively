@@ -22,6 +22,15 @@
 #include "sh1_inflate.c"
 #include "sh1_math.c"
 #include "sh1_scene.c"
+#include "sh1_audio.c"     /* W95 (the audio stack): the SH1X.audio ambient
+                          * bed player — the parse (base64 WAV + the SPU
+                          * loop points), the mixer, the dynamic SDL2
+                          * audio device (the run_window_sdl contract),
+                          * the JNI getters (the wallpaper AudioTrack
+                          * path) + the deterministic --audio-dump render.
+                          * AFTER sh1_scene.c (sh_b64_decode) and
+                          * sh1_json.c (the JValue API); BEFORE the
+                          * consumers (sh1_sh1x_ot.c's scene load). */
 #include "sh1_sh1x_ot.c"
 #include "sh1_camdat.c"
 #include "sh1_camera.c"

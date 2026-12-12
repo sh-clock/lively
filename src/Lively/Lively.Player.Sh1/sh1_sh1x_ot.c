@@ -374,6 +374,13 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
     /* v24: the SH1X container (before glb_close frees the JSON) */
     sh1x_load(&s->sh1x, g.json, quiet);
 
+    /* W95 (the audio stack): the SH1X.audio ambient bed parse — the MAIN
+     * scene only (quiet==0). The mapLink neighbor probes load through the
+     * same function and must NOT replace the active room's bed (the audio
+     * is a singleton — one active room at a time, like the user light). */
+    if (!quiet)
+        sh1_audio_parse(g.json);
+
     /* W88 (the Android settings-change animation freeze): a NEW Scene
      * instance drops the render-side anim-bind cache — the guard is keyed
      * by the Scene POINTER, and an in-process engine restart (the Android

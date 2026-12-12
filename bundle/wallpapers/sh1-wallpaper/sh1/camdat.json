@@ -3630,6 +3630,62 @@
      "durationSec": 0
     }
    ]
+  },
+  {
+   "file": "ERFFFE.glb",
+   "addedAt": "2026-12-13T00:00:00.000Z",
+   "bounds": {
+    "min": [
+     -21.98,
+     -0.02,
+     55.598
+    ],
+    "max": [
+     -15.578,
+     3.199,
+     61.816
+    ]
+   },
+   "fogon": true,
+   "nighton": true,
+   "flashlighton": true,
+   "env": {
+    "pair": [
+     7,
+     4
+    ],
+    "weatherTarget": 0,
+    "bootWeather": 0,
+    "lensFlare": 0,
+    "flashlightOn": true,
+    "psxWobble": true,
+    "dither": true,
+    "particles": true,
+    "engine": true,
+    "dayEnv": 7,
+    "nightEnv": 4
+   },
+   "tracks": [
+    {
+     "id": "fixed_erfffe_z11",
+     "name": "Game cam Z11 (fixed angle)",
+     "type": "fixed",
+     "enabled": true,
+     "fovDeg": 53.1301,
+     "loopMode": "loop",
+     "position": [
+      -16.6875,
+      1.6875,
+      58.3125
+     ],
+     "yawDeg": 172.9692,
+     "pitchDeg": -11.2507,
+     "yawSpeedDegS": 0,
+     "pitchSpeedDegS": 0,
+     "fixCam": 0,
+     "durationSec": 0
+    }
+   ]
   }
  ]
 }
