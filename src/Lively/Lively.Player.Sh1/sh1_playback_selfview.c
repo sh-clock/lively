@@ -211,6 +211,18 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
             }
             sh1_dms_player_apply(ovr->cut, ovr);
         }
+        /* W94-F2: the cutscene CHARA tick - the same session tick the DMS
+         * timer steps on (after it: the chara's Dms_CharacterTransformGet
+         * reads the stepped timer, exactly the driver order map0_s00_2.c:
+         * 216->229); the ANM advances with the same g_DeltaTime grid
+         * (136 @ 1/30, 273 on the 2-tick stall frames), and the bone
+         * write also runs at dt=0 (the anim ALWAYS runs - the Creeper
+         * discipline creeper.c:24-31; the t=0 boot frame must render the
+         * kf-0 pose). Paused = dt 0 (the scrub hold, like the DMS timer).
+         * The TRS source: the DMS entry when paired, else the room's
+         * charaSpawn / --chara-pos. */
+        sh1_chara_tick((!P->paused && dt > 0) ? dt : 0.0,
+                       ovr->cut ? ovr->cut : NULL);
         /* fixed debug camera: the POSE bypasses the track, but the SESSION
          * CLOCK still advances (v6 fix). The engine runs Gfx_EffectsUpdate
          * (the flashlight ramp) and the particle system on the GAME CLOCK
@@ -228,6 +240,9 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
         cp.forward = v3_scale(Z, -1.0f);
         return cp;
     }
+    /* W94-F2: the chara tick on the non-fixed track path too (the
+     * standalone --chara render with a camtrack camera) */
+    sh1_chara_tick((!P->paused && dt > 0) ? dt : 0.0, NULL);
     return cam_update_track(&P->turn, tr, P->t, (!P->paused && dt > 0) ? dt : 0.0,
                             modelDiag);
 }

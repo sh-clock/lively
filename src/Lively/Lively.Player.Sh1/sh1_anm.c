@@ -1,0 +1,1503 @@
+/* ==================================================================== */
+/* W94-F2 — THE .ANM SKELETAL PLAYBACK SYSTEM + THE CUTSCENE CHARA        */
+/*                                                                        */
+/* The verbatim port of the engine's ANM skeletal system:                */
+/*   silent-hill-decomp/src/bodyprog/chara/anim.c                          */
+/*     - Anim_TimestepGet            anim.c:17-29                         */
+/*     - Anim_BonesInit    0x800445A4 anim.c:31-69                        */
+/*     - Anim_BonesUpdate  0x800446D8 anim.c:71-179                        */
+/*     - Anim_InfoGet       0x80044918 anim.c:181-203                      */
+/*     - Anim_CharaUpdate  0x80044950 anim.c:205-211                      */
+/*     - Anim_DurationGet  0x800449AC anim.c:213-221                      */
+/*     - Anim_PlayOnce      0x800449F0 anim.c:223-282                     */
+/*     - Anim_PlayLoop      0x80044B38 anim.c:284-341                     */
+/*     - Anim_BlendLinear   0x80044CA4 anim.c:343-400                     */
+/*     - Anim_BlendEaseOut  0x80044DF0 anim.c:402-458                     */
+/*   + the format include/bodyprog/formats/anm.h (s_AnmHeader, 20 B +     */
+/*     6 B/bone bind poses), the HARRY_BASE_ANIM_INFOS[57] status table   */
+/*     (player_control.c:206-264), the HarryBone enum (harry.h:81-100),   */
+/*     the HARRY_UPPER/LOWER_BODY_BONE_MASKs (player.h:23-24) and the      */
+/*     two-pass upper/lower player update (player_control.c:1248-1262).   */
+/*                                                                        */
+/* The chara GLB binding (F1b's contract, tools/ilm2gltf.py:690-775):     */
+/* one node per ANM bone (extras.sh1xAnmBone = the bone index, node TRS   */
+/* = the bind locals, hierarchy = bindPoses[].parentBone), skin.joints    */
+/* in bone order, IBM = inverse(bind world) (identity rotations at bind), */
+/* JOINTS_0/WEIGHTS_0 per corner (WEIGHTS_0 == 1.0). The playback:       */
+/*   1. Anim_BonesInit/Anim_BonesUpdate drive the per-bone LOCAL          */
+/*      matrices VERBATIM (rotation Q12 3x3 + translation Q8 meters,     */
+/*      engine y-down frame) in GsCOORDINATE2 form.                        */
+/*   2. bone 0 (the actor root) carries the actor TRS exactly like the    */
+/*      engine: boneCoords[0].coord.m = Math_RotMatrixZxyNegGte(rotation) */
+/*      + coord.t = Q12_TO_Q8(position) (characters/player.c:226-228,     */
+/*      cheryl.c:94-96, alessa.c:242-243 — every chara does this per       */
+/*      tick). Math_RotMatrixZxyNegGte (libkmath.s:490-511) computes the  */
+/*      same 9 matrix slots as Math_RotMatrixZxyNeg (libkmath.s:360-382): */
+/*      its GTE products (GPL: MAC_i = IR_i*IR0 + MAC_i >> 12 = the       */
+/*      P4/P3/P2 triple, swanstation gte.cpp:1107-1124; GPF:              */
+/*      MAC_i = IR_i*IR0 >> 12 = RotMatrix1's t5/t6/t7, gte.cpp:1126-     */
+/*      1143) reproduce RotMatrix0/1's P-values exactly, and the final    */
+/*      store maps t1/t3/t5/t6/t7/t8/t0/t2/t4 to                          */
+/*      0x0/0x2/0x4/0x6/0x8/0xA/0xC/0xE/0x10 — the same slot->value map   */
+/*      as the non-Gte form's R0.t2/R0.t4/R1.t1/R1.t2/R1.t3/R0.t0/R0.t1/  */
+/*      R0.t3/R1.t0. The engine's own register-exact port                 */
+/*      sh1x_rot_matrix_zxy_neg (sh1_render.c:2409) is therefore the      */
+/*      bone-0 builder here too.                                          */
+/*   3. The world matrices compose down the parent chain exactly like     */
+/*      GsGetLws (parent_world * local, integer Q12 rotation + Q8         */
+/*      translation — the MulMatrix0 discipline).                        */
+/*   4. The skinned write maps each bone's engine-frame world to the GLB   */
+/*      frame with the project-wide S = diag(1,-1,-1) conjugation         */
+/*      (M_gl = S*M_eng*S, t_gl = (x,-y,-z); the same idiom the item      */
+/*      binder uses — sh1_render.c:2447-2479), then skins the GLB's       */
+/*      vertices through the joint's inverseBindMatrices exactly like a   */
+/*      glTF skinning viewer (skinned = W_j * IBM_j * v).                 */
+/*                                                                        */
+/* The actor TRS sources, in the engine's own precedence:                 */
+/*   - --cutscene (W93-D): Dms_CharacterTransformGet per tick for the     */
+/*     chara's DMS entry (the drivers' own API — map0_s00_2.c:229).       */
+/*   - the room's charaSpawns (the Game_NpcRoomInitSpawn exec,            */
+/*     sh1_mapdata.c:599-629) when the cutscene has no record for the     */
+/*     chara — one instance per spawn, at the spawn position + the q0_8   */
+/*     heading (npc_main.c:147-151).                                      */
+/*   - --chara-pos/--chara-rot (the standalone render path).             */
+/* ==================================================================== */
+
+#include <stdbool.h>   /* the HARRY_BASE_ANIM_INFOS table's true/false */
+
+#define ANM_Q12_SHIFT 12
+#define ANM_Q12(x) ((int32_t)((x) * (float)(1 << ANM_Q12_SHIFT)))
+#define ANM_Q12_MULT_PRECISE(a, b) \
+    ((int32_t)(((int64_t)(a) * (int64_t)(b)) >> ANM_Q12_SHIFT))
+#define ANM_Q12_FRACT(x) ((x) & 0xFFF)
+#define ANM_FP_FROM(x, shift) ((x) >> (shift))
+#define ANM_NO_VALUE (-1)
+
+#define ANM_Q12_ANGLE_360 4096          /* Q12_ANGLE(360.0f) — anim.c:64 */
+#define ANM_DT_Q12 136   /* g_DeltaTime @ interval 2 (game_main.c:289-292:
+                          * 526 hblanks * 1063 >> 12 = 136 per 30 Hz tick) */
+
+/* HARRY_UPPER_BODY_BONE_MASK = BITMASK_RANGE(HarryBone_Root,
+ * HarryBone_RightHand) = bits 0..10 (player.h:23); LOWER = bits 11..17
+ * (player.h:24). */
+#define ANM_HARRY_UPPER_MASK 0x000007FFu
+#define ANM_HARRY_LOWER_MASK 0x0001F800u
+
+/* ANIM_STATUS (anim.h:50-51): status = (animIdx << 1) | isActive */
+#define ANIM_STATUS(animIdx, isActive) \
+    (((animIdx) << 1) | ((isActive) ? 1 : 0))
+
+#define ANM_MAX_BONES 64
+#define ANM_MAX_CHARAS 4
+#define ANM_MAX_INSTANCES 16
+
+/* defined later in the unity build (sh1_mapdata.c:651, non-static) — the
+ * main room's own floor plane, the charaSpawn vy datum */
+extern float g_mapdataPlaneY;
+
+/* ==================================================================== */
+/* the .ANM file (s_AnmHeader, anm.h:5-28)                                */
+/* ==================================================================== */
+typedef struct {
+    uint8_t *buf;
+    size_t   size;
+    int32_t  dataOffset;           /* 0x0  u16 */
+    int32_t  rotationBoneCount;    /* 0x2  u8  */
+    int32_t  translationBoneCount;  /* 0x3  u8  */
+    int32_t  keyframeDataSize;     /* 0x4  u16 == rot*9 + tra*3 */
+    int32_t  boneCount;            /* 0x6  u8  */
+    uint32_t activeBoneFlags;      /* 0x8  u32 */
+    int32_t  fileSize;             /* 0xC  u32 (validated, informational) */
+    int32_t  keyframeCount;        /* 0x10 u16 */
+    int32_t  scaleLog2;            /* 0x12 u8  */
+    int32_t  rootYOffset;          /* 0x13 u8  */
+    /* s_AnmBindPose per bone (anm.h:5-11): parentBone, rotationDataIdx,
+     * translationDataIdx, translationInitial[3] */
+    int8_t parent[ANM_MAX_BONES];
+    int8_t rotIdx[ANM_MAX_BONES];
+    int8_t traIdx[ANM_MAX_BONES];
+    int8_t traInit[ANM_MAX_BONES][3];
+    char path[512];
+} Sh1Anm;
+
+static int sh1_anm_load(Sh1Anm *a, const char *path) {
+    memset(a, 0, sizeof(*a));
+    snprintf(a->path, sizeof(a->path), "%s", path);
+    long len = 0;
+    uint8_t *buf = (uint8_t *)read_whole_file(path, &len);
+    if (!buf || (size_t)len < 26) {
+        fprintf(stderr, "anm: cannot open %s (not an ANM file?)\n", path);
+        free(buf);
+        return 0;
+    }
+    a->buf = buf;
+    a->size = (size_t)len;
+    const uint8_t *b = buf;
+    a->dataOffset           = b[0] | (b[1] << 8);
+    a->rotationBoneCount    = b[2];
+    a->translationBoneCount = b[3];
+    a->keyframeDataSize     = b[4] | (b[5] << 8);
+    a->boneCount            = b[6];
+    a->activeBoneFlags      = (uint32_t)b[8] | ((uint32_t)b[9] << 8) |
+                              ((uint32_t)b[10] << 16) | ((uint32_t)b[11] << 24);
+    a->fileSize             = (uint32_t)b[12] | ((uint32_t)b[13] << 8) |
+                              ((uint32_t)b[14] << 16) | ((uint32_t)b[15] << 24);
+    a->keyframeCount        = b[16] | (b[17] << 8);
+    a->scaleLog2            = b[18];
+    a->rootYOffset          = b[19];
+    if (a->boneCount < 2 || a->boneCount > ANM_MAX_BONES) {
+        fprintf(stderr, "anm: %s: boneCount %d out of range\n", path, a->boneCount);
+        free(buf); a->buf = NULL;
+        return 0;
+    }
+    if (a->keyframeCount < 1 ||
+        a->keyframeDataSize !=
+            a->rotationBoneCount * 9 + a->translationBoneCount * 3) {
+        fprintf(stderr, "anm: %s: header inconsistent (keyframeDataSize %d "
+                "!= %d*9+%d*3)\n", path, a->keyframeDataSize,
+                a->rotationBoneCount, a->translationBoneCount);
+        free(buf); a->buf = NULL;
+        return 0;
+    }
+    if ((size_t)(20 + a->boneCount * 6) > a->size ||
+        (size_t)a->dataOffset +
+            (size_t)a->keyframeDataSize * (size_t)a->keyframeCount > a->size) {
+        fprintf(stderr, "anm: %s: data overruns the %zu B file "
+                "(header fileSize %d)\n", path, a->size, a->fileSize);
+        free(buf); a->buf = NULL;
+        return 0;
+    }
+    for (int i = 0; i < a->boneCount; i++) {
+        const uint8_t *p = b + 20 + 6 * i;
+        a->parent[i]      = (int8_t)p[0];
+        a->rotIdx[i]      = (int8_t)p[1];
+        a->traIdx[i]      = (int8_t)p[2];
+        a->traInit[i][0]  = (int8_t)p[3];
+        a->traInit[i][1]  = (int8_t)p[4];
+        a->traInit[i][2]  = (int8_t)p[5];
+    }
+    printf("[anm] %s: %d bones (%d rot + %d tra channels), %d keyframes, "
+           "kfDataSize %d, scaleLog2 %d, rootYOffset %d, activeBoneFlags "
+           "0x%08X\n", a->path, a->boneCount, a->rotationBoneCount,
+           a->translationBoneCount, a->keyframeCount, a->keyframeDataSize,
+           a->scaleLog2, a->rootYOffset, a->activeBoneFlags);
+    return 1;
+}
+
+static void sh1_anm_free(Sh1Anm *a) {
+    free(a->buf);
+    a->buf = NULL;
+}
+
+/* ==================================================================== */
+/* the GsCOORDINATE2 port: rotation Q12 3x3 (row-major, v' = M*v — the    */
+/* GTE MulMatVec convention, swanstation gte.cpp) + translation Q8       */
+/* meters, engine y-down frame                                           */
+/* ==================================================================== */
+typedef struct {
+    int32_t m[9];
+    int32_t t[3];
+    int32_t flg;
+} AnmBoneCoord;
+
+/* ==================================================================== */
+/* the s_Model port (the anim-relevant subset of game.h s_Model /         */
+/* s_ModelAnim). The engine's Anim_BonesUpdate identifies the player by  */
+/* pointer identity (boneCoords == &g_SysWork.playerBoneCoords[Root],    */
+/* anim.c:100) and reads PLAYER_EXTRA().disabledAnimBoneFlags (anim.c:   */
+/* 103) — the port carries both as model fields the caller owns          */
+/* (player_control.c:1250-1260 sets the mask between the two passes);    */
+/* identical semantics for the player, and NPCs (isPlayer 0) ignore the  */
+/* mask exactly like the engine's else-branch (anim.c:107).              */
+/* ==================================================================== */
+typedef struct {
+    int32_t  time;        /* Q19.12 keyframe time */
+    int32_t  keyframeIdx;
+    int32_t  alpha;       /* Q12 */
+    uint8_t  status;      /* packed ANIM_STATUS */
+} AnmModelState;
+
+typedef struct {
+    AnmModelState anim;
+    uint32_t flags;        /* e_AnimFlags (anim.h:10-15) */
+    int      isPlayer;
+    uint32_t disabledMask;
+} AnmModel;
+
+/* e_AnimFlags (include/bodyprog/chara/anim.h:10-15, VERBATIM) */
+enum { AnmFlag_None = 0, AnmFlag_Unlocked = 1 << 0, AnmFlag_Visible = 1 << 1 };
+
+struct AnmInfoS;
+typedef void (*AnmPlaybackFn)(AnmModel *model, const Sh1Anm *anmHdr,
+                              AnmBoneCoord *boneCoords,
+                              const struct AnmInfoS *animInfo, int32_t dtQ12);
+typedef struct AnmInfoS {
+    AnmPlaybackFn playbackFunc;
+    uint8_t  status;
+    int8_t   hasVariableDuration;
+    uint8_t  linkStatus;
+    int32_t  duration;     /* q19_12 (the neutral constant where variable) */
+    int16_t  startKeyframeIdx;
+    int16_t  endKeyframeIdx;
+} AnmInfo;
+
+/* Anim_TimestepGet (anim.c:17-29, VERBATIM — g_DeltaTime as a param) */
+static int32_t anm_timestep_get(const AnmModel *model, const AnmInfo *info,
+                                int32_t dtQ12) {
+    if (model->flags & AnmFlag_Unlocked)
+        return ANM_Q12_MULT_PRECISE(info->duration, dtQ12);
+    return 0;
+}
+
+/* Anim_BonesInit (anim.c:31-69, VERBATIM) — bone 0 stays zeroed
+ * (GsInitCoordinate2, anim.c:39); the super chain lives in the header's
+ * parent table (the port composes by index). */
+static void anm_bones_init(const Sh1Anm *a, AnmBoneCoord *bc) {
+    memset(&bc[0], 0, sizeof(AnmBoneCoord));
+    for (int boneIdx = 1; boneIdx < a->boneCount; boneIdx++) {
+        /* no translation channel: copy translationInitial (anim.c:49-55) */
+        if (a->traIdx[boneIdx] < 0) {
+            for (int i = 0; i < 3; i++)
+                bc[boneIdx].t[i] =
+                    (int32_t)a->traInit[boneIdx][i] << a->scaleLog2;
+        }
+        /* no rotation channel: identity matrix (anim.c:58-67) */
+        if (a->rotIdx[boneIdx] < 0) {
+            for (int i = 0; i < 3; i++)
+                for (int j = 0; j < 3; j++)
+                    bc[boneIdx].m[i * 3 + j] =
+                        (j == i) ? ANM_Q12_ANGLE_360 : 0;
+        }
+    }
+}
+
+/* Anim_BonesUpdate (anim.c:71-179, VERBATIM; the player identity + the
+ * disabled mask come from the model — see the AnmModel note above). */
+static void anm_bones_update(const Sh1Anm *a, const AnmModel *model,
+                             AnmBoneCoord *boneCoords,
+                             int32_t keyframe0, int32_t keyframe1,
+                             int32_t alpha) {
+    const uint8_t *frame0Data = a->buf + a->dataOffset +
+        (size_t)a->keyframeDataSize * (size_t)keyframe0;
+    const uint8_t *frame0RotData = frame0Data + a->translationBoneCount * 3;
+    const uint8_t *frame1Data = a->buf + a->dataOffset +
+        (size_t)a->keyframeDataSize * (size_t)keyframe1;
+    const uint8_t *frame1RotData = frame1Data + a->translationBoneCount * 3;
+    uint32_t activeBoneFlags = model->isPlayer
+        ? ~model->disabledMask    /* anim.c:103 */
+        : a->activeBoneFlags;     /* anim.c:107 */
+
+    for (int boneIdx = 1; boneIdx < a->boneCount; boneIdx++) {
+        if (activeBoneFlags & (1u << boneIdx)) {
+            AnmBoneCoord *c = &boneCoords[boneIdx];
+            c->flg = 0;
+            int32_t scaleLog2 = a->scaleLog2;
+
+            int32_t traIdx = a->traIdx[boneIdx];
+            if (traIdx >= 0) {
+                const int8_t *f0 = (const int8_t *)frame0Data + traIdx * 3;
+                const int8_t *f1 = (const int8_t *)frame1Data + traIdx * 3;
+                for (int i = 0; i < 3; i++) {
+                    /* anim.c:135-136 */
+                    c->t[i] = (int32_t)(*f0 << scaleLog2) +
+                        ((((*f1) - (*f0)) * alpha) >> (ANM_Q12_SHIFT - scaleLog2));
+                    f0++; f1++;
+                }
+                if (traIdx == 0)
+                    c->t[1] -= a->rootYOffset;   /* anim.c:142-145 */
+            }
+            int32_t rotIdx = a->rotIdx[boneIdx];
+            if (rotIdx >= 0) {
+                const int8_t *f0 = (const int8_t *)frame0RotData + rotIdx * 9;
+                const int8_t *f1 = (const int8_t *)frame1RotData + rotIdx * 9;
+                for (int i = 0; i < 3; i++) {
+                    for (int j = 0; j < 3; j++) {
+                        /* anim.c:160-161 */
+                        c->m[i * 3 + j] = (int32_t)(*f0 << 5) +
+                            ((((*f1) - (*f0)) * alpha) >> 7);
+                        f0++; f1++;
+                    }
+                }
+            }
+        }
+    }
+    /* copy player hips translation to torso (anim.c:171-178) —
+     * HarryBone_Torso = 1, HarryBone_Hips = 11 (harry.h:82/:92) */
+    if (model->isPlayer) {
+        for (int i = 0; i < 3; i++)
+            boneCoords[1].t[i] = boneCoords[11].t[i];
+    }
+}
+
+/* Anim_InfoGet (anim.c:181-203) — the base table only (mapAnimInfos NULL
+ * is the engine's own pre-overflow state, ModelAnim_AnimInfoSet
+ * shared.h:425-429) */
+static const AnmInfo *anm_info_get(const AnmModel *model,
+                                   const AnmInfo *baseAnimInfos) {
+    return &baseAnimInfos[model->anim.status];
+}
+
+/* Anim_PlayOnce (anim.c:223-282, VERBATIM) */
+static void anm_play_once(AnmModel *model, const Sh1Anm *anmHdr,
+                          AnmBoneCoord *boneCoords, const AnmInfo *animInfo,
+                          int32_t dtQ12) {
+    int setNewAnimStatus = 0;
+    int32_t timestep = anm_timestep_get(model, animInfo, dtQ12);
+    int32_t newTime = model->anim.time;
+    int32_t newKeyframeIdx = ANM_FP_FROM(newTime, ANM_Q12_SHIFT);
+    if (timestep != 0) {
+        newTime += timestep;
+        int32_t endTime = ANM_Q12((float)animInfo->endKeyframeIdx);
+        if (newTime >= endTime) {
+            newTime = endTime;
+            setNewAnimStatus = 1;
+        } else {
+            int32_t startTime = ANM_Q12((float)animInfo->startKeyframeIdx);
+            if (newTime <= startTime) {
+                newTime = startTime;
+                setNewAnimStatus = 1;
+            }
+        }
+        newKeyframeIdx = ANM_FP_FROM(newTime, ANM_Q12_SHIFT);
+    }
+    int32_t alpha = ANM_Q12_FRACT(newTime);
+    if ((model->flags & AnmFlag_Unlocked) || (model->flags & AnmFlag_Visible))
+        anm_bones_update(anmHdr, model, boneCoords, newKeyframeIdx,
+                         newKeyframeIdx + 1, alpha);
+    model->anim.time = newTime;
+    model->anim.keyframeIdx = newKeyframeIdx;
+    model->anim.alpha = 0;
+    if (setNewAnimStatus)
+        model->anim.status = animInfo->linkStatus;
+}
+
+/* Anim_PlayLoop (anim.c:284-341, VERBATIM) */
+static void anm_play_loop(AnmModel *model, const Sh1Anm *anmHdr,
+                          AnmBoneCoord *boneCoords, const AnmInfo *animInfo,
+                          int32_t dtQ12) {
+    int32_t startKeyframeIdx = animInfo->startKeyframeIdx;
+    int32_t endKeyframeIdx = animInfo->endKeyframeIdx;
+    int32_t nextStartKeyframeIdx = endKeyframeIdx + 1;
+    int32_t keyframeCount = nextStartKeyframeIdx - startKeyframeIdx;
+    int32_t startTime = ANM_Q12((float)startKeyframeIdx);
+    int32_t nextStartTime = ANM_Q12((float)nextStartKeyframeIdx);
+    int32_t duration = ANM_Q12((float)keyframeCount);
+    int32_t timestep = anm_timestep_get(model, animInfo, dtQ12);
+    int32_t newTime = model->anim.time + timestep;
+    while (newTime < startTime) newTime += duration;
+    while (newTime >= nextStartTime) newTime -= duration;
+    int32_t newKeyframeIdx0 = ANM_FP_FROM(newTime, ANM_Q12_SHIFT);
+    int32_t newKeyframeIdx1 = newKeyframeIdx0 + 1;
+    if (newKeyframeIdx1 == nextStartKeyframeIdx)
+        newKeyframeIdx1 = startKeyframeIdx;
+    int32_t alpha = ANM_Q12_FRACT(newTime);
+    if ((model->flags & AnmFlag_Unlocked) || (model->flags & AnmFlag_Visible))
+        anm_bones_update(anmHdr, model, boneCoords, newKeyframeIdx0,
+                         newKeyframeIdx1, alpha);
+    model->anim.time = newTime;
+    model->anim.keyframeIdx = newKeyframeIdx0;
+    model->anim.alpha = 0;
+}
+
+/* Anim_BlendLinear (anim.c:343-400, VERBATIM) */
+static void anm_blend_linear(AnmModel *model, const Sh1Anm *anmHdr,
+                             AnmBoneCoord *boneCoords, const AnmInfo *animInfo,
+                             int32_t dtQ12) {
+    int setNewAnimStatus = 0;
+    int32_t startKeyframeIdx = animInfo->startKeyframeIdx;
+    int32_t endKeyframeIdx = animInfo->endKeyframeIdx;
+    if (startKeyframeIdx == ANM_NO_VALUE)
+        startKeyframeIdx = model->anim.keyframeIdx;    /* anim.c:356-359 */
+    int32_t timestep = anm_timestep_get(model, animInfo, dtQ12);
+    int32_t alpha = model->anim.alpha;
+    alpha += timestep;
+    if (alpha >= ANM_Q12(0.5f))
+        model->anim.time = ANM_Q12((float)endKeyframeIdx);
+    else
+        model->anim.time = ANM_Q12((float)startKeyframeIdx);
+    if (alpha >= ANM_Q12(1.0f)) {
+        startKeyframeIdx = endKeyframeIdx;
+        model->anim.keyframeIdx = endKeyframeIdx;
+        alpha = 0;
+        setNewAnimStatus = 1;
+    }
+    if ((model->flags & AnmFlag_Unlocked) || (model->flags & AnmFlag_Visible))
+        anm_bones_update(anmHdr, model, boneCoords, startKeyframeIdx,
+                         endKeyframeIdx, alpha);
+    model->anim.alpha = alpha;
+    if (setNewAnimStatus)
+        model->anim.status = animInfo->linkStatus;
+}
+
+/* Anim_BlendEaseOut (anim.c:402-458, VERBATIM; Math_Sin is the raw LUT
+ * lookup — sh_sin_q12, sh1_scene.c:901-906). The decomp's own table has
+ * NO BlendEaseOut row (anim.h's "@unused?" doc note) — HARRY_BASE_ANIM_
+ * INFOS never calls it either; kept for the complete Anim_* chain. */
+#if defined(__GNUC__)
+__attribute__((unused))
+#endif
+static void anm_blend_ease_out(AnmModel *model, const Sh1Anm *anmHdr,
+                               AnmBoneCoord *boneCoords,
+                               const AnmInfo *animInfo, int32_t dtQ12) {
+    int32_t startKeyframeIdx = animInfo->startKeyframeIdx;
+    int32_t endKeyframeIdx = animInfo->endKeyframeIdx;
+    int32_t timestep = 0;
+    if (model->flags & AnmFlag_Unlocked)
+        timestep = ANM_Q12_MULT_PRECISE(animInfo->duration, dtQ12);
+    int32_t newAlpha = model->anim.alpha;
+    int32_t alpha = newAlpha + timestep;
+    model->anim.alpha = alpha;
+    /* anim.c:433: sinVal = Math_Sin((alpha / 2) - Q12(0.25f)) */
+    int32_t sinVal = sh_sin_q12((alpha / 2) - ANM_Q12(0.25f));
+    newAlpha = (sinVal / 2) + ANM_Q12(0.5f);
+    int32_t newTime;
+    if (newAlpha >= ANM_Q12(0.5f))
+        newTime = ANM_Q12((float)startKeyframeIdx);
+    else
+        newTime = ANM_Q12((float)endKeyframeIdx);
+    alpha = newAlpha;
+    model->anim.time = newTime;
+    if ((model->flags & AnmFlag_Unlocked) || (model->flags & AnmFlag_Visible))
+        anm_bones_update(anmHdr, model, boneCoords, startKeyframeIdx,
+                         endKeyframeIdx, alpha);
+    model->anim.keyframeIdx = ANM_FP_FROM(newTime, ANM_Q12_SHIFT);
+}
+
+/* ==================================================================== */
+/* HARRY_BASE_ANIM_INFOS[57] — player_control.c:206-264, VERBATIM         */
+/* (indexed by the packed status; ANIM_STATUS is anim.h:50-51). The      */
+/* four variable-duration rows carry hasVariableDuration = true with     */
+/* Player_VariableAnimDurationGet (player_control.c:344-483) — the PoC   */
+/* has no controller/savegame, so duration holds that function's own      */
+/* NEUTRAL branch (no stick, no grab, full health): WalkForward          */
+/* Q12(22.0f) (player_control.c:427), RunForward Q12(32.0f) (:451),       */
+/* WalkBackward Q12(23.0f) (:465), IdleExhausted the fresh exhaustion    */
+/* timer, engine 30 kf/s — the documented substitution, values cited.    */
+/* ==================================================================== */
+#define HA_Still 0
+#define HA_TransitionToStill 1
+#define HA_WalkForward 2
+#define HA_RunForward 3
+#define HA_WalkBackward 4
+#define HA_SidestepLeft 5
+#define HA_SidestepRight 6
+#define HA_RunLeft 7
+#define HA_RunRight 8
+#define HA_RunForwardWallStopRight 9
+#define HA_RunForwardWallStopLeft 10
+#define HA_RunForwardStumble 11
+#define HA_TurnLeft 12
+#define HA_TurnRight 13
+#define HA_QuickTurnRight 14
+#define HA_QuickTurnLeft 15
+#define HA_JumpBackward 16
+#define HA_LookAround 17
+#define HA_RunLeftWallStop 18
+#define HA_RunLeftStumble 19
+#define HA_RunRightWallStop 20
+#define HA_RunRightStumble 21
+#define HA_FallForward 22
+#define HA_FallBackward 23
+#define HA_Kick 24
+#define HA_Stomp 25
+#define HA_Idle 26
+#define HA_IdleExhausted 27
+
+static AnmInfo HARRY_BASE_ANIM_INFOS[57] = {
+    { anm_blend_linear, ANIM_STATUS(HA_Still,                   false), 0, ANIM_STATUS(HA_Still,                   true),  ANM_Q12(10.0f), ANM_NO_VALUE, 0   },
+    { anm_play_loop,    ANIM_STATUS(HA_Still,                   true),  0, ANM_NO_VALUE,                                      ANM_Q12(30.0f), ANM_NO_VALUE, 1   },
+    { anm_blend_linear, ANIM_STATUS(HA_TransitionToStill,       false), 0, ANIM_STATUS(HA_TransitionToStill,       true),  ANM_Q12(10.0f), ANM_NO_VALUE, 0   },
+    { anm_play_loop,    ANIM_STATUS(HA_TransitionToStill,       true),  0, ANM_NO_VALUE,                                      ANM_Q12(0.0f),  0,           0   },
+    { anm_blend_linear, ANIM_STATUS(HA_WalkForward,             false), 0, ANIM_STATUS(HA_WalkForward,             true),  ANM_Q12(50.0f), ANM_NO_VALUE, 1   },
+    { anm_play_loop,    ANIM_STATUS(HA_WalkForward,             true),  1, ANM_NO_VALUE,                                      ANM_Q12(22.0f), 1,           23  },
+    { anm_blend_linear, ANIM_STATUS(HA_RunForward,              false), 0, ANIM_STATUS(HA_RunForward,              true),  ANM_Q12(20.0f), ANM_NO_VALUE, 26  },
+    { anm_play_loop,    ANIM_STATUS(HA_RunForward,              true),  1, ANM_NO_VALUE,                                      ANM_Q12(32.0f), 26,          45  },
+    { anm_blend_linear, ANIM_STATUS(HA_WalkBackward,            false), 0, ANIM_STATUS(HA_WalkBackward,            true),  ANM_Q12(20.0f), ANM_NO_VALUE, 46  },
+    { anm_play_loop,    ANIM_STATUS(HA_WalkBackward,            true),  1, ANM_NO_VALUE,                                      ANM_Q12(23.0f), 46,          69  },
+    { anm_blend_linear, ANIM_STATUS(HA_SidestepLeft,            false), 0, ANIM_STATUS(HA_SidestepLeft,            true),  ANM_Q12(50.0f), ANM_NO_VALUE, 70  },
+    { anm_play_loop,    ANIM_STATUS(HA_SidestepLeft,            true),  0, ANM_NO_VALUE,                                      ANM_Q12(30.0f), 70,          94  },
+    { anm_blend_linear, ANIM_STATUS(HA_SidestepRight,           false), 0, ANIM_STATUS(HA_SidestepRight,           true),  ANM_Q12(50.0f), ANM_NO_VALUE, 95  },
+    { anm_play_loop,    ANIM_STATUS(HA_SidestepRight,           true),  0, ANM_NO_VALUE,                                      ANM_Q12(30.0f), 95,          119 },
+    { anm_blend_linear, ANIM_STATUS(HA_RunLeft,                 false), 0, ANIM_STATUS(HA_RunLeft,                 true),  ANM_Q12(20.0f), ANM_NO_VALUE, 121 },
+    { anm_play_loop,    ANIM_STATUS(HA_RunLeft,                 true),  0, ANM_NO_VALUE,                                      ANM_Q12(20.0f), 121,         133 },
+    { anm_blend_linear, ANIM_STATUS(HA_RunRight,                false), 0, ANIM_STATUS(HA_RunRight,                true),  ANM_Q12(20.0f), ANM_NO_VALUE, 136 },
+    { anm_play_loop,    ANIM_STATUS(HA_RunRight,                true),  0, ANM_NO_VALUE,                                      ANM_Q12(20.0f), 136,         148 },
+    { anm_blend_linear, ANIM_STATUS(HA_RunForwardWallStopRight, false), 0, ANIM_STATUS(HA_RunForwardWallStopRight, true),  ANM_Q12(50.0f), ANM_NO_VALUE, 150 },
+    { anm_play_once,    ANIM_STATUS(HA_RunForwardWallStopRight, true),  0, ANIM_STATUS(HA_RunForwardWallStopRight, true),  ANM_Q12(15.0f), 150,         159 },
+    { anm_blend_linear, ANIM_STATUS(HA_RunForwardWallStopLeft,  false), 0, ANIM_STATUS(HA_RunForwardWallStopLeft,  true),  ANM_Q12(50.0f), ANM_NO_VALUE, 160 },
+    { anm_play_once,    ANIM_STATUS(HA_RunForwardWallStopLeft,  true),  0, ANIM_STATUS(HA_RunForwardWallStopLeft,  true),  ANM_Q12(15.0f), 160,         169 },
+    { anm_blend_linear, ANIM_STATUS(HA_RunForwardStumble,       false), 0, ANIM_STATUS(HA_RunForwardStumble,       true),  ANM_Q12(50.0f), ANM_NO_VALUE, 170 },
+    { anm_play_once,    ANIM_STATUS(HA_RunForwardStumble,       true),  0, ANIM_STATUS(HA_RunForwardStumble,       true),  ANM_Q12(15.0f), 170,         179 },
+    { anm_blend_linear, ANIM_STATUS(HA_TurnLeft,                false), 0, ANIM_STATUS(HA_TurnLeft,                true),  ANM_Q12(50.0f), ANM_NO_VALUE, 180 },
+    { anm_play_loop,    ANIM_STATUS(HA_TurnLeft,                true),  0, ANM_NO_VALUE,                                      ANM_Q12(15.0f), 180,         192 },
+    { anm_blend_linear, ANIM_STATUS(HA_TurnRight,               false), 0, ANIM_STATUS(HA_TurnRight,               true),  ANM_Q12(50.0f), ANM_NO_VALUE, 193 },
+    { anm_play_loop,    ANIM_STATUS(HA_TurnRight,               true),  0, ANM_NO_VALUE,                                      ANM_Q12(15.0f), 193,         205 },
+    { anm_blend_linear, ANIM_STATUS(HA_QuickTurnRight,          false), 0, ANIM_STATUS(HA_QuickTurnRight,          true),  ANM_Q12(50.0f), ANM_NO_VALUE, 206 },
+    { anm_play_once,    ANIM_STATUS(HA_QuickTurnRight,          true),  0, ANIM_STATUS(HA_QuickTurnRight,          true),  ANM_Q12(28.0f), 206,         217 },
+    { anm_blend_linear, ANIM_STATUS(HA_QuickTurnLeft,           false), 0, ANIM_STATUS(HA_QuickTurnLeft,           true),  ANM_Q12(50.0f), ANM_NO_VALUE, 219 },
+    { anm_play_once,    ANIM_STATUS(HA_QuickTurnLeft,           true),  0, ANIM_STATUS(HA_QuickTurnLeft,           true),  ANM_Q12(28.0f), 219,         230 },
+    { anm_blend_linear, ANIM_STATUS(HA_JumpBackward,            false), 0, ANIM_STATUS(HA_JumpBackward,            true),  ANM_Q12(10.0f), ANM_NO_VALUE, 240 },
+    { anm_play_once,    ANIM_STATUS(HA_JumpBackward,            true),  0, ANIM_STATUS(HA_JumpBackward,            true),  ANM_Q12(10.0f), 240,         247 },
+    { anm_blend_linear, ANIM_STATUS(HA_LookAround,              false), 0, ANIM_STATUS(HA_LookAround,              true),  ANM_Q12(50.0f), ANM_NO_VALUE, 248 },
+    { anm_play_loop,    ANIM_STATUS(HA_LookAround,              true),  0, ANM_NO_VALUE,                                      ANM_Q12(7.0f),  248,         320 },
+    { anm_blend_linear, ANIM_STATUS(HA_RunLeftWallStop,         false), 0, ANIM_STATUS(HA_RunLeftWallStop,         true),  ANM_Q12(50.0f), ANM_NO_VALUE, 321 },
+    { anm_play_once,    ANIM_STATUS(HA_RunLeftWallStop,         true),  0, ANIM_STATUS(HA_RunLeftWallStop,         true),  ANM_Q12(20.0f), 321,         336 },
+    { anm_blend_linear, ANIM_STATUS(HA_RunLeftStumble,          false), 0, ANIM_STATUS(HA_RunLeftStumble,          true),  ANM_Q12(50.0f), ANM_NO_VALUE, 337 },
+    { anm_play_once,    ANIM_STATUS(HA_RunLeftStumble,          true),  0, ANIM_STATUS(HA_RunLeftStumble,          true),  ANM_Q12(15.0f), 337,         349 },
+    { anm_blend_linear, ANIM_STATUS(HA_RunRightWallStop,        false), 0, ANIM_STATUS(HA_RunRightWallStop,        true),  ANM_Q12(50.0f), ANM_NO_VALUE, 350 },
+    { anm_play_once,    ANIM_STATUS(HA_RunRightWallStop,        true),  0, ANIM_STATUS(HA_RunRightWallStop,        true),  ANM_Q12(20.0f), 350,         365 },
+    { anm_blend_linear, ANIM_STATUS(HA_RunRightStumble,         false), 0, ANIM_STATUS(HA_RunRightStumble,         true),  ANM_Q12(50.0f), ANM_NO_VALUE, 366 },
+    { anm_play_once,    ANIM_STATUS(HA_RunRightStumble,         true),  0, ANIM_STATUS(HA_RunRightStumble,         true),  ANM_Q12(15.0f), 366,         378 },
+    { anm_blend_linear, ANIM_STATUS(HA_FallForward,             false), 0, ANIM_STATUS(HA_FallForward,             true),  ANM_Q12(30.0f), ANM_NO_VALUE, 387 },
+    { anm_play_once,    ANIM_STATUS(HA_FallForward,             true),  0, ANIM_STATUS(HA_FallForward,             true),  ANM_Q12(20.0f), 387,         417 },
+    { anm_blend_linear, ANIM_STATUS(HA_FallBackward,            false), 0, ANIM_STATUS(HA_FallBackward,            true),  ANM_Q12(30.0f), ANM_NO_VALUE, 418 },
+    { anm_play_once,    ANIM_STATUS(HA_FallBackward,            true),  0, ANIM_STATUS(HA_FallBackward,            true),  ANM_Q12(20.0f), 418,         456 },
+    { anm_blend_linear, ANIM_STATUS(HA_Kick,                    false), 0, ANIM_STATUS(HA_Kick,                    true),  ANM_Q12(5.0f),  ANM_NO_VALUE, 457 },
+    { anm_play_once,    ANIM_STATUS(HA_Kick,                    true),  0, ANIM_STATUS(HA_Kick,                    true),  ANM_Q12(20.0f), 457,         484 },
+    { anm_blend_linear, ANIM_STATUS(HA_Stomp,                   false), 0, ANIM_STATUS(HA_Stomp,                   true),  ANM_Q12(5.0f),  ANM_NO_VALUE, 485 },
+    { anm_play_once,    ANIM_STATUS(HA_Stomp,                   true),  0, ANIM_STATUS(HA_Stomp,                   true),  ANM_Q12(20.0f), 485,         502 },
+    { anm_blend_linear, ANIM_STATUS(HA_Idle,                    false), 0, ANIM_STATUS(HA_Idle,                    true),  ANM_Q12(5.0f),  ANM_NO_VALUE, 503 },
+    { anm_play_loop,    ANIM_STATUS(HA_Idle,                    true),  0, ANM_NO_VALUE,                                      ANM_Q12(10.0f), 503,         542 },
+    { anm_blend_linear, ANIM_STATUS(HA_IdleExhausted,           false), 0, ANIM_STATUS(HA_IdleExhausted,           true),  ANM_Q12(5.0f),  ANM_NO_VALUE, 543 },
+    { anm_play_loop,    ANIM_STATUS(HA_IdleExhausted,           true),  1, ANM_NO_VALUE,                                      ANM_Q12(30.0f), 543,         567 },
+    { NULL, 0, 0, 0, 0, 0, 0 }
+};
+
+/* the s_AnimInfo.playbackFunc call (anim.c:210, Anim_CharaUpdate) */
+static void anm_playback_exec(AnmModel *model, const Sh1Anm *anmHdr,
+                              AnmBoneCoord *boneCoords, const AnmInfo *info,
+                              int32_t dtQ12) {
+    info->playbackFunc(model, anmHdr, boneCoords, info, dtQ12);
+}
+/* ==================================================================== */
+/* the player's two-pass upper/lower update (player_control.c:1248-1262, */
+/* VERBATIM — the !g_Player_IsInWalkToRunTransition path): pass 1 plays   */
+/* the lower-body (player) status with the UPPER bones disabled, pass 2  */
+/* the upper-body (extra) status with the LOWER bones disabled. The      */
+/* walk-to-run transition branch (:1264-1281 — the forced-Still special */
+/* case) is not reachable here: the PoC exposes the two statuses          */
+/* directly (--anm-status / --anm-status-upper).                          */
+/* ==================================================================== */
+static void anm_player_two_pass(const Sh1Anm *a, AnmBoneCoord *bc,
+                                AnmModel *lower, AnmModel *upper,
+                                int32_t dtQ12) {
+    /* :1250-1254 — PLAYER_EXTRA().disabledAnimBoneFlags =
+     * HARRY_UPPER_BODY_BONE_MASK, then the player model's playbackFunc */
+    lower->disabledMask = ANM_HARRY_UPPER_MASK;
+    anm_playback_exec(lower, a, bc, anm_info_get(lower, HARRY_BASE_ANIM_INFOS),
+                      dtQ12);
+    /* :1256-1260 — disabledAnimBoneFlags = HARRY_LOWER_BODY_BONE_MASK,
+     * then the extra model's playbackFunc */
+    upper->disabledMask = ANM_HARRY_LOWER_MASK;
+    anm_playback_exec(upper, a, bc, anm_info_get(upper, HARRY_BASE_ANIM_INFOS),
+                      dtQ12);
+}
+
+/* ==================================================================== */
+/* the chara: the GLB skin binding + the per-instance ANM state           */
+/* ==================================================================== */
+typedef struct {
+    int      loaded;
+    char     name[32];           /* scene extras.chara.name ("Harry"...) */
+    int      charaId;            /* e_CharaId (chara.h:86-128) */
+    Sh1Anm   anm;
+    int      hasAnm;
+    int      isPlayer;           /* the Harry skeleton + the player table */
+    /* the skin binding (F1b's contract) */
+    int      boneCount;
+    float   *ibm;               /* boneCount * 16, GLB frame */
+    int      vertCount;
+    float   *bindPos;           /* vertCount * 3, GLB frame */
+    float   *bindNrm;           /* vertCount * 3, GLB frame */
+    uint8_t *joint;             /* vertCount — the bone idx per vertex */
+    /* the no-ANM bind fallback (the GLB's own skeleton, engine frame) */
+    int8_t   glbParent[ANM_MAX_BONES];     /* parent bone (-1 = none) */
+    int32_t  glbBindT[ANM_MAX_BONES][3];   /* node translation, Q8 y-down */
+    /* the anim drive */
+    int      lowerStatus, upperStatus;   /* packed (HARRY table) or -1 */
+    int      kfStart, kfEnd, kfRate;     /* the synthetic NPC range */
+    AnmInfo  kfInfo;            /* the synthetic NPC entry */
+    char     anmFile[64];       /* the GLB's own CHARA_FILE_INFOS animFile */
+    /* the dump row name */
+    char     dumpName[32];
+} AnmChara;
+
+typedef struct {
+    AnmChara *c;
+    AnmModel  lower, upper;
+    AnmBoneCoord bones[ANM_MAX_BONES];
+    int32_t   posQ12[3];        /* engine frame, Q19.12 m (y-down) */
+    int32_t   rotQ312[3];       /* engine frame, Q3.12 */
+    int       dmsIdx;           /* >= 0: driven by the DMS entry */
+    float     spawnX, spawnZ, spawnRotDeg;  /* the charaSpawn fallback */
+    float     spawnFloorY;      /* the walkable-floor Y (npc_main.c:149-150) */
+    int       hasSpawn;
+    /* the render target: this instance's merged vertex slice (the last
+     * scene_merge realloc rule: recorded AFTER the final merge) */
+    float   *sceneVerts;        /* the Scene.verts pointer (8 floats/v) */
+    int      sceneVertBase;     /* this instance's first vertex index */
+} AnmCharaInst;
+
+static AnmChara     g_anmCharas[ANM_MAX_CHARAS];
+static int          g_anmCharaCount = 0;
+static AnmCharaInst g_anmInsts[ANM_MAX_INSTANCES];
+static int          g_anmInstCount = 0;
+static FILE        *g_anmDump = NULL;
+static int          g_anmTick = 0;
+
+/* the drivers' own 4-char DMS names (Dms_CharacterTransformGet callers,
+ * map0_s00_2.c:229 "HERO" etc.) -> the CHARA_FILE_INFOS chara names
+ * (chara_file_infos.c:9/:19/:34/:36/:42) */
+static const struct { const char *dms; const char *chara; } ANM_DMS_NAMES[] = {
+    { "HERO", "Harry" }, { "CHRY", "Cheryl" }, { "SRL",  "Cheryl" },
+    { "CYBL", "Cybil" }, { "ALES", "Alessa" }, { "AR",   "Alessa" },
+    { "LISA", "Lisa" },
+    { NULL, NULL }
+};
+static const struct { const char *name; int id; } ANM_CHARA_IDS[] = {
+    /* e_CharaId (chara.h:73-112) — the fetched-GLB subset */
+    { "Harry", 1 }, { "Creeper", 11 }, { "Cheryl", 28 }, { "Alessa", 34 },
+    { NULL, 0 }
+};
+
+/* ==================================================================== */
+/* the chara GLB skin parse — a parallel walk of the SAME node graph the  */
+/* scene loader walks (glb_walk_node, sh1_sh1x_ot.c:53-169), with the    */
+/* SAME primitive gates (POSITION+TEXCOORD_0 required, accessor success,  */
+/* count/component match) so the vertex sequence is index-aligned with   */
+/* the merged Scene's slice.                                             */
+/* ==================================================================== */
+static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
+    const JValue *nodes = jarr(g->json, "nodes");
+    const JValue *meshes = jarr(g->json, "meshes");
+    int sceneIdx = jint(g->json, "scene", 0);
+    const JValue *sceneDef = jat(jarr(g->json, "scenes"), sceneIdx);
+    const JValue *roots = jarr(sceneDef, "nodes");
+    int nRoots = jcount(roots);
+    int meshNode = -1, meshIdx = -1, skinIdx = -1;
+    for (int i = 0; i < nRoots && meshNode < 0; i++) {
+        int stack[256], sp = 0;
+        stack[sp++] = (int)jat(roots, i)->num;
+        while (sp > 0) {
+            int ni = stack[--sp];
+            if (sp >= 254) break;
+            const JValue *node = jat(nodes, ni);
+            if (!node) continue;
+            int m = jint(node, "mesh", -1);
+            int sk = jint(node, "skin", -1);
+            if (m >= 0 && sk >= 0) { meshNode = ni; meshIdx = m; skinIdx = sk; break; }
+            const JValue *ch = jarr(node, "children");
+            int nc = jcount(ch);
+            for (int k = 0; k < nc && sp < 255; k++)
+                stack[sp++] = (int)jat(ch, k)->num;
+        }
+    }
+    if (meshNode < 0) {
+        fprintf(stderr, "chara %s: no skinned mesh node (the F1b chara "
+                "GLBs carry mesh+skin on one node)\n", path);
+        return 0;
+    }
+    /* the chara name + id — the F1b emitter's scene extras (the
+     * "ILM-chara" format: extras.chara at the SCENE level, with
+     * charaFileInfo.animFile naming the chara's own ANM) */
+    const JValue *sceneEx = jget(sceneDef, "extras");
+    const JValue *chInfo = jget(sceneEx, "chara");
+    snprintf(c->name, sizeof(c->name), "%s", jstr(chInfo, "name", "?"));
+    for (int i = 0; ANM_CHARA_IDS[i].name; i++)
+        if (!strcmp(ANM_CHARA_IDS[i].name, c->name))
+            c->charaId = ANM_CHARA_IDS[i].id;
+    /* the GLB's own ANM file name (CHARA_FILE_INFOS' animFile — the
+     * F1b GLB carries it for exactly this resolution) */
+    const char *anmFile =
+        jstr(jget(chInfo, "charaFileInfo"), "animFile", "");
+    snprintf(c->anmFile, sizeof(c->anmFile), "%s", anmFile);
+
+    /* the skin: joints (node idx) -> bone idx via extras.sh1xAnmBone */
+    const JValue *skin = jat(jarr(g->json, "skins"), skinIdx);
+    const JValue *joints = jarr(skin, "joints");
+    int nJoints = jcount(joints);
+    if (nJoints < 2 || nJoints > ANM_MAX_BONES) {
+        fprintf(stderr, "chara %s: skin has %d joints\n", path, nJoints);
+        return 0;
+    }
+    int jointBone[ANM_MAX_BONES];
+    int maxBone = 0;
+    for (int k = 0; k < nJoints; k++) {
+        int nodeIdx = (int)jat(joints, k)->num;
+        const JValue *node = jat(nodes, nodeIdx);
+        const JValue *bex = jget(jget(node, "extras"), "sh1xAnmBone");
+        int boneIdx = bex ? (int)bex->num : -1;
+        if (boneIdx < 0 || boneIdx >= ANM_MAX_BONES) {
+            fprintf(stderr, "chara %s: skin joint %d (node %d) carries no "
+                    "sh1xAnmBone extra\n", path, k, nodeIdx);
+            return 0;
+        }
+        jointBone[k] = boneIdx;
+        if (boneIdx > maxBone) maxBone = boneIdx;
+    }
+    c->boneCount = maxBone + 1;
+    /* the GLB's own bind skeleton (the no-ANM fallback): each joint's
+     * parent within the joint set + its node translation mapped back to
+     * the engine frame (GLB (x,y,z) -> engine (x,-y,-z), Q8 meters — the
+     * same S=diag(1,-1,-1) conjugation the skin write applies). F1b's
+     * contract: node TRS == the ANM bind locals, so this equals
+     * Anim_BonesInit's static-bone output when the ANM is present. */
+    {
+        int jointNode[ANM_MAX_BONES];
+        for (int k = 0; k < nJoints; k++) jointNode[k] = (int)jat(joints, k)->num;
+        for (int k = 0; k < nJoints; k++) {
+            int b = jointBone[k];
+            c->glbParent[b] = -1;
+            /* walk the node's ancestors until one is a joint */
+            int cur = jointNode[k];
+            for (int hop = 0; hop < 64; hop++) {
+                int par = -1;
+                for (int n = 0; n < jcount(nodes); n++) {
+                    const JValue *ch = jarr(jat(nodes, n), "children");
+                    int nc = jcount(ch);
+                    for (int t = 0; t < nc; t++)
+                        if ((int)jat(ch, t)->num == cur) { par = n; break; }
+                    if (par >= 0) break;
+                }
+                if (par < 0) break;
+                int pb = -1;
+                for (int k2 = 0; k2 < nJoints; k2++)
+                    if (jointNode[k2] == par) { pb = jointBone[k2]; break; }
+                if (pb >= 0) { c->glbParent[b] = (int8_t)pb; break; }
+                cur = par;
+            }
+            const JValue *node = jat(nodes, jointNode[k]);
+            const JValue *tr = jarr(node, "translation");
+            double tx = jcount(tr) > 0 ? jat(tr, 0)->num : 0.0;
+            double ty = jcount(tr) > 1 ? jat(tr, 1)->num : 0.0;
+            double tz = jcount(tr) > 2 ? jat(tr, 2)->num : 0.0;
+            c->glbBindT[b][0] = (int32_t)llround(tx * 256.0);
+            c->glbBindT[b][1] = (int32_t)llround(-ty * 256.0);
+            c->glbBindT[b][2] = (int32_t)llround(-tz * 256.0);
+        }
+    }
+    /* the inverseBindMatrices (MAT4 float, GLB frame) — glb_accessor's
+     * MAT4 type maps to comps 16 (one 64-byte element per joint); the
+     * flat float read below walks the 16 entries of each matrix */
+    c->ibm = (float *)calloc((size_t)c->boneCount * 16, sizeof(float));
+    {
+        int ibmAcc = jint(skin, "inverseBindMatrices", -1);
+        AccView v;
+        if (ibmAcc < 0 || !glb_accessor(g, ibmAcc, &v) || v.comps != 16 ||
+            v.compType != GL_FLOAT || v.count < nJoints) {
+            fprintf(stderr, "chara %s: bad inverseBindMatrices\n", path);
+            return 0;
+        }
+        const uint8_t *p = v.ptr;
+        for (int k = 0; k < nJoints; k++) {
+            int b = jointBone[k];
+            for (int e = 0; e < 16; e++) {
+                float f;
+                memcpy(&f, p + (size_t)k * (size_t)v.byteStride + 4u * (size_t)e, 4);
+                c->ibm[b * 16 + e] = f;
+            }
+        }
+    }
+    /* the chara name print + the F1b bind check: at the bind all local
+     * rotations are identity, so IBM[j] must be a pure -translation */
+    printf("[anm-chara] %s: '%s' (charaId %d), %d joints, bones 0..%d\n",
+           path, c->name, c->charaId, nJoints, c->boneCount - 1);
+
+    /* the mesh primitives — the vertex walk (the glb_walk_node gates) */
+    const JValue *prims = jarr(jat(meshes, meshIdx), "primitives");
+    int np = jcount(prims);
+    size_t cap = 0, n = 0;
+    float *pos = NULL, *nrm = NULL;
+    uint8_t *jn = NULL;
+    for (int p = 0; p < np; p++) {
+        const JValue *prim = jat(prims, p);
+        const JValue *attrs = jget(prim, "attributes");
+        if (!attrs) continue;
+        int posAcc = jint(attrs, "POSITION", -1);
+        int uvAcc = jint(attrs, "TEXCOORD_0", -1);
+        int nrmAcc = jint(attrs, "NORMAL", -1);
+        int jntAcc = jint(attrs, "JOINTS_0", -1);
+        if (posAcc < 0 || uvAcc < 0) continue;      /* the walk gate */
+        AccView pv, uvv, nv, jv;
+        if (!glb_accessor(g, posAcc, &pv) || !glb_accessor(g, uvAcc, &uvv))
+            continue;
+        if (pv.count != uvv.count || pv.comps != 3 || uvv.comps != 2)
+            continue;
+        if (jntAcc < 0 || !glb_accessor(g, jntAcc, &jv) || jv.comps != 1) {
+            fprintf(stderr, "chara %s: primitive %d has no JOINTS_0\n", path, p);
+            continue;
+        }
+        int haveNrm = (nrmAcc >= 0 && glb_accessor(g, nrmAcc, &nv) &&
+                       nv.count == pv.count && nv.comps == 3);
+        if ((size_t)(n + pv.count) > cap) {
+            while ((size_t)(n + pv.count) > cap) cap = cap ? cap * 2 : 2048;
+            pos = (float *)realloc(pos, cap * 3 * sizeof(float));
+            nrm = (float *)realloc(nrm, cap * 3 * sizeof(float));
+            jn = (uint8_t *)realloc(jn, cap);
+        }
+        for (int i = 0; i < pv.count; i++) {
+            pos[(n + i) * 3 + 0] = (float)acc_get(&pv, i, 0);
+            pos[(n + i) * 3 + 1] = (float)acc_get(&pv, i, 1);
+            pos[(n + i) * 3 + 2] = (float)acc_get(&pv, i, 2);
+            if (haveNrm) {
+                nrm[(n + i) * 3 + 0] = (float)acc_get(&nv, i, 0);
+                nrm[(n + i) * 3 + 1] = (float)acc_get(&nv, i, 1);
+                nrm[(n + i) * 3 + 2] = (float)acc_get(&nv, i, 2);
+            } else {
+                nrm[(n + i) * 3 + 0] = 0;
+                nrm[(n + i) * 3 + 1] = 1;
+                nrm[(n + i) * 3 + 2] = 0;
+            }
+            int sj = (int)acc_get(&jv, i, 0);   /* the skin joint idx */
+            if (sj < 0 || sj >= nJoints) {
+                fprintf(stderr, "chara %s: JOINTS_0 %d out of range\n", path, sj);
+                free(pos); free(nrm); free(jn);
+                return 0;
+            }
+            jn[n + i] = (uint8_t)jointBone[sj];
+        }
+        n += (size_t)pv.count;
+    }
+    if (n == 0) {
+        fprintf(stderr, "chara %s: no skinned vertices parsed\n", path);
+        free(pos); free(nrm); free(jn);
+        return 0;
+    }
+    c->vertCount = (int)n;
+    c->bindPos = pos;
+    c->bindNrm = nrm;
+    c->joint = jn;
+    return 1;
+}
+
+/* the no-ANM bind init: the GLB's own skeleton (the F1b node TRS = the
+ * ANM bind locals, so this mirrors Anim_BonesInit's static-bone output;
+ * bone 0 stays zeroed exactly like GsInitCoordinate2, anim.c:39) */
+static void anm_bones_init_glb(const AnmChara *c, AnmBoneCoord *bc) {
+    memset(&bc[0], 0, sizeof(AnmBoneCoord));
+    for (int b = 1; b < c->boneCount; b++) {
+        for (int i = 0; i < 3; i++)
+            bc[b].t[i] = c->glbBindT[b][i];
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++)
+                bc[b].m[i * 3 + j] =
+                    (j == i) ? ANM_Q12_ANGLE_360 : 0;
+    }
+}
+
+/* ==================================================================== */
+/* the world compose + the skinned write                                  */
+/* ==================================================================== */
+
+/* bone 0's rotation: Math_RotMatrixZxyNegGte — see the header note; the
+ * engine's own verbatim ZxyNeg port (sh1x_rot_matrix_zxy_neg,
+ * sh1_render.c:2409) writes the same 9 slots; this TU is unity-included
+ * AFTER sh1_render.c, so the definition is already in scope. */
+
+/* one instance's per-tick skin write: composes the bone worlds in the
+ * engine's Q12/Q8 integers (the GsGetLws discipline), conjugates to the
+ * GLB frame and skins every vertex through the joint IBM. */
+static void anm_inst_skin_write(const AnmCharaInst *inst) {
+    const AnmChara *c = inst->c;
+    if (!c || !inst->sceneVerts || !c->vertCount) return;
+    const Sh1Anm *a = &c->anm;
+    const int boneCount = c->hasAnm ? a->boneCount : c->boneCount;
+
+    /* bone 0: the actor TRS (characters/player.c:226-228 +
+     * Math_RotMatrixZxyNegGte at alessa.c:243; the flg reset :242) */
+    AnmBoneCoord bc0;
+    sh1x_rot_matrix_zxy_neg(inst->rotQ312, bc0.m);
+    for (int i = 0; i < 3; i++)
+        bc0.t[i] = inst->posQ12[i] >> 4;    /* Q12_TO_Q8 (fixed_point.h:399) */
+    bc0.flg = 0;
+
+    /* the world compose: parent_world * local, integer Q12 R + Q8 t */
+    int32_t wR[ANM_MAX_BONES][9];
+    int32_t wT[ANM_MAX_BONES][3];
+    int have[ANM_MAX_BONES];
+    memset(have, 0, sizeof(have));
+    /* iterative topological walk (parents always precede children in the
+     * bind table — anim.c:46 links super = &boneCoords[parent] and the
+     * GsGetLws walk only needs the ancestor chain) */
+    have[0] = 1;
+    memcpy(wR[0], bc0.m, sizeof(bc0.m));
+    memcpy(wT[0], bc0.t, sizeof(bc0.t));
+    int remaining = boneCount;
+    for (int pass = 0; pass < remaining && remaining > 1; pass++) {
+        for (int b = 1; b < remaining; b++) {
+            if (have[b]) continue;
+            int p = c->hasAnm ? a->parent[b] : c->glbParent[b];
+            if (p < 0 || !have[p]) continue;
+            /* R = parentR * localR (Q12, >>12 per product) */
+            const int32_t *pr = wR[p];
+            const int32_t *lr = inst->bones[b].m;
+            for (int i = 0; i < 3; i++)
+                for (int j = 0; j < 3; j++)
+                    wR[b][i * 3 + j] =
+                        (ANM_Q12_MULT_PRECISE(pr[i * 3 + 0], lr[0 * 3 + j]) +
+                         ANM_Q12_MULT_PRECISE(pr[i * 3 + 1], lr[1 * 3 + j]) +
+                         ANM_Q12_MULT_PRECISE(pr[i * 3 + 2], lr[2 * 3 + j]));
+            /* t = parentT + parentR * localT (Q12*Q8 >> 12 = Q8) */
+            const int32_t *lt = inst->bones[b].t;
+            for (int i = 0; i < 3; i++) {
+                int64_t acc = 0;
+                for (int j = 0; j < 3; j++)
+                    acc += (int64_t)pr[i * 3 + j] * (int64_t)lt[j];
+                wT[b][i] = wT[p][i] + (int32_t)(acc >> 12);
+            }
+            have[b] = 1;
+        }
+    }
+
+    /* the GLB-frame skinning: for bone b, R_gl = S*R_eng*S (entry (r,c)
+     * negated iff exactly one of r,c in {1,2}), t_gl = (x,-y,-z)/256 m */
+    float wRgl[ANM_MAX_BONES][9];
+    float wTgl[ANM_MAX_BONES][3];
+    for (int b = 0; b < remaining; b++) {
+        if (!have[b]) continue;
+        for (int r = 0; r < 3; r++)
+            for (int cc = 0; cc < 3; cc++) {
+                float sgn = (((r == 1 || r == 2) ^ (cc == 1 || cc == 2)))
+                            ? -1.0f : 1.0f;
+                wRgl[b][r * 3 + cc] =
+                    sgn * (float)wR[b][r * 3 + cc] / 4096.0f;
+            }
+        wTgl[b][0] = (float)wT[b][0] / 256.0f;
+        wTgl[b][1] = -(float)wT[b][1] / 256.0f;
+        wTgl[b][2] = -(float)wT[b][2] / 256.0f;
+    }
+    /* skin: skinned = R_gl * (IBM * v) + t_gl (WEIGHTS_0 == 1) */
+    for (int v = 0; v < c->vertCount; v++) {
+        int b = c->joint[v];
+        if (b < 0 || b >= remaining || !have[b]) continue;
+        /* the IBM bytes as EMITTED (F1b's ilm2gltf.py :760-766: numpy
+         * eye(4) + m[:3,3] = -t, flattened C-order = ROW-major): the
+         * translation sits at flat[3],[7],[11]. A glTF-spec column-major
+         * read would find flat[12..14] (zeros) - the emitted layout is the
+         * de-facto contract of the committed, 778/778-audited GLBs (the
+         * F1b audit D reads it the same row-major way); read as emitted.
+         * (A future emitter should write the spec's column-major form.) */
+        const float *ib = &c->ibm[b * 16];
+        const float *pv = &c->bindPos[v * 3];
+        float lx = ib[0] * pv[0] + ib[1] * pv[1] + ib[2] * pv[2] + ib[3];
+        float ly = ib[4] * pv[0] + ib[5] * pv[1] + ib[6] * pv[2] + ib[7];
+        float lz = ib[8] * pv[0] + ib[9] * pv[1] + ib[10] * pv[2] + ib[11];
+        const float *R = wRgl[b];
+        float *dst = inst->sceneVerts + (size_t)(inst->sceneVertBase + v) * 8;
+        dst[0] = R[0] * lx + R[3] * ly + R[6] * lz + wTgl[b][0];
+        dst[1] = R[1] * lx + R[4] * ly + R[7] * lz + wTgl[b][1];
+        dst[2] = R[2] * lx + R[5] * ly + R[8] * lz + wTgl[b][2];
+        /* the skinned normal: the bone rotation applied to the bind
+         * normal (IBM is a pure translation at bind, so the local normal
+         * IS the bind normal), renormalized */
+        const float *nv = &c->bindNrm[v * 3];
+        float nx = R[0] * nv[0] + R[3] * nv[1] + R[6] * nv[2];
+        float ny = R[1] * nv[0] + R[4] * nv[1] + R[7] * nv[2];
+        float nz = R[2] * nv[0] + R[5] * nv[1] + R[8] * nv[2];
+        float nl = sqrtf(nx * nx + ny * ny + nz * nz);
+        if (nl > 1e-12f) { nx /= nl; ny /= nl; nz /= nl; }
+        dst[5] = nx; dst[6] = ny; dst[7] = nz;
+    }
+}
+
+/* ==================================================================== */
+/* the per-tick driver: the DMS TRS + the ANM playback + the skin write    */
+/* ==================================================================== */
+static void anm_chara_dump_row(const AnmChara *c, int instIdx,
+                               const AnmBoneCoord *bones) {
+    if (!g_anmDump) return;
+    for (int b = 0; b < c->anm.boneCount; b++) {
+        fprintf(g_anmDump, "%d,%s,%d,%d,%d,%d,%d", g_anmTick, c->dumpName,
+                instIdx, b, c->anm.parent[b], c->anm.rotIdx[b],
+                c->anm.traIdx[b]);
+        for (int i = 0; i < 3; i++) fprintf(g_anmDump, ",%d", bones[b].t[i]);
+        for (int i = 0; i < 9; i++) fprintf(g_anmDump, ",%d", bones[b].m[i]);
+        fprintf(g_anmDump, "\n");
+    }
+}
+
+static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
+    if (g_anmInstCount == 0) return;
+    int32_t dtQ12 = dt > 0.0 ? (int32_t)(dt * 4096.0) : 0;
+    if (dtQ12 > 0 && dtQ12 < 1) dtQ12 = 0;   /* the whole-tick grid */
+    for (int i = 0; i < g_anmInstCount; i++) {
+        AnmCharaInst *inst = &g_anmInsts[i];
+        AnmChara *c = inst->c;
+        /* 1. the actor TRS: the DMS timeline per tick (the drivers'
+         * Dms_CharacterTransformGet, map0_s00_2.c:229) */
+        if (cut && inst->dmsIdx >= 0) {
+            int32_t pos[3], rot[3];
+            dms_character_transform_get_by_idx(pos, rot, inst->dmsIdx,
+                                               cut->timerQ12, &cut->dms);
+            for (int k = 0; k < 3; k++) {
+                inst->posQ12[k] = pos[k];
+                inst->rotQ312[k] = rot[k];
+            }
+        } else if (inst->hasSpawn) {
+            /* the charaSpawn fallback: position + the q0_8 heading
+             * (npc_main.c:147-151); rotY Q8 -> Q12 = <<4 (Q8_TO_Q12) */
+            inst->posQ12[0] = (int32_t)(inst->spawnX * 4096.0f);
+            inst->posQ12[1] = (int32_t)(inst->spawnFloorY * 4096.0f);
+            inst->posQ12[2] = (int32_t)(inst->spawnZ * 4096.0f);
+            inst->rotQ312[0] = 0;
+            inst->rotQ312[1] = (int32_t)(inst->spawnRotDeg * (4096.0f / 360.0f));
+            inst->rotQ312[2] = 0;
+        }
+        /* 2. the ANM playback (Anim_CharaUpdate per tick — the anim runs
+         * even at dt=0, the engine's own Creeper_Update discipline:
+         * control at g_DeltaTime!=0, the anim ALWAYS, creeper.c:24-31) */
+        if (c->hasAnm) {
+            if (c->isPlayer && c->lowerStatus >= 0) {
+                anm_player_two_pass(&c->anm, inst->bones,
+                                    &inst->lower, &inst->upper, dtQ12);
+            } else if (c->kfStart >= 0) {
+                /* the synthetic NPC range (NOT engine data — the NPC
+                 * status tables live in the unreconstructed map overlays
+                 * (CREEPER_ANIM_INFOS etc. are extern-only); the PoC
+                 * drives the same verbatim PlayLoop over a raw range) */
+                anm_playback_exec(&inst->lower, &c->anm, inst->bones,
+                                  &c->kfInfo, dtQ12);
+            }
+        }
+        /* 3. the skinned write */
+        anm_inst_skin_write(inst);
+        /* 4. the audit row (the LOCAL bone coords, Q8 t + Q12 m) */
+        if (c->hasAnm) anm_chara_dump_row(c, i, inst->bones);
+    }
+    g_anmTick++;
+}
+
+/* ==================================================================== */
+/* the boot API (sh1_main.c)                                              */
+/* ==================================================================== */
+
+/* load one chara: parse the skin, open the ANM, merge the GLB into the
+ * scene N times (one merge per instance) and bind the vertex slices. */
+static void sh1_chara_shutdown(void);   /* defined at the TU tail */
+static int sh1_chara_add(const char *glbPath, const char *anmPath,
+                         Scene *dst, int instances) {
+    if (g_anmCharaCount >= ANM_MAX_CHARAS) {
+        fprintf(stderr, "chara: cap %d reached\n", ANM_MAX_CHARAS);
+        return -1;
+    }
+    if (g_anmCharaCount == 0 && g_anmInstCount == 0)
+        atexit(sh1_chara_shutdown);   /* the ANM/skin buffer cleanup */
+    AnmChara *c = &g_anmCharas[g_anmCharaCount];
+    memset(c, 0, sizeof(*c));
+    Glb g;
+    if (!glb_open(&g, glbPath)) {
+        fprintf(stderr, "cannot open chara GLB %s\n", glbPath);
+        return -1;
+    }
+    if (!sh1anm_skin_parse(&g, c, glbPath)) {
+        glb_close(&g);
+        return -1;
+    }
+    glb_close(&g);
+    /* the ANM resolution: the explicit path ("" = the bind pose through
+     * the GLB's own skeleton), else the chara's own file from the GLB
+     * extras (CHARA_FILE_INFOS' animFile: HB_BASE.ANM for Harry, COC.ANM
+     * for the Creeper - chara_file_infos.c) probed against input/ then
+     * the GLB's own directory; absent = the bind pose (a note, not an
+     * error - the chara still renders through its GLB skeleton). */
+    char anmPathBuf[1024];
+    const char *anmUse = anmPath;
+    if (!anmUse) {
+        anmUse = anmPathBuf;
+        anmPathBuf[0] = 0;
+        if (c->anmFile[0]) {
+            char dir[512];
+            snprintf(dir, sizeof(dir), "%s", glbPath);
+            char *slash = strrchr(dir, '/');
+            if (slash) *slash = 0;
+            else snprintf(dir, sizeof(dir), ".");
+            const char *cands[3] = { "input/anim", "input", dir };
+            for (int pc = 0; pc < 3 && !anmPathBuf[0]; pc++) {
+                snprintf(anmPathBuf, sizeof(anmPathBuf), "%s/%s",
+                         cands[pc], c->anmFile);
+                FILE *f = fopen(anmPathBuf, "rb");
+                if (f) fclose(f);
+                else anmPathBuf[0] = 0;
+            }
+        }
+        if (!anmPathBuf[0])
+            printf("[anm-chara] %s: no %s found (input/, the GLB dir) - "
+                   "rendering the GLB bind pose\n", glbPath,
+                   c->anmFile[0] ? c->anmFile : "ANM file");
+    }
+    if (*anmUse) {
+        if (!sh1_anm_load(&c->anm, anmUse)) {
+            return -1;
+        }
+        c->hasAnm = 1;
+        if (c->anm.boneCount != c->boneCount) {
+            fprintf(stderr, "chara %s: ANM boneCount %d != GLB joints %d\n",
+                    glbPath, c->anm.boneCount, c->boneCount);
+            return -1;
+        }
+    }
+    c->isPlayer = (strcmp(c->name, "Harry") == 0);
+    /* -Wrestrict: a same-object src/dst pair (dumpName/name are both
+     * AnmChara fields) trips GCC's intra-object analysis; via a local */
+    {
+        char dumpNameTmp[32];
+        snprintf(dumpNameTmp, sizeof(dumpNameTmp), "%s", c->name);
+        memcpy(c->dumpName, dumpNameTmp, sizeof(dumpNameTmp));
+    }
+    /* the defaults: Harry walks (the cutscene driver's own flow —
+     * Player_AnimStateSet(PlayerState_WalkForward) then the standard
+     * blend-in entry; the packed status is the table index). The NPCs:
+     * CREEPER_ANIM_INFOS is extern-only in the decomp (creeper.h:53 —
+     * the map overlays are unreconstructed), so the synthetic range is
+     * the documented substitution: PlayLoop over [kfStart, kfEnd] at
+     * rate kfRate, seeded at kfStart — the ONE recovered engine datum
+     * is the Creeper's own spawn entry Chara_AnimSet(creeper,
+     * ANIM_STATUS(CreeperAnim_Idle, true), 94) (creeper.c:69, the
+     * stateStep-3+ leader form): the Idle anim plays FROM keyframe 94,
+     * i.e. kfStart 94 .. the file's keyframeCount-1 (the Idle range's
+     * end is not in the rip's data; 30 kf/s = the common Still/Idle
+     * rate, HARRY_BASE_ANIM_INFOS rows 1/11-14). Override: --anm-kf. */
+    c->lowerStatus = c->isPlayer
+        ? ANIM_STATUS(HA_WalkForward, false) : -1;
+    c->upperStatus = c->lowerStatus;
+    c->kfStart = -1;
+    c->kfEnd = -1;
+    c->kfRate = 30;
+    c->kfInfo.playbackFunc = anm_play_loop;
+    c->kfInfo.status = 0;
+    c->kfInfo.hasVariableDuration = 0;
+    c->kfInfo.linkStatus = 0;
+    c->kfInfo.duration = ANM_Q12(30.0f);
+    c->kfInfo.startKeyframeIdx = 0;
+    c->kfInfo.endKeyframeIdx = 0;
+    if (c->hasAnm && !c->isPlayer) {
+        c->kfStart = 94;
+        c->kfEnd = c->anm.keyframeCount - 1;
+        c->kfInfo.startKeyframeIdx = (int16_t)c->kfStart;
+        c->kfInfo.endKeyframeIdx = (int16_t)c->kfEnd;
+    }
+
+    /* the per-instance setup + the merges */
+    if (instances < 1) instances = 1;
+    if (instances > ANM_MAX_INSTANCES - g_anmInstCount)
+        instances = ANM_MAX_INSTANCES - g_anmInstCount;
+    int firstInst = g_anmInstCount;
+    for (int i = 0; i < instances; i++) {
+        AnmCharaInst *inst = &g_anmInsts[g_anmInstCount++];
+        memset(inst, 0, sizeof(*inst));
+        inst->c = c;
+        inst->lower.anim.status = (uint8_t)(c->lowerStatus >= 0
+                                            ? c->lowerStatus : 0);
+        inst->upper.anim.status = (uint8_t)(c->upperStatus >= 0
+                                            ? c->upperStatus : 0);
+        /* AnimFlag_Unlocked|Visible — the chara load sets both
+         * (load_screen.c:85's clear is the boot reset; the gameplay
+         * state is Player_ControlFreeze's Unlocked|Visible,
+         * player_control.c:8108-8109) */
+        inst->lower.flags = 3;
+        inst->upper.flags = 3;
+        inst->lower.isPlayer = c->isPlayer;
+        inst->upper.isPlayer = c->isPlayer;
+        inst->dmsIdx = -1;
+        if (c->hasAnm) {
+            anm_bones_init(&c->anm, inst->bones);
+            /* the NPC's Chara_AnimSet seed: anim.time = Q12(kfStart),
+             * keyframeIdx = kfStart (chara.h:259-268 — the engine's own
+             * spawn form; the player keeps time 0: the blend entry picks
+             * start = the current keyframe index, Anim_BlendLinear
+             * anim.c:356-359) */
+            if (!c->isPlayer && c->kfStart >= 0) {
+                inst->lower.anim.time = ANM_Q12((float)c->kfStart);
+                inst->lower.anim.keyframeIdx = c->kfStart;
+            }
+        } else {
+            anm_bones_init_glb(c, inst->bones);
+        }
+    }
+    /* merge one GLB copy per instance (the LAST merges — the recorded
+     * dst->verts pointer must stay valid: every later scene_merge would
+     * realloc it, so nothing may merge after the chara adds) */
+    for (int i = 0; i < instances; i++) {
+        Scene tmp;
+        if (!scene_load_glb_q(&tmp, glbPath, 1)) {
+            fprintf(stderr, "chara %s: scene merge failed\n", glbPath);
+            return -1;
+        }
+        int vertBase = dst->vertCount;
+        if (!scene_merge(dst, &tmp)) {
+            fprintf(stderr, "chara %s: scene merge failed\n", glbPath);
+            return -1;
+        }
+        g_anmInsts[firstInst + i].sceneVertBase = vertBase;
+    }
+    /* bind the render target AFTER the last merge (per instance: every
+     * instance owns its own slice base — a shared per-chara base would
+     * collapse all instances onto the last slice) */
+    for (int i = 0; i < instances; i++) {
+        AnmCharaInst *inst = &g_anmInsts[firstInst + i];
+        inst->sceneVerts = dst->verts;
+    }
+    /* the sanity: the merged slice must match the parsed vertex count */
+    if (dst->vertCount - g_anmInsts[firstInst].sceneVertBase <
+        g_anmInsts[firstInst].c->vertCount) {
+        fprintf(stderr, "chara %s: merged scene grew by %d verts but the "
+                "skin has %d\n", glbPath,
+                dst->vertCount - g_anmInsts[firstInst].sceneVertBase,
+                g_anmInsts[firstInst].c->vertCount);
+        return -1;
+    }
+    /* the BIND INVARIANT CHECK: the skin write at the bind pose (the
+     * anm_bones_init / glb bind locals + the zero actor TRS) must
+     * reproduce the GLB's own merged vertices — F1b's contract (IBM ==
+     * inverse(bind world); the ANM bind locals == the GLB node TRS).
+     * A large deviation means a frame/conjugation bug; it is printed,
+     * not fatal (the chara still renders, the audit shows the number). */
+    {
+        AnmCharaInst *inst = &g_anmInsts[firstInst];
+        int n = inst->c->vertCount, base = inst->sceneVertBase;
+        float *ref = (float *)malloc((size_t)n * 8 * sizeof(float));
+        if (ref) {
+            memcpy(ref, dst->verts + (size_t)base * 8,
+                   (size_t)n * 8 * sizeof(float));
+            /* The bind pose here is the F1B BIND (the GLB's own node
+             * skeleton): static bones at translationInitial<<scaleLog2,
+             * the animated-translation bones at the KEYFRAME-0 slot data
+             * (slot 0 minus rootYOffset), identity rotations - the
+             * emitter's documented rest pose (ilm2gltf.py
+             * bind_local_translation: anim.c:124-146), which is what the
+             * GLB's own vertices + IBM encode. The ENGINE's Anim_BonesInit
+             * instead leaves the animated-translation bones at zero (the
+             * kf-0 Anim_BonesUpdate writes them), so the check composes
+             * the GLB bind, then restores the engine's own init state. */
+            anm_bones_init_glb(c, inst->bones);
+            anm_inst_skin_write(inst);
+            double maxdev = 0.0;
+            for (int v = 0; v < n; v++)
+                for (int k = 0; k < 3; k++) {
+                    double d = fabs((double)ref[v * 8 + k] -
+                                    (double)dst->verts[(size_t)(base + v) * 8 + k]);
+                    if (d > maxdev) maxdev = d;
+                }
+            printf("[anm-chara] %s: bind invariant max |dev| %.6g m over %d "
+                   "verts%s\n", glbPath, maxdev, n,
+                   maxdev < 1e-4 ? " (PASS)" : " (CHECK)");
+            /* restore the ENGINE's own init state (Anim_BonesInit: the
+             * animated-translation bones return to zero until the first
+             * Anim_BonesUpdate writes the kf-0 pose; the !hasAnm bind
+             * path keeps the GLB skeleton — it IS its render pose) */
+            if (c->hasAnm) anm_bones_init(&c->anm, inst->bones);
+            free(ref);
+        }
+    }
+    printf("[anm-chara] %s: %d instance(s) merged at vertex %d (%d verts)\n",
+           glbPath, instances, g_anmInsts[firstInst].sceneVertBase, c->vertCount);
+    return g_anmCharaCount++;
+}
+
+/* the CLI surface */
+static void sh1_chara_set_statuses(int lower, int upper) {
+    for (int i = 0; i < g_anmCharaCount; i++) {
+        if (!g_anmCharas[i].isPlayer) continue;
+        g_anmCharas[i].lowerStatus = lower;
+        g_anmCharas[i].upperStatus = upper >= 0 ? upper : lower;
+        for (int k = 0; k < g_anmInstCount; k++) {
+            if (g_anmInsts[k].c != &g_anmCharas[i]) continue;
+            g_anmInsts[k].lower.anim.status = (uint8_t)lower;
+            g_anmInsts[k].upper.anim.status =
+                (uint8_t)(upper >= 0 ? upper : lower);
+        }
+    }
+}
+
+static void sh1_chara_set_kf_range(int start, int end, int rate) {
+    for (int i = 0; i < g_anmCharaCount; i++) {
+        if (g_anmCharas[i].isPlayer) continue;
+        g_anmCharas[i].kfStart = start;
+        g_anmCharas[i].kfEnd = end;
+        g_anmCharas[i].kfRate = rate;
+        g_anmCharas[i].kfInfo.startKeyframeIdx = (int16_t)start;
+        g_anmCharas[i].kfInfo.endKeyframeIdx = (int16_t)end;
+        g_anmCharas[i].kfInfo.duration = ANM_Q12((float)rate);
+        for (int k = 0; k < g_anmInstCount; k++) {
+            if (g_anmInsts[k].c != &g_anmCharas[i]) continue;
+            /* re-seed the Chara_AnimSet form for the new range (the
+             * engine's anim.time = Q12(keyframeIdx), chara.h:259-268) */
+            g_anmInsts[k].lower.anim.status = 0;   /* the kfInfo entry */
+            g_anmInsts[k].lower.anim.time = ANM_Q12((float)start);
+            g_anmInsts[k].lower.anim.keyframeIdx = start;
+        }
+    }
+}
+
+static void sh1_chara_set_standalone_trs(float x, float y, float z,
+                                          float rx, float ry, float rz) {
+    for (int k = 0; k < g_anmInstCount; k++) {
+        AnmCharaInst *inst = &g_anmInsts[k];
+        inst->hasSpawn = 0;
+        inst->dmsIdx = -1;
+        inst->posQ12[0] = (int32_t)(x * 4096.0f);
+        inst->posQ12[1] = (int32_t)(y * 4096.0f);
+        inst->posQ12[2] = (int32_t)(z * 4096.0f);
+        inst->rotQ312[0] = (int32_t)(rx * (4096.0f / 360.0f));
+        inst->rotQ312[1] = (int32_t)(ry * (4096.0f / 360.0f));
+        inst->rotQ312[2] = (int32_t)(rz * (4096.0f / 360.0f));
+    }
+}
+
+/* a light GLB probe: the chara's e_CharaId from the scene extras (the
+ * boot's spawn-census / DMS-pairing pre-checks; the full parse happens in
+ * sh1anm_skin_parse) */
+static int sh1_chara_probe_id(const char *glbPath) {
+    Glb g;
+    if (!glb_open(&g, glbPath)) return 0;
+    const JValue *sceneDef =
+        jat(jarr(g.json, "scenes"), jint(g.json, "scene", 0));
+    const char *name =
+        jstr(jget(jget(sceneDef, "extras"), "chara"), "name", "?");
+    int id = 0;
+    for (int i = 0; ANM_CHARA_IDS[i].name; i++)
+        if (!strcmp(ANM_CHARA_IDS[i].name, name))
+            id = ANM_CHARA_IDS[i].id;
+    glb_close(&g);
+    return id;
+}
+
+/* the room's exec'd spawn census for a charaId (Game_NpcRoomInitSpawn's
+ * one-actor-per-live-slot placement — how many instances to merge) */
+static int sh1_chara_spawn_census(const Scene *sc, int charaId) {
+    const Sh1xMapData *md = &sc->sh1x.mapData;
+    if (!md->hasMapData || charaId <= 0) return 0;
+    int n = 0;
+    for (int s = 0; s < md->nSpawnInst; s++)
+        if (md->spawnInst[s].taken && md->spawnInst[s].charaId == charaId)
+            n++;
+    return n;
+}
+
+/* does the DMS name this chara? (the drivers' 4-char name table) */
+static int sh1_chara_dms_pairs(const Sh1Dms *dms, const char *glbPath) {
+    Glb g;
+    if (!glb_open(&g, glbPath)) return 0;
+    const JValue *sceneDef =
+        jat(jarr(g.json, "scenes"), jint(g.json, "scene", 0));
+    const char *name =
+        jstr(jget(jget(sceneDef, "extras"), "chara"), "name", "?");
+    glb_close(&g);
+    for (int a = 0; a < dms->charaCount; a++)
+        for (int t = 0; ANM_DMS_NAMES[t].dms; t++)
+            if (!strncmp(dms->charas[a].name, ANM_DMS_NAMES[t].dms, 4) &&
+                !strcmp(name, ANM_DMS_NAMES[t].chara))
+                return 1;
+    return 0;
+}
+
+/* the DMS pairing: STRICTLY by the drivers' 4-char name — a chara the
+ * cutscene does not name keeps its own placement (the engine's own
+ * contract: the drivers call Dms_CharacterTransformGet only for THEIR
+ * chara; every other actor keeps its map/anm position — an unnamed
+ * entry returning the zero TRS is the Text_Debug_Draw debug state,
+ * dms.c:85-93). No blind fallback: pairing e.g. a Creeper to a "HERO"
+ * entry would teleport it onto Harry's track. */
+static void sh1_chara_bind_dms(const Sh1Dms *dms) {
+    int paired[ANM_MAX_INSTANCES];
+    memset(paired, 0, sizeof(paired));
+    for (int a = 0; a < dms->charaCount; a++) {
+        for (int k = 0; k < g_anmInstCount; k++) {
+            if (paired[k] || g_anmInsts[k].c->charaId == 0) continue;
+            int hit = 0;
+            for (int t = 0; ANM_DMS_NAMES[t].dms && !hit; t++)
+                if (!strncmp(dms->charas[a].name, ANM_DMS_NAMES[t].dms, 4) &&
+                    !strcmp(g_anmInsts[k].c->name, ANM_DMS_NAMES[t].chara))
+                    hit = 1;
+            if (!hit) continue;
+            g_anmInsts[k].dmsIdx = a;
+            paired[k] = 1;
+            printf("[anm-chara] DMS entry '%s' -> chara '%s'\n",
+                   dms->charas[a].name, g_anmInsts[k].c->name);
+            break;
+        }
+    }
+    /* no DMS record: the room's charaSpawns fallback lives in the boot
+     * (sh1_chara_bind_spawns — it needs the Scene's mapData) */
+}
+
+/* the charaSpawns fallback: one instance per matching spawn (COC-bearing
+ * rooms give the multi-instance proof). The TRS: the engine's own spawn
+ * exec (npc_main.c:145-152: position vx/vz + the q0_8 heading; vy = the
+ * Collision_SurfaceGet floor — the render engine's floor datum
+ * g_mapdataPlaneY, the --map-data-debug plane, sh1_mapdata.c:645-653). */
+static int sh1_chara_bind_spawns(Scene *sc) {
+    const Sh1xMapData *md = &sc->sh1x.mapData;
+    if (!md->hasMapData) return 0;
+    int bound = 0;
+    /* the already-merged instances of the chara bind 1:1 to the exec'd
+     * spawns in table order (the boot sizes the instance count from the
+     * spawn census); the ANM state is per-instance, the skin arrays
+     * are shared) */
+    for (int s = 0; s < md->nSpawnInst && bound < ANM_MAX_INSTANCES; s++) {
+        const Sh1xSpawnInst *si = &md->spawnInst[s];
+        if (!si->taken) continue;
+        int instIdx = -1;
+        for (int k = 0; k < g_anmInstCount; k++) {
+            if (g_anmInsts[k].c->charaId == si->charaId &&
+                !g_anmInsts[k].hasSpawn && g_anmInsts[k].dmsIdx < 0) {
+                instIdx = k;
+                break;
+            }
+        }
+        if (instIdx < 0) continue;
+        AnmCharaInst *inst = &g_anmInsts[instIdx];
+        inst->hasSpawn = 1;
+        inst->spawnX = si->x;
+        inst->spawnZ = si->z;
+        inst->spawnFloorY = -g_mapdataPlaneY;   /* GLB y-up -> engine y-down */
+        inst->spawnRotDeg = si->rotDeg;
+        bound++;
+    }
+    return bound;
+}
+
+static void sh1_anm_dump_close(void);
+static void sh1_anm_dump_open(const char *path) {
+    if (g_anmDump) fclose(g_anmDump);
+    g_anmDump = fopen(path, "w");
+    if (!g_anmDump) {
+        fprintf(stderr, "cannot write %s\n", path);
+        return;
+    }
+    g_anmTick = 0;
+    fprintf(g_anmDump, "# W94-F2 the ANM bone-matrix dump — one row per "
+            "(tick x chara x bone), the LOCAL bone coords (Anim_BonesUpdate\n");
+    fprintf(g_anmDump, "# products: t Q8 meters, m Q12 — anim.c:71-179). "
+            "frame,chara,inst,bone,parent,rotIdx,traIdx,t0,t1,t2,"
+            "m00..m22\n");
+
+    /* the dump outlives every exit path (the shot exit, the live window,
+     * the benchmark) - close at exit, the --cam-dump practice */
+    atexit(sh1_anm_dump_close);
+}
+
+/* idempotent: the dump's own atexit registration AND sh1_chara_shutdown
+ * (also atexit) both land here — print only when a row set was actually
+ * flushed (the second call would double-report otherwise) */
+static void sh1_anm_dump_close(void) {
+    if (g_anmDump) {
+        fclose(g_anmDump);
+        g_anmDump = NULL;
+        printf("anm-dump: wrote the bone-matrix audit\n");
+    }
+}
+
+/* the chara shutdown (atexit from sh1_chara_add's first use): frees the
+ * ANM buffers + the skin arrays — sh1_anm_free's only owner */
+static void sh1_chara_shutdown(void) {
+    for (int i = 0; i < g_anmCharaCount; i++) {
+        AnmChara *c = &g_anmCharas[i];
+        if (c->hasAnm) sh1_anm_free(&c->anm);
+        free(c->ibm);
+        free(c->bindPos);
+        free(c->bindNrm);
+        free(c->joint);
+    }
+    sh1_anm_dump_close();
+}

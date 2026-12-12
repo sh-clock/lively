@@ -2347,7 +2347,13 @@ static int glb_accessor(Glb *g, int accIdx, AccView *out) {
     out->compType = jint(acc, "componentType", 0);
     const char *ty = jstr(acc, "type", "");
     out->comps = !strcmp(ty, "SCALAR") ? 1 : !strcmp(ty, "VEC2") ? 2 :
-                 !strcmp(ty, "VEC3") ? 3 : !strcmp(ty, "VEC4") ? 4 : 0;
+                 !strcmp(ty, "VEC3") ? 3 : !strcmp(ty, "VEC4") ? 4 :
+                 !strcmp(ty, "MAT4") ? 16 : 0;
+    /* W94-F2: MAT4 (16 comps, 64 B/element) - the skinning path's
+     * inverseBindMatrices accessor (glTF 2.0 spec 5.24.2; previously
+     * rejected with comps 0). Every existing consumer gates on
+     * comps==3/2/1, so only the new skin reader sees the change; the
+     * byteSize/stride/bound logic below is comps-generic already. */
     out->count = jint(acc, "count", 0);
     int accOffI = jint(acc, "byteOffset", 0);
     int stride = strideI;

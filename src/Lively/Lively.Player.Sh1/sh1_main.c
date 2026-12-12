@@ -3127,6 +3127,21 @@ int main(int argc, char **argv) {
      * the velocity camera, and the LIGH/L_IN light audit */
     int cutDynamics = 0;              /* --cutscene-dynamics               */
     const char *cutLightDumpPath = NULL; /* --cutscene-light-dump F.csv     */
+    /* W94-F2 — the ANM chara system: the .ANM skeletal playback (the
+     * verbatim anim.c port, src/sh1_anm.c) + the chara GLB skin binding.
+     * --chara GLB may repeat (up to 4 charas); each renders at the DMS
+     * cutscene record (name-paired), else the room's charaSpawns, else
+     * --chara-pos; the skin is driven by the chara's own .ANM. */
+    char anmCharaGlbs[4][512]; int anmCharaCount = 0;   /* --chara F.GLB   */
+    char anmCharaAnms[4][512]; int anmCharaAnmSet = 0;  /* --chara-anm F   */
+    int anmCharaCounts[4]; int anmCharaCountSet = 0;    /* --chara-count N */
+    int anmStatus = -1, anmStatusUpper = -1;            /* --anm-status   */
+    int anmKfStart = -1, anmKfEnd = -1, anmKfRate = 30;  /* --anm-kf S:E:R */
+    int anmKfSet = 0;
+    float anmPosSet = 0, anmPosX = 0, anmPosY = 0, anmPosZ = 0; /* --chara-pos */
+    float anmRotX = 0, anmRotY = 0, anmRotZ = 0;          /* --chara-rot   */
+    const char *anmDumpPath = NULL;                     /* --anm-dump F   */
+    (void)anmCharaAnmSet;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -4100,6 +4115,94 @@ int main(int argc, char **argv) {
              * after writing (the --cutscene-dump practice). */
             cutLightDumpPath = argv[++i];
         }
+        else if (!strcmp(a, "--chara") && i + 1 < argc) {
+            /* W94-F2: a chara GLB (the F1b glbs_chara set: HERO/AR/SRL/COC)
+             * rendered as a SKINNED, ANM-animated actor. Repeatable (up to
+             * 4, ANM_MAX_CHARAS). The ANM defaults to the chara's own file
+             * (extras.chara.charaFileInfo.animFile, resolved against
+             * input/ then the GLB's own dir) - HB_BASE.ANM for Harry,
+             * COC.ANM for the Creeper. */
+            if (anmCharaCount >= 4) {
+                fprintf(stderr, "--chara: max 4 charas\n");
+                return 1;
+            }
+            snprintf(anmCharaGlbs[anmCharaCount], 512, "%s", argv[++i]);
+            anmCharaCounts[anmCharaCount] = -1;   /* auto: the spawn census */
+            anmCharaCount++;
+        }
+        else if (!strcmp(a, "--chara-anm") && i + 1 < argc) {
+            /* the explicit ANM override (all charas; "" = render the bind
+             * pose through the GLB's own skeleton) */
+            snprintf(anmCharaAnms[0], 512, "%s", argv[++i]);
+            anmCharaAnmSet = 1;
+            for (int k = 1; k < 4; k++) anmCharaAnms[k][0] = 0;
+        }
+        else if (!strcmp(a, "--chara-count") && i + 1 < argc) {
+            if (!cli_int(argv[++i], &anmCharaCounts[0]) ||
+                anmCharaCounts[0] < 1 || anmCharaCounts[0] > 16) {
+                fprintf(stderr, "bad --chara-count %s (1..16)\n", argv[i]);
+                return 1;
+            }
+            anmCharaCountSet = 1;
+        }
+        else if (!strcmp(a, "--anm-status") && i + 1 < argc) {
+            /* the player's LOWER-body packed status (the HARRY_BASE_ANIM_
+             * INFOS table index; 4 = WalkForward-blend, 5 = the loop) */
+            if (!cli_int(argv[++i], &anmStatus) || anmStatus < 0 ||
+                anmStatus > 55) {
+                fprintf(stderr, "bad --anm-status %s (0..55)\n", argv[i]);
+                return 1;
+            }
+        }
+        else if (!strcmp(a, "--anm-status-upper") && i + 1 < argc) {
+            /* the UPPER-body packed status (the two-pass mask: pass 1
+             * drives bones 11..17, pass 2 bones 0..10, player_control.c:
+             * 1250-1260); defaults to --anm-status */
+            if (!cli_int(argv[++i], &anmStatusUpper) || anmStatusUpper < 0 ||
+                anmStatusUpper > 55) {
+                fprintf(stderr, "bad --anm-status-upper %s (0..55)\n", argv[i]);
+                return 1;
+            }
+        }
+        else if (!strcmp(a, "--anm-kf") && i + 1 < argc) {
+            /* the synthetic NPC keyframe range START:END:RATE (PlayLoop,
+             * the documented CREEPER_ANIM_INFOS substitution); the default
+             * is the Creeper spawn seed kf 94 (Chara_AnimSet, creeper.c:69)
+             * to the file's last keyframe at 30 kf/s */
+            int s = -1, e = -1, r = 30;
+            int got = sscanf(argv[++i], "%d:%d:%d", &s, &e, &r);
+            if (got < 2 || s < 0 || e < s || r < 1 || r > 1000) {
+                fprintf(stderr, "bad --anm-kf %s (need START:END[:RATE])\n",
+                        argv[i]);
+                return 1;
+            }
+            anmKfStart = s; anmKfEnd = e; anmKfRate = r; anmKfSet = 1;
+        }
+        else if (!strcmp(a, "--chara-pos") && i + 1 < argc) {
+            /* the standalone actor TRS override (engine frame: x,y,z
+             * meters, y-DOWN like the decomp world) */
+            float x = 0, y = 0, z = 0;
+            if (sscanf(argv[++i], "%f,%f,%f", &x, &y, &z) != 3) {
+                fprintf(stderr, "bad --chara-pos %s (need X,Y,Z)\n", argv[i]);
+                return 1;
+            }
+            anmPosX = x; anmPosY = y; anmPosZ = z; anmPosSet = 1;
+        }
+        else if (!strcmp(a, "--chara-rot") && i + 1 < argc) {
+            /* the actor rotation override (deg, x,y,z) */
+            float rx = 0, ry = 0, rz = 0;
+            if (sscanf(argv[++i], "%f,%f,%f", &rx, &ry, &rz) != 3) {
+                fprintf(stderr, "bad --chara-rot %s (need RX,RY,RZ)\n", argv[i]);
+                return 1;
+            }
+            anmRotX = rx; anmRotY = ry; anmRotZ = rz;
+        }
+        else if (!strcmp(a, "--anm-dump") && i + 1 < argc) {
+            /* the bone-matrix audit CSV: one row per (tick x chara x bone),
+             * the LOCAL Anim_BonesUpdate products (t Q8, m Q12) - the
+             * numeric-vs-independent-decoder proof's engine side */
+            anmDumpPath = argv[++i];
+        }
         else if (!strcmp(a, "--track") && i + 1 < argc) {
             if (!cli_int(argv[++i], &trackSel)) {       /* V41 (E-8) */
                 fprintf(stderr, "bad --track (not a number: '%s')\n", argv[i]);
@@ -4336,6 +4439,27 @@ int main(int argc, char **argv) {
                    "                   posTarget/lookAtTarget/projDist (fov = 2*atan(112/\n"
                    "                   projDist), SetGeomScreen semantics); --shot t=S /\n"
                    "                   --t scrub it. Overrides --cam/--fixcam\n"
+                   "  --chara F.glb    W94-F2: render a chara GLB (glbs_chara/{HERO,AR,SRL,\n"
+                   "                   COC}.glb) as a SKINNED ANM-animated actor (the verbatim\n"
+                   "                   anim.c playback: src/sh1_anm.c). The ANM defaults to the\n"
+                   "                   chara's own file (input/HB_BASE.ANM for Harry, COC.ANM\n"
+                   "                   for the Creeper); the TRS: the --cutscene DMS record\n"
+                   "                   (name-paired), else the room's charaSpawns, else\n"
+                   "                   --chara-pos. Repeat for up to 4 charas.\n"
+                   "  --chara-anm F    the explicit ANM (empty string = the bind pose)\n"
+                   "  --chara-count N  the instance count (default: the room's spawn census)\n"
+                   "  --anm-status N   the player's lower-body packed anim status (the\n"
+                   "                   HARRY_BASE_ANIM_INFOS index; 4 = the WalkForward blend,\n"
+                   "                   5 = the loop; default 4)\n"
+                   "  --anm-status-upper N  the upper-body status (the two-pass bone mask,\n"
+                   "                   player_control.c:1250-1260; default = --anm-status)\n"
+                   "  --anm-kf S:E:R   the synthetic NPC keyframe range START:END:RATE\n"
+                   "                   (PlayLoop; default 94:<last>:30 - the Creeper spawn\n"
+                   "                   seed Chara_AnimSet(creeper, Idle, 94), creeper.c:69)\n"
+                   "  --chara-pos X,Y,Z  the actor position override (engine frame, y-Down)\n"
+                   "  --chara-rot RX,RY,RZ  the actor rotation override (deg)\n"
+                   "  --anm-dump F     the bone-matrix audit CSV (one row per tick x chara x\n"
+                   "                   bone: the LOCAL Anim_BonesUpdate products, Q8 t Q12 m)\n"
                    "  --cutscene-rate R  the event-step rate (playback frames / s; the\n"
                    "                   real drivers' 10x/8x/5x/4x on their steps —\n"
                    "                   map0_s00_2.c:142+; default 1.0)\n"
@@ -5057,6 +5181,52 @@ int main(int argc, char **argv) {
                 g_cutPlayer.dms.totalFrames / 30.0 / cutRate,
                 cutDynamics ? ", dynamics (cam_mv_prm_user/deflt_watch, "
                 "warp first tick only)" : "");
+    }
+    /* ---- W94-F2: the ANM chara boot (--chara F.GLB ...) ----
+     * The LAST scene merges of the boot: the per-instance skin slices
+     * record sc.verts AFTER this (a later scene_merge would realloc it).
+     * The actor TRS precedence, the engine's own: the DMS cutscene record
+     * (name-paired, the drivers' Dms_CharacterTransformGet), else the
+     * room's exec'd charaSpawns (npc_main.c:145-152), else --chara-pos;
+     * the instance count defaults to the room's spawn census when the
+     * cutscene has no record for the chara (the multi-Creeper proof). */
+    if (anmCharaCount > 0) {
+        for (int k = 0; k < anmCharaCount; k++) {
+            /* the instance count: --chara-count, else the room's spawn
+             * census for this charaId when the cutscene does not name it
+             * (Game_NpcRoomInitSpawn's one-actor-per-live-slot placement,
+             * npc_main.c:58-161), else 1 */
+            int instances = anmCharaCountSet ? anmCharaCounts[0] : 1;
+            if (!anmCharaCountSet && (!cutPath ||
+                !sh1_chara_dms_pairs(&g_cutPlayer.dms, anmCharaGlbs[k]))) {
+                int n = sh1_chara_spawn_census(
+                    &sc, sh1_chara_probe_id(anmCharaGlbs[k]));
+                if (n > 1) instances = n > 16 ? 16 : n;
+            }
+            /* the ANM: --chara-anm ("" = the bind pose), else the chara's
+             * own file resolved inside sh1_chara_add (input/, the GLB dir) */
+            const char *anmArg = anmCharaAnmSet ? anmCharaAnms[0] : NULL;
+            int ci = sh1_chara_add(anmCharaGlbs[k], anmArg, &sc, instances);
+            if (ci < 0) {
+                scene_free(&sc);
+                return 1;
+            }
+            if (anmKfSet)
+                sh1_chara_set_kf_range(anmKfStart, anmKfEnd, anmKfRate);
+            if (anmStatus >= 0)
+                sh1_chara_set_statuses(anmStatus,
+                                       anmStatusUpper >= 0 ? anmStatusUpper
+                                                           : anmStatus);
+        }
+        /* the TRS sources, the engine's own precedence */
+        if (cutPath)
+            sh1_chara_bind_dms(&g_cutPlayer.dms);
+        sh1_chara_bind_spawns(&sc);
+        if (anmPosSet)
+            sh1_chara_set_standalone_trs(anmPosX, anmPosY, anmPosZ,
+                                         anmRotX, anmRotY, anmRotZ);
+        if (anmDumpPath)
+            sh1_anm_dump_open(anmDumpPath);
     }
     printf("GLB %s: %d draw items, %d verts, %d indices, %d textures, bounds "
            "(%.1f..%.1f, %.1f..%.1f, %.1f..%.1f) diag %.2f m\n",

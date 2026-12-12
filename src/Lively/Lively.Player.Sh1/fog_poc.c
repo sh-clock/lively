@@ -42,6 +42,16 @@
 #include "sh1_raster.c"
 #include "sh1_lens_flare.c"
 #include "sh1_render.c"
+#include "sh1_anm.c"       /* W94-F2 (ANM playback): the .ANM skeletal
+                            * system (the verbatim anim.c port: BonesInit,
+                            * BonesUpdate, the Play/Blend state machine +
+                            * the HARRY status table) + the chara skin
+                            * binding (the F1b chara GLBs) + the cutscene
+                            * and spawn actor TRS - after sh1_render.c
+                            * (sh1x_rot_matrix_zxy_neg) and BEFORE
+                            * sh1_playback_selfview.c (the playback_step
+                            * chara tick) and sh1_mapdata.c
+                            * (g_mapdataPlaneY, extern'd). */
 #include "sh1_tvnoise.c"
 #include "sh1_fx_pass.c"
 #include "sh1_water.c"
