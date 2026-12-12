@@ -175,7 +175,13 @@ static float snow_gnd_tri_at(const Scene *sc, const DrawItem *it, int k,
     float l2 = ((bx-ax)*(pz-az) - (bz-az)*(px-ax)) / den;
     float l3 = 1.0f - l1 - l2;
     if (l1 < -0.001f || l2 < -0.001f || l3 < -0.001f) return SNOW_GND_NOHIT;
-    return l1*ay + l2*by + l3*cy;
+    /* V45 M1-F1: the barycentric pairing. l1 is the weight of B (u),
+     * l2 the weight of C (v), l3 the weight of A (1-u-v) — derived
+     * from the code's own cross products ((P-A)x(C-A)/den = u,
+     * (B-A)x(P-A)/den = v). The old return l1*ay+l2*by+l3*cy paired
+     * the weights with the WRONG vertices (a cyclic permutation: at
+     * P=A it returned cy). Correct: l3*ay + l1*by + l2*cy. */
+    return l3*ay + l1*by + l2*cy;
 }
 
 /* highest walkable surface at (px,pz) within [lo,hi] (glTF meters) */

@@ -646,7 +646,20 @@ static void sh1x_md_line(Frame *fb, float x0f, float y0f, float x1f,
      * exactly at the window; the apron keeps the 2x2 marker dots whole) */
     const int xmin = -2, xmax = W + 2, ymin = -2, ymax = H + 2;
     int dx = x1 - x0, dy = y1 - y0;
-    int t0 = 0, t1 = 1;
+    /* V45 I1-F1: t0/t1 must stay FLOAT — the Liang-Barsky boundary
+     * crossings tk are fractional in (0,1); the old int t0/t1 truncated
+     * every tk to 0, so an END clip collapsed the line to its start
+     * pixel (t1=0 -> x1=x0) and a START trim never advanced (t0=0).
+     * Probe: (100,100)->(5000,100) in a 320x224 fb drew 1 px instead
+     * of ~220. Affects the --map-data-debug overlay's whole-town
+     * rect/poly outlines (the off-screen-exiting edges).
+     * W92-c remediation (the PR's own version hung): after the END
+     * clip dx,dy MUST be recomputed — the Bresenham walk below derives
+     * its error pattern from dx,dy and terminates on reaching (x1,y1);
+     * a pattern derived from the FULL original span can miss an
+     * int-truncated clipped endpoint by 1px and then walk forever
+     * (verified: fog_poc --map-data-debug on SU0203 rc=124 hang). */
+    float t0 = 0.0f, t1 = 1.0f;
     int p[4] = { -dx, dx, -dy, dy };
     int q[4] = { x0 - xmin, xmax - x0, y0 - ymin, ymax - y0 };
     for (int k = 0; k < 4; k++) {
@@ -654,18 +667,33 @@ static void sh1x_md_line(Frame *fb, float x0f, float y0f, float x1f,
             if (q[k] < 0) return;         /* parallel + outside */
         } else {
             float tk = (float)q[k] / (float)p[k];
-            if (p[k] < 0) { if (tk > t1) return; if (tk > t0) t0 = (int)tk; }
-            else          { if (tk < t0) return; if (tk < t1) t1 = (int)tk; }
+            if (p[k] < 0) { if (tk > t1) return; if (tk > t0) t0 = tk; }
+            else          { if (tk < t0) return; if (tk < t1) t1 = tk; }
         }
     }
-    if (t1 < 1) {
-        x1 = x0 + (int)((float)dx * t1);
-        y1 = y0 + (int)((float)dy * t1);
-    }
-    if (t0 > 0) {
-        x0 += (int)((float)dx * t0);
-        y0 += (int)((float)dy * t0);
+    /* W92-c remediation, order-independent form (the PR's own version
+     * hung, and the naive dx-recompute-inside-each-clip breaks the
+     * BOTH-clips case: the t0 advance would use the t1-recomputed span).
+     * Derive BOTH clipped endpoints from the ORIGINAL x0,y0,dx,dy, then
+     * recompute the walk span once — the Bresenham below terminates on
+     * reaching (x1,y1) exactly, so the error pattern must come from the
+     * CLIPPED dx,dy (a full-span pattern can miss an int-truncated
+     * clipped endpoint by 1px and walk forever: verified hang,
+     * fog_poc --map-data-debug on SU0203). */
+    if (t0 > 0.0f || t1 < 1.0f) {
+        int nx0 = x0 + (int)((float)dx * t0);
+        int ny0 = y0 + (int)((float)dy * t0);
+        int nx1 = x0 + (int)((float)dx * t1);
+        int ny1 = y0 + (int)((float)dy * t1);
+        x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1;
         dx = x1 - x0; dy = y1 - y0;
+    }
+    if (x0 == x1 && y0 == y1) {   /* clipped to a point: 1 px + done */
+        if (x0 >= 0 && x0 < W && y0 >= 0 && y0 < H) {
+            uint8_t *p2 = fb->rgb + ((size_t)y0 * W + x0) * 3;
+            p2[0] = (uint8_t)r; p2[1] = (uint8_t)g; p2[2] = (uint8_t)b;
+        }
+        return;
     }
     int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
     int sx = dx > 0 ? 1 : -1, sy = dy > 0 ? 1 : -1;

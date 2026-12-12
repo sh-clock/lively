@@ -651,11 +651,26 @@ static int sh_wspr_project(const ShGteView *G, const mat4 *mvp, const mat4 *view
 /* v39: the camera's yaw in degrees (the vertical branch's view-angle
  * analog — vwGetViewAngle's vy; water.c:507-510 uses it for the
  * vertical stream strips, map1_s03's drain cutscene only). */
+/* V45 B1-F1 (AUDIT_V45_B1.md F1; VERIFY_V45_V3.md finding 2): the yaw
+ * must be the ENGINE-frame forward yaw θ = atan2(f.x_eng, f.z_eng) —
+ * vwGetViewAngle's vy is vwMatrixToAngleYXZ's `ratan2(m[0][2], m[2][2])`
+ * of the look direction (vw_main.c:54 `rot.vy = ratan2(deltaX, deltaZ)`),
+ * consumed in engine world Q12 by particle.c:859-860 (`pos.x + sin(vy)*3`,
+ * `pos.z + cos(vy)*3`) exactly like water.c's ±90° cross pair. The old
+ * `-view.m[10]` returned the GLTF-frame yaw ψ = 180°−θ (the view's 3rd
+ * row negated is the forward in glTF space, where z = −engine z), so
+ * both cross-banks' x-offsets flipped sign (mirror in x; z identical) at
+ * both call sites (:711 strips, :1017 droplets). Fix per the verifier's
+ * probe: fz = view.m[10] (the engine-z of the forward, un-negated) —
+ * returns θ exactly. Latent on shipped data (no shipped GLB/JSON authors
+ * a vertical `horizontal:false` segment — the map1_s03 drain vertical is
+ * engine-runtime data; fires on authored vertical segments).           */
 static float cam_yaw_deg(const CamPose *cam) {
     mat4 view = mat4_view_from_quat(cam->pos, cam->q);
     /* the view-space -Z forward in world space = the view matrix's 3rd
-     * row; the yaw = atan2(fx, fz) (0 = +Z, 90 = +X, degrees).        */
-    float fx = -view.m[2], fz = -view.m[10];
+     * row; engine z = -glTF z, so the ENGINE-frame yaw = atan2(fx, fz)
+     * with fz taken UN-negated (0 = +Z, 90 = +X, degrees).            */
+    float fx = -view.m[2], fz = view.m[10];
     return atan2f(fx, fz) * (180.0f / (float)M_PI);
 }
 
@@ -2341,12 +2356,29 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
         nAcidSmokeCap += ACID_COUNT_MAX * 36;
     if (R->smoke && R->smoke->enabled)
         nAcidSmokeCap += SMOKE_COUNT_MAX;
+    /* V45 B2-F1 (AUDIT_V45_B2.md F1; VERIFY_V45_V1.md finding 1): the
+     * glass + TV headroom the W77/W89 accounting missed. Glass emits
+     * ONE entry per live shard (the kind-7 collect below, loop bound
+     * only by the FULL cap) up to GLASS_COUNT_MAP0_S01=300 (the cafe
+     * overlay; MAP7_S01 is 250 — reserve the max); the TV paint adds
+     * up to 24 (tvq[24], sh_tvpaint_collect's maxTvq). Both previously
+     * rode the OTHER families' unused reserves — glass consumed
+     * nQuadMax's own headroom 1:1, leaving the mesh collect to write
+     * past the malloc on a full-family scene; TV rode the +65 zone
+     * slack. Added ONLY while the family is present, the acid/smoke
+     * pattern above (the family-less rooms keep the cap byte-for-byte). */
+    int nGlassTvCap = 0;
+    if (R->glass && R->glass->enabled)
+        nGlassTvCap += GLASS_COUNT_MAP0_S01;
+    if (sc->sh1x.tvp.hasTv)
+        nGlassTvCap += 24;              /* tvq[24] — TV_SCREENS x gated anims */
     /* W89 (item 3): +112 for the water-FX OT entries (40 kind-8 ripple
      * quads + 72 kind-9 sheet quads = the g_fxWater/g_fxSheet caps). */
     PostEnt *post = (PostEnt *)malloc(sizeof(PostEnt) *
                                       (size_t)(nQuadMax + SNOW_COUNT_MAX + FIRE_COUNT_MAX +
-                                               nAcidSmokeCap + 65 + 112));
-    int nPostCap = nQuadMax + SNOW_COUNT_MAX + FIRE_COUNT_MAX + nAcidSmokeCap + 65 + 112;
+                                               nAcidSmokeCap + nGlassTvCap + 65 + 112));
+    int nPostCap = nQuadMax + SNOW_COUNT_MAX + FIRE_COUNT_MAX +
+                   nAcidSmokeCap + nGlassTvCap + 65 + 112;
     int nPost = 0, seq = 0;
     int nFlake = 0;
     const Snow *S = R->snow;
@@ -3518,6 +3550,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
             }
         }
     }
+    int nMeshOtfDrop = 0;   /* V45 B2-F1: the guard's drop counter (below) */
     for (int i = 0; i < nItems; i++) {
         if (R->dbgItem >= 0 && i != R->dbgItem) continue;
         if (sh1xItemMask && !sh1xItemMask[i]) continue;   /* v24 window  */
@@ -3657,7 +3690,29 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                             if ((vi[q] & 3) == 3) { bbAnchor = (int)vi[q]; break; }
                     }
                     if (bbAnchor >= 0) {
-                        cz = xv[it->vbase + bbAnchor].z;
+                        /* W93-A evidence toggle (FOGPOC_BBOLD, A/B proof only
+                         * — default OFF = the engine anchor rule verbatim):
+                         * value >= 1 reverts the bucket depth to the PRE-w77
+                         * corner-MEAN rule (the mean of this quad's four
+                         * static-corner view depths, behind corners counted
+                         * as 1e9 like the v11 depthAvg convention) so the
+                         * anchor-vs-mean layering can be rendered side by
+                         * side. The engine (billboard.c:263-266) NEVER does
+                         * this — the mean sits up to half a diamond height
+                         * BEHIND the anchor (a canopy top corner is 2*half_h
+                         * above it), mis-layering leaves against the
+                         * fence/wall they overlap.                        */
+                        const char *bbold = getenv("FOGPOC_BBOLD");
+                        if (bbold && atoi(bbold) >= 1) {
+                            float zsum = 0.0f;
+                            for (int q = 0; q < nv; q++) {
+                                float zq = xv[it->vbase + vi[q]].z;
+                                zsum += zq > 0.0f ? zq : 1e9f;
+                            }
+                            cz = zsum / (float)nv;
+                        } else {
+                            cz = xv[it->vbase + bbAnchor].z;
+                        }
                     } else {
                         /* W89 (item 4): the MAX vertex SZ — Gfx_MeshDraw's
                          * per-quad rule (bodyprog_80056D8C.c:707-718:
@@ -3724,16 +3779,37 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                 }
             }
             if (bucket >= 0) {
-                PostEnt pe;
-                memset(&pe, 0, sizeof(pe));
-                pe.bucket = bucket; pe.seq = seq++;
-                pe.kind = 0; pe.item = i;
-                pe.tri0 = k; pe.ntri = isQuad ? 2 : 1;
-                post[nPost++] = pe;
+                /* V45 B2-F1 (AUDIT_V45_B2.md F1; VERIFY_V45_V1.md finding
+                 * 1): THE capacity guard this write was missing — it was
+                 * the ONE unguarded post[] writer (every sibling guards:
+                 * TV collect, water-fx fx_emit_water/fx_emit_sheet, the
+                 * fire loop, the glass loop, the acid/smoke emit
+                 * sh_acidsmoke_emit). The guard drops the quad and
+                 * counts it (ITDBG summary below), mirroring the fire/
+                 * glass loops' own full-cap drop discipline; with the
+                 * glass/TV reserves added to nPostCap it can only fire on
+                 * a schema change that decouples the overlay binding or a
+                 * hostile GLB — the shipped one-string overlay binding
+                 * makes every reachable family combo fit (verifier: glass
+                 * rooms margin 241, fire rooms 41). The engine itself can
+                 * never drop a mesh quad (its OT is a linked list).     */
+                if (nPost >= nPostCap) {
+                    nMeshOtfDrop++;
+                } else {
+                    PostEnt pe;
+                    memset(&pe, 0, sizeof(pe));
+                    pe.bucket = bucket; pe.seq = seq++;
+                    pe.kind = 0; pe.item = i;
+                    pe.tri0 = k; pe.ntri = isQuad ? 2 : 1;
+                    post[nPost++] = pe;
+                }
             }
             k += isQuad ? 6 : 3;
         }
     }
+    if (nMeshOtfDrop && getenv("FOGPOC_ITDBG"))
+        fprintf(stderr, "ITDBG mesh OT overflow: dropped %d quads "
+                "(nPostCap=%d)\n", nMeshOtfDrop, nPostCap);
 
     /* v43: the engine's WorldGfx_Draw order (draw.c:431-446): objects ->
      * chunks -> 2dEffects — shLensFlareExec's compute half (the light

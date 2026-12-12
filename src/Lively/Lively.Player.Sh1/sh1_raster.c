@@ -447,8 +447,20 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
         if (fabsf(ex1 - ex0) >= (float)GPU_MAX_PRIMITIVE_WIDTH ||
             fabsf(ex2 - ex1) >= (float)GPU_MAX_PRIMITIVE_WIDTH ||
             fabsf(ex2 - ex0) >= (float)GPU_MAX_PRIMITIVE_WIDTH ||
-            (eyBot - eyTop) >= (float)GPU_MAX_PRIMITIVE_HEIGHT)
+            (eyBot - eyTop) >= (float)GPU_MAX_PRIMITIVE_HEIGHT) {
+            /* W93-A evidence probe (FOGPOC_LIMITDBG): count the rejected
+             * oversized primitives — the console drops them, it does not
+             * clip them (swanstation gpu_sw_backend.cpp:452-455).       */
+            if (getenv("FOGPOC_LIMITDBG")) {
+                static int nRej;
+                nRej++;
+                fprintf(stderr, "[LIMITDBG] rejected prim #%d "
+                        "(spanX %.0f/%.0f/%.0f spanY %.0f)\n", nRej,
+                        fabsf(ex1 - ex0), fabsf(ex2 - ex1), fabsf(ex2 - ex0),
+                        eyBot - eyTop);
+            }
             return;
+        }
     }
 
     int minx = (int)floorf(fminf(x0, fminf(x1, x2)));
@@ -747,8 +759,14 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
                 /* PSX 0x0000 hole (DuckStation: `texture_color == 0 ->
                  * return`) — plus the fog G4 veil over it when the fog
                  * branch emitted one (veil != 0), the engine's OT order:
-                 * the GT4 first, then the veil G4 on top of the hole. */
-                if (orr | og | ob) {
+                 * the GT4 first, then the veil G4 on top of the hole.
+                 * W93-A evidence toggle (FOGPOC_STPVEILOFF=1, A/B proof
+                 * only): the PRE-W79 behavior — holes take NOTHING (the
+                 * veil skipped), so the veil-over-hole delta can be
+                 * measured pixel-exact. Default OFF = engine-verbatim
+                 * (bodyprog_80056D8C.c:851-869/1153-1166: the veil G4
+                 * addPrim'd after the GT4 = drawn on top of the holes). */
+                if ((orr | og | ob) && !getenv("FOGPOC_STPVEILOFF")) {
                     if (quantize) {
                         /* the veil G4's own two-step form: the gouraud
                          * color through the dither LUT

@@ -1227,6 +1227,13 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
      * The GPU primitive size limit (raster_tri, >= 1024 x 512 engine px)
      * applies to the rebuilt diamond exactly as on the console.        */
     if (bbCluster && geomScreenH > 1.0f) {
+        /* W93-A evidence toggle (FOGPOC_BBOLD >= 2): ALSO keep the
+         * converter's STATIC quad geometry (the pre-w77 look — the frozen
+         * world-space diamond hung from the ring) so the full before/after
+         * can be rendered. Default OFF = the engine's screen-space diamond
+         * rebuild verbatim (billboard.c:294-301).                     */
+        const char *bboldG = getenv("FOGPOC_BBOLD");
+        if (!(bboldG && atoi(bboldG) >= 2)) {
         const int H = (int)lrintf(geomScreenH);       /* ReadGeomScreen(): 224 */
         int nq = n >> 2;
         if (nq > 16) nq = 16;
@@ -1263,8 +1270,13 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
             oL->sx = sx - (float)w * px;       oL->sy = sy - (float)h * py;
             /* the GPU has no z; the PoC's flake-occlusion reference for the
              * whole diamond is the anchor's OT depth (the engine buckets the
-             * quad on it alone — one depth per sprite, not a gradient)     */
-            oT->z = oR->z = oL->z = oB->z;
+             * quad on it alone — one depth per sprite, not a gradient).
+             * W93-A A/B (FOGPOC_BBOLD == 1) KEEPS the static quad's per-corner
+             * z here so the pre-w77 corner-MEAN bucket in render_frame has
+             * the old data to average — default (unset / 2) flattens.     */
+            if (!(bboldG && atoi(bboldG) == 1))
+                oT->z = oR->z = oL->z = oB->z;
+        }
         }
     }
     /* v15: the avg-depth output is OPTIONAL (the v13 per-mesh sort is long

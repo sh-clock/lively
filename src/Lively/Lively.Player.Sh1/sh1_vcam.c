@@ -2146,7 +2146,13 @@ CamPose vcam_tick(Sh1Vcam *V, const CamTrack *track, double t) {
             fwd = v3_len(d) > 1e-9f ? v3_norm(d) : (v3){0.0f, 0.0f, -1.0f};
         } else {
             double y = ev.yaw * CAM_DEG;
-            fwd = (v3){(float)sin(y), 0.0f, (float)-cos(y)};   /* three.js YXZ yaw */
+            /* V45 F1: the camdat yawDeg convention is three.js Euler
+             * 'YXZ' forward = (-sin(y), 0, -cos(y)) — the editor authors
+             * yawDeg=atan2(-dx,-dz) (camtrack.html) and sh1_camdat.c's
+             * W72 derivation uses the same negated-x form. The old
+             * +sin(y) fwd was X-mirrored: yawDeg=90 booted facing +X
+             * where every authoring surface demands -X. */
+            fwd = (v3){(float)-sin(y), 0.0f, (float)-cos(y)};   /* three.js YXZ yaw */
         }
     }
     return vcam_tick_pose(V, feet, fwd);

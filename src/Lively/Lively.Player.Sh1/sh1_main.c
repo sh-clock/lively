@@ -234,6 +234,48 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         A->snow.weatherCurrent = A->snow.weatherBits;
         A->snow.weatherTarget = A->snow.weatherBits;
         A->snow.weatherSettings = (uint16_t)(A->snow.weatherBits >> 12);
+        /* V45 A1-F1 (AUDIT_V45_A1.md F1): the registers the boot arm's
+         * Particle_EnvironmentSet writes (sh1_rain.c:127-167 = the engine
+         * particle.c:3740-3784, the load_screen.c:35-36 map-load call)
+         * were NOT re-derived by the sync above — only the E0CB* family
+         * was. After a COMPLETED W cross-fade to rain the restart carried
+         * 7 stale divergent registers (rainIntensity/E32D0 ramped to the
+         * 135000 max, snowEnable 0, rainEnable 1, weatherClass 2,
+         * windFlag 1, sp64 tier 5) where a fresh boot of the same recipe
+         * holds 0/1/0/1/1/3 — the window title read [RAIN] over the
+         * restarted snow, the spawn type went ParticleType_Unk1 (the
+         * separate vy ramp, sh1_snow.c:468), and a later W press packed
+         * the D0B18 alchemy from the carried class/wind (sh1_rain.c:240
+         * packs 9 where the fresh boot packs 5). The engine's room reload
+         * re-derives them all — re-run the boot recipe through the same
+         * function. The recipe is derived from the STASHED BOOT bits,
+         * the exact inverse of the packing at sh1_rain.c:149-157:
+         * class = bits>>14 & 3 (var_s1*16384), wind = bits>>12 & 1
+         * (var_s0*4096) -> recipe 1/2/5/6, else 0 — the boot arms pass
+         * exactly {0,1,2,5,6} (or a default-branch arg that packs and
+         * registers identically to 0), so the inverse is exact. arg1 =
+         * 127 keeps drawCase: the room's own field_16 is boot-derived
+         * and never mutated mid-session (only this call's arg1 writes
+         * it, and the W event passes 127). Re-assert the arm syncs after
+         * the call: EnvironmentSet re-packs weatherBits to the same value
+         * by construction (low 16 = the recipe packing above, high 16 =
+         * the drawCase merge bits, both unchanged since boot) — the
+         * re-assert makes the equality hold by assignment. rainGravity
+         * stays as-is (invariant 30 across every PoC writer — benign).  */
+        {
+            int bclass = (int)((g_bootWeatherBits >> 14) & 3u);
+            int bwind  = (int)((g_bootWeatherBits >> 12) & 1u);
+            int bootRecipe = bclass == 1 ? (bwind ? 2 : 1) :
+                             bclass == 2 ? (bwind ? 6 : 5) : 0;
+            particle_environment_set(&A->snow, bootRecipe, 127);
+            A->snow.weatherBits = g_bootWeatherBits;
+            A->snow.weatherCurrent = g_bootWeatherBits;
+            A->snow.weatherTarget = g_bootWeatherBits;
+            A->snow.weatherSettings = (uint16_t)(g_bootWeatherBits >> 12);
+            A->snow.snowTypeEnable = 1;   /* the case-0 arm's 800DD592 = 1
+                                          * (particle.c:393; the boot sites
+                                          * 4039/4072/4123 do the same)   */
+        }
         /* v41-AUDFX: the arm's first hunk (particle.c:396-400) — the
          * density selector re-syncs to the ROOM's own recipe on reload
          * (field_2349/2348 = MapOverlayHdr.field_17; the PoC's GLB
@@ -3530,7 +3572,9 @@ int main(int argc, char **argv) {
                 fwd = v3_len(d) > 1e-9f ? v3_norm(d) : (v3){0.0f, 0.0f, -1.0f};
             } else {
                 double y = ev.yaw * CAM_DEG;
-                fwd = (v3){(float)sin(y), 0.0f, (float)-cos(y)};
+                /* V45 F1 twin: camdat yawDeg forward = (-sin, 0, -cos)
+                 * (three.js YXZ) — the +sin twin site was X-mirrored. */
+                fwd = (v3){(float)-sin(y), 0.0f, (float)-cos(y)};
             }
         }
         vcam_boot(V, sc.sh1x.camZones, &harry, &fwd, useRail);
@@ -4289,13 +4333,24 @@ int main(int argc, char **argv) {
     g_glassAtSet = glassAtSet;
     for (int c = 0; c < 3; c++) g_glassAt[c] = glassAt[c];
     glass_init(&A.glass, sc.sh1x.glassOverlay);
-    A.glass.enabled = sc.sh1x.hasEnvEffects && sc.sh1x.envFlagIsGlass &&
-                      sc.sh1x.glassOverlay >= 0;
+    /* W93-E: the two glass bindings. The CAFE bind (MAP0_S01) rides the
+     * env_effects.c:125-127 Glass row (EffectTextureFlag_Glass while
+     * EventFlag_47 is unset -> the SH1X.envEffects block). The NOWHERE
+     * bind (MAP7_S01) has NO env_effects row (Map_EffectTexturesLoad's
+     * switch env_effects.c:120-169 carries no MapIdx_MAP7_S01) — the
+     * family is compiled INTO the overlay itself (glass.c #included by
+     * map7_s01_2.c:23; the Nowhere window break at map7_s01_2.c:962), so
+     * the overlay binding alone arms it (the acid/smoke contract:
+     * sh1_acid.c / sh1_smoke.c bind purely on SH1X.env.overlay). */
+    A.glass.enabled = sc.sh1x.glassOverlay >= 0 &&
+                      (sc.sh1x.glassOverlay == 1 ||
+                       (sc.sh1x.hasEnvEffects && sc.sh1x.envFlagIsGlass));
     if (glassForced >= 0) A.glass.enabled = glassForced && sc.sh1x.glassOverlay >= 0;
     printf("[glass] %s (SH1X.envEffects.effectTexFlag=%s, overlay=%s, buffer=%d, "
            "seed=%u, breaks=%d @tick %d%s, sheet=%s)\n",
            A.glass.enabled ? "enabled" : "disabled",
-           sc.sh1x.hasEnvEffects ? (sc.sh1x.envFlagIsGlass ? "Glass" : "non-Glass") : "absent",
+           sc.sh1x.hasEnvEffects ? (sc.sh1x.envFlagIsGlass ? "Glass" : "non-Glass")
+                                 : (sc.sh1x.glassOverlay == 1 ? "absent (MAP7_S01 overlay bind)" : "absent"),
            sc.sh1x.glassOverlay == 0 ? "MAP0_S01" : sc.sh1x.glassOverlay == 1 ? "MAP7_S01" : "none",
            A.glass.count, g_glassSeed, A.glass.nBreaks, A.glass.breakTick,
            g_glassAtSet ? " (debug --glass-at origin)" : "",
@@ -4536,9 +4591,13 @@ int main(int argc, char **argv) {
                                ovr.useFixed ? &ovr : NULL);
             cpBody = cp;                /* the body (track) pose            */
             /* the scripted pan input: hold the direction toward the target
-             * exactly like a held D-pad (the engine's per-tick read)     */
-            Vr.inR = Vr.headYaw < tgtYawQ;
-            Vr.inL = Vr.headYaw > tgtYawQ;
+             * exactly like a held D-pad (the engine's per-tick read).
+             * V45 K1-F1 companion: with the pan-mirror compensation in
+             * r2view_tick (inL -> +dy, inR -> -dy), the synthetic driver
+             * must press the key that ADDS toward the target — inL raises
+             * headYaw now, so swap the two assignments. */
+            Vr.inL = Vr.headYaw < tgtYawQ;
+            Vr.inR = Vr.headYaw > tgtYawQ;
             Vr.inU = Vr.headPitch < tgtPitchQ;
             Vr.inD = Vr.headPitch > tgtPitchQ;
             r2view_tick(&Vr, &cp);

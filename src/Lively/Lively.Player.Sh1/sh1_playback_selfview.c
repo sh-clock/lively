@@ -586,8 +586,16 @@ static void r2view_tick(R2View *V, const CamPose *body) {
      * same rate (the engine's anim blend returns the head)              */
     {
         int32_t dy = 0, dp = 0;
-        if (V->inL) dy -= R2_PAN_RATE;
-        if (V->inR) dy += R2_PAN_RATE;
+        /* V45 K1-F1: the engine's headYaw lives in the y-DOWN frame and
+         * the PoC view basis (below, :643-648) is y-up — the pan keys
+         * must compensate the mirror: the engine's RIGHT pad = +vy pans
+         * screen-RIGHT (vwAngleToVector); feeding +dy into the y-up view
+         * pans screen-LEFT (numerically proven: dot(dF,+yaw,screenRight)
+         * < 0 for every yaw; --r2shot +pan renders shift RIGHT = camera
+         * turning left). Swap: inL -> +dy, inR -> -dy. Pitch is correct
+         * (no mirror in x). */
+        if (V->inL) dy += R2_PAN_RATE;
+        if (V->inR) dy -= R2_PAN_RATE;
         if (V->inU) dp += R2_PAN_RATE;
         if (V->inD) dp -= R2_PAN_RATE;
         V->headYaw += dy;
