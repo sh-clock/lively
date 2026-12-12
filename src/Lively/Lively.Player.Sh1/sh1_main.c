@@ -1658,15 +1658,20 @@ static int lp_json_str(const char *j, const char *key,
     return 1;
 }
 
-/* the engine scene names (the 44-room corpus) — validated before reload */
+/* the engine scene names (the 61-room bundled corpus — W95-C1: the 44-room
+ * list lagged the W94-G2 61-room bundle by 17 rooms, incl. DR01FE (the
+ * water room) and ERFFFE; the list == the 2.zip room set, sorted) —
+ * validated before reload */
 static const char *g_lp_scenes[] = {
-"APU0002","APU00FF","APUFFFE","DR0000","DR0100","DRFD00","DRU0100",
-"ER00FE","ER01FC","ER01FE","ER0201","ER02FC","ER0301","ER03FD",
-"ER0401","ERFCFC","ERFDFE","ERFDFF","ERFFFF","HP0003","HP0100",
-"HU0001","HU0103","HU01FF","SCFD00","SCFE00","SPU0100","SPU0301",
-"SPU03FD","SPU0401","SU0001","SU00FF","SU01FE","SU0203","SUFE00",
-"SUFFFE","SUFFFF","THR05FE","THRF905","THRF906","THRF9FC",
-"THRF9FD","THRF9FE","THRFE08",
+"APU0002","APU00FF","APUFFFE","DR0000","DR0100","DR01FE","DRFD00",
+"DRU0100","ER00FE","ER01FC","ER01FE","ER0201","ER02FC","ER0301",
+"ER03FD","ER0401","ERFCFC","ERFCFD","ERFCFE","ERFCFF","ERFDFD",
+"ERFDFE","ERFDFF","ERFEFD","ERFEFE","ERFEFF","ERFFFE","ERFFFF",
+"HP0000","HP0001","HP0003","HP00FF","HP0100","HP0101","HP01FF",
+"HP0200","HP0201","HP02FF","HU0001","HU0103","HU01FF","SCFD00",
+"SCFE00","SPU0100","SPU0301","SPU03FD","SPU0401","SU0001","SU00FF",
+"SU01FE","SU0203","SUFE00","SUFFFE","SUFFFF","THR05FE","THRF905",
+"THRF906","THRF9FC","THRF9FD","THRF9FE","THRFE08",
 };
 #define LP_SCENE_COUNT (int)(sizeof(g_lp_scenes)/sizeof(g_lp_scenes[0]))
 

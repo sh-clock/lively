@@ -16,9 +16,9 @@ Test sequence (all messages match the C# senders' serialized content):
   1. Launch with the app's own argv (S18: no --wallpaper-scene — the C#
      passes none) + a props COPY (CreateLivelyPropertyFolder).
   2. DIVERGE exactly like a user editing the panel: write a user-modified
-     props copy (scene 33 SU0203, fog off, fps 15, envpair item 4) AND send
+     props copy (scene 50 SU0203, fog off, fps 15, envpair item 4) AND send
      the live messages the panel sends while editing:
-       {"Type":14,"Name":"scene","Value":33}
+       {"Type":14,"Name":"scene","Value":50}
        {"Type":12,"Name":"fps","Value":15.0,"Step":5.0}
        {"Type":18,"Name":"fog","Value":false}
      -> assert "scene switched: SU0203" (the live reload carries the room).
@@ -28,7 +28,7 @@ Test sequence (all messages match the C# senders' serialized content):
      -> assert the console ack "defaults reloaded (scene=THRF9FE fog=1 ..."
         (the enriched ack echoes every staged slot — audit R3-D2)
      -> assert "scene switched: THRF9FE" (the revert reload: pristine scene
-        42 THRF9FE != the diverged live SU0203 — a wrong-index regression
+        59 THRF9FE != the diverged live SU0203 — a wrong-index regression
         cannot pass).
   4. Close (Type 5) -> the process must exit cleanly.
 
@@ -68,11 +68,11 @@ shutil.copyfile(_props_src, _props_copy)
 
 
 def write_diverged_copy():
-    """the user-modified property copy: scene 33 (SU0203), fog off, fps 15,
+    """the user-modified property copy: scene 50 (SU0203), fog off, fps 15,
     envpair item 4 — the exact shape the panel saves while editing."""
     with open(_props_src, encoding="utf-8") as f:
         doc = json.load(f)
-    doc["scene"]["value"] = 33
+    doc["scene"]["value"] = 50
     doc["fog"]["value"] = False
     doc["fps"]["value"] = 15
     doc["envpair"]["value"] = 4
@@ -181,7 +181,7 @@ time.sleep(1)
 p.stdin.write('{"Type":18,"Name":"fog","Value":false}\n')
 p.stdin.flush()
 time.sleep(1)
-p.stdin.write('{"Type":14,"Name":"scene","Value":33}\n')
+p.stdin.write('{"Type":14,"Name":"scene","Value":50}\n')
 p.stdin.flush()
 
 # the live scene switch (SU0203 loaded from the bundle)

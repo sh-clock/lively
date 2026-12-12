@@ -6,7 +6,7 @@ working directory = the plugin dir, the --wallpaper-* arguments), then
 asserts the IPC contract the C# side depends on:
   1. {"Type":0,"Hwnd":N}  — msg_hwnd handshake (N > 0)
   2. {"Type":2,"Success":true} — msg_wploaded after the first frame
-  3. LIVE scene switch: {"Type":14,"Name":"scene","Value":33} (SU0203)
+  3. LIVE scene switch: {"Type":14,"Name":"scene","Value":50} (SU0203)
      -> the player must report the switch (msg_console "scene switched")
   4. suspend (7) / resume (8) — must not crash
   5. close (5) — the process must exit cleanly
@@ -131,7 +131,7 @@ if not seen["loaded"]:
     sys.exit(1)
 
 # LIVE property changes — exactly the messages the Customise panel sends
-p.stdin.write('{"Type":14,"Name":"scene","Value":33}\n')  # SU0203
+p.stdin.write('{"Type":14,"Name":"scene","Value":50}\n')  # SU0203
 p.stdin.flush()
 time.sleep(6)
 
@@ -139,7 +139,7 @@ time.sleep(6)
 # sequence (CustomiseWallpaperViewModel): the user's live modifications,
 # then on "Restore default" the app re-copies the PRISTINE properties file
 # over the property copy and sends Type 16. The engine's state must revert
-# to the FILE's values (scene 42 = THRF9FE). The user modification here is
+# to the FILE's values (scene 59 = THRF9FE). The user modification here is
 # the IPC message (what the panel actually sends); the pristine re-copy is
 # the revert trigger. (R3: the old regex-rewrite of the copy was dead
 # weight — the engine only reads the file at boot and inside Type 16.)
@@ -181,7 +181,7 @@ print("handshake:", seen["hwnd"], "| loaded:", seen["loaded"],
 
 # the Type-16 round-trip verdict: the reload ack arrived AND the engine
 # actually reverted the scene (a SECOND "scene switched" — back to the
-# pristine file's scene 42, after the earlier switch to 33). The fog
+# pristine file's scene 59, after the earlier switch to 50). The fog
 # revert semantics ride the same lp_apply_props slots (verified by the
 # fifo round-trip harness + audit); the scene revert is the observable
 # end-to-end proof on the real exe.
