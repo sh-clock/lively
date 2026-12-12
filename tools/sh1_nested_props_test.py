@@ -106,7 +106,7 @@ int main(int argc, char **argv) {
     CHECK(scene[0] == 0, "flat scene buf untouched");
 
     int nest_int = lp_json_value_int(txt, "scene");
-    CHECK(nest_int == 42, "nested scene value must be 42 (THRF9FE — index 42 of 44; THRF9FD is 41)");
+    CHECK(nest_int == 59, "nested scene value must be 59 (THRF9FE — index 59 of 61; THRF9FD is 58)");
 
     char nscene[32] = {0};
     int nest_str = lp_json_value_str(txt, "scene", nscene, sizeof(nscene));

@@ -48,26 +48,29 @@ for rel, why in REQUIRED:
 # S18 (audit D1): the shipped bundle zip is what USERS get — the app extracts
 # 2.zip on first run. The gates above only proved the SOURCE folder boots; a
 # truncated or wrongly-packed zip would release green. Assert the internals:
-# 44 scene GLBs + camdat.json under sh1-wallpaper/sh1/, the LivelyInfo.json
-# (Type=sh1, empty Arguments — the no-scene boot), the properties file and
-# the preview. Entry names inside the zip are forward-slash paths.
+# 61 scene GLBs + the 4 chara GLBs + camdat.json under sh1-wallpaper/sh1/,
+# the LivelyInfo.json (Type=sh1, empty Arguments — the no-scene boot), the
+# properties file and the preview. Entry names inside the zip are
+# forward-slash paths.
 bundle = os.path.join(publish, "bundle", "wallpapers", "2.zip")
 if os.path.isfile(bundle):
     import zipfile
-    # W62 (w62-E m1 correction): the bundle inventory is 45 camdat scenes
-    # + 15 mapLink neighbor GLBs = 60 (the W59 elevator-surroundings wiring
-    # + the DR01FE water room — a proper camdat scene with its own track,
-    # camdat/CLI-reachable (`--glb DR01FE.glb --camdat ...` boots it) but
-    # NOT a dropdown entry: g_lp_scenes and LivelyProperties.json both
-    # list exactly 44 scenes, no DR01FE — the twin's IPC validates scene
-    # names against that 44-entry table. The Android wallpaper twin's
-    # picker, fed from its 60-model camdat, DOES expose all 60 — a
-    # cross-twin product gap. The engine streams joined neighbors from
-    # the same sh1/ dir — sh1x_load_neighbors,
-    # WorldMap_MakeGrid). The E-7 freshness check below independently
-    # enforces zip == source dir, so this count is the FULL bundle
-    # inventory, not just the camdat registry.
-    EXPECTED_SCENES = 60
+    # W95-C1 (the picker regen): the bundle inventory since W94-G2 is 61
+    # room GLBs (60 camdat scenes + ERFFFE, which is CLI/boot-reachable
+    # while its camdat models[] entry is authored — W95-R4 Area 3) + the
+    # 4 chara GLBs (HERO/AR/COC/SRL — the W94-F2 --chara cutscene set,
+    # CLI assets, never scenes) = 65. The g_lp_scenes /
+    # LivelyProperties.json dropdown lists EXACTLY the 61 rooms (W95-C1:
+    # the 44-room list lagged the bundle by 17 rooms — DR01FE the water
+    # room and ERFFFE among them; the twin's IPC validates scene names
+    # against the C table). The engine streams joined neighbors from the
+    # same sh1/ dir — sh1x_load_neighbors, WorldMap_MakeGrid). The E-7
+    # freshness check below independently enforces zip == source dir, so
+    # this count is the FULL bundle inventory, not just the camdat
+    # registry.
+    EXPECTED_SCENES = 61
+    CHARA_GLBS = {"AR.glb", "COC.glb", "HERO.glb", "SRL.glb"}
+    EXPECTED_GLBS = EXPECTED_SCENES + len(CHARA_GLBS)
     with zipfile.ZipFile(bundle) as z:
         names = set(z.namelist())
         if "sh1-wallpaper/LivelyInfo.json" not in names:
@@ -81,10 +84,23 @@ if os.path.isfile(bundle):
                             "the camera track + env (bundle layout, S18)"))
         glbs = [n for n in names if n.startswith("sh1-wallpaper/sh1/")
                 and n.endswith(".glb")]
-        if len(glbs) != EXPECTED_SCENES:
+        if len(glbs) != EXPECTED_GLBS:
             missing.append((f"2.zip:sh1-wallpaper/sh1/*.glb",
-                            f"expected {EXPECTED_SCENES} scene GLBs, "
+                            f"expected {EXPECTED_GLBS} GLBs ({EXPECTED_SCENES} rooms "
+                            f"+ {len(CHARA_GLBS)} chara), "
                             f"found {len(glbs)}"))
+        # W95-C1: the DROPDOWN itself must match the bundled room set —
+        # every bundled room GLB a picker entry, every picker entry
+        # bundled (the 44-room lag class: bundled-but-unselectable).
+        props = json.loads(z.read("sh1-wallpaper/LivelyProperties.json"))
+        picker_rooms = {f"{s}.glb" for s in props["scene"]["items"]}
+        room_glbs = {n.rsplit("/", 1)[-1] for n in glbs} - CHARA_GLBS
+        if picker_rooms != room_glbs:
+            missing.append(("2.zip:LivelyProperties.json scene items",
+                            f"picker != bundled rooms; unselectable: "
+                            f"{sorted(room_glbs - picker_rooms)}; "
+                            f"non-bundled entries: "
+                            f"{sorted(picker_rooms - room_glbs)}"))
         # W62 (w62-E m1): the inventory SPLIT must be exact — every camdat
         # model file must be bundled (a models[] entry without its GLB is a
         # dead dropdown row), and every GLB must be reachable: a camdat
@@ -98,7 +114,7 @@ if os.path.isfile(bundle):
             missing.append(("2.zip:camdat models[]",
                             f"dropdown rows without a bundled GLB: "
                             f"{sorted(dead_rows)}"))
-        orphans = bundled - model_files
+        orphans = bundled - model_files - CHARA_GLBS
         if orphans:
             # mapLink neighbors: parse every bundled GLB's JSON chunk and
             # collect the SH1X.mapLink.neighbors files (the W62-E m1 rule:

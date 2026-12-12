@@ -10,7 +10,7 @@ tiny C harness that #includes the ACTUAL fog_poc.c functions VERBATIM
   - the 7 lp_json_* scan helpers (the same set sh1_nested_props_test.py
     extracts), and
   - lp_reload_props_live itself — the function the Type-16 case calls,
-  - the g_lp_scenes table (the same 44 scene names, verbatim),
+  - the g_lp_scenes table (the same 61 scene names, verbatim),
 
 plus faithful re-declarations of the seam slot statics it writes (the same
 types/initializers the file declares: g_lp_prop_fog family, g_lp_fps_cap,
@@ -169,7 +169,7 @@ int main(int argc, char **argv) {
     CHECK(g_lp_prop_pair0 == -2 && g_lp_prop_pair1 == -1,
           "pristine: envpair item 0 'camdat' stages the authored-env slot");
     CHECK(!strcmp(g_lp_scene_new, "THRF9FE"),
-          "pristine: scene index 42 reverts to THRF9FE");
+          "pristine: scene index 59 reverts to THRF9FE");
     CHECK(g_lp_scene_reload == 1, "pristine: the live scene reload is scheduled");
     CHECK(console_acks == 1, "pristine: the console ack fired");
 
@@ -183,7 +183,7 @@ int main(int argc, char **argv) {
     CHECK(g_lp_prop_pair0 == 7 && g_lp_prop_pair1 == 4,
           "diverged: envpair index 4 -> the 7,4 pair");
     CHECK(!strcmp(g_lp_scene_new, "SU0203"),
-          "diverged: scene index 33 -> SU0203");
+          "diverged: scene index 50 -> SU0203");
     CHECK(g_lp_scene_reload == 1, "diverged: reload scheduled");
     CHECK(console_acks == 2, "diverged: ack #2");
 
@@ -225,7 +225,7 @@ int main(int argc, char **argv) {
     CHECK(g_lp_prop_pair0 == 2 && g_lp_prop_pair1 == 2,
           "envpair \"99,99\" out-of-range: diverged 2,2 survives");
     CHECK(!strcmp(g_lp_scene_new, "ER00FE"),
-          "scene index 45 out-of-range (44 entries): marker survives");
+          "scene index 61 out-of-range (61 entries): marker survives");
     CHECK(g_lp_scene_reload == 0, "out-of-range scene: no reload staged");
     CHECK(console_acks == 6, "oob: ack #6 (file read fine)");
 
@@ -260,7 +260,7 @@ int main(int argc, char **argv) {
     snprintf(g_lp_scene_new, LP_SCENE_MAX, "THRF9FD");
     reload_from(argv[10]);
     CHECK(!strcmp(g_lp_scene_new, "THRF9FD"),
-          "same-scene: staged name is THRF9FD (index 41)");
+          "same-scene: staged name is THRF9FD (index 58)");
     CHECK(g_lp_scene_reload == 1,
           "same-scene: the reload still stages (unconditional, like Type-14)");
     CHECK(console_acks == 9, "same-scene: ack #9");
@@ -285,7 +285,7 @@ def w(name, text):
 
 f_pristine = w("pristine.json", open(PROPS).read())
 f_diverged = w("diverged.json", """{
-  "scene": {"type":"dropdown","value":33},
+  "scene": {"type":"dropdown","value":50},
   "envpair": {"type":"dropdown","value":4},
   "fog": {"type":"checkbox","value":false},
   "flashlight": {"type":"checkbox","value":false},
@@ -297,10 +297,10 @@ f_diverged = w("diverged.json", """{
 f_flat = w("flat.json", """{"scene":"SU0203","envpair":"9,9","fog":true,"snow":false,"dither":true,"wobble":false,"flashlight":true,"fps":60}""")
 f_envidx = w("envpair_idx.json", """{"envpair":{"type":"dropdown","value":3}}""")
 f_scenestr = w("scene_by_name.json", """{"scene":{"type":"dropdown","value":"SUFE00"}}""")
-f_oob = w("oob.json", """{"fps":300,"envpair":"99,99","scene":45}""")
+f_oob = w("oob.json", """{"fps":300,"envpair":"99,99","scene":61}""")
 f_bad = w("malformed.json", "{ this is not ] json at all ")
 f_camdat = w("envpair_flat_camdat.json", """{"envpair":"camdat"}""")
-f_same = w("same_scene.json", """{"scene":{"type":"dropdown","value":41}}""")
+f_same = w("same_scene.json", """{"scene":{"type":"dropdown","value":58}}""")
 
 cc = shlex.split(os.environ.get("CC", "gcc"))
 cmd = cc + ["-O1", "-std=c99", "-o", binpath, cpath]

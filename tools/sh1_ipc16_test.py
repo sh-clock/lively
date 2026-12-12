@@ -20,6 +20,9 @@ PASS = handshake (Type:0 Hwnd) + wploaded (Type:2) + "scene switched:
 regression cannot pass) + the reload ack echoing the staged slots +
 zero Category:1 errors + clean exit 0.
 
+W95-C1: the 61-room picker regen moved the indices — SU0203 is 50,
+THRF9FE (the pristine default) is 59 (was 33/42 in the 44-room list).
+
 Run from the repo root on any Linux x64 with zig in $PATH (or zig via
 the ZIG env var). Exit non-zero on any violation.
 """
@@ -108,7 +111,7 @@ def send(s):
         print("FATAL: player exited before receiving:", s)
         p.kill(); shutil.rmtree(work, ignore_errors=True); sys.exit(1)
 
-send('{"Type":14,"Name":"scene","Value":33}')       # user: SU0203
+send('{"Type":14,"Name":"scene","Value":50}')       # user: SU0203
 time.sleep(4)
 send('{"Type":18,"Name":"fog","Value":false}')      # user: fog off
 time.sleep(1)
@@ -122,7 +125,7 @@ time.sleep(4)
 # switch the room a THIRD time. Kills any constant-string ack mutant.
 with open(props, "r", encoding="utf-8") as f:
     txt = f.read()
-txt2 = re.sub(r'("scene":\s*\{[^}]*"value":\s*)42', r'\g<1>33', txt, count=1)
+txt2 = re.sub(r'("scene":\s*\{[^}]*"value":\s*)59', r'\g<1>50', txt, count=1)
 txt2 = re.sub(r'("fog":\s*\{[^}]*"value":\s*)true', r'\g<1>false', txt2, count=1)
 txt2 = re.sub(r'("fps":\s*\{[^}]*"value":\s*)30', r'\g<1>15', txt2, count=1)
 txt2 = re.sub(r'("envpair":\s*\{[^}]*"value":\s*)0', r'\g<1>3', txt2, count=1)
