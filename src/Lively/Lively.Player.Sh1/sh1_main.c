@@ -1377,8 +1377,1435 @@ static int run_window_x11(LiveApp *A) {
 /* ------------------------------------------------------------------ */
 /* realtime dispatcher + headless benchmark                            */
 /* ------------------------------------------------------------------ */
+#ifdef LIVELY_PLAYER
+
+/* S26 audit C2-1: g_drWaveIdx/g_drWaveClut (dr_wave_data.h) are the
+ * compiled-in DEFAULTS that the SH1X.envEffects.waterRefract payload
+ * overrides IN PLACE at scene load (one-way). This SEAM-owned pristine
+ * snapshot + restore lets the LIVE SCENE SWITCH reset a payload-less
+ * room to the defaults exactly like that room's fresh boot. The
+ * snapshot is taken in the arg pre-scan (R4) BEFORE the boot scene
+ * loads (the only seam point that runs ahead of scene_load_glb).     */
+static unsigned char  g_lp_drWaveIdxPristine[64][128];
+static unsigned short g_lp_drWaveClutPristine[2][16];
+static int g_lp_drWavePristineSaved = 0;
+
+static void lp_drwave_snapshot(void) {
+    if (!g_lp_drWavePristineSaved) {
+        memcpy(g_lp_drWaveIdxPristine, g_drWaveIdx, sizeof(g_lp_drWaveIdxPristine));
+        memcpy(g_lp_drWaveClutPristine, g_drWaveClut, sizeof(g_lp_drWaveClutPristine));
+        g_lp_drWavePristineSaved = 1;
+    }
+}
+
+static void lp_drwave_default(void) {
+    if (!g_lp_drWavePristineSaved) return;   /* no snapshot: nothing to restore */
+    memcpy(g_drWaveIdx, g_lp_drWaveIdxPristine, sizeof(g_drWaveIdx));
+    memcpy(g_drWaveClut, g_lp_drWaveClutPristine, sizeof(g_drWaveClut));
+}
+
+/* the seam's 3 path probes (boot scene / boot camdat / live scene switch)
+ * build their separator through LP_SEP — always '/', the CRT-legal form
+ * on BOTH platforms (mingw/ucrt fopen+stat accept it; the C# host passes
+ * a backslashed --wallpaper-path and the mixed result still opens).
+ * W87-K: the old '\' value silently killed the mapLink neighbor merge
+ * on the shipped Windows exe — sh1x_load_neighbors (sh1_sh1x_ot.c) splits
+ * the neighbor dir with strrchr(dir, '/') and falls back to "." (CWD)
+ * when it finds no '/', so every probe missed (the wallpaper dir holds
+ * the neighbor GLBs, the CWD plugins\sh1 does not) and aim 6 streamed
+ * nothing. One source, both platforms, no #ifdef at the use sites.    */
+#define LP_SEP "/"
+
+
+#if !defined(_WIN32)
+/* ---- LP_POSIX_STUB: the minimal Win32-alike surface for the seam on  --
+ * non-Win32 TEST builds only (the shipped exe is Windows; this whole
+ * block is compiled out there). Types + no-op window/present + a
+ * pthread-backed CreateThread so lp_stdin_thread and the IPC contract
+ * run verbatim under the Linux harness. Zero engine impact.            */
+#define LP_POSIX_STUB 1
+typedef void *HWND;        typedef void *HDC;
+typedef unsigned long DWORD; typedef void *LPVOID;
+typedef void *WPARAM;      typedef void *LPARAM;
+typedef long LRESULT;      typedef unsigned UINT;
+typedef void *HANDLE;
+typedef void *HMODULE; typedef void *FARPROC;
+typedef struct { unsigned style; void *lpfnWndProc; void *hInstance;
+                 const char *lpszClassName; } WNDCLASSA;
+typedef struct { unsigned message; } MSG;
+typedef struct { long left, top, right, bottom; } RECT;
+typedef struct { long bmWidth, bmHeight; } STUB_BMIH;
+typedef struct { STUB_BMIH bmiHeader; } BITMAPINFO;
+#define WINAPI
+#define CALLBACK
+typedef unsigned (WINAPI *time_period_fn)(unsigned);
+typedef struct { int dummy; } PAINTSTRUCT;
+#define PM_REMOVE 1
+#define CS_OWNDC 1
+#define WS_POPUP 0x80000000ul
+#define WS_VISIBLE 0x10000000ul
+#define BI_RGB 0
+#define DIB_RGB_COLORS 0
+#define SRCCOPY 0x00CC0020ul
+#define COLORONCOLOR 3
+#define GetModuleHandleA(x) ((void *)0)
+#define RegisterClassA(wc) ((void)(wc), 1)
+#define SetStretchBltMode(dc, m) ((void)(dc), (void)(m))
+#define StretchDIBits(dc, a, b, c, d, e, f, g, h, i, j, k, l) ((void)0)
+#define BeginPaint(h, ps) ((void)(h), memset((ps), 0, sizeof(PAINTSTRUCT)), (HDC)0)
+#define EndPaint(h, ps) ((void)(h), (void)(ps))
+#define DefWindowProcA(h, m, w, l) ((void)(h), (void)(m), (void)(w), (void)(l), 0L)
+/* w8-audit (D6-2): getchar() takes stdin's FILE lock and HOLDS it across
+ * the blocking pipe read; after {"Type":5} (cmd_close) the main thread's
+ * exit-time stdio cleanup (glibc's _IO_cleanup locks every stream) then
+ * blocks on that lock — the process hangs until more stdin bytes or EOF
+ * arrive (empirically >10 s frozen; a raw-read falsifier build exits in
+ * 0.02 s). The ipc16 CI test masks it by closing stdin; a parent that
+ * waits without EOF hangs instead. lp_stdin_thread is the ONLY stdin
+ * consumer, so reading fd 0 raw — no FILE lock, no exit-time deadlock.
+ * NOTE (Windows, unproven here): ucrt's exit path locks FILEs the same
+ * way; if the Windows "Real-user IPC test" gate (which waits WITHOUT
+ * closing stdin) hangs after the TIM gate is fixed, swap this thread's
+ * getter to _getchar_nolock() there.                                          */
+#include <unistd.h>   /* read(2) — the lock-free stdin getter below        */
+static int lp_getc_raw(void) { unsigned char ch; return read(0, &ch, 1) == 1 ? (int)ch : EOF; }
+#define _fgetchar lp_getc_raw
+#define Sleep(ms) sleep_ms((unsigned)(ms))
+#define PostQuitMessage(x) ((void)(x))
+#define WM_CLOSE 0x0010
+#define WM_DESTROY 0x0002
+#define WM_QUIT 0x0012
+#define WM_ERASEBKGND 0x0014
+#define WM_PAINT 0x000F
+#define WM_KEYDOWN 0x0100
+#define WM_KEYUP 0x0101
+#define VK_ESCAPE 0x1B
+#define VK_SPACE 0x20
+#define VK_LEFT 0x25
+#define VK_RIGHT 0x27
+#define VK_ADD 0x6B
+#define VK_SUBTRACT 0x6D
+#define VK_OEM_PLUS 0xBB
+#define VK_OEM_MINUS 0xBD
+#define DestroyWindow(h) ((void)(h))
+#define IsWindow(h) (0)
+#define GetClientRect(h, rc) ((void)(h), (void)(rc))
+#define GetDC(h) ((HDC)(h))
+#define ReleaseDC(h, dc) ((void)(h), (void)(dc))
+#define PeekMessageA(m, h, a, b, c) (0)
+#define TranslateMessage(m) ((void)(m))
+#define DispatchMessageA(m) ((void)(m))
+#define SetProcessDPIAware() ((void)0)
+#define CreateWindowA(cls, ttl, style, x, y, w, h, p, m, inst, lp) \
+    ((void)(cls), (void)(ttl), (void)(style), (void)(x), (void)(y), \
+     (void)(w), (void)(h), (void)(p), (void)(m), (void)(inst), (void)(lp), \
+     (HWND)lp_posix_stub_window())
+#define CloseHandle(h) ((void)(h))
+#define WM_USER (0x0400)
+DWORD lp_posix_stub_window(void);       /* unique non-NULL cookie */
+#include <pthread.h>
+typedef DWORD (*LP_STUB_THREAD_FN)(LPVOID);
+static void *lp_posix_thread_wrap(void *fnvp) {
+    LP_STUB_THREAD_FN fn = (LP_STUB_THREAD_FN)fnvp;
+    fn(NULL);
+    return NULL;
+}
+static HANDLE lp_posix_create_thread(void *fn, LPVOID p) {
+    (void)p;
+    pthread_t *th = (pthread_t *)malloc(sizeof(pthread_t));
+    if (!th) return NULL;
+    if (pthread_create(th, NULL, lp_posix_thread_wrap, fn) != 0) {
+        free(th); return NULL;
+    }
+    return (HANDLE)th;
+}
+#define CreateThread(at, st, fn, p, fl, id) \
+    lp_posix_create_thread((void *)(fn), (p))
+static DWORD lp_posix_stub_window_state = 0;
+DWORD lp_posix_stub_window(void) { return ++lp_posix_stub_window_state; }
+/* the seam's present call on the stub build: the framebuffer stays in
+ * RAM (fb_to_argb); the harness never displays it.                  */
+static void win32_present(HWND hwnd, LiveApp *A) { (void)hwnd; (void)A; }
+#endif /* !_WIN32 */
+
+static LiveApp *g_lp_app = NULL;
+static HWND g_lp_hwnd = NULL;
+static volatile int g_lp_quit = 0;      /* cmd_close / WM_DESTROY        */
+static volatile int g_lp_suspend = 0;   /* cmd_suspend / cmd_resume      */
+static volatile int g_lp_loaded_reported = 0;
+static volatile int g_lp_fps_cap = 0;   /* lp_slider "fps" (0 = default) */
+
+/* -- the property request slots (consumed on the render frame ---------- */
+#define LP_SCENE_MAX 32
+static int g_lp_boot_weather_target = -1;   /* S20 F5: the boot-resolved weather target; the live scene switch re-arms it (V42 D-1 parity) */
+static int g_lp_fire_forced = -1;           /* W77: the --fire/--no-fire CLI verdict (-1 = follow SH1X.envEffects); the live scene switch re-applies it */
+static int g_lp_glass_forced = -1;   /* W82: the --glass/--no-glass CLI verdict; the live scene switch re-applies it */
+static int g_lp_acid_forced = -1;    /* W83: the --acid/--no-acid CLI verdict; same */
+static int g_lp_smoke_forced = -1;   /* W83: the --smoke/--no-smoke CLI verdict; same */
+static int g_lp_prop_vcam = -1;      /* lp_chekbox "vcam" — the W82 per-tick camera runtime, toggled LIVE */
+static int g_lp_prop_mapdata = -1;   /* lp_chekbox "mapdata" — the W80 map-data debug overlay, toggled LIVE */
+static char g_lp_scene_new[LP_SCENE_MAX] = {0};   /* "" = no request     */
+static volatile int g_lp_scene_reload = 0;
+static int  g_lp_prop_fog = -1, g_lp_prop_snow = -1;
+static int  g_lp_prop_dither = -1, g_lp_prop_wobble = -1;
+static int  g_lp_prop_flashlight = -1;
+static int  g_lp_prop_pair0 = -1, g_lp_prop_pair1 = -1;
+
+/* -- tiny JSON scan helpers over a single command line ----------------- *
+ * The C# side sends well-formed single-line JSON from known senders
+ * (Lively's own JsonConvert.SerializeObject of fixed message classes),
+ * so a targeted scan (not a full parser) is the robust minimal core.   */
+static int lp_json_int(const char *j, const char *key) {
+    char pat[64]; snprintf(pat, sizeof(pat), "\"%s\":", key);
+    const char *p = strstr(j, pat);
+    if (!p) return -1;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '"' || *p == '{' || *p == '[' || *p == 0) return -1;
+    char *e = NULL;
+    long v = strtol(p, &e, 10);
+    return (e == p) ? -1 : (int)v;   /* audit A-D2: "DR0000" -> -1, not 0 */
+}
+static int lp_json_bool(const char *j, const char *key, int dflt) {
+    char pat[64]; snprintf(pat, sizeof(pat), "\"%s\":", key);
+    const char *p = strstr(j, pat);
+    if (!p) return dflt;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t') p++;
+    if (!strncmp(p, "true", 4)) return 1;
+    if (!strncmp(p, "false", 5)) return 0;
+    return dflt;
+}
+/* S19 (audit D2/D2b): the LivelyProperties.json copy the app passes is
+ * the PANEL schema — every property is a NESTED OBJECT:
+ *   "fog": { "type": "checkbox", "value": true, ... }
+ *   "scene": { "type": "dropdown", "value": 42, ... }
+ * The flat scans above (bool/int) matched "fog": followed by '{' and
+ * silently returned the default, so NO persisted property ever restored.
+ * lp_json_value_*() scans INSIDE the key's object for "value": — the
+ * exact field the Customise panel writes (CommandHandler.cs writes
+ * lp[name]["value"] = ...; the drop copy keeps the bundled schema).
+ * A flat "key": <literal> shape (the hand-rolled/test senders) still
+ * wins through the original helpers first.                               */
+static const char *lp_json_value_ptr(const char *j, const char *key) {
+    /* find "key": ... then the "value": inside that object */
+    char pat[64]; snprintf(pat, sizeof(pat), "\"%s\":", key);
+    const char *p = strstr(j, pat);
+    if (!p) return NULL;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '{') return NULL;              /* flat shape — not ours  */
+    /* scan forward to the matching close brace (depth 1: the panel
+     * objects hold no nested objects; "items" is an array of strings) */
+    int depth = 0;
+    const char *q = p;
+    while (*q) {
+        if (*q == '{') depth++;
+        else if (*q == '}') { depth--; if (!depth) break; }
+        else if (*q == '"') {            /* skip string contents incl. braces */
+            q++;
+            while (*q && *q != '"') { if (*q == '\\' && q[1]) q++; q++; }
+            if (!*q) return NULL;
+        }
+        q++;
+    }
+    if (!*q) return NULL;
+    /* the value: field inside [p, q] */
+    const char *v = strstr(p, "\"value\":");
+    if (!v || v >= q) return NULL;
+    v += 8;
+    while (*v == ' ' || *v == '\t') v++;
+    return v;
+}
+static int lp_json_value_int(const char *j, const char *key) {
+    const char *v = lp_json_value_ptr(j, key);
+    if (!v) return -1;
+    if (*v == '"' || *v == '{' || *v == '[' || *v == 0) return -1;
+    char *e = NULL;
+    long x = strtol(v, &e, 10);
+    return (e == v) ? -1 : (int)x;
+}
+static int lp_json_value_bool(const char *j, const char *key, int dflt) {
+    const char *v = lp_json_value_ptr(j, key);
+    if (!v) return dflt;
+    if (!strncmp(v, "true", 4)) return 1;
+    if (!strncmp(v, "false", 5)) return 0;
+    return dflt;
+}
+static int lp_json_value_str(const char *j, const char *key,
+                             char *out, size_t outn) {
+    const char *v = lp_json_value_ptr(j, key);
+    if (!v || *v != '"') return 0;
+    const char *e = strchr(v + 1, '"');
+    if (!e) return 0;
+    size_t n = (size_t)(e - v - 1);
+    if (n >= outn) n = outn - 1;
+    memcpy(out, v + 1, n); out[n] = 0;
+    return 1;
+}
+/* lp_json_str: copy a JSON string value (no escapes in our senders) */
+static int lp_json_str(const char *j, const char *key,
+                       char *out, size_t outn) {
+    char pat[64]; snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    const char *p = strstr(j, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    const char *e = strchr(p, '"');
+    if (!e) return 0;
+    size_t n = (size_t)(e - p);
+    if (n >= outn) n = outn - 1;
+    memcpy(out, p, n); out[n] = 0;
+    return 1;
+}
+
+/* the engine scene names (the 44-room corpus) — validated before reload */
+static const char *g_lp_scenes[] = {
+"APU0002","APU00FF","APUFFFE","DR0000","DR0100","DRFD00","DRU0100",
+"ER00FE","ER01FC","ER01FE","ER0201","ER02FC","ER0301","ER03FD",
+"ER0401","ERFCFC","ERFDFE","ERFDFF","ERFFFF","HP0003","HP0100",
+"HU0001","HU0103","HU01FF","SCFD00","SCFE00","SPU0100","SPU0301",
+"SPU03FD","SPU0401","SU0001","SU00FF","SU01FE","SU0203","SUFE00",
+"SUFFFE","SUFFFF","THR05FE","THRF905","THRF906","THRF9FC",
+"THRF9FD","THRF9FE","THRFE08",
+};
+#define LP_SCENE_COUNT (int)(sizeof(g_lp_scenes)/sizeof(g_lp_scenes[0]))
+
+/* -- IPC OUT (stdout = the wire; chatter is silenced) ------------------ */
+static void lp_ipc(const char *json) {
+    if (!json || !*json) return;
+    char line[576];
+    snprintf(line, sizeof(line), "%s\n", json);
+    fputs(line, stdout);   /* audit A-D7: one write, no interleaving */
+    fflush(stdout);
+}
+static void lp_send_hwnd(HWND hwnd) {
+    char line[96];
+    snprintf(line, sizeof(line), "{\"Type\":0,\"Hwnd\":%ld}",
+             (long)(intptr_t)hwnd);
+    lp_ipc(line);
+}
+static void lp_send_loaded(int ok) {
+    lp_ipc(ok ? "{\"Type\":2,\"Success\":true}"
+              : "{\"Type\":2,\"Success\":false}");
+}
+static void lp_send_console(int error, const char *msg) {
+    /* JSON-escape the minimal set that ever appears in engine messages */
+    char esc[512]; size_t o = 0;
+    for (const char *s = msg; *s && o + 6 < sizeof(esc); s++) {
+        char c = *s;
+        if (c == '\n') { esc[o++]='\\'; esc[o++]='n'; }
+        else if (c == '\r') { esc[o++]='\\'; esc[o++]='r'; }
+        else if (c == '"') { esc[o++]='\\'; esc[o++]='"'; }
+        else if (c == '\\') { esc[o++]='\\'; esc[o++]='\\'; }
+        else if ((unsigned char)c < 0x20) { /* drop other controls */ }
+        else esc[o++] = c;
+    }
+    esc[o] = 0;
+    char line[560];
+    snprintf(line, sizeof(line),
+             "{\"Type\":1,\"Category\":%d,\"Message\":\"%s\"}",
+             error ? 1 : 0, esc);
+    lp_ipc(line);
+}
+
+/* in LIVELY_PLAYER builds the engine's printf(...) chatter is silenced
+ * — hoisted ABOVE the live_* helper region (w8-audit D5-1) so the
+ * userlight/env/r2view printfs there cannot pollute stdout either.
+ * The C# players keep stdout clean for the IPC wire; Android's seam did
+ * the same to logcat. fprintf(stderr,...) stays.                        */
+
+static const char *g_lp_glb_path = NULL;
+static const char *g_lp_camdat_path = NULL;
+/* W73 (audit F1): the live-switch / "camdat" property paths re-derive the
+ * env from the camdat; they must honor the SAME --no-camdat-env and
+ * auto-camdat rules as the boot path (the boot locals are main()-scoped,
+ * so mirror them here). Set in main() after the model-match reset. */
+static int g_lp_camdat_env_off = 0;
+static int g_lp_camdat_auto = 0;
+static const char *g_lp_input_dir = NULL;
+static const char *g_lp_props_path = NULL;
+
+/* S19 audit D1: the panel's "Restore default" button (Type 16). The C#
+ * CustomiseWallpaperViewModel re-copies the PRISTINE LivelyProperties.json
+ * over the property copy BEFORE sending the message, then expects the
+ * wallpaper to revert live (the web players re-read the file). The native
+ * player must do the same: re-read the props file and stage EVERY value
+ * into its live slot — the same slots the boot restore and the Type
+ * 12/14/18 handlers write, so there is exactly one code path per value.
+ * Missing file / unparsable content = keep current state (no-op revert,
+ * same graceful behaviour as the boot restore).                       */
+static void lp_reload_props_live(void) {
+    if (!g_lp_props_path) return;
+    /* R4b-2: a FIFO/special-file path would BLOCK fopen forever — the
+     * stdin thread would hang and every later command (incl. Type 5 and
+     * EOF) would be lost. Only a regular file is a valid props copy
+     * (what the panel's File.Copy always produces).                          */
+    {
+        struct stat st;
+        if (stat(g_lp_props_path, &st) != 0 || !S_ISREG(st.st_mode))
+            return;   /* missing or non-regular: the silent no-op */
+    }
+    FILE *pf = fopen(g_lp_props_path, "rb");
+    if (!pf) return;
+    long jsz = 0;
+    fseek(pf, 0, SEEK_END); jsz = ftell(pf); fseek(pf, 0, SEEK_SET);
+    if (jsz <= 0 || jsz >= (1 << 20)) { fclose(pf); return; }
+    char *txt = (char *)malloc((size_t)jsz + 1);
+    if (!txt) { fclose(pf); return; }
+    if (fread(txt, 1, (size_t)jsz, pf) != (size_t)jsz) {
+        free(txt); fclose(pf); return;
+    }
+    txt[jsz] = 0;
+
+    int v;
+    if ((v = lp_json_bool(txt, "fog", -1)) < 0)
+        v = lp_json_value_bool(txt, "fog", -1);
+    if (v >= 0) g_lp_prop_fog = v;
+    if ((v = lp_json_bool(txt, "snow", -1)) < 0)
+        v = lp_json_value_bool(txt, "snow", -1);
+    if (v >= 0) g_lp_prop_snow = v;
+    if ((v = lp_json_bool(txt, "dither", -1)) < 0)
+        v = lp_json_value_bool(txt, "dither", -1);
+    if (v >= 0) g_lp_prop_dither = v;
+    if ((v = lp_json_bool(txt, "wobble", -1)) < 0)
+        v = lp_json_value_bool(txt, "wobble", -1);
+    if (v >= 0) g_lp_prop_wobble = v;
+    if ((v = lp_json_bool(txt, "flashlight", -1)) < 0)
+        v = lp_json_value_bool(txt, "flashlight", -1);
+    if (v >= 0) g_lp_prop_flashlight = v;
+    if ((v = lp_json_bool(txt, "vcam", -1)) < 0)
+        v = lp_json_value_bool(txt, "vcam", -1);
+    if (v >= 0) g_lp_prop_vcam = v;
+    if ((v = lp_json_bool(txt, "mapdata", -1)) < 0)
+        v = lp_json_value_bool(txt, "mapdata", -1);
+    if (v >= 0) g_lp_prop_mapdata = v;
+    /* the fps present cap — flat first (hand senders), nested second (the
+     * panel schema), the same 1..240 the live Type-12 path accepts       */
+    if ((v = lp_json_int(txt, "fps")) < 1 || v > 240)
+        v = lp_json_value_int(txt, "fps");
+    if (v >= 1 && v <= 240) g_lp_fps_cap = v;
+    /* the env pair: "camdat" (or index 0) = revert to the authored env   */
+    char ack_env[32] = {0};   /* echoed in the ack (audit R3-D2)        */
+    {
+        char envp[32] = {0};
+        int envRead = lp_json_str(txt, "envpair", envp, sizeof(envp));
+        if (!envRead)
+            envRead = lp_json_value_str(txt, "envpair", envp, sizeof(envp));
+        if (!envRead) {
+            int eidx = lp_json_int(txt, "envpair");
+            if (eidx < 0) eidx = lp_json_value_int(txt, "envpair");
+            static const char *lp_env_items[] = {
+                "camdat", "1,1", "2,2", "6,3", "7,4",
+                "9,9", "13,13", "16,16"
+            };
+            if (eidx >= 0 && eidx < (int)(sizeof(lp_env_items)/sizeof(lp_env_items[0]))) {
+                snprintf(envp, sizeof(envp), "%s", lp_env_items[eidx]);
+                envRead = 1;
+            }
+        }
+        if (envRead && !strcmp(envp, "camdat")) {
+            g_lp_prop_pair0 = -2;   /* revert to the authored env (same
+                                     * slot semantics as the live Type-14) */
+            g_lp_prop_pair1 = -1;
+            snprintf(ack_env, sizeof(ack_env), "%s", envp);  /* R3-D2 echo */
+        } else if (envRead) {
+            int a = -1, b = -1;
+            if (sscanf(envp, "%d,%d", &a, &b) == 2 &&
+                a >= 0 && a <= 20 && b >= 0 && b <= 20) {
+                g_lp_prop_pair0 = a; g_lp_prop_pair1 = b;
+                /* r4a-2: echo ONLY accepted values — the ack's comment
+                 * says "values actually staged", so a refused "99,99"
+                 * must NOT be echoed as if it had landed               */
+                snprintf(ack_env, sizeof(ack_env), "%s", envp);
+            }
+        }
+    }
+    /* the scene: a revert schedules the same full reload the live Type-14
+     * path uses (g_lp_scene_new + g_lp_scene_reload)                    */
+    {
+        char scene[LP_SCENE_MAX] = {0};
+        int idx = -1;
+        lp_json_str(txt, "scene", scene, sizeof(scene));
+        if (!scene[0]) lp_json_value_str(txt, "scene", scene, sizeof(scene));
+        if (!scene[0]) idx = lp_json_int(txt, "scene");
+        if (idx < 0) idx = lp_json_value_int(txt, "scene");
+        if (scene[0]) {
+            snprintf(g_lp_scene_new, LP_SCENE_MAX, "%s", scene);
+            g_lp_scene_reload = 1;
+        } else if (idx >= 0 && idx < LP_SCENE_COUNT) {
+            snprintf(g_lp_scene_new, LP_SCENE_MAX, "%s", g_lp_scenes[idx]);
+            g_lp_scene_reload = 1;
+        }
+    }
+    free(txt);
+    fclose(pf);
+    /* audit R3-D2: the ack echoes the values actually staged so the wire
+     * carries an OBSERVABLE of every slot (scene/env/checkboxes/fps) —
+     * a revert that stages only the scene cannot pass silently.       */
+    {
+        char ack[256];
+        snprintf(ack, sizeof(ack),
+                 "defaults reloaded (scene=%s fog=%d snow=%d dither=%d "
+                 "wobble=%d flashlight=%d fps=%d env=%s)",
+                 g_lp_scene_new, g_lp_prop_fog, g_lp_prop_snow,
+                 g_lp_prop_dither, g_lp_prop_wobble, g_lp_prop_flashlight,
+                 g_lp_fps_cap, ack_env[0] ? ack_env : "-");
+        lp_send_console(0, ack);
+    }
+}
+
+/* -- IPC IN: the stdin command thread ---------------------------------- */
+static DWORD WINAPI lp_stdin_thread(LPVOID arg) {
+    (void)arg;
+    char line[1024];
+    size_t n = 0;
+    int c;
+    /* _fgetchar on the redirected pipe; NULL line (EOF) => parent gone */
+    while ((c = _fgetchar()) != EOF) {
+        if (c == '\n' || c == '\r') {
+            if (n == 0) continue;
+            line[n] = 0;
+            int type = lp_json_int(line, "Type");
+            switch (type) {
+            case 7: g_lp_suspend = 1; break;             /* cmd_suspend  */
+            case 8: g_lp_suspend = 0; break;             /* cmd_resume   */
+            case 5: g_lp_quit = 1; break;                /* cmd_close    */
+            case 9: /* volume: silent engine — accepted, ignored */ break;
+            case 12: { /* lp_slider — LivelySlider.Value is a DOUBLE;
+                        * only "fps" (the present cap) is a live concern. */
+                char name[64] = {0};
+                lp_json_str(line, "Name", name, sizeof(name));
+                if (!strcmp(name, "fps")) {
+                    const char *p = strstr(line, "\"Value\":");
+                    if (p) {
+                        double v = atof(p + 8);
+                        if (v >= 1.0 && v <= 240.0)
+                            g_lp_fps_cap = (int)(v + 0.5);
+                        else
+                            lp_send_console(1, "fps slider value out of "
+                                              "range [1,240]");
+                    }
+                } else {
+                    /* w62-E m2: the slider-name asymmetry — 'scene' reported
+                     * unknown values but 'fps' was the only known slider and
+                     * everything else fell through SILENTLY. Report it. */
+                    lp_send_console(1, "unknown slider name (only fps)");
+                }
+                break;
+            }
+            case 14: { /* lp_dropdown — LivelyDropdown.Value is the INT
+                        * ITEM INDEX (LivelyDropdown.cs: public int Value);
+                        * the bundled LivelyProperties items are STRINGS but
+                        * the C# panel serializes the selected index. Accept
+                        * int-first; keep a string fallback for hand-rolled
+                        * senders (the Wmf-style parity).                      */
+                char name[64] = {0}, vals[LP_SCENE_MAX] = {0};
+                lp_json_str(line, "Name", name, sizeof(name));
+                int idx = lp_json_int(line, "Value");
+                int haveStr = lp_json_str(line, "Value", vals, sizeof(vals));
+                if (!strcmp(name, "scene")) {
+                    const char *nm = NULL;
+                    if (idx >= 0 && idx < LP_SCENE_COUNT)
+                        nm = g_lp_scenes[idx];
+                    else if (haveStr) {
+                        for (int i = 0; i < LP_SCENE_COUNT; i++)
+                            if (!strcmp(vals, g_lp_scenes[i]))
+                                { nm = g_lp_scenes[i]; break; }
+                    }
+                    if (nm) {
+                        snprintf(g_lp_scene_new, LP_SCENE_MAX, "%s", nm);
+                        g_lp_scene_reload = 1;
+                    } else {
+                        lp_send_console(1, "scene dropdown value out of "
+                                          "range (int or room name)");
+                    }
+                } else if (!strcmp(name, "envpair")) {
+                    /* items: "camdat","1,1","2,2","6,3","7,4","9,9",
+                     * "13,13","16,16" — index or "A,B" string both map    */
+                    static const char *lp_pairs[] = { "camdat","1,1","2,2",
+                        "6,3","7,4","9,9","13,13","16,16" };
+                    const char *pv = NULL;
+                    if (idx >= 0 && idx < (int)(sizeof(lp_pairs)/sizeof(lp_pairs[0])))
+                        pv = lp_pairs[idx];
+                    else if (haveStr) pv = vals;
+                    if (!pv) {
+                        /* w62-E m2: the asymmetry — 'scene' reported its
+                         * out-of-range values; envpair dropped them silently */
+                        lp_send_console(1, "envpair dropdown value out of "
+                                          "range (int index or \"A,B\"/"
+                                          "\"camdat\")");
+                    } else if (!strcmp(pv, "camdat")) {
+                        g_lp_prop_pair0 = -2;  /* revert to authored env */
+                    } else {
+                        int a = -1, b = -1;
+                        if (sscanf(pv, "%d,%d", &a, &b) == 2 &&
+                            a >= 0 && a <= 20 && b >= 0 && b <= 20) {
+                            g_lp_prop_pair0 = a; g_lp_prop_pair1 = b;
+                        } else {
+                            /* w62-E m2: not "camdat", not "A,B" in 0..20 —
+                             * report instead of dropping the command */
+                            lp_send_console(1, "envpair value not a pair "
+                                              "0..20 (got a bad A,B string)");
+                        }
+                    }
+                } else {
+                    /* w62-E m2: unknown dropdown name — report (the scene
+                     * case's precedent), do not drop silently */
+                    lp_send_console(1, "unknown dropdown name (scene or envpair)");
+                }
+                break;
+            }
+            case 18: { /* lp_chekbox: fog/snow/dither/wobble/flashlight  */
+                char name[64] = {0};
+                lp_json_str(line, "Name", name, sizeof(name));
+                int v = lp_json_bool(line, "Value", -1);
+                if (v >= 0) {
+                    if      (!strcmp(name, "fog"))        g_lp_prop_fog = v;
+                    else if (!strcmp(name, "snow"))       g_lp_prop_snow = v;
+                    else if (!strcmp(name, "dither"))     g_lp_prop_dither = v;
+                    else if (!strcmp(name, "wobble"))     g_lp_prop_wobble = v;
+                    else if (!strcmp(name, "flashlight")) g_lp_prop_flashlight = v;
+                    else if (!strcmp(name, "vcam"))       g_lp_prop_vcam = v;
+                    else if (!strcmp(name, "mapdata"))    g_lp_prop_mapdata = v;
+                    /* "night" handled at boot only (a boot env, not live) */
+                    else
+                        /* w62-E m2: unknown checkbox names were dropped
+                         * silently while 'scene' reported errors — report */
+                        lp_send_console(1, "unknown checkbox name (fog/snow/"
+                                          "dither/wobble/flashlight/vcam/"
+                                          "mapdata)");
+                }
+                break;
+            }
+            case 16: { /* lp_button — the panel's "Restore default" button:
+                        * CustomiseWallpaperViewModel.cs re-copies the
+                        * PRISTINE LivelyProperties.json over the property
+                        * copy BEFORE sending this message, then expects the
+                        * wallpaper to revert (the web players re-read the
+                        * file). S19 audit D1: the native player ignored it,
+                        * so the engine kept the user's modified scene/env/
+                        * checkboxes/fps while the panel showed defaults —
+                        * state divergence until the next launch.
+                        * Re-read the (just-reverted) props file and stage
+                        * every value into its live slot — the SAME slots
+                        * the boot restore and the Type 12/14/18 handlers
+                        * write, so the revert uses one code path only.   */
+                lp_reload_props_live();
+                break;
+            }
+            default: break;   /* unknown/unsupported: ignore, keep running */
+            }
+            n = 0;
+        } else if (n + 1 < sizeof(line)) {
+            line[n++] = (char)c;
+        }
+    }
+    /* stdin closed = parent died: exit soon (the watchdog path) */
+    g_lp_quit = 1;
+    return 0;
+}
+
+/* -- the borderless player window loop --------------------------------- */
+static LRESULT CALLBACK lp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_CLOSE || msg == WM_DESTROY) {
+        g_lp_quit = 1;
+        PostQuitMessage(0);
+        return 0;
+    }
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        BeginPaint(hwnd, &ps);
+        EndPaint(hwnd, &ps);
+        if (g_lp_app) win32_present(hwnd, g_lp_app);
+        return 0;
+    }
+    /* w5-audit (A7-4, reimplemented NARROWED): the V49 runtime USER
+     * LIGHT keys routed to the engine's own live_action — the full
+     * live_wndproc map (the PR's form) was rejected by audit: it made
+     * Q/ESC TERMINATE the wallpaper, mutated pause/weather/preset state
+     * desynced from the panel checkboxes, and referenced 8 VK_ codes
+     * the LP_POSIX_STUB does not define (VK_TAB/VK_UP/VK_DOWN/VK_RETURN/
+     * VK_OEM_4/VK_OEM_6/VK_OEM_COMMA/VK_OEM_PERIOD) — the Linux
+     * -DLIVELY_PLAYER ipc16-gate build went red. The LIGHT surface (the
+     * shipped task-3 feature, NO panel substitute) is all we route: the
+     * nudge (I/K/J/O/U/C — fwd/back/left/right/up/down) + the aim
+     * (T/G pitch, A/E yaw) — all plain letters, no VK_ defines needed.
+     * Unhandled keys reach DefWindowProcA (the host keeps them);
+     * live_action returns 1 only for quit-class keys, which this set
+     * never contains — the wallpaper never terminates on a light key. */
+    if ((msg == WM_KEYDOWN || msg == WM_KEYUP) && g_lp_app) {
+        LiveKey k = K_NONE;
+        switch ((int)wp) {
+        case 'I': k = K_LFWD;   break;
+        case 'K': k = K_LBACK;  break;
+        case 'J': k = K_LLEFT;  break;
+        case 'O': k = K_LRIGHT; break;
+        case 'U': k = K_LUP;    break;
+        case 'C': k = K_LDOWN;  break;
+        case 'T': k = K_LPITUP; break;
+        case 'G': k = K_LPITDN; break;
+        case 'A': k = K_LYAWL;  break;
+        case 'E': k = K_LYAWR;  break;
+        default: break;
+        }
+        if (k != K_NONE) {
+            live_action(g_lp_app, k, msg == WM_KEYDOWN ? 1 : 0);
+            return 0;
+        }
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+/* W82 (camsys): (re)arm the per-tick camera runtime against the CURRENT
+ * scene — the boot site's own recipe (main()'s --vcam block), reused by
+ * the live lp_chekbox "vcam" toggle and every live scene switch while the
+ * mode is on (a switched room must drive the runtime with ITS OWN
+ * SH1X.cameras.zones table — the previous room's roads would steer every
+ * camera-zone decision). Harry re-derives from the active track pose
+ * exactly like a --vcam boot without --vcam-harry; a GLB without the
+ * zones table fails (the boot path's clean-exit condition — here a
+ * console error and the track camera stays).                       */
+static int lp_vcam_reinit(LiveApp *A) {
+    const Scene *ns = (const Scene *)A->R.sc;
+    if (!ns->sh1x.hasCameras || !ns->sh1x.camZones || ns->sh1x.camZoneParsed <= 1)
+        return 0;
+    v3 harry, fwd;
+    TrackEv ev = camtrack_eval(A->track, A->play.t);
+    harry = ev.pos;
+    if (ev.hasLookAt) {
+        v3 d = v3_sub(ev.lookAt, ev.pos); d.y = 0.0f;
+        fwd = v3_len(d) > 1e-9f ? v3_norm(d) : (v3){0.0f, 0.0f, -1.0f};
+    } else {
+        double yaw = ev.yaw * CAM_DEG;
+        fwd = (v3){(float)sin(yaw), 0.0f, (float)-cos(yaw)};
+    }
+    Sh1Vcam *V = vcam_global();
+    if (ns->sh1x.mapData.hasMapData)
+        vcam_set_map_type(ns->sh1x.mapData.mapType, ns->sh1x.mapData.overlay);
+    vcam_boot(V, ns->sh1x.camZones, &harry, &fwd, 0);
+    V->hasStatic = 0;
+    V->roadCount = ns->sh1x.camZoneParsed - 1;
+    A->vcam = V;
+    A->ovr.useFixed = 0;   /* the boot site's precedence: --vcam owns the camera */
+    return 1;
+}
+
+/* apply pending property toggles ONCE per presented frame — using the
+ * SAME toggle entry semantics as the keyboard handler (the engine's own
+ * live_action cases), never touching the math directly.               */
+static void lp_apply_props(LiveApp *A) {
+    if (g_lp_prop_fog >= 0) {
+        if ((A->R.fogEnabled ? 1 : 0) != g_lp_prop_fog) {
+            A->R.fogEnabled = g_lp_prop_fog;   /* K_M semantics, set-not-toggled */
+        }
+        g_lp_prop_fog = -1;
+    }
+    if (g_lp_prop_snow >= 0) {
+        if ((A->snow.enabled ? 1 : 0) != g_lp_prop_snow) {
+            A->snow.enabled = g_lp_prop_snow;
+            if (A->snow.enabled) snow_reset(&A->snow);
+        }
+        g_lp_prop_snow = -1;
+    }
+    if (g_lp_prop_dither >= 0) {
+        if ((A->R.dither ? 1 : 0) != g_lp_prop_dither) A->R.dither = g_lp_prop_dither;
+        g_lp_prop_dither = -1;
+    }
+    if (g_lp_prop_wobble >= 0) {
+        int ps1 = A->R.opts.ps1 ? 1 : 0;
+        if (ps1 != g_lp_prop_wobble) {
+            A->R.opts.ps1 = g_lp_prop_wobble;
+            A->R.opts.linear = !g_lp_prop_wobble;
+            A->R.quantize = A->R.opts.ps1;
+        }
+        g_lp_prop_wobble = -1;
+    }
+    if (g_lp_prop_flashlight >= 0) {
+        int fl = A->env.isFlashlightOn ? 1 : 0;
+        if (fl != g_lp_prop_flashlight &&
+            sh_env_flashlight_allowed(&A->env)) {
+            sh_flashlight_toggle(&A->env);   /* K_F semantics verbatim */
+        }
+        g_lp_prop_flashlight = -1;
+    }
+    if (g_lp_prop_vcam >= 0) {
+        /* W82 (camsys): the per-tick camera runtime toggled LIVE — ON
+         * re-arms it against the current scene (the boot recipe; the
+         * road-follow lens flare stays a boot-tier rule, the resolved
+         * flare is kept); OFF drops the override and the track camera
+         * resumes (V->on is what live_advance's vcam_held() consults —
+         * clearing it, not just A->vcam, is what returns the camera). */
+        if ((A->vcam != NULL ? 1 : 0) != g_lp_prop_vcam) {
+            if (g_lp_prop_vcam) {
+                if (!lp_vcam_reinit(A))
+                    lp_send_console(1, "vcam: this room has no SH1X.cameras."
+                                     "zones table — the track camera stays");
+            } else {
+                vcam_global()->on = 0;
+                A->vcam = NULL;
+            }
+        }
+        g_lp_prop_vcam = -1;
+    }
+    if (g_lp_prop_mapdata >= 0) {
+        /* W80 (MapDataRun): the debug overlay's draw gate is the plain
+         * global the --map-data-debug CLI sets — the same toggle live. */
+        g_mapdataDebug = g_lp_prop_mapdata;
+        g_lp_prop_mapdata = -1;
+    }
+    if (g_lp_prop_pair0 == -2) {   /* "camdat": revert to the authored env */
+        /* the boot pair is re-derived from the GLB/camdat exactly like the
+         * boot path: the simplest verbatim route is live_apply_preset on
+         * the room's own SH1X env indices when present */
+        int a = -1, b = -1;
+        if (!g_lp_camdat_env_off && !g_lp_camdat_auto &&
+            ((Camdat *)A->cd)->hasEnv && ((Camdat *)A->cd)->envPair0 >= 0) {
+            a = ((Camdat *)A->cd)->envPair0; b = ((Camdat *)A->cd)->envPair1;
+        } else if (A->R.sc && ((Scene *)A->R.sc)->sh1x.hasEnv) {
+            a = ((Scene *)A->R.sc)->sh1x.envIdx0;
+            b = ((Scene *)A->R.sc)->sh1x.envIdx1;
+        }
+        if (a >= 0 && b >= 0) sh_env_set_pair(&A->env, a, b); /* audit A-D3: the authored PAIR */
+        g_lp_prop_pair0 = -1;
+    } else if (g_lp_prop_pair0 >= 0 && g_lp_prop_pair1 >= 0) {
+        sh_env_set_pair(&A->env, g_lp_prop_pair0, g_lp_prop_pair1); /* audit A-D1: the PAIR, not (idx,idx) */
+        g_lp_prop_pair0 = -1; g_lp_prop_pair1 = -1;
+    }
+}
+
+static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
+                             const char *lpCamdat, const char *lpInput,
+                             const char *lpProps) {
+    (void)lpProps;   /* restored by the APP before launch (args carry it) */
+    g_lp_app = A;
+    SetProcessDPIAware();
+
+    void *winmm = sys_dlopen("winmm.dll");
+    time_period_fn tbp = NULL, tep = NULL;
+    if (winmm) {
+        tbp = (time_period_fn)sys_dlsym(winmm, "timeBeginPeriod");
+        tep = (time_period_fn)sys_dlsym(winmm, "timeEndPeriod");
+        if (tbp) tbp(1u);
+    }
+
+    WNDCLASSA wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.style = CS_OWNDC;
+    wc.lpfnWndProc = lp_wndproc;
+    wc.hInstance = GetModuleHandleA(NULL);
+    wc.lpszClassName = "LIVELY_PLAYER_SH1";
+    RegisterClassA(&wc);
+
+    /* borderless WS_POPUP at a lively-plausible size; lively's
+     * TrySetWallpaperPerScreen does SetWindowPos to the display bounds
+     * right after parenting — the engine just renders whatever client
+     * rect it is given (win32_present reads GetClientRect).           */
+    HWND hwnd = CreateWindowA("LIVELY_PLAYER_SH1", "Lively SH1 Player",
+                              WS_POPUP | WS_VISIBLE,
+                              0, 0, 1280, 720,
+                              NULL, NULL, wc.hInstance, NULL);
+    if (!hwnd) {
+        lp_send_console(1, "CreateWindow failed");
+        lp_send_loaded(0);   /* audit A-D9: unblock the app's wait */
+        return 0;
+    }
+    g_lp_hwnd = hwnd;
+
+    /* THE HANDSHAKE: report the window handle (msg_hwnd). Lively's
+     * app-side then parents this hwnd to the WorkerW. */
+    lp_send_hwnd(hwnd);
+
+    /* the stdin command thread */
+    HANDLE th = CreateThread(NULL, 0, lp_stdin_thread, NULL, 0, NULL);
+    if (th) CloseHandle(th);
+
+    MSG msg;
+    double prev = now_sec();
+    int frames = 0; double statT = 0;
+
+    while (!g_lp_quit) {
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) { g_lp_quit = 1; break; }
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        if (g_lp_quit) break;
+
+        /* LIVE SCENE SWITCH (lp_dropdown scene): full reload like the app
+         * restart path — load the new GLB, re-bind camdat, restart state */
+        if (g_lp_scene_reload && g_lp_scene_new[0]) {
+            g_lp_scene_reload = 0;
+            /* R4b-1: snapshot the requested room ONCE — the stdin thread
+             * may rewrite g_lp_scene_new while this load runs, so the
+             * path AND the 'scene switched: <ROOM>' report must speak of
+             * the SAME room (the one actually loaded), never a newer
+             * request that raced in (repro: alternating Type-14/16 at
+             * <25 ms spacing misreported loaded rooms).                    */
+            char req[LP_SCENE_MAX];
+            snprintf(req, sizeof(req), "%s", g_lp_scene_new);
+            char path[512];
+            snprintf(path, sizeof(path), "%s" LP_SEP "sh1" LP_SEP "%s.glb",
+                     lpInput ? lpInput : ".", req);
+            if (!file_exists(path))
+                snprintf(path, sizeof(path), "%s" LP_SEP "%s.glb",
+                         lpInput ? lpInput : ".", req);
+            Scene nsc;
+            if (scene_load_glb(&nsc, path)) {
+                Camdat ncd;
+                if (camdat_load(&ncd,
+                                (g_lp_camdat_path && g_lp_camdat_path[0])
+                                    ? g_lp_camdat_path
+                                    : (lpCamdat ? lpCamdat : "camdat.json"),
+                                path)) {
+                    /* swap under the same discipline the boot path uses */
+                    scene_free((Scene *)A->R.sc);
+                    camdat_free((Camdat *)A->cd);
+                    memcpy((Scene *)A->R.sc, &nsc, sizeof(nsc));
+                    memcpy((Camdat *)A->cd, &ncd, sizeof(ncd));
+                    /* W89-j (mapdata parity): the --map-data-debug plane
+                     * anchor — the boot site captures the MAIN room's own
+                     * bmin.y BEFORE the neighbor merge (sh1_main.c boot,
+                     * the W80 MapDataRun note in sh1_mapdata.c:797-803: a
+                     * merged neighbor at another level would sink the
+                     * overlay plane under the room). The switch never
+                     * re-captured it, so a live scene switch left the
+                     * overlay plane at the PREVIOUS room's floor — a
+                     * fresh boot of the switched room re-derives it. Same
+                     * point in the order as the boot: after the swap,
+                     * BEFORE sh1x_load_neighbors extends the bounds. */
+                    g_mapdataPlaneY = ((Scene *)A->R.sc)->bounds.bmin.y;
+                    /* W87-K (aim 6): the app restart path merges the room's
+                     * present mapLink neighbors right after scene_load_glb,
+                     * BEFORE snow_init builds the ground over the assembled
+                     * scene (main()'s boot site — the sh1x_load_neighbors
+                     * block under scene_load_glb). This switch claims "full
+                     * reload like the app restart path", so the same merge
+                     * runs at the same point in the order: silent no-op
+                     * when the neighbor GLBs are absent, exactly like a
+                     * fresh boot of the room. (scene_merge reallocs the
+                     * destination arrays and frees the neighbor shell, so
+                     * the next switch's scene_free handles the merged
+                     * items identically to the boot path's shutdown.)    */
+                    sh1x_load_neighbors((Scene *)A->R.sc, path);
+                    /* W89-j (fixCam parity): the boot resolves the new
+                     * camdat's per-track fixCam references against the
+                     * BOOTED GLB's SH1X.cameras right after both loads
+                     * (sh1_main.c boot: camdat_resolve_fixcams patches
+                     * position/yaw/pitch/fov IN PLACE — "called by the
+                     * boot paths right after the scene AND the camdat
+                     * are loaded ... so every track is patched in
+                     * place", sh1_camdat.c:684-700). The switch binds a
+                     * NEW camdat to a NEW room and never re-resolved, so
+                     * a fixCam track kept its AUTHORED fallback fields
+                     * instead of the game's own fixed-angle camera —
+                     * switch != fresh boot of the room (latent on the
+                     * shipped corpus: its camdat carries 0 fixCam
+                     * tracks; live for any camdat the editor exports
+                     * fixCam refs into). Same point in the order as the
+                     * boot: after the load, before the track pointer. */
+                    camdat_resolve_fixcams((Camdat *)A->cd,
+                                           &((Scene *)A->R.sc)->sh1x);
+                    A->track = &A->cd->tracks[A->cd->activeTrack];
+                    A->play.t = 0; A->play.sessionT = 0;
+                    A->play.speed = 1.0;
+                    sh1x_anims_reset((Sh1x *)&((Scene *)A->R.sc)->sh1x);
+                    turn_init(&A->play.turn);
+                    A->tickPending = 0;               /* audit A-D6 */
+                    /* S25 audit D-6: Snow.sc pointed at the freed old scene
+                     * (snow_init runs only at boot) and the ground grid gh
+                     * still described the OLD room — flakes rest on the
+                     * previous room's collision surface. snow_init is the
+                     * engine's map-load SnowInitialize (SnowInit: sc bind +
+                     * snow_ground_build over the NEW scene + datum from the
+                     * NEW track; boot site fog_poc.c:19386) — re-run it
+                     * against the swapped scene/track exactly like a fresh
+                     * load. (The rebuilt gh uses A.env.datumM's boot value;
+                     * the boot site refreshes it from the new track right
+                     * after snow_init — mirrored below.)                     */
+                    /* w5-audit (A7-8): snow_init's memset forces
+                     * enabled = 1 — the boot honors the panel's Snow
+                     * toggle (:20876); the switch must not re-enable
+                     * snow the user turned off. */
+                    int lpSnowUserOn = A->snow.enabled;
+                    snow_init(&A->snow, (Scene *)A->R.sc, A->track);
+                    if (!lpSnowUserOn) A->snow.enabled = 0;
+                    A->env.datumM = A->snow.datumM;
+                    /* S25 audit D-1/D-5: K_R re-syncs the SystemUpdate
+                     * case-0 weather arm UNCONDITIONALLY (15951-15955:
+                     * weatherTick=0, transitionLock=1, weatherCurrent=
+                     * weatherTarget=weatherBits, weatherSettings=bits>>12)
+                     * and re-seeds snow unconditionally (15968). The old
+                     * switch skipped the whole arm when envField17==2
+                     * (THRF9FD-class rooms) — a live cross-fade carried
+                     * into the new room. The env-set recipe still runs
+                     * under the fresh-boot guard (field17>=0 — the W65
+                     * port of PoC #283: unconditional, arg1=field_16), but
+                     * the case-0 re-sync + snow_reset now run ALWAYS.     */
+                    A->snow.weatherTick = 0;
+                    A->snow.transitionLock = 1;
+                    {
+                        Scene *ns = (Scene *)A->R.sc; Camdat *nc = (Camdat *)A->cd;
+                        int a = -1, b = -1;
+                        if (!g_lp_camdat_env_off && !g_lp_camdat_auto &&
+                            nc->hasEnv && nc->envPair0 >= 0) { a = nc->envPair0; b = nc->envPair1; }
+                        else if (ns->sh1x.hasEnv) { a = ns->sh1x.envIdx0; b = ns->sh1x.envIdx1; }
+                        if (a >= 0 && b >= 0) sh_env_set_pair(&A->env, a, b);
+                        /* W64-f2: the BOOT recipe precedence is CLI > the
+                         * camdat env.bootWeather > the GLB field17 recipe
+                         * (the fresh-boot chain, fog_poc.c:21871+: the v13
+                         * camdat-env boot branch "applied UNCONDITIONALLY
+                         * like the v2 editor's setBootWeather" BEATS the
+                         * v33 S20 GLB branch). The switch must mirror it or
+                         * an authored boot recipe (the ER MAP7 scenes'
+                         * bootWeather 0 — the W64 "no rain in Nowhere"
+                         * recipe-layer fix) is silently dropped on every
+                         * live switch and the GLB recipe (their raw
+                         * field17=6) arms the rain transient the authored
+                         * recipe exists to prevent. */
+                        if (!g_lp_camdat_env_off && !g_lp_camdat_auto &&
+                            nc->hasEnv && nc->envBootWeather >= 0) {
+                            particle_environment_set(&A->snow, nc->envBootWeather,
+                                            ns->sh1x.hasEnv ? ns->sh1x.envField16 : 1);
+                            A->snow.snowTypeEnable = 1;
+                        } else if (ns->sh1x.hasEnv && ns->sh1x.envField17 >= 0) {
+                            particle_environment_set(&A->snow, ns->sh1x.envField17,
+                                            ns->sh1x.envField16);   /* arg1 = field_16 verbatim (load_screen.c:36, W65 port of PoC #283) */
+                            A->snow.snowTypeEnable = 1;
+                        }
+                        /* K_R parity: the case-0 arm's re-sync, always */
+                        A->snow.weatherCurrent = A->snow.weatherBits;
+                        A->snow.weatherTarget = A->snow.weatherBits;
+                        A->snow.weatherSettings = (uint16_t)(A->snow.weatherBits >> 12);
+                        /* w5-audit (A7-6): the FINAL warm-up moved to the
+                         * END of the chain (after the densitySel re-sync
+                         * and the D-3 arm) with the BOOT seed — the early
+                         * snow_reset here ran on the pre-arm settings byte
+                         * at densitySel 0 (the V45-W7 inverted-order class
+                         * fixed for K_R at :17041-17053). */
+                    }
+                    /* S20 audit F5: the room-reload resets the K_R path
+                     * (fog_poc.c:15440-15527) and the fresh boot run on
+                     * EVERY map load — the live scene switch is a map
+                     * load (scene_load_glb + camdat re-bind) and must
+                     * mirror them, else the switched room inherits the
+                     * previous room's water/anims/flare state:
+                     *  - snowDensitySel re-sync (particle.c:396-400: the
+                     *    SystemUpdate case-0 arm sets field_2349/2348 =
+                     *    MapOverlayHdr.field_17 on every map load);
+                     *  - the boot weatherTarget cross-fade re-arm (V42
+                     *    D-1: K_R re-arms it; the switch must too);
+                     *  - the fresh-session env fade + the dt=0 prime
+                     *    (v41-ENGFX 3b);
+                     *  - the v38/v41-E2/E3 fresh-load six-globals +
+                     *    the ripple spawn (audit A-3: Map_WorldObjectsInit
+                     *    -> func_800CB0D8 re-runs on every map load);
+                     *  - animsPrimed re-prime (the new Scene's gate
+                     *    state must be computed before the first frame).
+                     * The ripple spawn runs AFTER sh1x_anims_reset (the
+                     * fresh-load order: the anims reset restores the
+                     * parse-fresh RNG stream, then the spawn consumes
+                     * it) — same order as the K_R site.                       */
+                    {
+                        Scene *ns = (Scene *)A->R.sc;
+                        Camdat *nc = (Camdat *)A->cd;
+                        if (ns->sh1x.hasEnv && ns->sh1x.envField17 >= 0)
+                            A->snow.snowDensitySel = ns->sh1x.envField17;
+                        else
+                            A->snow.snowDensitySel = 0;
+                        /* S25 audit D-3: the old switch re-armed the stale
+                         * BOOT-time g_lp_boot_weather_target — but the boot
+                         * resolution chain (CLI --weather-target > the ACTIVE
+                         * TRACK's weatherTarget (19040) > the camdat
+                         * models[0].env.weatherTarget (19059)) must be
+                         * re-derived against the NEW camdat + the NEW
+                         * active track, exactly as a fresh boot would.
+                         * g_lp_boot_weather_target (the CLI arm) still
+                         * wins; the track/camdat arms are re-read from
+                         * the swapped bindings.                            */
+                        {
+                            int wt = g_lp_boot_weather_target;
+                            CamTrack *ntrk = &nc->tracks[nc->activeTrack];
+                            if (wt < 0 && ntrk->weatherTarget >= 0)
+                                wt = ntrk->weatherTarget;
+                            if (wt < 0 && !g_lp_camdat_env_off && !g_lp_camdat_auto &&
+                                nc->hasEnv && nc->envWeatherTarget >= 0)
+                                wt = nc->envWeatherTarget;
+                            if (wt >= 0)
+                                sh_particle_weather_target_set(&A->snow, wt);
+                        }
+                        /* w5-audit (A7-6): the FINAL warm-up at the END of
+                         * the chain — the K_R form (g_bootSnowSeed, the
+                         * post-arm settings byte, the re-synced density
+                         * selector) + the boot's nextWeather parity. */
+                        snow_reset_seed(&A->snow, g_bootSnowSeed);
+                        A->snow.nextWeather = 2;
+                        A->R.snow = A->snow.enabled ? &A->snow : NULL;
+                        /* W77: the fire family re-binds for the NEW room
+                         * exactly like a fresh boot of it (main()'s boot
+                         * site: the seed BEFORE the init, the SH1X.envEffects
+                         * Fire gate AND the overlay binding, the --fire/
+                         * --no-fire CLI verdict kept). The sheet override is
+                         * the waterTex one-way contract (C2-2 above): a fresh
+                         * boot of a payload-less room runs the compiled-in
+                         * FIRE sheet, so restore it when the new room has no
+                         * SH1X.fireTex block (g_fireTexInit = 1 = the defaults
+                         * are resident; a new override reloads to 2 in
+                         * sh1x_load). The sheet is 192x136 in a 256-wide
+                         * index table — row-wise copy, the rest stays 0.   */
+                        if (!ns->sh1x.hasFireTex) {
+                            memset(g_fireTexIdx, 0, sizeof(g_fireTexIdx));
+                            for (int fv = 0; fv < 136; fv++)
+                                memcpy(g_fireTexIdx[fv], g_fireTimIdx[fv], 192);
+                            memcpy(g_fireTexClut, g_fireTimClut,
+                                   sizeof(g_fireTexClut));
+                            g_fireTexInit = 1;
+                            g_fireTexSrc = 0;
+                        }
+                        fire_init(&A->fire, ns->sh1x.fireOverlay);
+                        A->fire.enabled = ns->sh1x.hasEnvEffects &&
+                                          ns->sh1x.envFlagIsFire &&
+                                          ns->sh1x.fireOverlay >= 0;
+                        if (g_lp_fire_forced >= 0)
+                            A->fire.enabled = g_lp_fire_forced &&
+                                              ns->sh1x.fireOverlay >= 0;
+                        A->R.fire = A->fire.enabled ? &A->fire : NULL;
+                        /* W82/W83: the glass/acid/smoke families re-bind
+                         * for the NEW room exactly like a fresh boot of it
+                         * (main()'s boot sites: the SH1X.envEffects gate
+                         * where the engine has one AND the overlay binding,
+                         * the --glass/--acid/--smoke CLI verdicts kept) +
+                         * the one-way sheet restores for payload-less
+                         * rooms (the fireTex contract above).             */
+                        if (!ns->sh1x.hasGlassTex) {
+                            memset(g_glassTexIdx, 0, sizeof(g_glassTexIdx));
+                            memcpy(g_glassTexIdx, g_glassTimIdx,
+                                   sizeof(g_glassTexIdx));
+                            memcpy(g_glassTexClut, g_glassTimClut,
+                                   sizeof(g_glassTexClut));
+                            g_glassTexInit = 1;
+                            g_glassTexSrc = 0;
+                        }
+                        glass_init(&A->glass, ns->sh1x.glassOverlay);
+                        A->glass.enabled = ns->sh1x.hasEnvEffects &&
+                                           ns->sh1x.envFlagIsGlass &&
+                                           ns->sh1x.glassOverlay >= 0;
+                        if (g_lp_glass_forced >= 0)
+                            A->glass.enabled = g_lp_glass_forced &&
+                                               ns->sh1x.glassOverlay >= 0;
+                        A->R.glass = A->glass.enabled ? &A->glass : NULL;
+                        if (!ns->sh1x.hasAcidTex) {
+                            memset(g_acidTexIdx, 0, sizeof(g_acidTexIdx));
+                            memcpy(g_acidTexIdx, g_acidTimIdx,
+                                   sizeof(g_acidTexIdx));
+                            memcpy(g_acidTexClut, g_acidTimClut,
+                                   sizeof(g_acidTexClut));
+                            g_acidTexInit = 1;
+                            g_acidTexSrc = 0;
+                        }
+                        acid_init(&A->acid, ns->sh1x.acidOverlay);
+                        A->acid.enabled = ns->sh1x.acidOverlay >= 0;
+                        if (g_lp_acid_forced >= 0)
+                            A->acid.enabled = g_lp_acid_forced &&
+                                              ns->sh1x.acidOverlay >= 0;
+                        A->R.acid = A->acid.enabled ? &A->acid : NULL;
+                        if (!ns->sh1x.hasSmokeTex) {
+                            memset(g_smokeTexIdx, 0, sizeof(g_smokeTexIdx));
+                            memcpy(g_smokeTexIdx, g_smokeTimIdx,
+                                   sizeof(g_smokeTexIdx));
+                            memcpy(g_smokeTexClut, g_smokeTimClut,
+                                   sizeof(g_smokeTexClut));
+                            g_smokeTexInit = 1;
+                            g_smokeTexSrc = 0;
+                        }
+                        smoke_init(&A->smoke, ns->sh1x.smokeOverlay);
+                        A->smoke.enabled = ns->sh1x.smokeOverlay >= 0;
+                        if (g_lp_smoke_forced >= 0)
+                            A->smoke.enabled = g_lp_smoke_forced &&
+                                               ns->sh1x.smokeOverlay >= 0;
+                        A->R.smoke = A->smoke.enabled ? &A->smoke : NULL;
+                        /* W82 (camsys): vcam stays armed across the switch
+                         * — the NEW room's own road table must drive the
+                         * runtime (the stale table would steer every zone
+                         * decision with the previous room's camera paths);
+                         * a zones-less GLB drops the mode with a console
+                         * error, exactly like the live toggle's failure. */
+                        if (A->vcam && !lp_vcam_reinit(A)) {
+                            vcam_global()->on = 0;
+                            A->vcam = NULL;
+                            lp_send_console(1, "vcam: the switched room has no "
+                                             "SH1X.cameras.zones table — the "
+                                             "track camera is used");
+                        }
+                        A->env.flashlightIntensity = 0;
+                        sh_env_reset(&A->env, 0.0);
+                        {
+                            Quat q0 = quat_id();
+                            v3 p0 = { 0.0f, 0.0f, 0.0f };
+                            sh_env_tick(&A->env, 0, p0, q0); /* dt=0 prime */
+                        }
+                        /* w5-audit (A7-7): the v43 E-07-1 un-prime — the
+                         * dt=0 frame is not a 30Hz grid slot (boot
+                         * :20902 / K_R :17114 both carry it). Without it
+                         * every switched room runs one env tick behind
+                         * AND skips the ticksDone==0 boot-frame light pose
+                         * (the REAL camera's anchor) — with V49's ONE
+                         * light, both lights sit at the identity-camera
+                         * pose for the first ~2/30 s. */
+                        A->env.ticksDone = 0;
+                        sh1x_anims_reset((Sh1x *)&ns->sh1x);
+                        sh1x_anims_bind_invalidate();
+                        A->animsPrimed = 0;
+                        g_propRngSeed = 1u;
+                        g_flaresys.counter = 0;
+                        g_waterTileEverUpdated = 0;
+                        g_sh1xBeltScroll = 0;
+                        g_tvpaint_pad = 0;
+                        g_flaresys.nowEffRate = 0;
+                        sh1x_water_ripple_spawn((Sh1x *)&ns->sh1x);
+                        /* W89-j (mapdata parity): the chara spawn exec —
+                         * the boot site runs Game_NpcRoomInitSpawn's slot
+                         * derivation on every map load (sh1_main.c boot,
+                         * right after the ripple spawn); the switch loaded
+                         * a parse-fresh Scene whose nSpawnInst is 0, so
+                         * the overlay's actor markers vanished until an
+                         * app restart. Re-run it at the same point in the
+                         * order (the exec is deterministic — no RNG draw,
+                         * unlike the ripple spawn above it).            */
+                        sh1x_mapdata_spawn_exec(&ns->sh1x);
+                        /* S26 audit C2-1: the waterRefract sheet override is
+                         * ONE-WAY — sh1x_load re-overrides g_drWaveIdx/Clut
+                         * only when the NEW room carries the payload; a
+                         * fresh boot of a payload-less room starts from the
+                         * compiled-in DEFAULTS. Restore them now if the new
+                         * room has no hasDrWave, so a live switch A(payload)
+                         * -> B(none) does not render B's water with A's
+                         * sheet. Same contract as C2-2 below (waterTex).   */
+                        if (!ns->sh1x.hasDrWave)
+                            lp_drwave_default();
+                        /* S26 audit C2-2: waterTex is the same one-way
+                         * override (g_waterTexInit==2 stays resident when
+                         * the new room has no waterTex block; the lazy
+                         * sh_watertex_default() early-returns on it). A
+                         * fresh boot of a payload-less room runs the
+                         * compiled-in sheet — restore it (Init 1 = the
+                         * defaults are resident; a new override reloads
+                         * to 2 in sh1x_load).                            */
+                        if (!ns->sh1x.hasWaterTex) {
+                            memcpy(g_waterTexIdx, g_waterTimIdx,
+                                   sizeof(g_waterTexIdx));
+                            memcpy(g_waterTexClut, g_waterTimClut,
+                                   sizeof(g_waterTexClut));
+                            g_waterTexInit = 1;
+                        }
+                        /* S26 audit C2-3: the user light is folded per-boot
+                         * from the camdat light block + the GLB
+                         * userLightRot extras (the boot precedence: CLI
+                         * --userlight (--userlightrot) > the camdat
+                         * models[].light > the GLB userLightRot). The old
+                         * switch re-bound a NEW camdat but never re-folded,
+                         * so fx_light_anchor preferred the OLD room's stale
+                         * g_userLight* over the new scene's own light —
+                         * the water gates could diverge from a fresh boot
+                         * of the new room. Mirror the boot fold exactly
+                         * (the CLI keeps precedence via g_userLightCLI;
+                         * the GLB rot rides !g_userLightHasRot).          */
+                        if (!g_userLightCLI) {
+                            /* w5-audit (A7-1): fresh-boot parity — the
+                             * static g_userLightLine starts 0; the switch
+                             * must clear room A's line before the new
+                             * room's fold decides. */
+                            g_userLightLine = 0;
+                            if (nc->hasLight) {
+                                g_userLightMode = nc->lightFollow ? 1 : 0;
+                                if (nc->lightFollow == 1) {
+                                    g_userLightWorld[0] = nc->lightPos[0];
+                                    g_userLightWorld[1] = nc->lightPos[1];
+                                    g_userLightWorld[2] = nc->lightPos[2];
+                                }
+                                if (nc->lightAhead > 0.0f && !nc->lightFollow)
+                                    g_userLightMode = 2;
+                                g_userLightAheadM = nc->lightAhead;
+                                if (nc->hasLightRot) {
+                                    g_userLightHasRot = 1;
+                                    g_userLightRotGlbDefault = 0;  /* W89-j:
+                                     * an AUTHORED rot — the boot's camdat
+                                     * fold leaves the W54 flag at its 0
+                                     * init; the switch must re-derive it
+                                     * (room A's GLB default rot may have
+                                     * set it to 1, and rotIsAuthored
+                                     * (sh1_billboard.c:428) would then
+                                     * misread the authored rot as the
+                                     * overridable default) */
+                                    g_userLightRot[0] = nc->lightRot[0];
+                                    g_userLightRot[1] = nc->lightRot[1];
+                                    g_userLightRot[2] = nc->lightRot[2];
+                                } else {
+                                    /* w5-audit (A7-3): a stale rot from
+                                     * room A must not survive (it also
+                                     * suppressed B's GLB userLightRot at
+                                     * the !HasRot guard) — the offset
+                                     * twin's else pattern. */
+                                    g_userLightHasRot = 0;
+                                }
+                                /* re-audit: the boot fold also writes the
+                                 * OFFSET (hasLightOffset/lightOffset) — the
+                                 * old switch fold omitted it, carrying the
+                                 * OLD room's offset into fx_light_anchor */
+                                if (nc->hasLightOffset) {
+                                    g_userLightHasOffset = 1;
+                                    g_userLightOffset[0] = nc->lightOffset[0];
+                                    g_userLightOffset[1] = nc->lightOffset[1];
+                                    g_userLightOffset[2] = nc->lightOffset[2];
+                                } else {
+                                    g_userLightHasOffset = 0;
+                                }
+                                /* w5-audit (A7-1): the V49 LINE light —
+                                 * the boot fold arms it per room
+                                 * (fog_poc.c:20673-20686); the switch
+                                 * never re-folded it: room A's travel
+                                 * carried into room B and B's own line
+                                 * never armed. */
+                                if (nc->lightLine) {
+                                    g_userLightMode = 1;
+                                    g_userLightLine = 1;
+                                    g_userLightLineT = 0.0;
+                                    memcpy(g_userLightLineStart,
+                                           nc->lightLineStart,
+                                           sizeof(float) * 3);
+                                    memcpy(g_userLightLineEnd,
+                                           nc->lightLineEnd,
+                                           sizeof(float) * 3);
+                                    g_userLightLineSpeedMS = nc->lightLineSpeedMS;
+                                    g_userLightLineLoop = nc->lightLineLoop;
+                                }
+                            } else {
+                                /* re-audit: NO reset when the new camdat
+                                 * has no light block — A(light)->B(none)
+                                 * kept A's mode/world/ahead AND A's
+                                 * HasRot (which suppressed B's own GLB
+                                 * userLightRot at the !HasRot guard). A
+                                 * fresh boot of B runs the defaults. */
+                                g_userLightMode = 0;
+                                g_userLightAheadM = 0.0f;
+                                g_userLightHasRot = 0;
+                                g_userLightHasOffset = 0;
+                            }
+                        }
+                        /* w5-audit (A7-5): the boot's extras-rot fold runs
+                         * OUTSIDE the CLI guard (fog_poc.c:20707) — a CLI
+                         * world light still folds the scene's GLB rot. */
+                        if (!g_userLightHasRot && ns->sh1x.hasUserLight) {
+                            g_userLightHasRot = 1;
+                            g_userLightRotGlbDefault = 1;  /* W89-j: the
+                             * boot's extras fold marks the GLB rot the
+                             * UNBIASED DEFAULT (W54, sh1_main.c boot:
+                             * "g_userLightRotGlbDefault = 1"); the switch
+                             * fold omitted it, so after an authored-rot
+                             * room the GLB default read as AUTHORED and
+                             * the beam-toward-viewer heuristic was
+                             * wrongly suppressed (sh1_billboard.c:428) */
+                            g_userLightRot[0] = ns->sh1x.userLightRot[0];
+                            g_userLightRot[1] = ns->sh1x.userLightRot[1];
+                            g_userLightRot[2] = ns->sh1x.userLightRot[2];
+                        }
+                        /* w5-audit (A7-2): the V49 extras userLightOffset
+                         * twin — the boot fold (fog_poc.c:20719-20724)
+                         * resolves the GLB offset with the engine->glTF
+                         * (x,-y,-z) flip; the switch re-folded only the
+                         * ROT. */
+                        if (!g_userLightHasOffset && ns->sh1x.hasUserLight) {
+                            g_userLightHasOffset = 1;
+                            g_userLightOffset[0] = ns->sh1x.userLightOffset[0];
+                            g_userLightOffset[1] = -ns->sh1x.userLightOffset[1];
+                            g_userLightOffset[2] = -ns->sh1x.userLightOffset[2];
+                        }
+                        /* S26 audit C2-4: K_R zeroes prevViewX/prevViewZ
+                         * (the rain view anchor — a fresh boot teleports
+                         * the bank by the full view position on tick 1);
+                         * the switch's snow_reset only zeroes prevX/prevZ,
+                         * so the OLD room's rain anchor carried across.
+                         * K_R parity (fog_poc.c:16906-16907).               */
+                        A->snow.prevViewX = 0;
+                        A->snow.prevViewZ = 0;
+                    }
+                    {   /* audit R3-D1: carry the ROOM so a wrong-index
+                         * regression cannot pass as a bare success;
+                         * R4b-1: report the SNAPSHOT (the room actually
+                         * loaded), not the possibly-raced live slot      */
+                        char sm[128];
+                        snprintf(sm, sizeof(sm), "scene switched: %s", req);
+                        lp_send_console(0, sm);
+                    }
+                } else {
+                    scene_free(&nsc);
+                    lp_send_console(1, "camdat re-bind failed");
+                }
+            } else {
+                lp_send_console(1, "GLB load failed");
+            }
+            prev = now_sec();
+        }
+
+        double t0 = now_sec();
+        double dt = t0 - prev;
+        prev = t0;
+
+        /* suspend = hold the frame (the C# players pause media + notify;
+         * the engine equivalent is the paused hold: no ticks, no render;
+         * the last presented buffer stays — the WorkerW surface keeps it */
+        if (g_lp_suspend) {
+            Sleep(50);
+            lp_apply_props(A);   /* property changes still apply + repaint */
+            CamPose cp = live_current_pose(A);
+            A->R.snow = A->snow.enabled ? &A->snow : NULL;   /* audit A-D8 */
+            sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
+            sh_env_sync_live(&A->env, A->play.t, cp.pos, cp.q, 0);
+            render_frame(&A->fb, &A->R, &cp);
+            fb_to_argb(&A->fb, A->argb);
+            win32_present(hwnd, A);
+            continue;
+        }
+
+        CamPose cp = live_advance(A, dt);
+        render_frame(&A->fb, &A->R, &cp);
+        fb_to_argb(&A->fb, A->argb);
+        win32_present(hwnd, A);
+
+        lp_apply_props(A);
+
+        /* the fps slider cap (0 = the engine's authentic 30) */
+        double cap = g_lp_fps_cap > 0 ? (double)g_lp_fps_cap : A->maxFps;
+        live_pace(t0, cap > 0 ? 1.0 / cap : 0.0);
+
+        double t1 = now_sec();
+        frames++; statT += t1 - t0;
+        if (statT >= 0.25) {
+            A->play.fps = (double)frames / statT;
+            frames = 0; statT = 0;
+        }
+
+        /* msg_wploaded AFTER the first presented frame (the C# players
+         * report it once the content is on screen) */
+        if (!g_lp_loaded_reported) {
+            g_lp_loaded_reported = 1;
+            lp_send_loaded(1);
+        }
+    }
+
+    if (IsWindow(hwnd)) DestroyWindow(hwnd);
+    g_lp_hwnd = NULL;
+    g_lp_app = NULL;
+    if (tep) tep(1u);
+    return 1;
+}
+#endif /* LIVELY_PLAYER */
 static int run_realtime(LiveApp *A, int winW, int winH) {
-#if defined(_WIN32)
+#ifdef LIVELY_PLAYER
+    (void)winW; (void)winH;
+    return run_window_lively(A, g_lp_glb_path, g_lp_camdat_path,
+                             g_lp_input_dir, g_lp_props_path);
+#elif defined(_WIN32)
     return run_window_win32(A, winW, winH);
 #else
     if (run_window_sdl(A, winW, winH)) return 1;
@@ -1533,6 +2960,23 @@ static int cli_xyz(int argc, char **argv, int *i, float v[3]) {
 }
 
 int main(int argc, char **argv) {
+#if defined(LIVELY_PLAYER) && defined(_WIN32)
+    /* S20 bug 2: a console window flashed at wallpaper startup. The
+     * player exe is built with the CONSOLE subsystem (zig cc default),
+     * so when Lively (a GUI app) launches it with redirected stdio the
+     * loader still creates a fresh console for it. FreeConsole detaches
+     * it; redirected stdio handles survive, so the IPC wire (stdout) and
+     * the S18 stderr diagnostics are untouched.                               */
+    {
+        typedef long (WINAPI *free_console_fn)(void);
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        if (k32) {
+            free_console_fn fc = (free_console_fn)
+                (void *)GetProcAddress(k32, "FreeConsole");
+            if (fc) fc();
+        }
+    }
+#endif
     const char *glbPath = NULL, *camdatPath = NULL, *inputDir = NULL;
     char *glbPathOwned = NULL;   /* W72: the camdat-discovery strdup
                                     * (freed on every exit after the
@@ -2934,6 +4378,31 @@ int main(int argc, char **argv) {
                    "  | H HUD toggle (live pair/fog/flashlight readout)\n");
             return 0;
         }
+#ifdef LIVELY_PLAYER
+        /* S17: the --wallpaper-* family is consumed by the LIVELY block
+         * below — the strict parser must not fatal on them (this was the
+         * v1.0.0 on-Windows instant-death: "unknown arg: --wallpaper-path").
+         * The VALUE argument after each flag must be skipped too, else the
+         * next iteration treats the bare path itself as an unknown arg.  */
+        else if (!strncmp(a, "--wallpaper-", 12)) {
+            /* flags that carry a value (the boolean ones take none) */
+            if (!strcmp(a, "--wallpaper-path") ||
+                !strcmp(a, "--wallpaper-scene") ||
+                !strcmp(a, "--wallpaper-property") ||
+                !strcmp(a, "--wallpaper-display") ||
+                !strcmp(a, "--wallpaper-geometry") ||
+                !strcmp(a, "--wallpaper-type") ||
+                !strcmp(a, "--wallpaper-debug-port") ||
+                !strcmp(a, "--wallpaper-user-data") ||
+                !strcmp(a, "--wallpaper-audio-id") ||
+                !strcmp(a, "--wallpaper-color-scheme") ||
+                !strcmp(a, "--wallpaper-pause-media") ||
+                !strcmp(a, "--wallpaper-volume")) {
+                if (i + 1 < argc) i++;   /* skip the value */
+            }
+            continue;
+        }
+#endif
         else { fprintf(stderr, "unknown arg: %s (try --help)\n", a); return 1; }
     }
     /* W84: the look button and the through-door rail are --vcam inputs —
@@ -3085,6 +4554,180 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+#ifdef LIVELY_PLAYER
+    /* S26 audit C2-1: snapshot the compiled-in DR_WAVE defaults NOW —
+     * this block runs BEFORE the boot scene loads (scene_load_glb below),
+     * the only seam point ahead of any waterRefract override.           */
+    lp_drwave_snapshot();
+    /* ---- the Lively Wallpaper player contract (the C# players' args) ---
+     * S17 ROOT-CAUSE FIX: this block ran AFTER the strict arg loop, whose
+     * `unknown arg` tail rejects --wallpaper-* and EXITS 1 — the player
+     * died instantly on real launches ("unknown arg: --wallpaper-path").
+     * The strict loop now skips the lively family when LIVELY_PLAYER is
+     * defined; this block is where they are consumed.                       */
+    {
+        for (int i = 1; i < argc; i++) {
+            const char *a = argv[i];
+            if (!strcmp(a, "--wallpaper-path") && i + 1 < argc) {
+                g_lp_input_dir = argv[++i];
+            } else if (!strcmp(a, "--wallpaper-scene") && i + 1 < argc) {
+                /* explicit boot scene: a room name, or "" (the default) */
+                snprintf(g_lp_scene_new, LP_SCENE_MAX, "%s", argv[++i]);
+            } else if (!strcmp(a, "--wallpaper-property") && i + 1 < argc) {
+                g_lp_props_path = argv[++i];
+            } else if (!strcmp(a, "--wallpaper-display") && i + 1 < argc) {
+                ++i;   /* accepted, unused (lively re-sizes the window)   */
+            } else if (!strcmp(a, "--wallpaper-geometry") && i + 1 < argc) {
+                ++i;   /* accepted, unused (client rect driven)           */
+            } else if (!strcmp(a, "--wallpaper-type") && i + 1 < argc) {
+                ++i;   /* accepted, unused                               */
+            } else if (!strcmp(a, "--wallpaper-verbose-log") ||
+                       !strcmp(a, "--wallpaper-pause-event") ||
+                       !strcmp(a, "--wallpaper-audio") ||
+                       !strcmp(a, "--wallpaper-system-information")) {
+                /* accepted boolean flags with no engine effect          */
+            }
+        }
+        wantWindow = 1;     /* the player IS the realtime window          */
+        hudOn = 0;          /* a wallpaper never shows the debug HUD       */
+        /* the LivelyProperties.json copy: restore the persisted state at
+         * boot (the C# players' RestoreLivelyProperties parity — but for
+         * a native player we read the plain JSON ourselves).              */
+        if (g_lp_props_path && g_lp_scene_new[0] == 0) {
+            /* R4b-2: the regular-file guard — a FIFO path would hang the
+             * boot BEFORE the Type:0 handshake (the wall never starts)   */
+            struct stat st;
+            FILE *pf = (stat(g_lp_props_path, &st) == 0 &&
+                        S_ISREG(st.st_mode))
+                           ? fopen(g_lp_props_path, "rb") : NULL;
+            if (pf) {
+                long jsz = 0;
+                fseek(pf, 0, SEEK_END); jsz = ftell(pf); fseek(pf, 0, SEEK_SET);
+                if (jsz > 0 && jsz < 1 << 20) {
+                    char *txt = (char *)malloc((size_t)jsz + 1);
+                    if (txt && fread(txt, 1, (size_t)jsz, pf) == (size_t)jsz) {
+                        txt[jsz] = 0;
+                        char scene[LP_SCENE_MAX] = {0};
+                        /* S19: the panel schema nests the value one level
+                         * down ("scene": {"type":"dropdown","value":42});
+                         * flat shape (hand senders) first, nested second   */
+                        lp_json_str(txt, "scene", scene, sizeof(scene));
+                        int idx = lp_json_int(txt, "scene");
+                        if (!scene[0] && idx < 0) {
+                            lp_json_value_str(txt, "scene", scene, sizeof(scene));
+                            idx = lp_json_value_int(txt, "scene");
+                        }
+                        char envp[32] = {0};
+                        if (scene[0]) {
+                            snprintf(g_lp_scene_new, LP_SCENE_MAX, "%s", scene);
+                        } else if (idx >= 0 && idx < LP_SCENE_COUNT) {
+                            snprintf(g_lp_scene_new, LP_SCENE_MAX, "%s",
+                                     g_lp_scenes[idx]);
+                        }
+                        int envRead = lp_json_str(txt, "envpair", envp, sizeof(envp));
+                        if (!envRead)
+                            envRead = lp_json_value_str(txt, "envpair", envp, sizeof(envp));
+                        /* S19 audit D5: the panel persists a dropdown as the
+                         * INT item index (CommandHandler.cs: lp[name]["value"]
+                         * = selectedIndex) — map it through the SAME pair
+                         * table the live Type-14 IPC path uses, so a saved
+                         * "6,3" (index 3) restores at boot like it does live */
+                        if (!envRead) {
+                            int eidx = lp_json_value_int(txt, "envpair");
+                            /* -1 = miss; 0 = "camdat" (revert-to-authored, skip);
+                             * 1..8 map to the authored pair strings            */
+                            static const char *lp_env_items[] = {
+                                "camdat", "1,1", "2,2", "6,3", "7,4",
+                                "9,9", "13,13", "16,16"
+                            };
+                            if (eidx > 0 && eidx < (int)(sizeof(lp_env_items)/sizeof(lp_env_items[0]))) {
+                                snprintf(envp, sizeof(envp), "%s", lp_env_items[eidx]);
+                                envRead = 1;
+                            }
+                        }
+                        if (envRead && strcmp(envp, "camdat")) {
+                            int a2 = -1, b2 = -1;
+                            if (sscanf(envp, "%d,%d", &a2, &b2) == 2 &&
+                                a2 >= 0 && a2 <= 20 && b2 >= 0 && b2 <= 20) {
+                                envPair0 = a2; envPair1 = b2;
+                            }
+                        }
+                    }
+                    free(txt);
+                }
+                fclose(pf);
+            }
+        }
+        /* apply checkbox defaults from the properties copy (fog/snow/..) */
+        if (g_lp_props_path) {
+            struct stat st;   /* R4b-2: the regular-file guard, site 3    */
+            long jsz = 0; char *txt = NULL;
+            FILE *pf = (stat(g_lp_props_path, &st) == 0 &&
+                        S_ISREG(st.st_mode))
+                           ? fopen(g_lp_props_path, "rb") : NULL;
+            if (pf) {
+                fseek(pf, 0, SEEK_END); jsz = ftell(pf); fseek(pf, 0, SEEK_SET);
+                if (jsz > 0 && jsz < 1 << 20) {
+                    txt = (char *)malloc((size_t)jsz + 1);
+                    if (txt && fread(txt, 1, (size_t)jsz, pf) == (size_t)jsz) {
+                        txt[jsz] = 0;
+                        int v;
+                        /* S19: flat first (test senders), the panel's nested
+                         * "value": fallback second (the app's real schema)  */
+                        #define LP_BOOL(k, d) \
+                            ((v = lp_json_bool(txt, k, d)) != (d) ? v : lp_json_value_bool(txt, k, d))
+                        if ((v = LP_BOOL("fog", -1)) >= 0) fogForced = v;
+                        if ((v = LP_BOOL("snow", -1)) >= 0) { snowEnabled = v; snowForced = v; }
+                        if ((v = LP_BOOL("dither", -1)) >= 0) { dither = v; ditherForced = v; }
+                        if ((v = LP_BOOL("wobble", -1)) >= 0) { opts.ps1 = v; opts.linear = !v; psxForced = v; }
+                        if ((v = LP_BOOL("flashlight", -1)) >= 0) flashlightForced = v;
+                        /* W82/W80 surfaces: the vcam checkbox boots the
+                         * per-tick camera runtime (the boot site below runs
+                         * the full --vcam recipe); the mapdata checkbox is
+                         * the debug overlay's plain draw gate. */
+                        if ((v = LP_BOOL("vcam", -1)) >= 0) vcamOn = v;
+                        if ((v = LP_BOOL("mapdata", -1)) >= 0) g_mapdataDebug = v;
+                        /* S19 latent: the "Present cap (fps)" slider is a
+                         * NESTED "value" too — restore it at boot exactly
+                         * like the live lp_slider Type-12 does (g_lp_fps_cap
+                         * drives the present pacing at 16077). The bundled
+                         * LivelyProperties.json declares min 15/max 60/step 5;
+                         * accept the same 1..240 the live path does. Flat
+                         * first (hand senders), nested second — the same
+                         * flat-first order every sibling restore uses.      */
+                        if ((v = lp_json_int(txt, "fps")) < 1 || v > 240)
+                            v = lp_json_value_int(txt, "fps");
+                        if (v >= 1 && v <= 240)
+                            g_lp_fps_cap = v;
+                    }
+                    free(txt);
+                }
+                fclose(pf);
+            }
+        }
+        #undef LP_BOOL   /* audit B-D7: the macro was never undef'd — it
+                          * leaked past this block into the rest of the TU */
+        /* the boot scene: <wallpaper-dir>\sh1\<SCENE>.glb (the bundle
+         * layout), or <wallpaper-dir>\<SCENE>.glb (a plain import)      */
+        if (g_lp_scene_new[0]) {
+            char p[512];
+            snprintf(p, sizeof(p), "%s" LP_SEP "sh1" LP_SEP "%s.glb",
+                     g_lp_input_dir ? g_lp_input_dir : ".", g_lp_scene_new);
+            if (!file_exists(p))
+                snprintf(p, sizeof(p), "%s" LP_SEP "%s.glb",
+                         g_lp_input_dir ? g_lp_input_dir : ".", g_lp_scene_new);
+            if (file_exists(p)) glbPath = strdup(p);
+        }
+        /* the camdat: <wallpaper-dir>\sh1\camdat.json (bundle layout)   */
+        if (g_lp_input_dir) {
+            char p[512];
+            snprintf(p, sizeof(p), "%s" LP_SEP "sh1" LP_SEP "camdat.json", g_lp_input_dir);
+            if (file_exists(p)) camdatPath = strdup(p);
+            if (!inputDir) inputDir = g_lp_input_dir;
+        }
+        if (camdatPath) g_lp_camdat_path = camdatPath;  /* audit A-D4 */
+    }
+#endif /* LIVELY_PLAYER */
     /* ---- optional standalone TIM viewer ----
      * W55 audit (f6s, TIM/Live/CLI): moved ABOVE the scene-input discovery.
      * The viewer is a STANDALONE tool (its own doc block at the TimImage
@@ -3448,6 +5091,14 @@ int main(int argc, char **argv) {
          * when it matches the booted room (the launcher's plain-default
          * contract; the user still selects other envs live). */
     }
+    /* W73 (audit F1): mirror the boot-path camdat rules for the live
+     * scene-switch / "camdat" property paths (run_window_lively). The
+     * statics live inside the LIVELY_PLAYER seam — guard the writes so
+     * the plain (non-Lively) build stays byte-identical to the PoC TU. */
+#ifdef LIVELY_PLAYER
+    g_lp_camdat_env_off = camdatEnvOff;
+    g_lp_camdat_auto = camdatAuto;
+#endif
     /* W72: glbPath's last use was the camdatAuto match above "
      * (glbPathOwned's single free point) */
     free(glbPathOwned);
@@ -3633,7 +5284,7 @@ int main(int argc, char **argv) {
         printf(")\n");
     /* W89-f: the track's own lens flare tier slot — the authored value
      * (0..5) or the inheritance marker, printed next to the RESOLVED
-     * ladder verdict in the engine env print below (:4189's
+     * ladder verdict in the engine env print below (:5758's
      * `lensFlare=%d`, A.env.lensFlareType — the audit doc's "the engine
      * print reports the resolved flare"). */
     printf("  track lensFlare: %d%s\n", track->lensFlare,
@@ -3665,26 +5316,27 @@ int main(int argc, char **argv) {
     if (bootWeatherTarget < 0 && track->weatherTarget >= 0 &&
         !camdatAuto && !camdatEnvOff)
         bootWeatherTarget = track->weatherTarget;
-    /* W89-f (the §6.3 item 2 spec): the PER-TRACK LENS FLARE of the ACTIVE
-     * track (tracks[].lensFlare, parsed sh1_camdat.c camdat_load_track —
-     * the clamp mirrors the env-level parse :553-557). Before this, an
-     * author could only get a per-track flare through the IMPLICIT fixCam
-     * inheritance (PR#328, the tier below at :3513-3515); now an authored
-     * 0..5 on the track wins over that inheritance. TIER LADDER, highest
-     * first (every fold below keeps the `lensFlareType < 0` guard, so a
-     * higher tier already resolved blocks every lower one):
-     *   1. the CLI --lensflare N (parsed :1847; V41 E-10 — URL/CLI params
-     *      override the saved env, the editor's own documented precedence)
+    /* W89-f (the §6.3 item 2 spec, PoC audit/w89-flareschema 2aef2d5): the
+     * PER-TRACK LENS FLARE of the ACTIVE track (tracks[].lensFlare, parsed
+     * sh1_camdat.c camdat_load_track — the clamp mirrors the env-level
+     * parse :553-557). Before this, an author could only get a per-track
+     * flare through the IMPLICIT fixCam inheritance (PR#328, the tier
+     * below at :5107-5109); now an authored 0..5 on the track wins over
+     * that inheritance. TIER LADDER, highest first (every fold below keeps
+     * the `lensFlareType < 0` guard, so a higher tier already resolved
+     * blocks every lower one):
+     *   1. the CLI --lensflare N (V41 E-10 — URL/CLI params override the
+     *      saved env, the editor's own documented precedence)
      *   2. THIS fold: the ACTIVE track's authored lensFlare (more
      *      specific than the model env — the track is what becomes live;
      *      the same slot/rule as the v31 weatherTarget above). Absent
      *      (-1) leaves the ladder open for the tiers below.
-     *   3. the model env lensFlare (:3520 — cd.envLensFlare, folded only
+     *   3. the model env lensFlare (:5115 — cd.envLensFlare, folded only
      *      when this fold left lensFlareType < 0)
-     *   4. the PR#328 fixCam inheritance tier (:3553-3561 — the ACTIVE
+     *   4. the PR#328 fixCam inheritance tier (:5149-5157 — the ACTIVE
      *      track's resolved fixCam carrying its room camera's own flare,
-     *      or the --fixcam boot flare :3163) — deliberately BELOW every
-     *      authored tier (its own comment at :3556-3560: "below the CLI
+     *      or the --fixcam boot flare) — deliberately BELOW every
+     *      authored tier (its own comment at :5152-5156: "below the CLI
      *      and the camdat's authored env flare"), and OUTSIDE the
      *      camdat-env gates so --no-camdat-env keeps the game camera's
      *      own flare
@@ -3755,7 +5407,7 @@ int main(int argc, char **argv) {
      * already set its flare above) and no --vcam (the per-frame road read
      * owns the flare there, the tier below). Authored tiers keep their
      * precedence: the CLI --lensflare, the W89-f per-track lensFlare fold
-     * (:3499-3501) and the camdat env lensFlare all land ABOVE this
+     * (:5087-5089) and the camdat env lensFlare all land ABOVE this
      * (lensFlareType >= 0 blocks it).                      */
     if (fixcamLensFlare < 0 && !vcamOn && track->fixCam >= 0 &&
         track->fixCam < sc.sh1x.camFixCount)
@@ -4320,6 +5972,9 @@ int main(int argc, char **argv) {
     g_bootWeatherTarget = bootWeatherTarget;   /* V42 D-1: for the K_R re-arm */
     g_bootSnowSeed = snowSeed;                 /* V45 audit W7: same for the seed */
     g_bootWeatherBits = A.snow.weatherBits;    /* V48 A23-F1: the boot recipe for K_R */
+    #ifdef LIVELY_PLAYER
+    g_lp_boot_weather_target = bootWeatherTarget;  /* S20 F5: kept for the switch re-arm */
+#endif
     if (bootWeatherTarget >= 0) {
         if (sh_particle_weather_target_set(&A.snow, bootWeatherTarget)) {
             printf("[weather] boot sharedFunc_800D0B18(%d) — sine cross-fade "
@@ -4346,6 +6001,9 @@ int main(int argc, char **argv) {
     A.fire.enabled = sc.sh1x.hasEnvEffects && sc.sh1x.envFlagIsFire &&
                      sc.sh1x.fireOverlay >= 0;
     if (fireForced >= 0) A.fire.enabled = fireForced && sc.sh1x.fireOverlay >= 0;
+#ifdef LIVELY_PLAYER
+    g_lp_fire_forced = fireForced;   /* W77: the live scene switch re-applies the CLI verdict */
+#endif
     printf("[fire] %s (SH1X.envEffects.effectTexFlag=%s, overlay=%s, buffer=%d, "
            "boot field_1=%d, seed=%u, sheet=%s)\n",
            A.fire.enabled ? "enabled" : "disabled",
@@ -4389,6 +6047,9 @@ int main(int argc, char **argv) {
            A.glass.count, g_glassSeed, A.glass.nBreaks, A.glass.breakTick,
            g_glassAtSet ? " (debug --glass-at origin)" : "",
            g_glassTexSrc ? "SH1X.glassTex" : "glass_tim_data.h");
+#ifdef LIVELY_PLAYER
+    g_lp_glass_forced = glassForced;   /* W82: the live scene switch re-applies the CLI verdict */
+#endif
     /* ---- W83: the ACID particle family (acid.c — the MAP4_S03 Twinfeeler
      * / MAP4_S05 Floatstinger blood globs). Gated on the overlay binding
      * (SH1X.env.overlay -> the verbatim acid config); --acid forces it on
@@ -4421,6 +6082,9 @@ int main(int argc, char **argv) {
                A.acid.count, g_acidTexSrc ? "SH1X.acidTex" : "acid_tim_data.h",
                g_acidSeed, g_acidThrowT, g_acidEveryT, fx, fy, fz, tx, ty, tz);
     }
+#ifdef LIVELY_PLAYER
+    g_lp_acid_forced = acidForced;     /* W83: same */
+#endif
     /* ---- W83: the SMOKE particle family (smoke.c — the MAP1_S01 hand
      * statue / the MAP6_S04 parasite cutscene). --smoke/--no-smoke force.
      * W87-k (F2): --smoke-seed / --smoke-at wire the same way (the
@@ -4440,6 +6104,9 @@ int main(int argc, char **argv) {
            g_smokeAtSet ? smokeAt[1] : (float)(-(double)A.smoke.cfg.field_8 / 4096.0),
            g_smokeAtSet ? smokeAt[2] : (float)(-(double)A.smoke.cfg.field_18 / 4096.0),
            g_smokeAtSet ? " (debug --smoke-at origin)" : " (the verbatim emitter origin)");
+#ifdef LIVELY_PLAYER
+    g_lp_smoke_forced = smokeForced;    /* W83: same */
+#endif
     /* the env light anchors to the virtual camera (HERO, per the task
      * spec); establish the initial env state (the engine runs
      * Gfx_EffectsUpdate on the first frame; dt = 0 keeps the flashlight
