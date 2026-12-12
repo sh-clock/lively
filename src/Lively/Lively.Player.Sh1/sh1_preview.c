@@ -16,6 +16,7 @@
 #endif
 
 /* ==================================================================== */
+/* ==================================================================== */
 /* REALTIME PREVIEW — live window, engine renderer driven by wall clock  */
 /*                                                                      */
 /*  Windows : native Win32 window + GDI StretchDIBits upscale.          */
@@ -63,6 +64,11 @@ typedef struct {
                               * bit-identical to the pre-W82 engine)    */
     int vcamFlareFollow;     /* W82: neither CLI nor camdat authored a lens
                               * flare -> the per-tick road read owns it   */
+    int zoneFlareFollow;     /* W94-E: neither CLI nor camdat nor a booted
+                              * game camera authored a flare and no --vcam
+                              * -> the per-tick ZONE read (the verbatim
+                              * near-road scan at the camera position)
+                              * owns it — the zone-driven default        */
 } LiveApp;
 
 /* W82 (camsys): the per-tick camera runtime (sh1_vcam.c, included after
@@ -75,6 +81,15 @@ int vcam_held(Sh1Vcam *V, CamPose *cp);
 CamPose vcam_tick(Sh1Vcam *V, const CamTrack *track, double t);
 Sh1Vcam *vcam_global(void);
 int vcam_lens_flare(Sh1Vcam *V);   /* Vc_LensFlareTypeGet() of the last tick */
+
+/* W94-E: the zone-driven lens flare read for the default playback — the
+ * verbatim zone resolve (vcSetNearRoadAryByCharaPos + vcSetCurNearRoad-
+ * InVC_WORK + Vc_LensFlareTypeGet, vc_main.c:965-1046 / 1066-1185 / 108-
+ * 111) at the playback subject position (GLB metres), on a scratch
+ * workspace (the --vcam runtime's vc_work is untouched). Declared here
+ * like the trio above: sh1_vcam.c compiles after this file in the unity
+ * TU (VcRoadData comes with sh1_scene.c's sh1_vcam.h include).         */
+int vcam_zone_flare_follow(const VcRoadData *roads, v3 posGlb);
 
 typedef enum {
     K_NONE = 0, K_ESC, K_QUIT, K_SPACE, K_R, K_F, K_P, K_S, K_N,
@@ -234,6 +249,11 @@ static CamPose live_advance(LiveApp *A, double dt) {
         if (A->vcam) {
             cp = vcam_tick(A->vcam, A->track, A->play.t);
             if (A->vcamFlareFollow) A->env.lensFlareType = vcam_lens_flare(A->vcam);
+        } else if (A->zoneFlareFollow) {
+            /* W94-E: the zone-driven default — the verbatim zone resolve
+             * at this tick's authored camera (the game reads the zone at
+             * the character every frame, WorldEnv_Update effects.c:477)  */
+            A->env.lensFlareType = vcam_zone_flare_follow(A->sc->sh1x.camZones, cp.pos);
         }
         if (A->snow.enabled) {
             if (stall) {

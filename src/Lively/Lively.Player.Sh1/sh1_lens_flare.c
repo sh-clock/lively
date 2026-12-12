@@ -219,48 +219,30 @@ static void fx_blit_sprite_quad(
     }
     for (int py = minY; py <= maxY; py++) {
         for (int px = minX; px <= maxX; px++) {
-            /* point-in-quad via two triangle tests — the fx_blit_gouraud_tri
-             * edge-function convention (v41-ENGFX bug 1). The old d1/d2/d3
-             * were cross products evaluated at the TRIANGLE VERTICES, not
-             * at the sample point: d1 = cross(B−A, V0−A) is NEGATIVE for
-             * every interior point while d2/d3 are the constant quad
-             * orientation, so !(neg&&pos) accepted only the outside strip
-             * past edge V0→V1 — which the UV bounds then discarded, and
-             * the axis-aligned core quads/ghosts painted 0 texels (GATE-C;
-             * the PoC flare had been streaks-only since v26). The GPU-
-             * correct test (swanstation gpu_sw_backend.cpp:36-38 rasterizes
-             * a quad as (v0,v1,v2)+(v2,v1,v3); the PoC's own caustic-ring
-             * inside-test does it right): the three edge functions AT the
-             * sample point, all three same sign = inside. tsel split, UV
-             * bounds and the blit body are unchanged.                     */
-            double ax = px + 0.5, ay = py + 0.5;
-            /* swanstation gpu_sw_backend.cpp:36-38 rasterizes a quad as
-             * (v0,v1,v2)+(v2,v1,v3) — the SHARED EDGE is v1-v2. The
-             * v41-ENGFX first cut used (V0,V2,V3) for the second
-             * triangle — every FT4-order quad missed its right quarter
-             * (AUD-FX numeric harness: 76.25% coverage, the
-             * TR-BR-center triangle hole). The audit fix: the second
-             * triangle is (V2,V1,V3) — anchor V2, B stays V1, C V3. */
+            /* point-in-quad via two triangle tests — the fx_tri_covers_px
+             * E-10-1 top-left rule (W94-A item 3): the swanstation quad
+             * split (v0,v1,v2)+(v2,v1,v3), gpu_sw_backend.cpp:36-38,
+             * rasterized on the INTEGER lattice with the top-left
+             * tie-breaks (the old (px+0.5,py+0.5) any-sign test — the
+             * W11-era deferred E-10-1 port — over-included left/top
+             * edges, under-included right/bottom, and the first-hit
+             * shared-edge arbitration is now the GPU's own: the
+             * top-left rule owns the v1-v2 diagonal exactly once).
+             * The GPU's UV DDA also runs on the integer lattice
+             * (DrawSpan shades (x, y) — gpu_sw_backend.cpp:389-398),
+             * so the UV solve below takes the SAME integer sample.   */
             int inside = 0;
             for (int tsel = 0; tsel < 2 && !inside; tsel++) {
                 const int ai = (tsel == 0) ? 0 : 2;
                 const int ci = (tsel == 0) ? 2 : 3;
-                double axv = xs[ai], ayv = ys[ai];
-                double bx = xs[1], by = ys[1];
-                double cx = xs[ci], cy = ys[ci];
-                /* edge functions at (ax,ay) for triangle (A,B,C) — the
-                 * same three forms as fx_blit_gouraud_tri's e0/e1/e2    */
-                double e0 = (cx - bx) * (ay - by) - (cy - by) * (ax - bx);
-                double e1 = (axv - cx) * (ay - cy) - (ayv - cy) * (ax - cx);
-                double e2 = (bx - axv) * (ay - ayv) - (by - ayv) * (ax - axv);
-                int neg = (e0 < 0) || (e1 < 0) || (e2 < 0);
-                int pos = (e0 > 0) || (e1 > 0) || (e2 > 0);
-                if (!(neg && pos)) inside = 1;
+                inside = fx_tri_covers_px(px, py, xs[ai], ys[ai],
+                                          xs[1], ys[1], xs[ci], ys[ci]);
             }
             if (!inside) continue;
             /* the parallelogram coordinates of the sample (the inverse
-             * 2x2 solve; u along the P0->P1 edge, v along P0->P2)      */
-            double rx = ax - x0, ry = ay - y0;
+             * 2x2 solve; u along the P0->P1 edge, v along P0->P2) — at
+             * the INTEGER sample (the GPU's UV DDA lattice, W94-A)    */
+            double rx = (double)px - x0, ry = (double)py - y0;
             int u, v;
             if (axisAligned) {
                 u = (int)(rx * du_dx);      /* legacy axis solve       */
@@ -370,27 +352,30 @@ static void fx_blit_gouraud_tri(Frame *fb, int x0, int y0, const int c0[3],
      * e0+e1+e2 = 2*area = the barycentric denominators                */
     for (int yy = mny; yy <= mxy; yy++)
         for (int xx = mnx; xx <= mxx; xx++) {
-            double ax = xx + 0.5, ay = yy + 0.5;
-            double e0 = (double)(x2 - x1) * (ay - y1) - (double)(y2 - y1) * (ax - x1);
-            double e1 = (double)(x0 - x2) * (ay - y2) - (double)(y0 - y2) * (ax - x2);
-            double e2 = (double)(x1 - x0) * (ay - y0) - (double)(y1 - y0) * (ax - x0);
-            int neg = (e0 < 0) || (e1 < 0) || (e2 < 0);
-            int pos = (e0 > 0) || (e1 > 0) || (e2 > 0);
-            if (neg && pos) continue;
-            double tot = e0 + e1 + e2;
-            if (tot == 0) continue;
+            /* W94-A (item 3): the E-10-1 top-left coverage — the integer
+             * lattice + the tie-breaks (fx_tri_covers_px, sh1_raster.c),
+             * replacing the pixel-center all-inclusive test. The
+             * ring/overlay G4 pairs ride an engine-style quad split
+             * (v0,v1,v2)+(v1,v2,v3) whose shared v1-v2 diagonal the
+             * center test DOUBLE-BLENDED under the additive semi pair
+             * (bucket 639, ABR-1) and the subtractive overlay fan edges
+             * (ABR-2) — the W79 D3 defect class; the top-left rule owns
+             * the diagonal exactly once (the GPU's own span rule).     */
+            if (!fx_tri_covers_px(xx, yy, x0, y0, x1, y1, x2, y2))
+                continue;
             /* w10 (E-10-3 class — the mesh rasterizer's v43 rule): the
              * COLOR plane rides the INTEGER pixel position (the GPU's
              * color accumulator is anchored at integer x/y with its own
-             * +2048 init bias — the +0.5 rounding below stays); the
-             * COVERAGE test keeps the pixel-center edge functions. The
-             * caustic ring's g4 corners (20,18,12 -> 4,4,4) genuinely
-             * gradient, so the half-pixel phase shift gave real +-1
-             * mid-triangle color divergence. */
+             * +2048 init bias — the +0.5 rounding below stays); since
+             * W94-A the COVERAGE is the same integer-lattice top-left
+             * rule (fx_tri_covers_px above), so color and coverage share
+             * the one sample — exactly DrawSpan's single DDA lattice
+             * (gpu_sw_backend.cpp:366-398).                        */
             double bx = (double)xx, by = (double)yy;
             double f0 = (double)(x2 - x1) * (by - y1) - (double)(y2 - y1) * (bx - x1);
             double f1 = (double)(x0 - x2) * (by - y2) - (double)(y0 - y2) * (bx - x2);
             double f2 = (double)(x1 - x0) * (by - y0) - (double)(y1 - y0) * (bx - x0);
+            double tot = f0 + f1 + f2;
             double c0w = f0 / tot, c1w = f1 / tot, c2w = f2 / tot;
             size_t pi = (size_t)yy * fb->w + xx;
             uint8_t *p = fb->rgb + pi * 3;

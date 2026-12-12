@@ -291,6 +291,53 @@ static inline int quantize8(int c, int dither, int x, int y) {
     return clampi(c + d, 0, 255);
 }
 
+/* W94-A (item 3): the E-10-1 TOP-LEFT coverage test, shared by the four
+ * legacy fx blitters (fx_blit_gouraud_tri / fx_blit_sprite_quad /
+ * fx_blit_water_quad / fx_blit_wsheet_q4).  VERBATIM the W79 particle
+ * form (fire_blit_tri:1737-1762 / rain_blit_splash_tri:1523-1541 — the
+ * same tie-break tuple, canonicalization first) = the GPU's own span
+ * rule for integer-corner triangles: swanstation MakePolyXFP's
+ * (1 - 2^-21) bias + GetPolyXFP_Int's >>32 + DrawSpan's half-open
+ * [x_start, x_bound) spans over rows [y_top, y_bottom)
+ * (gpu_sw_backend.cpp:260-263/:281-284/:360-402) — a pixel exactly ON
+ * a left/top boundary is drawn, ON a right/bottom boundary is not; the
+ * caller evaluates its UV/color at the SAME integer sample (the GPU's
+ * DDAs run on the integer lattice — DrawSpan shades (x, y), :389-398).
+ * Equivalence to the literal span walker PROVEN exhaustively
+ * (download/w94evidence/w94a/w94a_fillrule_proof.py: all 117,649
+ * lattice triangles of [0,6]^2 in every input order + 200,000 random
+ * triangles in [-16,48]^2 — 0 mismatches).  The GPU has no backface
+ * cull: negative-area triangles canonicalize by the V1/V2 swap (the
+ * raster_tri / fire_blit_tri form) — the swap is value-neutral for the
+ * caller's own affine solve (same geometric plane).  Replaces the old
+ * pixel-center all-inclusive test (the (px+0.5, py+0.5) any-sign rule
+ * — the W11-era deferred E-10-1 port, WORKLOG "OPEN FOLLOW-UPS"): the
+ * center test over-includes on left/top edges, under-includes on
+ * right/bottom, and accepts on-edge centers on ALL edges — an
+ * engine-split quad's shared v1-v2 diagonal double-blended under the
+ * additive/subtractive ABRs (the W79 D3 defect class, 97.5% of
+ * integer triangles divergent — sw_span_reference.py).  */
+static int fx_tri_covers_px(int px, int py,
+                            int x0, int y0, int x1, int y1,
+                            int x2, int y2) {
+    long area = (long)(x1 - x0) * (y2 - y0) - (long)(x2 - x0) * (y1 - y0);
+    if (area == 0) return 0;             /* degenerate: GPU paints 0 px */
+    if (area < 0) {           /* canonicalize: swap V1/V2 (no GPU cull) */
+        int sx = x1, sy = y1;
+        x1 = x2; y1 = y2; x2 = sx; y2 = sy;
+    }
+    long w0 = (long)(x1 - px) * (y2 - py) - (long)(x2 - px) * (y1 - py);
+    long w1 = (long)(x2 - px) * (y0 - py) - (long)(x0 - px) * (y2 - py);
+    long w2 = (long)(x0 - px) * (y1 - py) - (long)(x1 - px) * (y0 - py);
+    if (w0 < 0 || w1 < 0 || w2 < 0) return 0;
+    /* accept w == 0 only on TOP (dy == 0, dx > 0) and LEFT (dy < 0)
+     * edges; reject on RIGHT (dy > 0) and BOTTOM (dy == 0, dx < 0)   */
+    if (w0 == 0 && (y2 > y1 || (y2 == y1 && x2 < x1))) return 0;
+    if (w1 == 0 && (y0 > y2 || (y0 == y2 && x0 < x2))) return 0;
+    if (w2 == 0 && (y1 > y0 || (y1 == y0 && x1 < x0))) return 0;
+    return 1;
+}
+
 static inline uint8_t rgb_to_15bit_expand(int c) {
     /* 8 -> 5 -> 8 bit replication (PS1 15-bit framebuffer readback) */
     int v = c >> 3;

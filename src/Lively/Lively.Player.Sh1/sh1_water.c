@@ -262,38 +262,25 @@ static void fx_blit_water_quad(Frame *fb, const int sx[4], const int sy[4],
     double ic = -ay1 / det, id2 =  ax1 / det;
     for (int py = mny; py <= mxy; py++) {
         for (int px = mnx; px <= mxx; px++) {
-            double ax = px + 0.5, ay = py + 0.5;
-            /* V42 A-1 (PR #52, gate re-derived): point-in-quad via two
-             * triangle tests — the fx_blit_sprite_quad edge-function
-             * convention (5e9489d; the swanstation quad split
-             * gpu_sw_backend.cpp:36-38 = (v0,v1,v2)+(v2,v1,v3)). The old
-             * d1/d2/d3 were cross products where d2/d3 are winding
-             * CONSTANTS (evaluated at triangle vertices, not at the
-             * sample) and only d1 tracked the sample — !(neg&&pos)
-             * then accepted only the OUTSIDE strip past edge V0->V1, so
-             * the ripple mesh quads/sprites painted mirrored garbage
-             * strips (or nothing when u0=v0=0 killed the strips). The
-             * GPU-correct test: the three edge functions AT the sample
-             * point, all three same sign = inside. UV solve + blend are
-             * unchanged (the A-6 parallelogram solve is correct).     */
+            /* W94-A (item 3): point-in-quad via the fx_tri_covers_px
+             * E-10-1 top-left rule over the GPU's own quad split
+             * (v0,v1,v2)+(v2,v1,v3), swanstation gpu_sw_backend.cpp:36-38
+             * — the integer lattice + the tie-breaks (the old
+             * (px+0.5,py+0.5) any-sign test double-blended the shared
+             * v1-v2 diagonal where the two triangles both accepted the
+             * on-edge center, and its edge sets over/under-filled the
+             * oblique ripple quads by the half-pixel phase — the W79
+             * D2/D3 defect class). The UV solve takes the SAME integer
+             * sample (the GPU's UV DDA lattice, DrawSpan :389-398).   */
             int inside = 0;
             for (int t = 0; t < 2 && !inside; t++) {
                 const int ai = (t == 0) ? 0 : 2;
                 const int ci = (t == 0) ? 2 : 3;
-                double axv = sx[ai], ayv = sy[ai];
-                double bx = sx[1], by = sy[1];
-                double cx = sx[ci], cy = sy[ci];
-                /* edge functions at (ax,ay) for triangle (A,B,C) — the
-                 * same three forms as fx_blit_sprite_quad's e0/e1/e2    */
-                double e0 = (cx - bx) * (ay - by) - (cy - by) * (ax - bx);
-                double e1 = (axv - cx) * (ay - cy) - (ayv - cy) * (ax - cx);
-                double e2 = (bx - axv) * (ay - ayv) - (by - ayv) * (ax - axv);
-                int neg = (e0 < 0) || (e1 < 0) || (e2 < 0);
-                int pos = (e0 > 0) || (e1 > 0) || (e2 > 0);
-                if (!(neg && pos)) inside = 1;
+                inside = fx_tri_covers_px(px, py, sx[ai], sy[ai],
+                                          sx[1], sy[1], sx[ci], sy[ci]);
             }
             if (!inside) continue;
-            double rx = ax - sx[0], ry = ay - sy[0];
+            double rx = (double)px - sx[0], ry = (double)py - sy[0];
             double ua = ia * rx + ib * ry;   /* along edge 0->1 (u axis)  */
             double vb = ic * rx + id2 * ry;  /* along edge 0->2 (v axis)  */
             int u = u0 + (int)((u1 - u0) * ua);
@@ -434,28 +421,27 @@ static void fx_blit_wsheet_q4(Frame *fb, const int sx[4], const int sy[4],
     if (!triOK[0] && !triOK[1]) return;    /* fully degenerate quad     */
     for (int py = mny; py <= mxy; py++) {
         for (int px = mnx; px <= mxx; px++) {
-            double ax = px + 0.5, ay = py + 0.5;
-            /* point-in-quad over the two triangles — the fx_blit_sprite_
-             * quad convention (v41-ENGFX 5e9489d): the three edge
-             * functions at the sample point, all three same sign (or
-             * zero) = inside; the first containing triangle wins the
-             * shared v1-v2 edge, so it paints exactly once.            */
+            /* point-in-quad over the two GPU triangles — the W94-A
+             * fx_tri_covers_px E-10-1 top-left rule on the INTEGER
+             * lattice (the swanstation quad split (v0,v1,v2)+(v2,v1,v3),
+             * gpu_sw_backend.cpp:36-38; the old (px+0.5,py+0.5) any-sign
+             * test was the W11-era deferred E-10-1 port — a half-pixel
+             * coverage phase error and the all-inclusive on-edge
+             * acceptance). The first containing triangle wins the shared
+             * v1-v2 edge, and under the top-left rule that ownership is
+             * the GPU's own (exactly one triangle accepts an on-edge
+             * pixel), so the edge still paints exactly once.           */
             int t = -1;
             for (int ts = 0; ts < 2; ts++) {
                 if (!triOK[ts]) continue;
-                const double axv = tAx[ts], ayv = tAy[ts];
-                const double bx = (double)sx[1], by = (double)sy[1];
-                const double cx = (double)sx[tCi[ts]], cy = (double)sy[tCi[ts]];
-                double e0 = (cx - bx) * (ay - by) - (cy - by) * (ax - bx);
-                double e1 = (axv - cx) * (ay - cy) - (ayv - cy) * (ax - cx);
-                double e2 = (bx - axv) * (ay - ayv) - (by - ayv) * (ax - axv);
-                int neg = (e0 < 0) || (e1 < 0) || (e2 < 0);
-                int pos = (e0 > 0) || (e1 > 0) || (e2 > 0);
-                if (!(neg && pos)) { t = ts; break; }
+                if (fx_tri_covers_px(px, py, (int)tAx[ts], (int)tAy[ts],
+                                     sx[1], sy[1],
+                                     sx[tCi[ts]], sy[tCi[ts]])) { t = ts; break; }
             }
             if (t < 0) continue;
-            /* the per-triangle affine UV + Gouraud (corner B = index 1) */
-            double rx = ax - tAx[t], ry = ay - tAy[t];
+            /* the per-triangle affine UV + Gouraud (corner B = index 1) —
+             * at the SAME integer sample (the GPU's DDA lattice)       */
+            double rx = (double)px - tAx[t], ry = (double)py - tAy[t];
             double a = tIa[t] * rx + tIb[t] * ry;   /* along A->B (u)   */
             double b = tIc[t] * rx + tId[t] * ry;   /* along A->C (v)   */
             const int ai = tAi[t], ci = tCi[t];

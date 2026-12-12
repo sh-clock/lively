@@ -255,4 +255,16 @@ int vcam_zone_from_json(const float sw[4], const float rd[4], const char *flags,
                         const char *lens_flare, float fix_x, float fix_y, int end,
                         VcRoadData *out);
 
+/* ---- W94-E: the ZONE-DRIVEN LENS FLARE (the W93 queue item 3) --------
+ * The unconsumed per-zone flare: on zone/camera change the engine reads
+ * the zone's lens_flare index exactly as the game does (the verbatim
+ * vcSetNearRoadAryByCharaPos + vcSetCurNearRoadInVC_WORK + Vc_LensFlareTypeGet
+ * chain, vc_main.c:965-1046 / 1066-1185 / 108-111) at the playback
+ * subject position (GLB metres, y-up). Runs on a SCRATCH workspace — the
+ * --vcam runtime (its own vc_work) and the cutscene runtime are
+ * untouched; the hysteresis persists across calls like the game's vcWork.
+ * Returns the resolved zone's e_LensFlareType 0..5 (no covering zone ->
+ * the null road's Custom, screen/data.c:29 — the game's own fallback). */
+int vcam_zone_flare_follow(const VcRoadData *roads, v3 posGlb);
+
 #endif /* FOG_POC_SH1_VCAM_H */

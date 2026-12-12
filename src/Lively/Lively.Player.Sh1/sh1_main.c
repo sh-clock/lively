@@ -3474,6 +3474,9 @@ int main(int argc, char **argv) {
      * --cam/--fixcam/--cutscene: the fixed override path would otherwise
      * pin every consumer to the static eye.                            */
     int lensFlareFollowRoad = 0;
+    int lensFlareFollowZone = 0;        /* W94-E: the zone-driven default —
+                                         * nothing authored a flare -> the
+                                         * per-tick zone read owns it      */
     if (vcamOn) {
         Sh1Vcam *V = vcam_global();
         if (!sc.sh1x.hasCameras || !sc.sh1x.camZones || sc.sh1x.camZoneParsed <= 1) {
@@ -3686,7 +3689,14 @@ int main(int argc, char **argv) {
      *      camdat-env gates so --no-camdat-env keeps the game camera's
      *      own flare
      *   5. the --vcam per-frame road read (:3566-3568, Vc_LensFlareTypeGet)
-     *   6. the engine default 0 (Default = ambient-only, :3573)
+     *   6. W94-E: the ZONE-DRIVEN DEFAULT — the per-tick zone read for the
+     *      DEFAULT playback (the armed follow below: no --vcam, nothing
+     *      authored, the booted GLB has a SH1X.cameras.zones table —
+     *      vcam_zone_flare_follow at the playback subject, the same
+     *      Vc_LensFlareTypeGet chain the game runs at the character every
+     *      frame, WorldEnv_Update effects.c:477; zones with Default
+     *      resolve 0 == the old default, no-zone -> the null road Custom)
+     *   7. the engine default 0 (Default = ambient-only, :3573)
      * The per-track fold rides the SAME auto/envOff gates as the v31
      * weatherTarget above (W74-a2 F1): the flare is authored env content
      * — a NON-matching auto camdat's track is not authored for this room,
@@ -3762,6 +3772,27 @@ int main(int argc, char **argv) {
      * the same tier as the --fixcam boot flare, re-read every tick.     */
     if (lensFlareType < 0 && vcamOn) {
         lensFlareFollowRoad = 1;
+        lensFlareType = 0;             /* the boot value until the first tick */
+    }
+    /* W94-E (the W93 queue item 3 / W93-I — the unconsumed per-zone lens
+     * flare): the ZONE-DRIVEN DEFAULT. Neither the CLI nor the camdat nor
+     * a booted game camera authored a flare, and --vcam's own road read
+     * is off: the engine follows the zone under the playback subject (the
+     * authored camera) every tick — the verbatim zone resolve the game
+     * runs at the character position (Vc_LensFlareTypeGet's
+     * vcSetNearRoadAryByCharaPos + vcSetCurNearRoadInVC_WORK chain,
+     * vc_main.c:965-1046 / 1066-1185), re-read per tick on a scratch
+     * workspace (vcam_zone_flare_follow, sh1_vcam.c). The tier sits in
+     * the SAME slot as the --vcam road read (below every authored tier
+     * and below the fixcam boot flare, above the engine default 0): the
+     * game re-reads the zone every frame (WorldEnv_Update effects.c:477),
+     * so the derived default CHANGES WITH THE ZONE, exactly the retail
+     * behavior the static boot tiers can't express. Zones with
+     * LensFlareType_Default resolve 0 == the old default, so rooms whose
+     * zones carry no flare render byte-identical.                       */
+    if (lensFlareType < 0 && !vcamOn &&
+        sc.sh1x.hasCameras && sc.sh1x.camZones && sc.sh1x.camZoneParsed > 1) {
+        lensFlareFollowZone = 1;
         lensFlareType = 0;             /* the boot value until the first tick */
     }
     /* V41 audit (E-10): resolve the CLI-silent sentinel — neither the CLI
@@ -4100,6 +4131,9 @@ int main(int argc, char **argv) {
         /* W82: the per-tick camera runtime rides the app (NULL = off)     */
         A.vcam = vcamOn ? vcam_global() : NULL;
         A.vcamFlareFollow = lensFlareFollowRoad;
+        /* W94-E: the zone-driven default (no vcam, nothing authored) —
+         * the live loop resolves the zone under the camera each tick   */
+        A.zoneFlareFollow = lensFlareFollowZone;
         /* v8: --lightning arms the func_8003EDA8 one-shot                */
         if (armLightning) A.env.flashEffect = 1;
         sh_flashlight_set(&A.env, flOn);
@@ -4426,7 +4460,7 @@ int main(int argc, char **argv) {
          * camera.                                                          */
         A.env.ticksDone = 0;
     }
-    printf("engine env: pair {%d,%d}%s%s lensFlare=%d\n"
+    printf("engine env: pair {%d,%d}%s%s lensFlare=%d%s\n"
            "  fogColor=(%d,%d,%d) fogDistance=%.1fm tintEff=(%d,%d,%d) wLI=%.2f\n"
            "  depthShift=%d nearQ8=%d farQ8=%d intensity=%d/4096%s\n"
            "  flashlight=%s (fade %d/4096)%s  lighting enum=%d  brightness=%d\n"
@@ -4440,6 +4474,9 @@ int main(int argc, char **argv) {
            A.env.isFlashlightUnavailable ? " [flashlight unavailable — engine auto-off]"
                                          : "",
            A.env.lensFlareType,
+           /* W94-E: 0 here can be the zone-follow boot value (the tier
+            * resolves per tick once the playback starts) — say so    */
+           lensFlareFollowZone ? " (zone-follow: the per-tick read owns it)" : "",
            A.env.fog.fogColor[0], A.env.fog.fogColor[1], A.env.fog.fogColor[2],
            A.env.cur.effectsInfo.fogDistance / 4096.0,
            A.env.fog.tintEff[0], A.env.fog.tintEff[1], A.env.fog.tintEff[2],
@@ -4827,6 +4864,12 @@ int main(int argc, char **argv) {
             if (vcamOn) {
                 cp = vcam_tick(vcam_global(), track, P.t);
                 if (lensFlareFollowRoad) Es.lensFlareType = vcam_lens_flare(vcam_global());
+            } else if (lensFlareFollowZone) {
+                /* W94-E: the zone-driven default — the verbatim zone resolve
+                 * at the playback subject (this tick's authored camera —
+                 * the game reads the zone at the character every frame,
+                 * WorldEnv_Update effects.c:477) re-read per tick        */
+                Es.lensFlareType = vcam_zone_flare_follow(sc.sh1x.camZones, cp.pos);
             }
             if (Ss.enabled) {
                 if (ovr.useFixed)

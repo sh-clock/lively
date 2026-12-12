@@ -2162,6 +2162,101 @@ Sh1Vcam *vcam_global(void) { return &g_vcam; }
 
 int vcam_lens_flare(Sh1Vcam *V) { return V ? V->lensFlare : 0; }
 
+/* ====================================================================
+ * W94-E — THE ZONE-DRIVEN LENS FLARE READ for the DEFAULT playback
+ * (the W93 queue item 3 / W93-I: the unconsumed per-zone flare —
+ * extras.SH1X.cameras zone records -> env.lensFlareType on zone change)
+ *
+ * THE DECOMP CHAIN (all verbatim, all already ported above):
+ *   VC_ROAD_DATA.lens_flare            (structs.h:61, the 4-bit
+ *                                       e_LensFlareType field)
+ *   vcSetNearRoadAryByCharaPos         (vc_main.c:965-1046) — the near
+ *                                       array: chara ± Q12(20) m vs the
+ *                                       zone's lim_sw OR lim_rd
+ *   vcSetCurNearRoadInVC_WORK          (vc_main.c:1066-1185) — the
+ *                                       priority + hysteresis arbitration
+ *                                       (the game's zone-change rules)
+ *   Vc_LensFlareTypeGet                (vc_main.c:108-111) —
+ *                                       `return vcWork.cur_near_road.
+ *                                       road_p->lens_flare;`
+ *   func_8003F4DC                      (effects.c:493-571) — the type
+ *                                       feeds the light direction preset
+ *                                       (Preset1..4 = the fixed (pitch,
+ *                                       yaw) table) / Custom = the bone
+ *                                       light / Default = weight 0; only
+ *                                       lightMode==Directional consumes
+ *                                       the zone type (arg3 != 2 forces
+ *                                       Custom — the Spot/flashlight case).
+ *
+ * The --vcam runtime already runs this chain on its OWN workspace for
+ * Harry (V->lensFlare, sh1_vcam.c:2079). The DEFAULT playback has no
+ * vcam: its subject is the authored camera, and the flare stayed at the
+ * boot ladder's value. This read runs the SAME three steps on a SCRATCH
+ * workspace at the subject position — the global vc_work (--vcam) and
+ * the cutscene runtime are untouched. The scratch persists across calls
+ * so the cur-road hysteresis behaves exactly like the game's vcWork.
+ * ==================================================================== */
+static VcWork g_zone_work;
+static int    g_zone_work_valid = 0;
+static int32_t g_zone_prev_q12[3];
+static int     g_zone_has_prev = 0;
+
+/* W94-E: the per-tick zone resolve at a subject position (GLB metres,
+ * y-up) -> the e_LensFlareType 0..5 of the zone the game's own scan
+ * picks. No covering zone -> the null road's Custom (screen/data.c:29 —
+ * the game's own fallback record), exactly like Vc_LensFlareTypeGet
+ * after an empty near array (vcGetBestNewCurNearRoad vc_main.c:1301-
+ * 1308). The engine boots one scene per process (no model switch), so
+ * the scratch needs no reset — it is armed once and persists.          */
+int vcam_zone_flare_follow(const VcRoadData *roads, v3 posGlb) {
+    if (!roads) return 0;
+    if (!g_zone_work_valid) {
+        memset(&g_zone_work, 0, sizeof(g_zone_work));
+        /* vcInitVCSystem (vc_main.c:67-88) on the scratch: the null road
+         * until the first arbitration picks one                            */
+        g_zone_work.vc_road_ary_list  = roads;
+        Vc_CurNearRoadSet(&g_zone_work, &vc_null_near_road);
+        g_zone_work.old_cam_excl_area_r = VC_NO_VALUE;
+        g_zone_work.watch_tgt_max_y     = VC_Q12F(30.0f);
+        g_zone_work_valid = 1;
+    }
+    g_zone_work.vc_road_ary_list = roads;   /* the scan reads it below */
+    /* the subject in the decomp frame (the ipd2gltf axis map (x, -y, -z)) */
+    int32_t px = VC_Q12F(posGlb.x), py = VC_Q12F(-posGlb.y), pz = VC_Q12F(-posGlb.z);
+    /* the move heading (vcSetSubjChara's chara_mv_ang_y input, vc_main.c:286
+     * — the hysteresis's "moving along the old road" term: ofs_ang_y,
+     * vc_main.c:1150-1158). The game receives the player's heading every
+     * tick; standing still keeps the last one, so the heading only updates
+     * when the subject actually moves (> 1 cm), mirroring the player state.
+     * The glTF motion (dx, dz) -> engine yaw = ratan2(dx, -dz) (the same
+     * form vcam_boot resolves Harry's facing in, sh1_vcam.c:1971).           */
+    if (!g_zone_has_prev) {
+        g_zone_prev_q12[0] = px; g_zone_prev_q12[1] = py; g_zone_prev_q12[2] = pz;
+        g_zone_has_prev = 1;
+    } else {
+        int32_t dx = px - g_zone_prev_q12[0], dz = pz - g_zone_prev_q12[2];
+        /* > 1 cm of per-call motion (Q12 squared; int64 — the product of
+         * two large Q12 deltas can overflow int32)                      */
+        if ((int64_t)dx * dx + (int64_t)dz * dz >
+            (int64_t)VC_Q12F(0.01f) * (int64_t)VC_Q12F(0.01f)) {
+            g_zone_work.chara_mv_ang_y = vc_s16(vc_ratan2(dx, -dz));
+            g_zone_prev_q12[0] = px; g_zone_prev_q12[1] = py; g_zone_prev_q12[2] = pz;
+        }
+    }
+    g_zone_work.chara_pos.vx = px;
+    g_zone_work.chara_pos.vy = py;
+    g_zone_work.chara_pos.vz = pz;
+    /* vcPreSetDataInVC_WORK's road half (vc_main.c:800-834, the call at :833):
+     * the near-array scan at Q12(20) m, near_enemy_f = w_p->nearest_enemy !=
+     * NULL — the no-enemy form (no NPCs in the PoC -> 0)                     */
+    vc_set_near_road_ary_by_chara_pos(&g_zone_work, roads, VC_Q12F(20.0f), 0);
+    /* vcExecCamera's road half (vc_main.c:292-363): the cur-road
+     * arbitration — the priority + hysteresis rules, verbatim           */
+    (void)vc_set_cur_near_road_in_vc_work(&g_zone_work);
+    /* Vc_LensFlareTypeGet (vc_main.c:108-111) */
+    return g_zone_work.cur_near_road.road_p->lens_flare;
+}
+
 /* the held pose between game ticks (sh1_preview.c playback_current_pose /
  * live_current_pose): re-issue the last tick's camera — the engine renders
  * nothing between ticks (a game frame displays for 2 VBlank periods)   */

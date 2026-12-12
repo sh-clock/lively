@@ -231,8 +231,28 @@ static int sh1x_speed_zone_type(const char *tok) {
 }
 
 /* ---- the decomp packing helpers ------------------------------------- */
-/* TO_FIXED (fixed_point.h:435-440): (q)(x * 2^shift) — trunc toward 0 */
-static int sh1x_q12f(double m) { return (int)(m * 4096.0); }
+/* TO_FIXED (fixed_point.h:30-31): (s32)((x) * (1 << shift)) — the map
+ * tables' literals are FLOATS, so the multiply is SINGLE precision and
+ * the cast truncates toward 0. The JSON carries the source decimal as a
+ * double, so the repack must round to float32 FIRST and multiply in
+ * float — the plain double path diverges by 1 q12 unit on literals
+ * whose float32 rounding lands exactly on a 1/4096 grid point (e.g.
+ * map2_s00/map_points.h Q12(345.26f): float32(345.26) = 345.260009765625
+ * = 1414185/4096 exactly, so the decomp word is 1414185 while the
+ * double path truncates 1414184.96 -> 1414184; same for Q12(299.51f) —
+ * the W94-D triggers audit's D/q12f/float-precision check). */
+static int sh1x_q12f(double m) { return (int)((float)m * 4096.0f); }
+
+/* e_LoadingScreenId (game_boot.h:6-11) — the GLB carries the bare
+ * member name (gen_map_data.py's `LoadingScreenId_(\w+)` group(1)),
+ * the same convention as the paperMapIdx token. */
+static int sh1x_loading_screen_id(const char *tok) {
+    if (!tok) return 0;
+    if (!strcmp(tok, "PlayerRun"))         return 1;
+    if (!strcmp(tok, "BackgroundTexture")) return 2;
+    if (!strcmp(tok, "StageString"))       return 3;
+    return 0; /* LoadingScreenId_None */
+}
 
 /* s_CollisionTrigger (trigger.h:34-43) — the 32-bit packing:
  * isEndOfArray:1 | positionX:10 | positionZ:10 | sizeX:4 | sizeZ:4 |
@@ -309,12 +329,23 @@ static void sh1x_mapdata_parse(Sh1x *sx, const JValue *sh) {
             o->z = sh1x_q12f(jnum(p, "positionZ", 0.0));
             /* the @4 u32 (map.h:368-373): paperMapIdx:5 | field_4_5:4 |
              * loadingScreenId:3 | unused:4 | triggerParam0:8 (q24_8) |
-             * triggerParam1:8 — an absent field is the C zero-init 0 */
+             * triggerParam1:8 — an absent field is the C zero-init 0.
+             * W94-D: field_4_5 (the 0x4+5:4 id bitfield, map.h:369 — the
+             * W89c4 schema-3 field) and loadingScreenId (map.h:370,
+             * e_LoadingScreenId game_boot.h:6-11) are now packed too —
+             * the word is the verbatim decomp @4 u32 for every record
+             * (31 field_4_5 + 1 loadingScreenId uses across the 43
+             * overlays previously packed as 0). */
             const char *pm = jstr(p, "paperMapIdx", NULL);
             int paperIdx = pm ? sh1x_paper_map_idx(pm) : 0;
+            int f45 = jint(p, "field_4_5", 0);
+            int lsi = sh1x_loading_screen_id(
+                jstr(p, "loadingScreenId", NULL));
             int tp0 = jint(p, "triggerParam0", 0);
             int tp1 = jint(p, "triggerParam1", 0);
             o->packed4 = ((unsigned)(paperIdx & 0x1F)) |
+                         (((unsigned)(f45 & 0xF)) << 5) |
+                         (((unsigned)(lsi & 0x7)) << 9) |
                          (((unsigned)(tp0 & 0xFF)) << 16) |
                          (((unsigned)(tp1 & 0xFF)) << 24);
             snprintf(o->paperMap, sizeof(o->paperMap), "%s", pm ? pm : "");
