@@ -72,6 +72,54 @@ static const ShPairInfo SH_PAIR_LIST[] = {
 };
 #define SH_PAIR_COUNT ((int)(sizeof(SH_PAIR_LIST) / sizeof(SH_PAIR_LIST[0])))
 
+/* ---- W95-P4b: the CUTSCENES browser section's authored-room marking -----
+ * The .DMS camera tracks are ABSOLUTE (the camera override flies the
+ * authored path whatever room is booted — a mismatched room is allowed),
+ * but each rip file was authored FOR a known cell. The rows carry that
+ * provenance so the browser tells the user where the track belongs; the
+ * derivation follows the W93-D render proof (the DMS x/z extent -> the
+ * 40 m cell -> the room whose name ends in the cell's s8 hex). */
+typedef struct { const char *dms; const char *room; const char *cite; } ShCutRoomInfo;
+static const ShCutRoomInfo SH_CUTSCENE_ROOMS[] = {
+    /* OPEN.DMS = MapEvent_CutsceneOpening (map0_s00_2.c:72, MAP_EVENTS[0]
+     * Tick — the game-boot event); map0_s00's overlay binds MAP_INFOS
+     * [MapType_THR]; the camera x in [-6.4,-5.2], z in [149,158] m ->
+     * cell (-1,3) -> THRFF03 (world_map.c ConvertHexToS8). */
+    { "OPEN.DMS", "THRFF03", "map0_s00_2.c:72 -> THR cell (-1,3)" },
+};
+
+/* the row count of the browser's fixed part: the PRESETS header + 21
+ * presets + the PAIRS header + SH_PAIR_COUNT pairs. The CUTSCENES
+ * section (when the search paths carry any .DMS) appends one more header
+ * + one row per file — live_menu_rows() computes the live total. */
+#define SH_MENU_BASE_ROWS (21 + SH_PAIR_COUNT + 2)
+
+/* the browser's TOTAL row count: the fixed part + the CUTSCENES section
+ * (skipped entirely when no .DMS was found — the browser stays the v9
+ * form for a DMS-less checkout). Used by the draw here AND the K_UP/
+ * K_DOWN/K_ENTER/K_D0..9 clamps in sh1_main.c's live_action. */
+static int live_menu_rows(const LiveApp *A) {
+    return SH_MENU_BASE_ROWS +
+           (A->cutDmsCount > 0 ? 1 + A->cutDmsCount : 0);
+}
+
+/* the authored-room record for a .DMS name (case-insensitive; NULL when
+ * the rip's authoring cell is not on record) */
+static const ShCutRoomInfo *sh_cutscene_room_of(const char *dmsName) {
+    if (!dmsName) return NULL;
+    for (size_t i = 0; i < sizeof(SH_CUTSCENE_ROOMS) /
+                        sizeof(SH_CUTSCENE_ROOMS[0]); i++) {
+        const char *a = SH_CUTSCENE_ROOMS[i].dms, *b = dmsName;
+        for (;;) {
+            if (tolower((unsigned char)*a) != tolower((unsigned char)*b))
+                break;
+            if (!*a) return &SH_CUTSCENE_ROOMS[i];
+            a++; b++;
+        }
+    }
+    return NULL;
+}
+
 /* ---- tiny 8x8 text blitter (clipped, no allocation) ----------------- */
 static void hud_glyph(Frame *fb, int x, int y, int ch,
                       unsigned fr, unsigned fg, unsigned fbv) {
@@ -217,28 +265,32 @@ static void live_draw_overlay(LiveApp *A) {
         }
         y += 14;
 
-        /* rows: 21 presets then 24 pairs (+2 section headers) */
-        #define SH_MENU_ROWS (21 + SH_PAIR_COUNT + 2)
+        /* rows: 21 presets then 24 pairs then the CUTSCENES (+2..3 headers) */
+        int totalRows = live_menu_rows(A);
         int rowH = 10;
         int visRows = (fb->h - 8 - 12 - 14 - 10 - 14) / rowH;
         if (visRows < 8) visRows = 8;
-        if (visRows > SH_MENU_ROWS) visRows = SH_MENU_ROWS;
-        int sel = clampi(A->menuSel, 0, SH_MENU_ROWS - 1);
+        if (visRows > totalRows) visRows = totalRows;
+        int sel = clampi(A->menuSel, 0, totalRows - 1);
         if (sel < A->menuScroll) A->menuScroll = sel;
         if (sel >= A->menuScroll + visRows) A->menuScroll = sel - visRows + 1;
-        A->menuScroll = clampi(A->menuScroll, 0, SH_MENU_ROWS - visRows);
+        A->menuScroll = clampi(A->menuScroll, 0, totalRows - visRows);
         int top = A->menuScroll;
         int rowCols = native ? 37 : 68;    /* highlight bar width      */
 
-        for (int r = top; r < top + visRows && r < SH_MENU_ROWS; r++) {
+        for (int r = top; r < top + visRows && r < totalRows; r++) {
             int ry = y + (r - top) * rowH;
             int isSel = (r == sel);
-            if (r == 0 || r == 21 + 1) {   /* section headers */
+            if (r == 0 || r == 21 + 1 || r == SH_MENU_BASE_ROWS) {
+                /* section headers */
                 const char *s = (r == 0)
                     ? (native ? "-- PRESETS 0..20 Gfx_MapEnvSet(k,k) --"
                               : "-- PRESETS 0..20 (single-pair Gfx_MapEnvSet(k,k)) ----")
-                    : (native ? "-- AUTHENTIC PAIRS (call sites) --------"
-                              : "-- AUTHENTIC PAIRS (decomp call sites) ----------------");
+                    : (r == 21 + 1)
+                    ? (native ? "-- AUTHENTIC PAIRS (call sites) --------"
+                              : "-- AUTHENTIC PAIRS (decomp call sites) ----------------")
+                    : (native ? "-- CUTSCENES (.DMS; Z toggles) -------"
+                              : "-- CUTSCENES — the .DMS camera tracks (Z toggles) ------");
                 hud_text(fb, 12, ry, s, 128, 176, 255);
                 continue;
             }
@@ -276,7 +328,7 @@ static void live_draw_overlay(LiveApp *A) {
                             q[2] = (unsigned char)(255 - q[2]);
                         }
                 }
-            } else {
+            } else if (r < SH_MENU_BASE_ROWS) {
                 int e = r - 21 - 2;
                 const ShPairInfo *pr = &SH_PAIR_LIST[e];
                 if (native) {
@@ -288,6 +340,36 @@ static void live_draw_overlay(LiveApp *A) {
                 }
                 hud_text(fb, 12, ry, line,
                          isSel ? 0 : 200, isSel ? 0 : 224, isSel ? 0 : 255);
+                if (isSel) {
+                    for (int px = 12; px < 12 + 8 * rowCols && px < fb->w - 12; px++)
+                        for (int gy = 0; gy < 8; gy++) {
+                            int py = ry + gy;
+                            if (py < 0 || py >= fb->h || px < 0 || px >= fb->w) continue;
+                            unsigned char *q = fb->rgb + ((size_t)py * fb->w + px) * 3;
+                            q[0] = (unsigned char)(255 - q[0]);
+                            q[1] = (unsigned char)(255 - q[1]);
+                            q[2] = (unsigned char)(255 - q[2]);
+                        }
+                }
+            } else {
+                /* W95-P4b: the CUTSCENES rows — play <name>.DMS on the
+                 * booted room (Enter arms through the same path as the Z
+                 * key / --cutscene-mode). The authored-room marking comes
+                 * from SH_CUTSCENE_ROOMS (the W93-D cell derivation). */
+                int e = r - SH_MENU_BASE_ROWS - 1;
+                const ShCutRoomInfo *ri =
+                    sh_cutscene_room_of(A->cutDmsNames[e]);
+                if (native) {
+                    snprintf(line, sizeof(line), "%s%-13s %s",
+                             isSel ? ">" : " ", A->cutDmsNames[e],
+                             ri ? ri->room : "this room");
+                } else {
+                    snprintf(line, sizeof(line), "%splay %-13s on this room  %s",
+                             isSel ? ">" : " ", A->cutDmsNames[e],
+                             ri ? ri->cite : "(authored room unknown)");
+                }
+                hud_text(fb, 12, ry, line,
+                         isSel ? 0 : 128, isSel ? 0 : 255, isSel ? 0 : 128);
                 if (isSel) {
                     for (int px = 12; px < 12 + 8 * rowCols && px < fb->w - 12; px++)
                         for (int gy = 0; gy < 8; gy++) {
@@ -353,6 +435,46 @@ static void live_draw_overlay(LiveApp *A) {
             b = k;
     }
     int e0 = (a >= 0 && b >= 0) ? live_pair_entry_of(a, b) : -1;
+    /* W95-P4b: the CUTSCENE status line (name, t, rate, chara) — drawn
+     * only while the cutscene player is armed (A->ovr.cut). The state
+     * reads are the player's own: the g_Cutscene_Timer (Q19.12 playback
+     * frames -> seconds at the DMS's own 30 frames/s timeline), the
+     * Q12(rate) playback rate, and the live chara instances (sh1_anm.c). */
+    char cutNm[16];      /* the file NAME ("OPEN.DMS")                  */
+    char cutLineN[96];   /* the native <= 39-col form (the buffer holds
+                          * the %g worst case; the 40-col grid clips)   */
+    char cutLineF[192];  /* the full-width form                          */
+    cutNm[0] = cutLineN[0] = cutLineF[0] = 0;
+    if (A->ovr.cut) {
+        const Sh1Dms *d = &g_cutPlayer.dms;
+        const char *base = strrchr(d->path, '/');
+        #ifdef _WIN32
+        { const char *bs = strrchr(d->path, '\\');
+          if (bs && (!base || bs > base)) base = bs; }
+        #endif
+        base = base ? base + 1 : d->path;
+        snprintf(cutNm, sizeof(cutNm), "%.15s", base);
+        double cutT = (double)g_cutPlayer.timerQ12 / 4096.0 / 30.0;
+        double cutTot = (double)d->totalFrames / 30.0;
+        double cutRate = (double)g_cutPlayer.rateQ12 / 4096.0;
+        const char *cutCh = "none";
+        char cutChBuf[40];
+        if (g_anmInstCount > 0) {
+            const char *n0 = g_anmInsts[0].c->name;
+            snprintf(cutChBuf, sizeof(cutChBuf), "%.24s%s", n0,
+                     g_anmInstCount > 1 ? "+" : "");
+            cutCh = cutChBuf;
+        }
+        snprintf(cutLineN, sizeof(cutLineN), "CUT %.9s t%5.1f x%g %s",
+                 cutNm, cutT, cutRate, cutCh);
+        const ShCutRoomInfo *ri = sh_cutscene_room_of(cutNm);
+        snprintf(cutLineF, sizeof(cutLineF),
+                 "cutscene %s  t %.2f / %.2f s (DMS timeline)  rate x%g"
+                 "  chara %s%s%s%s",
+                 cutNm, cutT, cutTot, cutRate, cutCh,
+                 ri ? "  [authored: " : "",
+                 ri ? ri->room : "", ri ? "]" : "");
+    }
     if (native) {
         /* ---- compact 40-column layout (native 320x224): every line
          * <= 39 chars, the engine's own on-screen text density. The
@@ -391,19 +513,27 @@ static void live_draw_overlay(LiveApp *A) {
         snprintf(c5, sizeof(c5), "TAB menu H hud Y r2 %c + arrows",
                  A->r2.viewKey);
         int wMax = 0;
-        const char *ls[5] = { c1, c2, c3, c4, c5 };
-        for (int i = 0; i < 5; i++) {
+        const char *ls[6] = { cutLineN, c1, c2, c3, c4, c5 };
+        for (int i = 0; i < 6; i++) {
+            if (!ls[i][0]) continue;   /* the absent cutscene line      */
             int w = 8 * (int)strlen(ls[i]);
             if (w > wMax) wMax = w;
         }
         int panelW = wMax + 16;
         if (panelW > fb->w - 8) panelW = fb->w - 8;
-        hud_panel(fb, 4, 4, panelW, 62);
-        hud_text(fb, 12, 9,  c1, 255, 224, 128);
-        hud_text(fb, 12, 20, c2, 224, 224, 232);
-        hud_text(fb, 12, 31, c3, 224, 224, 232);
-        hud_text(fb, 12, 42, c4, 200, 255, 200);
-        hud_text(fb, 12, 53, c5, 150, 150, 158);
+        hud_panel(fb, 4, 4, panelW, cutLineN[0] ? 73 : 62);
+        {   /* W95-P4b: the cutscene line leads the panel when armed    */
+            int yy = 9;
+            if (cutLineN[0]) {
+                hud_text(fb, 12, yy, cutLineN, 128, 255, 128);
+                yy += 11;
+            }
+            hud_text(fb, 12, yy, c1, 255, 224, 128); yy += 11;
+            hud_text(fb, 12, yy, c2, 224, 224, 232); yy += 11;
+            hud_text(fb, 12, yy, c3, 224, 224, 232); yy += 11;
+            hud_text(fb, 12, yy, c4, 200, 255, 200); yy += 11;
+            hud_text(fb, 12, yy, c5, 150, 150, 158);
+        }
         return;
     }
 
@@ -421,13 +551,19 @@ static void live_draw_overlay(LiveApp *A) {
              A->r2.active ? "VIEW" : (A->r2.returning ? "RET " : "off "),
              (double)A->r2.headYaw * 360.0 / 4096.0,
              (double)A->r2.headPitch * 360.0 / 4096.0);
-    int w1 = 8 * (int)strlen(l1), w2 = 8 * (int)strlen(l2);
-    int panelW = (w1 > w2 ? w1 : w2) + 16;
+    int w1 = 8 * (int)strlen(l1), w2 = 8 * (int)strlen(l2),
+        w0 = 8 * (int)strlen(cutLineF);
+    int panelW = (w1 > w2 ? w1 : w2);
+    if (w0 > panelW) panelW = w0;
+    panelW += 16;
     if (panelW > fb->w - 8) panelW = fb->w - 8;
-    hud_panel(fb, 4, 4, panelW, 38);
+    hud_panel(fb, 4, 4, panelW, cutLineF[0] ? 49 : 38);
     hud_text(fb, 12, 9,  l1, 255, 224, 128);
     hud_text(fb, 12, 20, l2, 224, 224, 232);
-    hud_text(fb, 12, 31, "Tab mode-browser   [ ] presets   , . pairs   H hide   Y r2 view",
+    if (cutLineF[0])
+        hud_text(fb, 12, 31, cutLineF, 128, 255, 128);   /* W95-P4b */
+    hud_text(fb, 12, cutLineF[0] ? 42 : 31,
+             "Tab mode-browser   [ ] presets   , . pairs   Z cutscene   H hide   Y r2 view",
              150, 150, 158);
 }
 

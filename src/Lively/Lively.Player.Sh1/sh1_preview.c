@@ -1,21 +1,3 @@
-/* w8-audit (D5-1): in LIVELY_PLAYER builds stdout IS the JSON IPC wire
- * (the C# host tolerates non-JSON lines by logging them, but the seam's
- * own contract — see the printf-silencing reroute — is a CLEAN wire).
- * The live_* helpers sit BELOW this block (the REALTIME PREVIEW region
- * this file carries since the W87-c resync made sh1_preview.c its own
- * TU, the PoC layout), so their printf chatter compiles SILENT here:
- * lp_wndproc routes the light keys straight into user_light_nudge/
- * user_light_aim, whose "[userlight]" printfs (and the [env]/[r2view]
- * peers on the live paths) must never hit the pipe. Silence printf from
- * the top of the live helper region in LIVELY builds only; the plain
- * CLI's terminal output is untouched (LIVELY-only guard — the plain
- * build strips this whole block, keeping the TU byte-identical to the
- * PoC's preprocessed form).                                            */
-#ifdef LIVELY_PLAYER
-#define printf(...) ((void)0)   /* chatter silenced; stderr untouched    */
-#endif
-
-/* ==================================================================== */
 /* ==================================================================== */
 /* REALTIME PREVIEW — live window, engine renderer driven by wall clock  */
 /*                                                                      */
@@ -69,6 +51,20 @@ typedef struct {
                               * -> the per-tick ZONE read (the verbatim
                               * near-road scan at the camera position)
                               * owns it — the zone-driven default        */
+    /* ---- W95-P4b: the CUTSCENE MODE state (the Z key + the Tab browser's
+     * CUTSCENES rows + --cutscene-mode). cutDmsNames/cutDmsPaths: the .DMS
+     * files found in the --cutscene search paths (input/anim, input, the
+     * booted GLB's own dir — the ANM sibling's candidate set, sh1_anm.c),
+     * enumerated once at the live boot, deduped by name, sorted. The armed
+     * state itself is NOT here: it is A->ovr.cut (== &g_cutPlayer when
+     * armed) — the runtime toggle flips that pointer, exactly the field
+     * the --cutscene boot sets. */
+    char cutDmsNames[32][24];   /* "OPEN.DMS" (the file NAME only)          */
+    char cutDmsPaths[32][600];  /* the resolved path (the arm's input)      */
+    int  cutDmsCount;           /* <= 32 (the search paths here carry 1)     */
+    int  cutDmsSel;            /* the Z-key/browser selection within the
+                                 * list (default 0 — OPEN.DMS, the boot
+                                 * cutscene)                               */
 } LiveApp;
 
 /* W82 (camsys): the per-tick camera runtime (sh1_vcam.c, included after
@@ -104,7 +100,10 @@ typedef enum {
     /* v49 (task 3): the runtime USER LIGHT — camera-like movement + aim */
     K_LFWD, K_LBACK, K_LLEFT, K_LRIGHT, K_LUP, K_LDOWN,
     K_LPITUP, K_LPITDN, K_LYAWL, K_LYAWR,
-    K_X           /* W95: the ambient bed audio mute toggle */
+    K_X,          /* W95: the ambient bed audio mute toggle */
+    K_Z           /* W95-P4b: the cutscene mode toggle (Z arms/disarms the
+                   * DMS cutscene player on the current room — the same arm
+                   * path as --cutscene; C is taken by K_LDOWN) */
 } LiveKey;
 
 /* v20 — THE ENGINE 30 Hz TICK LOCKSTEP (the night+flashlight FLICKER fix).

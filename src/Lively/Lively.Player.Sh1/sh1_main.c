@@ -141,6 +141,238 @@ static void user_light_aim(int axis, float d) {
            g_userLightRot[0], g_userLightRot[1]);
 }
 
+#ifndef _WIN32
+#include <dirent.h>   /* W95-P4b: the .DMS enumeration (opendir/readdir)   */
+#endif
+
+/* ==================================================================== */
+/* W95-P4b — THE CUTSCENE MODE (the user-facing surface)                   */
+/* The engine's --cutscene machinery (src/sh1_dms.c: the DMS camera/actor  */
+/* track + the letterbox/fade frame, W80/W90b) is LANDED and gated — this  */
+/* block only exposes it: the --cutscene-mode NAME (the boot), the Z key   */
+/* (the runtime toggle on the CURRENT room), the Tab browser's CUTSCENES   */
+/* rows, and the playback keys (SPACE pause / L+R scrub / UP+DOWN rate —  */
+/* all composing with the existing live_action paths). Every arm routes   */
+/* through cutscene_arm_loaded() — the --cutscene boot block's own         */
+/* sequence, factored verbatim — so a --cutscene-mode boot renders         */
+/* BYTE-IDENTICAL to --cutscene (the tools/tests/cutscene_mode_test.py    */
+/* gate).                                                                  */
+/* ==================================================================== */
+
+/* the pre-arm fixed-camera state (the runtime disarm's restore: a Z-off   */
+/* returns to the --cam override or the camdat track exactly as booted)   */
+static int g_cutPrevUseFixed = 0;
+
+/* the GLB dir of the booted room (captured at the cutscene-name          */
+/* resolution, BEFORE the W72 owned-GLB-path free; the CUTSCENES search   */
+/* path + the browser enumeration read it at the LiveApp init)            */
+static char g_cutGlbDir[512] = ".";
+
+/* case-insensitive name compare (the browser list's dedupe + sort; the   */
+/* rip's own file names vary in case)                                     */
+static int sh1_cut_cicmp(const char *a, const char *b) {
+    while (*a && *b) {
+        int ca = tolower((unsigned char)*a), cb = tolower((unsigned char)*b);
+        if (ca != cb) return ca - cb;
+        a++; b++;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
+/* the dir part of a GLB path ("." when bare — the CWD candidates are     */
+/* relative anyway)                                                        */
+static void sh1_cutscene_dir_of(char *out, size_t cap, const char *glbPath) {
+    snprintf(out, cap, "%s", glbPath && glbPath[0] ? glbPath : ".");
+    char *slash = strrchr(out, '/');
+    #ifdef _WIN32
+    { char *bs = strrchr(out, '\\'); if (bs && (!slash || bs > slash)) slash = bs; }
+    #endif
+    if (slash) *slash = 0;
+    else snprintf(out, cap, ".");
+}
+
+/* W95-P4b: the DMS NAME resolution — the --cutscene file search paths,
+ * the ANM sibling's own candidate set (sh1_anm.c: the {input/anim, input,
+ * the GLB's dir} probes): the raw arg first (a direct open — every        */
+/* existing --cutscene path argument behaves exactly as before), then the */
+/* candidates. Returns 1 with the resolved path in out; 0 = not found.    */
+static int sh1_cutscene_name_resolve(char *out, size_t cap,
+                                     const char *name, const char *glbDir) {
+    if (!name || !name[0]) return 0;
+    FILE *f = fopen(name, "rb");
+    if (f) { fclose(f); snprintf(out, cap, "%s", name); return 1; }
+    const char *cands[3] = { "input/anim", "input",
+                             glbDir[0] ? glbDir : "." };
+    for (int c = 0; c < 3; c++) {
+        char cand[600];
+        snprintf(cand, sizeof(cand), "%s/%s", cands[c], name);
+        FILE *g = fopen(cand, "rb");
+        if (g) { fclose(g); snprintf(out, cap, "%s", cand); return 1; }
+    }
+    return 0;
+}
+
+/* the ONE arm sequence — the --cutscene boot block's own (factored        */
+/* verbatim at W95-P4b; the boot block, the Z key, the browser Enter and  */
+/* --cutscene-mode ALL land here, so the armed state is identical by       */
+/* construction: the player init at the session's rate, the letterbox +   */
+/* fade-in (the map driver's case-0 sequence), the camera override).     */
+static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
+                                int dynamics) {
+    /* the disarm restore is captured on the FIRST arm only (a browser    */
+    /* re-arm mid-cutscene keeps the original pre-arm camera)             */
+    if (!ovr->cut) g_cutPrevUseFixed = ovr->useFixed;
+    sh1_dms_player_init(&g_cutPlayer, rate);
+    sh1_cutscene_ui_reset();
+    sh1_cutscene_event_fade_cmd(1, 1, 3 /*CutsceneBorders*/, 0);
+    sh1_screen_fade_start(1, 1, 0);
+    if (ovr->useFixed)
+        printf("note: --cutscene overrides --cam/--fixcam\n");
+    ovr->cutDynamics = dynamics;
+    ovr->useFixed = 1;
+    ovr->cut = &g_cutPlayer;
+    printf("cutscene: camera track active, rate %.6g playback frames / s "
+            "(total %.2f s wall)%s\n", rate,
+            g_cutPlayer.dms.totalFrames / 30.0 / rate,
+            dynamics ? ", dynamics (cam_mv_prm_user/deflt_watch, "
+            "warp first tick only)" : "");
+}
+
+/* the runtime arm (the Z key / the browser rows): load the file into the
+ * singleton player (freeing any prior), pair the DMS chara records when
+ * actors are live (the --chara boot block's own call), then the ONE arm
+ * above. The rate carries the session's own (the boot --cutscene-rate or
+ * the UP/DOWN runtime choice; 1.0 before the first arm). A failed load is
+ * the graceful no-op (a warning, the session keeps its camera).          */
+static int live_cutscene_arm(LiveApp *A, const char *path, const char *name) {
+    if (!path || !path[0]) return 0;
+    if (g_cutPlayer.dms.buf)
+        sh1_dms_free(&g_cutPlayer.dms);
+    if (!sh1_dms_load(&g_cutPlayer.dms, path)) {
+        printf("[cutscene] %s: not playable (the load refused) — keeping "
+               "the current camera\n", name);
+        return 0;
+    }
+    if (g_anmInstCount > 0)
+        sh1_chara_bind_dms(&g_cutPlayer.dms);
+    double rate = g_cutPlayer.rateQ12 > 0
+        ? (double)g_cutPlayer.rateQ12 / 4096.0 : 1.0;
+    cutscene_arm_loaded(&A->ovr, rate, A->ovr.cutDynamics);
+    return 1;
+}
+
+/* the runtime disarm: the documented mode-leave (sh1_cutscene_ui_reset —
+ * border -> None, fade -> None, both machines' Reset flows) + the camera
+ * back to the pre-arm state (the --cam override / the camdat track). The
+ * chara actors fall back to their charaSpawns automatically (the DMS TRS
+ * read is gated on the cut pointer, sh1_chara_tick).                      */
+static void live_cutscene_disarm(LiveApp *A) {
+    sh1_cutscene_ui_reset();
+    A->ovr.cut = NULL;
+    A->ovr.useFixed = g_cutPrevUseFixed;
+    printf("[cutscene] disarmed — camera back to %s\n",
+           A->ovr.useFixed ? "the fixed --cam/--fixcam override" :
+                             "the camdat track");
+}
+
+/* the Z key: toggle the cutscene mode on the CURRENT room — arm the      */
+/* selected .DMS of the browser list (the default 0 = OPEN.DMS, the boot  */
+/* cutscene; the camera override is absolute, a mismatched room still     */
+/* flies the authored path), or disarm.                                    */
+static void live_cutscene_toggle(LiveApp *A) {
+    if (A->ovr.cut) { live_cutscene_disarm(A); return; }
+    if (A->cutDmsCount <= 0) {
+        printf("[cutscene] no .DMS found (searched input/anim, input, the "
+               "GLB dir) — nothing to arm\n");
+        return;
+    }
+    int e = clampi(A->cutDmsSel, 0, A->cutDmsCount - 1);
+    A->cutDmsSel = e;
+    live_cutscene_arm(A, A->cutDmsPaths[e], A->cutDmsNames[e]);
+}
+
+/* W95-P4b: the runtime scrub — the same ±1 s the track clock gets        */
+/* (live_action's K_LEFT/K_RIGHT), applied to the DMS's own Q19.12        */
+/* playback-frame timer: 1 s of wall time = rate playback frames =        */
+/* rateQ12 Q12 frames (the g_Cutscene_Timer's own accumulation law,       */
+/* sh1_dms_player_step's DMS_Q12_MULT_PRECISE(dt, rate)). Clamped to      */
+/* [0, end] with the end flag re-derived — the boot's own MIN(timer, end) */
+/* clamp; a backward scrub clears it (the letterbox retract re-arms if    */
+/* the end is reached again).                                             */
+static void sh1_dms_scrub(Sh1DmsPlayer *p, double dirS) {
+    int32_t end = DMS_Q12(p->dms.totalFrames);
+    p->timerQ12 += (int32_t)(dirS * (double)p->rateQ12);
+    if (p->timerQ12 >= end) { p->timerQ12 = end; p->ended = 1; }
+    if (p->timerQ12 < 0) p->timerQ12 = 0;
+    if (p->timerQ12 < end) p->ended = 0;
+}
+
+/* ---- the CUTSCENES list (the search paths' .DMS inventory) ------------ */
+
+/* the .DMS extension test (case-insensitive) */
+static int sh1_cut_is_dms(const char *s) {
+    size_t n = strlen(s);
+    return n >= 5 &&
+           tolower((unsigned char)s[n - 4]) == '.' &&
+           tolower((unsigned char)s[n - 3]) == 'd' &&
+           tolower((unsigned char)s[n - 2]) == 'm' &&
+           tolower((unsigned char)s[n - 1]) == 's';
+}
+
+/* add one found file: deduped by name (the FIRST search path wins), kept
+ * sorted by name (a stable browser); capped at the LiveApp list.         */
+static void live_cutscene_add(LiveApp *A, const char *dir, const char *name) {
+    int cap = (int)(sizeof(A->cutDmsNames) / sizeof(A->cutDmsNames[0]));
+    if (A->cutDmsCount >= cap) return;
+    size_t n = strlen(name);
+    if (n >= sizeof(A->cutDmsNames[0])) return;
+    for (int i = 0; i < A->cutDmsCount; i++)
+        if (!sh1_cut_cicmp(A->cutDmsNames[i], name)) return;   /* a dup    */
+    int pos = A->cutDmsCount;
+    for (int i = 0; i < A->cutDmsCount; i++)
+        if (sh1_cut_cicmp(name, A->cutDmsNames[i]) < 0) { pos = i; break; }
+    memmove(A->cutDmsNames[pos + 1], A->cutDmsNames[pos],
+            (size_t)(A->cutDmsCount - pos) * sizeof(A->cutDmsNames[0]));
+    memmove(A->cutDmsPaths[pos + 1], A->cutDmsPaths[pos],
+            (size_t)(A->cutDmsCount - pos) * sizeof(A->cutDmsPaths[0]));
+    snprintf(A->cutDmsNames[pos], sizeof(A->cutDmsNames[0]), "%s", name);
+    snprintf(A->cutDmsPaths[pos], sizeof(A->cutDmsPaths[0]), "%s/%s",
+             dir, name);
+    A->cutDmsCount++;
+}
+
+/* enumerate one search dir (the resolver's own candidate order: the      */
+/* input/anim rip folder, then input/, then the booted GLB's dir)          */
+static void live_cutscene_scan_dir(LiveApp *A, const char *dir) {
+#ifndef _WIN32
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (sh1_cut_is_dms(e->d_name))
+            live_cutscene_add(A, dir, e->d_name);
+    }
+    closedir(d);
+#else
+    char pat[600];
+    snprintf(pat, sizeof(pat), "%s/*.DMS", dir);   /* Win32: case-insens. */
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (sh1_cut_is_dms(fd.cFileName))
+            live_cutscene_add(A, dir, fd.cFileName);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#endif
+}
+
+static void live_cutscene_scan(LiveApp *A) {
+    live_cutscene_scan_dir(A, "input/anim");
+    live_cutscene_scan_dir(A, "input");
+    live_cutscene_scan_dir(A, g_cutGlbDir[0] ? g_cutGlbDir : ".");
+}
+
 static int live_action(LiveApp *A, LiveKey k, int down) {
     /* --- the R2 (self) view held keys: tracked on BOTH edges —
      * the engine reads buttonFlags.held every tick (vcPreSetDataInVC_WORK) */
@@ -205,6 +437,14 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
                                       * target instead of snapping (the
                                       * fresh-session boot site does this) */
         g_userLightLineT = 0.0;       /* v49: the LINE light restarts too    */
+        /* W95-P4b: the cutscene timer restarts too (the restart ==
+         * fresh-session contract — a booted --cutscene replays from its
+         * frame 0; the player init's own timer/ended reset, the loaded
+         * file and the Q12 rate untouched)                              */
+        if (A->ovr.cut) {
+            g_cutPlayer.timerQ12 = 0;
+            g_cutPlayer.ended = 0;
+        }
         /* v41-ENGFX bug 3a: the room-reload weather sync — the engine's
          * WeatherParticle_SystemUpdate case 0 / NO_VALUE arm (particle.c:
          * 396-418, run at every map load): 800DD598 = 0, g_SysWork.field_234A
@@ -430,8 +670,17 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         break;
     case K_PLUS:  if (A->play.speed < 8.0)    A->play.speed *= 2.0; break;
     case K_MINUS: if (A->play.speed > 0.125)  A->play.speed *= 0.5; break;
-    case K_LEFT:  A->play.t = A->play.t > 1.0 ? A->play.t - 1.0 : 0.0; break;
-    case K_RIGHT: A->play.t += 1.0; break;
+    case K_LEFT:  A->play.t = A->play.t > 1.0 ? A->play.t - 1.0 : 0.0;
+        /* W95-P4b: the cutscene timer scrubs with the same ±1 s (the
+         * g_Cutscene_Timer's own Q12 frames-per-second law; pure — the
+         * apply re-samples even while paused). This case is reached
+         * only when the R2 view is NOT engaged (the pan branch above
+         * returns early), exactly the track-scrub contract.          */
+        if (A->ovr.cut) sh1_dms_scrub(&g_cutPlayer, -1.0);
+        break;
+    case K_RIGHT: A->play.t += 1.0;
+        if (A->ovr.cut) sh1_dms_scrub(&g_cutPlayer, +1.0);   /* W95-P4b */
+        break;
     case K_N:
         /* NIGHT SEQUENCE — INSTANT slot swap (engine behavior; the smooth
          * blend driver is the load-screen path only). N cycles through the
@@ -571,11 +820,13 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
     /* ================= v9: WORLD-MODE SELECTION ===================== */
     case K_TAB:
         /* toggle the on-screen mode browser (all 21 presets + the 24
-         * authentic pairs); the menu draws AFTER render_frame, so the
-         * engine render underneath is untouched                          */
+         * authentic pairs + the CUTSCENES rows); the menu draws AFTER
+         * render_frame, so the engine render underneath is untouched  */
         A->menuOpen ^= 1;
-        printf("[modes] browser %s — %d preset rows + %d authentic pairs\n",
-               A->menuOpen ? "OPEN" : "closed", 21, SH_PAIR_COUNT);
+        printf("[modes] browser %s — %d preset rows + %d authentic pairs"
+               "%s\n",
+               A->menuOpen ? "OPEN" : "closed", 21, SH_PAIR_COUNT,
+               A->cutDmsCount > 0 ? " + the CUTSCENES rows" : "");
         break;
     case K_LBRK:
     case K_RBRK:
@@ -607,21 +858,48 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         printf("[modes] HUD %s\n", A->hudOn ? "ON" : "OFF");
         break;
     case K_UP:
-        if (A->menuOpen) A->menuSel = clampi(A->menuSel - 1, 0, 21 + SH_PAIR_COUNT + 1);
+        if (A->menuOpen)
+            A->menuSel = clampi(A->menuSel - 1, 0, live_menu_rows(A) - 1);
+        else if (A->ovr.cut) {
+            /* W95-P4b: the cutscene RATE ladder Up (0.5 -> 1 -> 2 x —
+             * the --cutscene-rate scale, the Q12(rate) write the boot's
+             * own init performs; reached only when the R2 view is not
+             * engaged, the arrows-as-pan branch above)                  */
+            double r = (double)g_cutPlayer.rateQ12 / 4096.0;
+            r = r < 0.75 ? 1.0 : (r < 1.5 ? 2.0 : r);
+            g_cutPlayer.rateQ12 = (int32_t)(r * (double)(1 << DMS_Q12_SHIFT));
+            printf("[cutscene] rate x%g (the --cutscene-rate scale)\n", r);
+        }
         break;
     case K_DOWN:
-        if (A->menuOpen) A->menuSel = clampi(A->menuSel + 1, 0, 21 + SH_PAIR_COUNT + 1);
+        if (A->menuOpen)
+            A->menuSel = clampi(A->menuSel + 1, 0, live_menu_rows(A) - 1);
+        else if (A->ovr.cut) {
+            /* W95-P4b: the rate ladder Down (2 -> 1 -> 0.5 x)            */
+            double r = (double)g_cutPlayer.rateQ12 / 4096.0;
+            r = r > 1.5 ? 1.0 : (r > 0.75 ? 0.5 : r);
+            g_cutPlayer.rateQ12 = (int32_t)(r * (double)(1 << DMS_Q12_SHIFT));
+            printf("[cutscene] rate x%g (the --cutscene-rate scale)\n", r);
+        }
         break;
     case K_ENTER:
         /* apply the selected browser row: rows 1..21 = single presets,
-         * rows 23.. = authentic pairs (row 0 / 22 are section headers)  */
+         * rows 23.. = authentic pairs (row 0 / 22 are section headers),
+         * the CUTSCENES rows (after the third header) arm the .DMS on
+         * the booted room — the SAME arm path as the Z key.           */
         if (A->menuOpen) {
-            int sel = clampi(A->menuSel, 0, 21 + SH_PAIR_COUNT + 1);
+            int sel = clampi(A->menuSel, 0, live_menu_rows(A) - 1);
             if (sel >= 1 && sel <= 21)
                 live_apply_preset(A, sel - 1, "browser Enter");
-            else if (sel >= 23)
+            else if (sel < SH_MENU_BASE_ROWS)
                 live_apply_pair(A, sel - 23, "browser Enter");
-            /* header rows (0 / 22): nothing */
+            else if (A->cutDmsCount > 0) {
+                int e = clampi(sel - SH_MENU_BASE_ROWS - 1, 0,
+                               A->cutDmsCount - 1);
+                A->cutDmsSel = e;
+                live_cutscene_arm(A, A->cutDmsPaths[e], A->cutDmsNames[e]);
+            }
+            /* header rows (0 / 22 / the CUTSCENES header): nothing */
         }
         break;
     case K_D0: case K_D1: case K_D2: case K_D3: case K_D4:
@@ -630,7 +908,7 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         if (A->menuOpen) {
             int digit = (k >= K_D0 && k <= K_D9) ? (int)(k - K_D0) : 0;
             int row = 1 + digit;                 /* preset row for digit  */
-            A->menuSel = clampi(row, 0, 21 + SH_PAIR_COUNT + 1);
+            A->menuSel = clampi(row, 0, live_menu_rows(A) - 1);
             live_apply_preset(A, digit, "browser digit");
         }
         break;
@@ -643,6 +921,13 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         else fprintf(stderr, "failed to write %s\n", fn);
         break;
     }
+    case K_Z:
+        /* W95-P4b: the CUTSCENE MODE toggle — arm the selected .DMS of
+         * the browser list on the CURRENT room (the same arm as
+         * --cutscene / --cutscene-mode / the browser Enter), or disarm
+         * back to the booted camera. */
+        live_cutscene_toggle(A);
+        break;
     case K_R2TOGGLE:
         /* the options-screen "Extra View Mode" toggle (Self_View ON/OFF):
          * the feature gate for the R2 view (settings_reset semantics). */
@@ -816,6 +1101,7 @@ static LRESULT CALLBACK live_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         case 'B':         k = K_B;     break;  /* v4: snow        */
         case 'P':         k = K_P;     break;
         case 'X':         k = K_X;     break;  /* W95: audio mute */
+        case 'Z':         k = K_Z;     break;  /* W95-P4b: cutscene mode */
         case 'D':         k = K_D;     break;  /* v15: dither */
         case 'N':         k = K_N;     break;  /* v4: night       */
         case 'S':         k = K_S;     break;
@@ -985,6 +1271,7 @@ static LiveKey sdl_key(const unsigned char *ev) {
     if (sym == 'b' || sym == 'B') return K_B;   /* v4: snow (moved from N)  */
     if (sym == 'p' || sym == 'P') return K_P;
     if (sym == 'x' || sym == 'X') return K_X;   /* W95: audio mute */
+    if (sym == 'z' || sym == 'Z') return K_Z;   /* W95-P4b: cutscene mode */
     if (sym == 'd' || sym == 'D') return K_D;   /* v15: dither */
     if (sym == 'n' || sym == 'N') return K_N;   /* v4: night sequence       */
     if (sym == 's' || sym == 'S') return K_S;
@@ -1080,8 +1367,65 @@ static int run_window_sdl(LiveApp *A, int winW, int winH) {
      * before/after frames; no engine math touched.                        */
     int rtTest = getenv("FOGPOC_RESTARTTEST") ? 1 : 0;
     int rtFired = 0;
+    /* W95-P4b test facility (FOGPOC_CUTTEST=1): the scripted key sequence
+     * Z-arm @10, SPACE pause @20, RIGHT scrub +1s @25, UP rate 2x @30,
+     * LEFT scrub -1s @35, SPACE unpause @40, TAB browser @50, Z disarm
+     * @70 — drives the REAL live_action path (the same code the window
+     * key events take) and prints the cutscene state transitions.
+     * Deterministic integration test of the interactive feature; no
+     * engine math touched. Pair with FOGPOC_HUDSNAP for the HUD/browser
+     * captures (the HUD line + the CUTSCENES rows).                     */
+    int cutTest = getenv("FOGPOC_CUTTEST") ? 1 : 0;
     while (!quit) {
         sh1_audio_tick();      /* W95: the ambient bed top-up (150 ms) */
+        if (cutTest) {
+            if (r2testN == 10 && !A->ovr.cut) {
+                live_action(A, K_Z, 1);
+                printf("[cuttest] frame 10: Z armed -> cut=%s timerQ12=%d "
+                       "rate=%gx\n", A->ovr.cut ? "ON" : "OFF",
+                       g_cutPlayer.timerQ12,
+                       (double)g_cutPlayer.rateQ12 / 4096.0);
+            }
+            if (r2testN == 20 && !A->play.paused) {
+                live_action(A, K_SPACE, 1);
+                printf("[cuttest] frame 20: SPACE -> paused=%d (the DMS "
+                       "timer holds)\n", A->play.paused);
+            }
+            if (r2testN == 25) {
+                int32_t before = g_cutPlayer.timerQ12;
+                live_action(A, K_RIGHT, 1);
+                printf("[cuttest] frame 25: RIGHT scrub -> timerQ12 %d -> %d "
+                       "(+1 s = +rateQ12 Q12 frames)\n", before,
+                       g_cutPlayer.timerQ12);
+            }
+            if (r2testN == 30) {
+                live_action(A, K_UP, 1);
+                printf("[cuttest] frame 30: UP -> rate %gx\n",
+                       (double)g_cutPlayer.rateQ12 / 4096.0);
+            }
+            if (r2testN == 35) {
+                int32_t before = g_cutPlayer.timerQ12;
+                live_action(A, K_LEFT, 1);
+                printf("[cuttest] frame 35: LEFT scrub -> timerQ12 %d -> %d\n",
+                       before, g_cutPlayer.timerQ12);
+            }
+            if (r2testN == 40 && A->play.paused) {
+                live_action(A, K_SPACE, 1);
+                printf("[cuttest] frame 40: SPACE -> paused=%d (resumed)\n",
+                       A->play.paused);
+            }
+            if (r2testN == 50 && !A->menuOpen) {
+                live_action(A, K_TAB, 1);
+                printf("[cuttest] frame 50: TAB -> browser open, %d DMS "
+                       "rows\n", A->cutDmsCount);
+            }
+            if (r2testN == 70 && A->ovr.cut) {
+                live_action(A, K_Z, 1);
+                printf("[cuttest] frame 70: Z disarmed -> cut=%s "
+                       "useFixed=%d (the pre-arm camera)\n",
+                       A->ovr.cut ? "ON" : "OFF", A->ovr.useFixed);
+            }
+        }
         if (rtTest && !rtFired && r2testN == 60) {
             rtFired = 1;
             double before = A->play.sessionT;
@@ -1168,7 +1512,7 @@ static int run_window_sdl(LiveApp *A, int winW, int winH) {
         live_pace(t0, A->maxFps > 0 ? 1.0 / A->maxFps : 0.0);
         double t1 = now_sec();
         frames++; statT += t1 - t0;
-        if (r2test || rtTest) r2testN++;
+        if (r2test || rtTest || cutTest) r2testN++;
         if (statT >= 0.25) {
             A->play.fps = (double)frames / statT;
             frames = 0; statT = 0;
@@ -1225,6 +1569,7 @@ static LiveKey x11_key(unsigned long keysym) {
     if (keysym == 'f' || keysym == 'F') return K_F;   /* v4: flashlight */
     if (keysym == 'm' || keysym == 'M') return K_M;   /* v4: fog         */
     if (keysym == 'x' || keysym == 'X') return K_X;   /* W95: audio mute */
+    if (keysym == 'z' || keysym == 'Z') return K_Z;   /* W95-P4b: cutscene mode */
     if (keysym == 'b' || keysym == 'B') return K_B;   /* v4: snow        */
     if (keysym == 'p' || keysym == 'P') return K_P;
     if (keysym == 'd' || keysym == 'D') return K_D; /* v15: dither */
@@ -3147,6 +3492,10 @@ int main(int argc, char **argv) {
      * ANIM folder .DMS camera/actor track read DIRECTLY (no SH1X schema change
      * — the design doc §2/§6 "the PoC operates directly here"). */
     const char *cutPath = NULL;       /* --cutscene FILE.DMS             */
+    const char *cutModeName = NULL;   /* W95-P4b: --cutscene-mode NAME —
+                                       * the runtime-toggle surface's boot
+                                       * form; resolved from the search
+                                       * paths into cutPath at the boot    */
     double cutRate = 1.0;             /* --cutscene-rate R (playback fr/s) */
     const char *cutDumpPath = NULL;   /* --cutscene-dump FILE.csv         */
     /* W90b — the cutscene frame's engine systems: the border/fade UI
@@ -4109,6 +4458,17 @@ int main(int argc, char **argv) {
              * port (src/sh1_dms.c). */
             cutPath = argv[++i];
         }
+        else if (!strcmp(a, "--cutscene-mode") && i + 1 < argc) {
+            /* W95-P4b: boot the CUTSCENE MODE — the runtime-toggle surface's
+             * boot form. The NAME is resolved from the --cutscene search
+             * paths (the raw path, then input/anim, input, the GLB dir —
+             * the ANM sibling's candidate set) and arms through the SAME
+             * boot block as --cutscene (the byte-identity is the
+             * tools/tests/cutscene_mode_test.py gate). A missing name is
+             * the GRACEFUL no-op: a warning, the room renders without a
+             * cutscene, exit 0 (the Z key's own not-found contract). */
+            cutModeName = argv[++i];
+        }
         else if (!strcmp(a, "--cutscene-rate") && i + 1 < argc) {
             /* the event-step rate knob: the engine's g_Cutscene_Timer +=
              * g_DeltaTime * Q12(rate) with the real drivers' per-step rates
@@ -4475,6 +4835,13 @@ int main(int argc, char **argv) {
                    "                   posTarget/lookAtTarget/projDist (fov = 2*atan(112/\n"
                    "                   projDist), SetGeomScreen semantics); --shot t=S /\n"
                    "                   --t scrub it. Overrides --cam/--fixcam\n"
+                   "  --cutscene-mode NAME  W95-P4b: boot the CUTSCENE MODE — the same\n"
+                   "                   arm as --cutscene with the NAME resolved from the\n"
+                   "                   search paths (the raw path, input/anim/, input/,\n"
+                   "                   the GLB dir). A missing name is a graceful no-op\n"
+                   "                   (a warning, exit 0). At runtime: Z toggles,\n"
+                   "                   SPACE pause, L/R scrub 1s, Up/Dn rate 0.5/1/2x,\n"
+                   "                   the Tab browser's CUTSCENES rows arm too\n"
                    "  --chara F.glb    W94-F2: render a chara GLB (glbs_chara/{HERO,AR,SRL,\n"
                    "                   COC}.glb) as a SKINNED ANM-animated actor (the verbatim\n"
                    "                   anim.c playback: src/sh1_anm.c). The ANM defaults to the\n"
@@ -4518,6 +4885,10 @@ int main(int argc, char **argv) {
                    "  ESC quit | SPACE pause | R restart | +/- speed x0.125..x8\n"
                    "  Left/Right scrub 1s | N night/nightmare cycle | F flashlight\n"
                    "  M fog | B snow | P PSX-wobble | D dither | W weather | L lightning | S screenshot\n"
+                   "W95-P4b CUTSCENE MODE: Z toggle on the current room (OPEN.DMS\n"
+                   "  is the boot cutscene — the THRFF03 opening; the Tab browser's\n"
+                   "  CUTSCENES rows pick another) | SPACE pause | Left/Right scrub\n"
+                   "  1s | Up/Down rate 0.5/1/2x | Z again disarms\n"
                    "v49 USER PROGRAMMABLE LIGHT (task 3 — Harry's flashlight):\n"
                    "  The default anchor is the ENGINE TRAILING CAMERA geometry\n"
                    "  (the light = the player ~2.5 m ahead of the camera, the\n"
@@ -5149,6 +5520,43 @@ int main(int argc, char **argv) {
                    "%d camera(s))\n",
                    fixCamIdx, sx->camFixAngCount, sx->camFixCount);
     }
+    /* ---- W95-P4b: the DMS NAME resolution + the CUTSCENES search dir ----
+     * --cutscene-mode NAME resolves through the --cutscene search paths
+     * into cutPath (the SAME boot block arms it — the runtime-toggle
+     * surface's boot form); --cutscene itself rides the same resolver so
+     * a bare NAME ("OPEN.DMS") finds the input/anim rip copy (a raw
+     * path still opens directly — every pre-W95-P4b invocation is
+     * unchanged; an unresolvable --cutscene path keeps the W80 failure).
+     * The GLB dir is captured here for the runtime list (before the W72
+     * owned-path free below). */
+    sh1_cutscene_dir_of(g_cutGlbDir, sizeof(g_cutGlbDir), glbPath);
+    if (cutModeName && cutModeName[0]) {
+        if (cutPath) {
+            printf("note: --cutscene overrides --cutscene-mode (the explicit "
+                   "path wins)\n");
+            cutModeName = NULL;
+        } else {
+            static char cutModeBuf[600];   /* persists into the boot block
+                                           * below (main is one-shot)     */
+            if (sh1_cutscene_name_resolve(cutModeBuf, sizeof(cutModeBuf),
+                                         cutModeName, g_cutGlbDir)) {
+                cutPath = cutModeBuf;   /* the SAME boot block arms it    */
+            } else {
+                /* the graceful no-op: the room renders without a cutscene
+                 * (the Z key's own not-found contract) — exit 0          */
+                printf("cutscene-mode: %s not found (searched the raw path, "
+                       "input/anim, input, the GLB dir) — running without "
+                       "a cutscene\n", cutModeName);
+                cutModeName = NULL;
+            }
+        }
+    } else if (cutPath) {
+        static char cutResolveBuf[600];  /* ditto — the resolved path feeds
+                                          * the boot block below           */
+        if (sh1_cutscene_name_resolve(cutResolveBuf, sizeof(cutResolveBuf),
+                                     cutPath, g_cutGlbDir))
+            cutPath = cutResolveBuf;
+    }
     /* ---- W80: the DMS cutscene boot (--cutscene FILE.DMS) ----
      * The rip's camera/actor track (the sh1_assets/ANIM .DMS files) loaded by the
      * verbatim dms.c port (src/sh1_dms.c). Takes the camera precedence over
@@ -5186,37 +5594,14 @@ int main(int argc, char **argv) {
             free(glbPathOwned);
             return ok ? 0 : 1;
         }
-        sh1_dms_player_init(&g_cutPlayer, cutRate);
-        /* W90b — the cutscene frame's engine systems arm here (the map
-         * driver's own case-0 sequence): the letterbox border + the screen
-         * fade. The border uses the CutsceneBorders START form
-         * (Event_ScreenFadeCmd(Start, fadeOut=true, fadeType=3) =
-         * CutsceneBorder_FadeInStart + SysFlag_CutsceneActive,
-         * events_util.c:249-254 — the 1 s letterbox fade-in; the drivers'
-         * most common case-0 form is the snap-on CutsceneBorder_ForceShow
-         * — map3_s00_2.c:158, map7_s01_2.c:139 — available as the reset +
-         * force call below). The screen fades IN from black at the drivers'
-         * own head-of-scene form: the drivers' Event_ScreenFadeCmd(Start,
-         * false, Black, 0) maps to Screen_FadeStart(false, true, false),
-         * which relies on the preceding map transition's completed fade-
-         * out (progress already 1); the PoC boots at progress 0, so the
-         * engine's own direct-call form Screen_FadeStart(true, true,
-         * false) — warm_boot.c:141, game_sys_states.c:80 — drives the
-         * same 1->0 fade in from black (the verbatim default timestep
-         * 3.0/queue = 1/3 s from an empty file queue). */
-        sh1_cutscene_ui_reset();
-        sh1_cutscene_event_fade_cmd(1, 1, 3 /*CutsceneBorders*/, 0);
-        sh1_screen_fade_start(1, 1, 0);
-        ovr.cutDynamics = cutDynamics;
-        if (ovr.useFixed)
-            printf("note: --cutscene overrides --cam/--fixcam\n");
-        ovr.useFixed = 1;
-        ovr.cut = &g_cutPlayer;
-        printf("cutscene: camera track active, rate %.6g playback frames / s "
-                "(total %.2f s wall)%s\n", cutRate,
-                g_cutPlayer.dms.totalFrames / 30.0 / cutRate,
-                cutDynamics ? ", dynamics (cam_mv_prm_user/deflt_watch, "
-                "warp first tick only)" : "");
+        /* W95-P4b: the arm itself is factored into cutscene_arm_loaded()
+         * (above, before live_action) — the boot block, --cutscene-mode,
+         * the Z key and the browser Enter all arm through that ONE
+         * sequence (the player init at --cutscene-rate, the letterbox +
+         * fade-in of the map driver's case-0 form, the camera override).
+         * The byte-identity vs --cutscene is the standing gate
+         * tools/tests/cutscene_mode_test.py. */
+        cutscene_arm_loaded(&ovr, cutRate, cutDynamics);
     }
     /* ---- W94-F2: the ANM chara boot (--chara F.GLB ...) ----
      * The LAST scene merges of the boot: the per-instance skin slices
@@ -5992,6 +6377,14 @@ int main(int argc, char **argv) {
         /* W94-E: the zone-driven default (no vcam, nothing authored) —
          * the live loop resolves the zone under the camera each tick   */
         A.zoneFlareFollow = lensFlareFollowZone;
+        /* W95-P4b: the CUTSCENES browser list — the .DMS inventory of the
+         * --cutscene search paths (input/anim, input, the booted GLB's
+         * dir), enumerated once here (deduped, sorted; the Z key + the
+         * Tab browser's CUTSCENES rows arm from it). The default
+         * selection is entry 0 — OPEN.DMS, the boot cutscene (the
+         * THRFF03 opening). */
+        live_cutscene_scan(&A);
+        A.cutDmsSel = 0;
         /* v8: --lightning arms the func_8003EDA8 one-shot                */
         if (armLightning) A.env.flashEffect = 1;
         sh_flashlight_set(&A.env, flOn);
