@@ -185,6 +185,21 @@ static int sh1_anm_load(Sh1Anm *a, const char *path) {
         a->traInit[i][0]  = (int8_t)p[3];
         a->traInit[i][1]  = (int8_t)p[4];
         a->traInit[i][2]  = (int8_t)p[5];
+        /* B2-F8: the bind-table channel indices must address the loaded
+         * tables — the engine indexes boneCoords[]/the channel arrays
+         * raw (anim.c:46) and trusts the file; the PoC's exact-size
+         * tables make an out-of-range index a wild read, so reject it */
+        if (a->parent[i] >= a->boneCount ||
+            a->rotIdx[i] >= a->rotationBoneCount ||
+            a->traIdx[i] >= a->translationBoneCount) {
+            fprintf(stderr, "anm: %s: bone %d's bind index out of range "
+                    "(parent %d / rot %d / tra %d vs %d bones, %d rot, "
+                    "%d tra channels)\n", path, i, a->parent[i],
+                    a->rotIdx[i], a->traIdx[i], a->boneCount,
+                    a->rotationBoneCount, a->translationBoneCount);
+            free(buf); a->buf = NULL;
+            return 0;
+        }
     }
     printf("[anm] %s: %d bones (%d rot + %d tra channels), %d keyframes, "
            "kfDataSize %d, scaleLog2 %d, rootYOffset %d, activeBoneFlags "
@@ -197,6 +212,12 @@ static int sh1_anm_load(Sh1Anm *a, const char *path) {
 static void sh1_anm_free(Sh1Anm *a) {
     free(a->buf);
     a->buf = NULL;
+    /* B2-F2: the map-ANM block is owned here too — the old form leaked
+     * the ~54 KB block per player chara at every free/shutdown */
+    free(a->mapBuf);
+    a->mapBuf = NULL;
+    a->mapKfBase = 0;
+    a->mapKfCount = 0;
 }
 
 /* ==================================================================== */
@@ -288,10 +309,27 @@ static void anm_bones_init(const Sh1Anm *a, AnmBoneCoord *bc) {
  * -> the map block (the base file's own kf 0-567 + the weapon ANM gap
  * 568-675 stay base-file-only, exactly the engine's own buffers). */
 static const uint8_t *anm_frame_data(const Sh1Anm *a, int32_t kf) {
-    if (a->mapBuf && kf >= a->mapKfBase &&
-        kf < a->mapKfBase + a->mapKfCount)
+    /* B2-F1: the kf is CLAMPED into the loaded blocks — the engine's
+     * own arithmetic is unclamped (anim.c:94-97 `frame0Data = anmHdr +
+     * dataOffset + kfDataSize*keyframe0`) and survives only because the
+     * FS buffers are sector-padded (the map read is 55,296 B for the
+     * 54,784-B file, inside FS_BUFFER_0's 0x2E630 slack); the PoC's
+     * exact-size heap would over-read ~71 KB on the PlayOnce end+1
+     * sample of a map row ending at the block's last kf. The clamp is
+     * the engine's own CLAMP discipline (dms.c:316) applied to the
+     * frame index; kfs in the unloaded weapon gap 568..675 clamp to the
+     * base file's last kf. */
+    if (kf < 0) kf = 0;
+    if (a->mapBuf && kf >= a->mapKfBase) {
+        if (kf < a->mapKfBase + a->mapKfCount)
+            return a->mapBuf +
+                (size_t)a->keyframeDataSize * (size_t)(kf - a->mapKfBase);
+        kf = a->mapKfBase + a->mapKfCount - 1;   /* the pad-slack read */
         return a->mapBuf +
             (size_t)a->keyframeDataSize * (size_t)(kf - a->mapKfBase);
+    }
+    if (a->keyframeCount > 0 && kf > a->keyframeCount - 1)
+        kf = a->keyframeCount - 1;
     return a->buf + a->dataOffset +
         (size_t)a->keyframeDataSize * (size_t)kf;
 }
@@ -900,6 +938,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
         if (ibmAcc < 0 || !glb_accessor(g, ibmAcc, &v) || v.comps != 16 ||
             v.compType != GL_FLOAT || v.count < nJoints) {
             fprintf(stderr, "chara %s: bad inverseBindMatrices\n", path);
+            free(c->ibm); c->ibm = NULL;   /* B2-F5: the parse's own cleanup */
             return 0;
         }
         const uint8_t *p = v.ptr;
@@ -968,16 +1007,59 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
             /* W97: the spec's JOINTS_0 is VEC4 (one influence: (j,0,0,0));
              * comps 1 = the legacy pre-W97 SCALAR emission (same joint
              * index in component 0 — both read the same way) */
-            fprintf(stderr, "chara %s: primitive %d has no JOINTS_0\n", path, p);
-            continue;
+            fprintf(stderr, "chara %s: primitive %d has no JOINTS_0 — but "
+                    "its POSITION+TEXCOORD_0 gate means the scene MERGE "
+                    "would include it: the vertex streams would desync "
+                    "(B2-F12); refusing the parse\n", path, p);
+            free(pos); free(nrm); free(jn);
+            free(c->ibm); c->ibm = NULL;
+            return 0;
+        }
+        /* B2-F11: WEIGHTS_0 sanity — the engine's binding is RIGID (one
+         * influence, A1 §1.5 "no per-vertex weights anywhere in the
+         * pipeline"), so a spec VEC4 file must carry (1,0,0,0)-class
+         * weights; a real weighted skin would silently misrender through
+         * the comp-0-only read, so verify the max component sits at 0 */
+        int wgtAcc = jint(attrs, "WEIGHTS_0", -1);
+        if (wgtAcc >= 0 && jv.comps == 4) {
+            AccView wv;
+            if (glb_accessor(g, wgtAcc, &wv) && wv.count == pv.count &&
+                wv.comps == 4 && wv.compType == GL_FLOAT) {
+                for (int i = 0; i < pv.count; i++) {
+                    float w0 = (float)acc_get(&wv, i, 0),
+                          w1 = (float)acc_get(&wv, i, 1),
+                          w2 = (float)acc_get(&wv, i, 2),
+                          w3 = (float)acc_get(&wv, i, 3);
+                    if (w1 != 0.0f || w2 != 0.0f || w3 != 0.0f ||
+                        w0 < 0.999f || w0 > 1.001f) {
+                        fprintf(stderr, "chara %s: WEIGHTS_0 vertex %d = "
+                                "(%g,%g,%g,%g) — NOT the rigid 1-influence "
+                                "form the engine skin read implements; "
+                                "refusing\n", path, i, w0, w1, w2, w3);
+                        free(pos); free(nrm); free(jn);
+                        free(c->ibm); c->ibm = NULL;
+                        return 0;
+                    }
+                }
+            }
         }
         int haveNrm = (nrmAcc >= 0 && glb_accessor(g, nrmAcc, &nv) &&
                        nv.count == pv.count && nv.comps == 3);
         if ((size_t)(n + pv.count) > cap) {
             while ((size_t)(n + pv.count) > cap) cap = cap ? cap * 2 : 2048;
-            pos = (float *)realloc(pos, cap * 3 * sizeof(float));
-            nrm = (float *)realloc(nrm, cap * 3 * sizeof(float));
-            jn = (uint8_t *)realloc(jn, cap);
+            /* B2-F7: the temp-pointer realloc idiom — a failed realloc
+             * used to overwrite the live pointers (leak + NULL deref) */
+            float *npos = (float *)realloc(pos, cap * 3 * sizeof(float));
+            float *nnrm = (float *)realloc(nrm, cap * 3 * sizeof(float));
+            uint8_t *njn = (uint8_t *)realloc(jn, cap);
+            if (!npos || !nnrm || !njn) {
+                fprintf(stderr, "chara %s: out of memory\n", path);
+                free(npos ? npos : pos); free(nnrm ? nnrm : nrm);
+                free(njn ? njn : jn);
+                free(c->ibm); c->ibm = NULL;
+                return 0;
+            }
+            pos = npos; nrm = nnrm; jn = njn;
         }
         for (int i = 0; i < pv.count; i++) {
             pos[(n + i) * 3 + 0] = (float)acc_get(&pv, i, 0);
@@ -996,6 +1078,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
             if (sj < 0 || sj >= nJoints) {
                 fprintf(stderr, "chara %s: JOINTS_0 %d out of range\n", path, sj);
                 free(pos); free(nrm); free(jn);
+                free(c->ibm); c->ibm = NULL;
                 return 0;
             }
             jn[n + i] = (uint8_t)jointBone[sj];
@@ -1005,6 +1088,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
     if (n == 0) {
         fprintf(stderr, "chara %s: no skinned vertices parsed\n", path);
         free(pos); free(nrm); free(jn);
+        free(c->ibm); c->ibm = NULL;
         return 0;
     }
     c->vertCount = (int)n;
@@ -1072,15 +1156,20 @@ static void anm_inst_skin_write(const AnmCharaInst *inst) {
             if (have[b]) continue;
             int p = c->hasAnm ? a->parent[b] : c->glbParent[b];
             if (p < 0 || !have[p]) continue;
-            /* R = parentR * localR (Q12, >>12 per product) */
+            /* R = parentR * localR (Q12; B2-F9: the GTE MAC discipline —
+             * ONE truncation of the SUMMED products, like the engine's
+             * Vw_MultiplyAndTransformMatrix (gte_ldclmv + rtir: the
+             * accumulator is shifted once), not a per-product shift; the
+             * translation compose below already used the sum-first form) */
             const int32_t *pr = wR[p];
             const int32_t *lr = inst->bones[b].m;
             for (int i = 0; i < 3; i++)
                 for (int j = 0; j < 3; j++)
-                    wR[b][i * 3 + j] =
-                        (ANM_Q12_MULT_PRECISE(pr[i * 3 + 0], lr[0 * 3 + j]) +
-                         ANM_Q12_MULT_PRECISE(pr[i * 3 + 1], lr[1 * 3 + j]) +
-                         ANM_Q12_MULT_PRECISE(pr[i * 3 + 2], lr[2 * 3 + j]));
+                    wR[b][i * 3 + j] = (int32_t)(
+                        ((int64_t)pr[i * 3 + 0] * (int64_t)lr[0 * 3 + j] +
+                         (int64_t)pr[i * 3 + 1] * (int64_t)lr[1 * 3 + j] +
+                         (int64_t)pr[i * 3 + 2] * (int64_t)lr[2 * 3 + j])
+                        >> 12);
             /* t = parentT + parentR * localT (Q12*Q8 >> 12 = Q8) */
             const int32_t *lt = inst->bones[b].t;
             for (int i = 0; i < 3; i++) {
@@ -1198,7 +1287,8 @@ static void sh1_anm_vert_dump_rows(const AnmChara *c, int instIdx,
 static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
     if (g_anmInstCount == 0) return;
     int32_t dtQ12 = dt > 0.0 ? (int32_t)(dt * 4096.0) : 0;
-    if (dtQ12 > 0 && dtQ12 < 1) dtQ12 = 0;   /* the whole-tick grid */
+    /* B2-F14: the old `> 0 && < 1` guard on an int32 could never fire
+     * (dt*4096 is 0 or >= 1 whenever dt > 0); removed */
     for (int i = 0; i < g_anmInstCount; i++) {
         AnmCharaInst *inst = &g_anmInsts[i];
         AnmChara *c = inst->c;
@@ -1504,6 +1594,18 @@ static void sh1_chara_set_statuses(int lower, int upper) {
 static void sh1_chara_set_kf_range(int start, int end, int rate) {
     for (int i = 0; i < g_anmCharaCount; i++) {
         if (g_anmCharas[i].isPlayer) continue;
+        /* B2-F3: clamp the CLI range into the LOADED frame space — the
+         * engine's rows are authored in-range; an unclamped --anm-kf END
+         * fed anm_frame_data a wild kf (the old form read ~1.1 MB past a
+         * 30 KB block). The map block (kf >= mapKfBase) extends the legal
+         * upper bound when loaded. */
+        Sh1Anm *a = &g_anmCharas[i].anm;
+        int maxKf = a->keyframeCount - 1;
+        if (a->mapBuf && a->mapKfBase + a->mapKfCount - 1 > maxKf)
+            maxKf = a->mapKfBase + a->mapKfCount - 1;
+        if (start < 0) start = 0;
+        if (end > maxKf) end = maxKf;
+        if (end < start) end = start;
         g_anmCharas[i].kfStart = start;
         g_anmCharas[i].kfEnd = end;
         g_anmCharas[i].kfRate = rate;
@@ -1599,6 +1701,14 @@ static int sh1_chara_dms_pairs(const Sh1Dms *dms, const char *glbPath) {
 static void sh1_chara_bind_dms(const Sh1Dms *dms) {
     int paired[ANM_MAX_INSTANCES];
     memset(paired, 0, sizeof(paired));
+    /* B4-F5: reset EVERY instance's binding first — a re-arm (browser
+     * Enter / Z) after a switch used to keep the PREVIOUS file's
+     * dmsIdx on un-paired actors, driving them at the new file's wrong
+     * entry (or the zeroed past-the-end row: a garbage TRS teleport).
+     * The engine is immune by construction: the drivers query
+     * Dms_CharacterTransformGet BY NAME against the CURRENT file. */
+    for (int k = 0; k < g_anmInstCount; k++)
+        g_anmInsts[k].dmsIdx = -1;
     for (int a = 0; a < dms->charaCount; a++) {
         for (int k = 0; k < g_anmInstCount; k++) {
             if (paired[k] || g_anmInsts[k].c->charaId == 0) continue;
@@ -1630,30 +1740,44 @@ static void sh1_chara_bind_dms(const Sh1Dms *dms) {
  * base file's bone tables apply). Returns 1 = loaded (or already was),
  * 0 = no player chara / unreadable file. */
 int sh1_anm_player_map_load(const char *path, int baseKf) {
+    /* B2-F4: service EVERY player chara — the old form returned after
+     * the first (a second --chara HERO instance never got the map block
+     * while the status write below drives ALL instances, so instance 2
+     * ran the map rows against a NULL mapBuf: the base-file over-read).
+     * The file is read once and a private copy given to each chara (each
+     * frees its own in sh1_anm_free). */
+    int serviced = 0;
+    long len = 0;
+    uint8_t *buf = NULL;
     for (int i = 0; i < g_anmCharaCount; i++) {
         AnmChara *c = &g_anmCharas[i];
         /* (the struct's own gate: a filled name + the player table + a
          * loaded ANM — the `loaded` field is a dead slot, never set) */
         if (!c->name[0] || !c->isPlayer || !c->hasAnm) continue;
         Sh1Anm *a = &c->anm;
-        if (a->mapBuf) return 1;   /* already loaded this session */
-        long len = 0;
-        uint8_t *buf = (uint8_t *)read_whole_file(path, &len);
-        if (!buf || (size_t)len < (size_t)a->keyframeDataSize) {
-            fprintf(stderr, "[anm-chara] map ANM %s not usable\n", path);
-            free(buf);
-            return 0;
+        if (a->mapBuf) { serviced = 1; continue; }   /* already loaded */
+        if (!buf) {
+            buf = (uint8_t *)read_whole_file(path, &len);
+            if (!buf || (size_t)len < (size_t)a->keyframeDataSize) {
+                fprintf(stderr, "[anm-chara] map ANM %s not usable\n", path);
+                free(buf);
+                return 0;
+            }
         }
-        a->mapBuf    = buf;
+        uint8_t *own = (uint8_t *)malloc((size_t)len);
+        if (!own) { free(buf); return 0; }
+        memcpy(own, buf, (size_t)len);
+        a->mapBuf    = own;
         a->mapSize   = (size_t)len;
         a->mapKfBase = baseKf;
         a->mapKfCount = (int32_t)(a->mapSize / (size_t)a->keyframeDataSize);
         snprintf(a->mapPath, sizeof(a->mapPath), "%s", path);
-        printf("[anm-chara] map ANM %s: %d kf at global %d\n",
-               path, a->mapKfCount, a->mapKfBase);
-        return 1;
+        serviced = 1;
+        printf("[anm-chara] map ANM %s: %d kf at global %d (chara '%s')\n",
+               path, a->mapKfCount, a->mapKfBase, c->name);
     }
-    return 0;
+    free(buf);
+    return serviced;
 }
 
 /* the PLAYER instance status write — the engine's own form (Model_

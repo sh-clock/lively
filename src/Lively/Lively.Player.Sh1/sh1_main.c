@@ -162,6 +162,12 @@ static void user_light_aim(int axis, float d) {
 /* the pre-arm fixed-camera state (the runtime disarm's restore: a Z-off   */
 /* returns to the --cam override or the camdat track exactly as booted)   */
 static int g_cutPrevUseFixed = 0;
+/* B4-F3: the pre-arm camera pose — the disarm restores the --cam/
+ * --fixcam override's own eye/target/fov, not just its mode flag (the
+ * engine's vcReturnPreAutoCamWork restores the pre-cutscene camera) */
+static v3 g_cutPrevEye, g_cutPrevTarget;
+static float g_cutPrevFovDeg = 53.1301f;
+static int g_cutPrevPoseValid = 0;
 
 /* the GLB dir of the booted room (captured at the cutscene-name          */
 /* resolution, BEFORE the W72 owned-GLB-path free; the CUTSCENES search   */
@@ -226,6 +232,12 @@ static int sh1_cutscene_name_resolve(char *out, size_t cap,
         char *d = forms[nf++];
         memcpy(d, up, n);
         memcpy(d + n, ".DMS", 5);
+        /* B4-F8: the bare UPPER-CASED name (the exact staged-file form
+         * for a lowercase-with-extension input like "open.dms" — the old
+         * 3-form list probed open.dms/open.dms.DMS/OPEN.DMS.DMS and
+         * missed the file on case-sensitive filesystems) */
+        char *b = forms[nf++];
+        memcpy(b, up, n + 1);
     }
     const char *cands[3] = { "input/anim", "input",
                              glbDir[0] ? glbDir : "." };
@@ -233,8 +245,9 @@ static int sh1_cutscene_name_resolve(char *out, size_t cap,
     for (int c = 0; c < 3; c++) {
         size_t dl = strlen(cands[c]);
         if (dl > 512) continue;
-        /* cand = cands[c] + "/" + form (name or a .DMS form) */
-        const char *tries[4] = { name, forms[0], forms[1], NULL };
+        /* cand = cands[c] + "/" + form (name or a .DMS form); the LAST
+         * slot is the NULL sentinel the walk below terminates on */
+        const char *tries[5] = { name, forms[0], forms[1], forms[2], NULL };
         for (int ti = 0; tries[ti]; ti++) {
             size_t tl = strlen(tries[ti]);
             if (dl + 1 + tl >= sizeof(cand)) continue;
@@ -263,7 +276,18 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
                                 int dynamics) {
     /* the disarm restore is captured on the FIRST arm only (a browser    */
     /* re-arm mid-cutscene keeps the original pre-arm camera)             */
-    if (!ovr->cut) g_cutPrevUseFixed = ovr->useFixed;
+    if (!ovr->cut) {
+        g_cutPrevUseFixed = ovr->useFixed;
+        g_cutPrevEye    = ovr->eye;
+        g_cutPrevTarget = ovr->target;
+        g_cutPrevFovDeg = ovr->fovDeg;
+        g_cutPrevPoseValid = 1;
+    }
+    /* B4-F4: a RE-ARM must first restore the boot light — the previous
+     * cutscene's LIGH/L_IN stream must not leak into the new one's
+     * snapshot (the new file's own LIGH re-drives the carrier from the
+     * TRUE boot resolution, not the stale scripted beam) */
+    sh1_cutscene_light_restore();
     sh1_dms_player_init(&g_cutPlayer, rate);
     sh1_dms_driver_attach(&g_cutPlayer);
     sh1_cutscene_ui_reset();
@@ -300,13 +324,21 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
  * the graceful no-op (a warning, the session keeps its camera).          */
 static int live_cutscene_arm(LiveApp *A, const char *path, const char *name) {
     if (!path || !path[0]) return 0;
-    if (g_cutPlayer.dms.buf)
-        sh1_dms_free(&g_cutPlayer.dms);
-    if (!sh1_dms_load(&g_cutPlayer.dms, path)) {
+    /* B1-F1/B4-F1: load into a SCRATCH first and swap only on success —
+     * a failed runtime re-arm used to free+zero the LIVE file and return
+     * with `ovr->cut` still armed, so the very next tick dereferenced
+     * the zeroed DMS (keyframeCount 0 -> the -1 clamp -> a wild read).
+     * The scratch form keeps the CURRENT cutscene intact on refusal. */
+    Sh1Dms dtmp;
+    memset(&dtmp, 0, sizeof(dtmp));
+    if (!sh1_dms_load(&dtmp, path)) {
         printf("[cutscene] %s: not playable (the load refused) — keeping "
-               "the current camera\n", name);
+               "the current cutscene/camera\n", name);
         return 0;
     }
+    if (g_cutPlayer.dms.buf)
+        sh1_dms_free(&g_cutPlayer.dms);
+    g_cutPlayer.dms = dtmp;
     if (g_anmInstCount > 0)
         sh1_chara_bind_dms(&g_cutPlayer.dms);
     double rate = g_cutPlayer.rateQ12 > 0
@@ -327,6 +359,22 @@ static void live_cutscene_disarm(LiveApp *A) {
     sh1_anm_player_set_status(4);
     A->ovr.cut = NULL;
     A->ovr.useFixed = g_cutPrevUseFixed;
+    /* B4-F3: restore the pre-arm camera POSE too (the engine's
+     * vcReturnPreAutoCamWork) — the --cam/--fixcam override's own
+     * eye/target/fov, not the cutscene's last DMS sample */
+    if (g_cutPrevPoseValid && g_cutPrevUseFixed) {
+        A->ovr.eye = g_cutPrevEye;
+        A->ovr.target = g_cutPrevTarget;
+        A->ovr.fovDeg = g_cutPrevFovDeg;
+    }
+    /* B4-F4: restore the boot light (a LIGH/L_IN cutscene drove the
+     * userLight carrier — without this the scripted beam would keep
+     * lighting the room after the disarm) */
+    sh1_cutscene_light_restore();
+    /* B4-F13: the disarmed file is session garbage — free it (a re-arm
+     * loads its own; the player init resets the timer state) */
+    if (g_cutPlayer.dms.buf)
+        sh1_dms_free(&g_cutPlayer.dms);
     printf("[cutscene] disarmed — camera back to %s\n",
            A->ovr.useFixed ? "the fixed --cam/--fixcam override" :
                              "the camdat track");
@@ -357,8 +405,20 @@ static void live_cutscene_toggle(LiveApp *A) {
 /* clamp; a backward scrub clears it (the letterbox retract re-arms if    */
 /* the end is reached again).                                             */
 static void sh1_dms_scrub(Sh1DmsPlayer *p, double dirS) {
+    /* B4-F12: the driver's own end (the LAST row's cap — the engine's
+     * exit condition) + the CURRENT row's rate when a driver script
+     * owns the advance: the session rate is a silent no-op under a
+     * driver, and the scrub must step the schedule's own playback
+     * seconds or it cannot keep pace with the running cutscene. */
     int32_t end = DMS_Q12(p->dms.totalFrames);
-    p->timerQ12 += (int32_t)(dirS * (double)p->rateQ12);
+    int32_t rate = p->rateQ12;
+    if (p->driver) {
+        int32_t dEnd = p->driver->rates[p->driver->rateCount - 1].capQ12;
+        if (dEnd < end) end = dEnd;
+        int row = sh1_dms_driver_row(p, p->timerQ12);
+        if (row >= 0) rate = p->driver->rates[row].rateQ12;
+    }
+    p->timerQ12 += (int32_t)(dirS * (double)rate);
     if (p->timerQ12 >= end) { p->timerQ12 = end; p->ended = 1; }
     if (p->timerQ12 < 0) p->timerQ12 = 0;
     if (p->timerQ12 < end) p->ended = 0;
@@ -382,7 +442,14 @@ static void live_cutscene_add(LiveApp *A, const char *dir, const char *name) {
     int cap = (int)(sizeof(A->cutDmsNames) / sizeof(A->cutDmsNames[0]));
     if (A->cutDmsCount >= cap) return;
     size_t n = strlen(name);
-    if (n >= sizeof(A->cutDmsNames[0])) return;
+    if (n >= sizeof(A->cutDmsNames[0])) {
+        /* B4-F15: a name too long for the list is still resolvable by
+         * name — say so instead of dropping it silently */
+        printf("[cutscene] %s: name longer than %d chars — not listed "
+               "(still boots via --cutscene/--cutscene-mode)\n", name,
+               (int)sizeof(A->cutDmsNames[0]) - 1);
+        return;
+    }
     for (int i = 0; i < A->cutDmsCount; i++)
         if (!sh1_cut_cicmp(A->cutDmsNames[i], name)) return;   /* a dup    */
     int pos = A->cutDmsCount;
@@ -431,6 +498,20 @@ static void live_cutscene_scan(LiveApp *A) {
 }
 
 static int live_action(LiveApp *A, LiveKey k, int down) {
+    /* B4-F10: TRUE down-edge tracking — the three backends all feed
+     * repeats (Win32 WM_KEYDOWN auto-repeat, SDL repeat=1, X11 press
+     * pairs), so every "down edge only" toggle churned at the repeat
+     * rate (holding Z cycled arm/disarm, each a full file reload).
+     * The per-key held table filters all repeats; K_VIEW stays both-
+     * edges (the engine reads held button state every tick). */
+    static unsigned char keyHeld[128];
+    int bothEdges = (k == K_VIEW);
+    if ((int)k >= 0 && (int)k < (int)sizeof(keyHeld)) {
+        if (!bothEdges) {
+            if (down && keyHeld[k]) return 0;   /* an OS repeat: ignore */
+            keyHeld[k] = (unsigned char)(down ? 1 : 0);
+        }
+    }
     /* --- the R2 (self) view held keys: tracked on BOTH edges —
      * the engine reads buttonFlags.held every tick (vcPreSetDataInVC_WORK) */
     if (k == K_VIEW) {
@@ -494,13 +575,26 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
                                       * target instead of snapping (the
                                       * fresh-session boot site does this) */
         g_userLightLineT = 0.0;       /* v49: the LINE light restarts too    */
-        /* W95-P4b: the cutscene timer restarts too (the restart ==
-         * fresh-session contract — a booted --cutscene replays from its
-         * frame 0; the player init's own timer/ended reset, the loaded
-         * file and the Q12 rate untouched)                              */
+        /* W95-P4b + B4-F11: the cutscene timer restarts too (the restart
+         * == fresh-session contract — a booted --cutscene replays from
+         * its frame 0; the player init's own timer/ended reset, the
+         * loaded file and the Q12 rate untouched) — and the FRAME
+         * machines re-run the boot sequence (the old form reset only
+         * timer/ended: a restart after the end left the bars retracted
+         * and the fade already cleared — NOT the fresh-session contract).
+         * The boot part is the same map0_s00 case-0 chain cutscene_arm_
+         * loaded runs (ui_reset + ForceShow + TimestepReset + the one
+         * park tick + the Q12(3.0) black fade-in), minus the reload. */
         if (A->ovr.cut) {
             g_cutPlayer.timerQ12 = 0;
             g_cutPlayer.ended = 0;
+            sh1_cutscene_ui_reset();
+            sh1_cutscene_anim_script_reset();
+            sh1_cutscene_light_restore();   /* the LIGH boot snapshot */
+            sh1_cutscene_border_force_show();
+            sh1_screen_fade_timestep_reset();
+            sh1_screen_fade_tick(0, 0);
+            sh1_cutscene_event_fade_cmd(1, 0, 0 /*Black*/, 3 * 4096);
         }
         /* v41-ENGFX bug 3a: the room-reload weather sync — the engine's
          * WeatherParticle_SystemUpdate case 0 / NO_VALUE arm (particle.c:
@@ -950,7 +1044,11 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
                 live_apply_preset(A, sel - 1, "browser Enter");
             else if (sel < SH_MENU_BASE_ROWS)
                 live_apply_pair(A, sel - 23, "browser Enter");
-            else if (A->cutDmsCount > 0) {
+            /* B4-F6: `sel >` (NOT `>=`) — row SH_MENU_BASE_ROWS is the
+             * CUTSCENES header; Enter on a header must do nothing (the
+             * old `>=` armed cutscene #0 off the header, contradicting
+             * the documented contract below). */
+            else if (sel > SH_MENU_BASE_ROWS && A->cutDmsCount > 0) {
                 int e = clampi(sel - SH_MENU_BASE_ROWS - 1, 0,
                                A->cutDmsCount - 1);
                 A->cutDmsSel = e;
@@ -1436,51 +1534,68 @@ static int run_window_sdl(LiveApp *A, int winW, int winH) {
     while (!quit) {
         sh1_audio_tick();      /* W95: the ambient bed top-up (150 ms) */
         if (cutTest) {
+            /* B4-F10 note: the scripted presses model a REAL key — the
+             * down edge + the release — so the live_action edge filter
+             * (the OS-repeat suppressor) sees two distinct presses, not
+             * a held key's repeat stream. */
             if (r2testN == 10 && !A->ovr.cut) {
-                live_action(A, K_Z, 1);
+                live_action(A, K_Z, 1); live_action(A, K_Z, 0);
                 printf("[cuttest] frame 10: Z armed -> cut=%s timerQ12=%d "
                        "rate=%gx\n", A->ovr.cut ? "ON" : "OFF",
                        g_cutPlayer.timerQ12,
                        (double)g_cutPlayer.rateQ12 / 4096.0);
             }
             if (r2testN == 20 && !A->play.paused) {
-                live_action(A, K_SPACE, 1);
+                live_action(A, K_SPACE, 1); live_action(A, K_SPACE, 0);
                 printf("[cuttest] frame 20: SPACE -> paused=%d (the DMS "
                        "timer holds)\n", A->play.paused);
             }
             if (r2testN == 25) {
                 int32_t before = g_cutPlayer.timerQ12;
-                live_action(A, K_RIGHT, 1);
+                live_action(A, K_RIGHT, 1); live_action(A, K_RIGHT, 0);
                 printf("[cuttest] frame 25: RIGHT scrub -> timerQ12 %d -> %d "
                        "(+1 s = +rateQ12 Q12 frames)\n", before,
                        g_cutPlayer.timerQ12);
             }
             if (r2testN == 30) {
-                live_action(A, K_UP, 1);
+                live_action(A, K_UP, 1); live_action(A, K_UP, 0);
                 printf("[cuttest] frame 30: UP -> rate %gx\n",
                        (double)g_cutPlayer.rateQ12 / 4096.0);
             }
             if (r2testN == 35) {
                 int32_t before = g_cutPlayer.timerQ12;
-                live_action(A, K_LEFT, 1);
+                live_action(A, K_LEFT, 1); live_action(A, K_LEFT, 0);
                 printf("[cuttest] frame 35: LEFT scrub -> timerQ12 %d -> %d\n",
                        before, g_cutPlayer.timerQ12);
             }
             if (r2testN == 40 && A->play.paused) {
-                live_action(A, K_SPACE, 1);
+                live_action(A, K_SPACE, 1); live_action(A, K_SPACE, 0);
                 printf("[cuttest] frame 40: SPACE -> paused=%d (resumed)\n",
                        A->play.paused);
             }
             if (r2testN == 50 && !A->menuOpen) {
-                live_action(A, K_TAB, 1);
+                live_action(A, K_TAB, 1); live_action(A, K_TAB, 0);
                 printf("[cuttest] frame 50: TAB -> browser open, %d DMS "
                        "rows\n", A->cutDmsCount);
             }
             if (r2testN == 70 && A->ovr.cut) {
-                live_action(A, K_Z, 1);
+                live_action(A, K_Z, 1); live_action(A, K_Z, 0);
                 printf("[cuttest] frame 70: Z disarmed -> cut=%s "
                        "useFixed=%d (the pre-arm camera)\n",
                        A->ovr.cut ? "ON" : "OFF", A->ovr.useFixed);
+            }
+            /* B1-F1 regression: the FAILED runtime re-arm — the browser's
+             * own live_cutscene_arm on a junk .DMS must refuse WITHOUT
+             * crashing (the old form freed+zeroed the live file and the
+             * next tick dereferenced the zeroed DMS: the wild SEGV) */
+            if (r2testN == 85) {
+                live_action(A, K_Z, 1); live_action(A, K_Z, 0);
+                printf("[cuttest] frame 85: re-armed for the junk-file "
+                       "test (cut=%s)\n", A->ovr.cut ? "ON" : "OFF");
+                live_cutscene_arm(A, "input/anim/BAD.DMS", "BAD.DMS");
+                printf("[cuttest] frame 85: junk arm refused, cut=%s "
+                       "(still the OPEN cutscene, no crash)\n",
+                       A->ovr.cut ? "ON" : "OFF");
             }
         }
         if (rtTest && !rtFired && r2testN == 60) {
@@ -4581,7 +4696,12 @@ int main(int argc, char **argv) {
                 return 1;
             }
             snprintf(anmCharaGlbs[anmCharaCount], 512, "%s", argv[++i]);
-            anmCharaCounts[anmCharaCount] = -1;   /* auto: the spawn census */
+            /* B4-F9: only write the auto sentinel when no explicit
+             * --chara-count was parsed — `--chara-count 4 --chara X`
+             * used to clobber the 4 back to the -1 auto form (the
+             * reversed CLI order worked; the parse is now order-free) */
+            if (!anmCharaCountSet)
+                anmCharaCounts[anmCharaCount] = -1;   /* auto: the spawn census */
             anmCharaCount++;
         }
         else if (!strcmp(a, "--chara-anm") && i + 1 < argc) {
@@ -5679,11 +5799,27 @@ int main(int argc, char **argv) {
     if (cutPath && anmCharaCount == 0 && g_cutPlayer.dms.buf) {
         char roster[16][5];
         int n = sh1_dms_chara_roster(&g_cutPlayer, roster, 16);
+        /* B4-F16: dedupe the roster names FIRST — the engine's own
+         * Dms_CharacterGetIdxByName resolves the FIRST match (dms.c:265-
+         * 281) and the drivers load charas by ID; a hostile file with two
+         * "HERO" rows must not double-load the actor. */
+        for (int a = 0; a < n; a++)
+            for (int b = a + 1; b < n; b++)
+                if (!strcmp(roster[a], roster[b])) {
+                    for (int m = b; m < n - 1; m++)
+                        strcpy(roster[m], roster[m + 1]);
+                    n--;
+                    b--;
+                }
         for (int a = 0; a < n && anmCharaCount < 4; a++) {
-            const char *dirs[3] = { "glbs_chara", "input", NULL };
+            /* B4-F18: probe the booted GLB's own dir too (every other
+             * W97 search surface does — a user-staged HERO.glb beside
+             * the room GLB must resolve) */
+            const char *dirs[4] = { "glbs_chara", "input",
+                                   g_cutGlbDir[0] ? g_cutGlbDir : NULL, NULL };
             char cand[600];
             int found = 0;
-            for (int d = 0; d < 2 && !found; d++) {
+            for (int d = 0; dirs[d] && !found; d++) {
                 snprintf(cand, sizeof(cand), "%s/%s.glb", dirs[d], roster[a]);
                 FILE *f = fopen(cand, "rb");
                 if (f) { fclose(f); found = 1; }
@@ -5691,10 +5827,16 @@ int main(int argc, char **argv) {
             if (found) {
                 snprintf(anmCharaGlbs[anmCharaCount],
                          sizeof(anmCharaGlbs[0]), "%.511s", cand);
-                anmCharaCounts[anmCharaCount] = -1;
+                /* B4-F9: never clobber an explicit --chara-count — the
+                 * roster's own instance count applies only when the CLI
+                 * did not set one (the -1 sentinel meant a boot with both
+                 * --chara-count 4 and a DMS silently dropped to 1). */
+                if (!anmCharaCountSet)
+                    anmCharaCounts[anmCharaCount] = -1;
                 anmCharaCount++;
                 printf("[cutscene] auto-actor %s -> %s (the DMS roster's "
-                       "own chara load)\n", roster[a], cand);
+                       "own chara load)%s\n", roster[a], cand,
+                       anmCharaCountSet ? " [--chara-count kept]" : "");
             } else if (strcmp(roster[a], "L_IN") && strcmp(roster[a], "LIGH")) {
                 /* the light entries are EXPECTED (every lit cutscene has
                  * them); anything else is worth a note */
@@ -6486,7 +6628,15 @@ int main(int argc, char **argv) {
          * selection is entry 0 — OPEN.DMS, the boot cutscene (the
          * THRFF03 opening). */
         live_cutscene_scan(&A);
+        /* B4-F7: the documented default is OPEN.DMS (the boot cutscene),
+         * NOT the alphabetically-first file — the sorted list puts
+         * AMUSE1.DMS first; select OPEN explicitly when present. */
         A.cutDmsSel = 0;
+        for (int i = 0; i < A.cutDmsCount; i++)
+            if (!sh1_cut_cicmp(A.cutDmsNames[i], "OPEN.DMS")) {
+                A.cutDmsSel = i;
+                break;
+            }
         /* W97: the boot log discoverability line — the cutscene corpus
          * scan result (the user's "no way of launching this in the PoC":
          * the surface existed but the boot log never said Z existed) */

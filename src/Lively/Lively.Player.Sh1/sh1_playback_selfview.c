@@ -52,6 +52,11 @@ static int s_cutMapAnmLoaded = 0;
 void sh1_cutscene_anim_script_reset(void) {
     s_cutAnimState = -1;
     s_cutMapAnmLoaded = 0;
+    /* B3-F4: re-arm the --cutscene-dynamics warp too — the one-tick
+     * warp spent on the FIRST dynamics tick; a re-arm without this
+     * springed the new cutscene's camera up from the PREVIOUS session's
+     * stale position (exactly the defect the warp exists to prevent) */
+    s_cutDynWarp = 1;
 }
 
 /* the DMS cutscene light's userLight takeover: the boot resolution (CLI
@@ -67,6 +72,24 @@ static struct {
     int   hasRot;              /* the boot g_userLightHasRot               */
     int   line;                /* the boot g_userLightLine                 */
 } s_cutLightBoot = { 0, 0, { 0, 0, 0 }, { -15.0f, 0.0f, 0.0f }, 0, 0 };
+
+/* B4-F4: the boot-light restore, exported for the disarm/re-arm/restart
+ * sites in sh1_main.c — restores the snapshotted boot resolution and
+ * clears the armed flag (the DMS light only lives while the cutscene
+ * runs; the old restore keyed on `p->ended` alone, which never fired for
+ * the driver files before the B3-F1 end fix and never fired at all
+ * after a disarm) */
+void sh1_cutscene_light_restore(void) {
+    if (!s_cutLightBoot.armed) return;
+    s_cutLightBoot.armed = 0;
+    g_userLightMode   = s_cutLightBoot.mode;
+    g_userLightHasRot = s_cutLightBoot.hasRot;
+    g_userLightLine   = s_cutLightBoot.line;
+    for (int i = 0; i < 3; i++) {
+        g_userLightWorld[i] = s_cutLightBoot.world[i];
+        g_userLightRot[i]   = s_cutLightBoot.rot[i];
+    }
+}
 
 /** One cutscene frame's light: sample the DMS LIGH/L_IN pair and drive the
  *  6-DOF user light exactly like the map drivers (map7_s01_2.c:450-454):
@@ -106,15 +129,10 @@ static void sh1_cutscene_light_tick(Sh1DmsPlayer *p)
             g_userLightRot[2] = 0.0f;   /* lightRotation.vz = 0 (the driver form) */
         }
     } else if (s_cutLightBoot.armed && p->ended) {
-        /* the cutscene is over: restore the boot resolution */
-        s_cutLightBoot.armed = 0;
-        g_userLightMode   = s_cutLightBoot.mode;
-        g_userLightHasRot = s_cutLightBoot.hasRot;
-        g_userLightLine   = s_cutLightBoot.line;
-        for (int i = 0; i < 3; i++) {
-            g_userLightWorld[i] = s_cutLightBoot.world[i];
-            g_userLightRot[i]   = s_cutLightBoot.rot[i];
-        }
+        /* the cutscene is over: restore the boot resolution (the same
+         * restore the disarm/re-arm sites call via the exported
+         * sh1_cutscene_light_restore) */
+        sh1_cutscene_light_restore();
     }
 }
 
@@ -205,8 +223,11 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
                             }
                             s_cutMapAnmLoaded = ok;
                             if (!ok)
-                                printf("[cutscene] map ANM %s not found — the "
-                                       "map anim rows stay on the base anim\n", mn);
+                                printf("[cutscene] map ANM %s not found — "
+                                       "the map-status write is SKIPPED "
+                                       "(the player keeps the previous "
+                                       "row's anim; the row is latched, "
+                                       "not retried)\n", mn);
                         }
                     }
                     if (status < 76 || s_cutMapAnmLoaded) {
@@ -218,7 +239,12 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
                 }
             }
             if (!P->paused && dt > 0) {
-                int32_t dtQ12 = (int32_t)(dt * 4096.0 + 0.5);  /* g_DeltaTime (136 @ 1/30, 273 @ the stall) */
+                /* B3-F6: TRUNCATE like the engine's own g_DeltaTime
+                 * (game_main.c:292 `Q12_MULT(526, 1063) >> 12` = 136
+                 * @ 1/30) — the old +0.5 rounding made this tick 137
+                 * while the DMS/ANM ticks of the SAME frame ran 136
+                 * (two different values of one delta in one frame) */
+                int32_t dtQ12 = (int32_t)(dt * 4096.0);
                 sh1_cutscene_border_tick(dtQ12);
                 sh1_screen_fade_tick(dtQ12, 0);   /* Fs_QueueGetLength() = 0: nothing loads in the PoC */
             }
@@ -252,7 +278,7 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
                 CamPose cp;
                 memset(&cp, 0, sizeof(cp));
                 if (!vcam_cutscene_tick(camTgt, watchTgt,
-                                        (int32_t)(dt * 4096.0 + 0.5),
+                                        (int32_t)(dt * 4096.0),
                                         s_cutDynWarp, &cp)) {
                     /* never reached (booted above); keep the pure fallback */
                     sh1_dms_player_apply(ovr->cut, ovr);
@@ -267,6 +293,15 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
                     ovr->eye = cp.pos;
                     ovr->target = cp.ev.lookAt;
                     ovr->fovDeg = cp.fovDeg;
+                    /* B3-F3: the actor/anim tick must run on the dynamics
+                     * path too — the early `return cp` used to skip
+                     * sh1_chara_tick entirely (Harry froze at the boot
+                     * pose while the camera flew the track; the engine's
+                     * own frame order runs Dms_CharacterTransformGet/
+                     * the chara update regardless of the camera mode,
+                     * map0_s00_2.c:226-233) */
+                    sh1_chara_tick((!P->paused && dt > 0) ? dt : 0.0,
+                                   ovr->cut);
                     return cp;
                 }
             }
@@ -760,9 +795,9 @@ static void r2view_tick(R2View *V, const CamPose *body) {
                                                  (double)dz * dz));
             int32_t max_rate;
             if (dist >= R2_DIST_ZERO)        max_rate = 0;
-            else if (dist >= R2_DIST_FULL)   max_rate = R2_MUL(R2_EFF_MAX,
-                        ((int32_t)R2_DIST_ZERO - dist) /
-                        (R2_DIST_ZERO - R2_DIST_FULL));
+            else if (dist >= R2_DIST_FULL)   max_rate = (int32_t)(
+                ((int64_t)R2_EFF_MAX * (int64_t)((int32_t)R2_DIST_ZERO - dist)) /
+                (int64_t)(R2_DIST_ZERO - R2_DIST_FULL));
             else                             max_rate = R2_EFF_MAX;
             V->effRate = max_rate < R2_EFF_MAX ? max_rate : R2_EFF_MAX;
         }

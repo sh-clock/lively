@@ -630,7 +630,21 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
      * discriminator for both halves of that draw: the per-cluster colors
      * (below, fog path) and the screen-aligned sprite geometry (the
      * post-pass after the vertex loop; independent of the fog flag).     */
-    const int bbCluster = sc->mat[it->matIdx].alphaMode == 1 &&
+    /* V45 (C1-F1): the matIdx sentinel guard — the one unguarded
+     * sc->mat[it->matIdx] consumer in the codebase. DrawItem.matIdx
+     * carries the documented -1 "no material" sentinel for hand-edited/
+     * malformed GLBs (sh1_sh1x_ot.c:445-451, the E-03-4 note), and
+     * render_frame calls transform_item2 for every item with no material
+     * filter, so matIdx == -1 reached the bare sc->mat[-1].alphaMode
+     * read (UB before the array; a hostile matIdx >= matCount reads past
+     * the end the same way). Every other consumer guards the sentinel
+     * (sh1_snow.c:187/:287/:333, sh1_water.c:3512) — this matches the
+     * established convention. Practical impact: the malformed-input
+     * class only (first-party GLBs always emit "material"; a mis-detected
+     * cluster emits no quads anyway — the quad pass's material lookup
+     * fails); no first-frame visual change. */
+    const int bbCluster = it->matIdx >= 0 && it->matIdx < sc->matCount &&
+                          sc->mat[it->matIdx].alphaMode == 1 &&
                           (it->vcount == 48 || it->vcount == 20);
     int isBillboard = 0;
     if (env && R->fogEnabled && bbCluster) {

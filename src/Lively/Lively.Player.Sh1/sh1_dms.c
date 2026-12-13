@@ -624,23 +624,36 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
     int32_t dtQ12 = DMS_DT_Q12(dt);
     int32_t end = DMS_Q12(p->dms.totalFrames);
     int32_t rate = p->rateQ12, cap = end;
+    int32_t dEnd = end;    /* the END the `ended` flag keys on          */
     if (p->driver) {
-        /* W96: the ported event-step rate schedule — the driver's own
-         * per-step law (e.g. map0_s00_2.c:142 `MIN(timer + dt*Q12(10.0),
-         * Q12(22.0))`): the row is re-derived from the timer every tick
-         * (scrub-safe, monotone forward), the rate is the row's own, and
-         * the cap is the LAST row's (the script's final MIN cap). */
+        /* W96/B3-F2: the ported event-step rate schedule — the driver's
+         * own PER-STEP law (map0_s00_2.c:142 `MIN(timer + dt*Q12(10.0),
+         * Q12(22.0))`, :154 cap 26.0, :162-177 cap 72.0): the row is
+         * re-derived from the timer every tick (scrub-safe, monotone
+         * forward), and the cap is the ROW'S OWN — the engine's MIN
+         * clamps at EACH step boundary exactly, not at the script's final
+         * cap (the old last-row-cap form overshot each boundary by up to
+         * one tick's increment and left a permanent timer offset). */
         int row = sh1_dms_driver_row(p, p->timerQ12);
         if (row >= 0) {
             rate = p->driver->rates[row].rateQ12;
-            cap  = p->driver->rates[p->driver->rateCount - 1].capQ12;
+            cap  = p->driver->rates[row].capQ12;
             if (cap > end) cap = end;
             p->driverRow = row;
         }
+        /* B3-F1: the END of a driver cutscene is the LAST row's cap —
+         * the engine's own exit condition is `if (g_Cutscene_Timer >=
+         * Q12(72.0f)) SysWork_StateStepIncrement(0)` (map0_s00_2.c:178)
+         * walking into the trailing states; the timer NEVER reaches
+         * totalFrames (73) in the engine. The old `end`-only test made
+         * `ended` unreachable (72 < 73): the letterbox retract and the
+         * light restore never fired for the driver cutscenes. */
+        dEnd = p->driver->rates[p->driver->rateCount - 1].capQ12;
+        if (dEnd > end) dEnd = end;
     }
     p->timerQ12 += DMS_Q12_MULT_PRECISE(dtQ12, rate);
     if (p->timerQ12 >= cap) p->timerQ12 = cap;
-    if (p->timerQ12 >= end) { p->timerQ12 = end; p->ended = 1; }
+    if (p->timerQ12 >= dEnd) { p->timerQ12 = dEnd; p->ended = 1; }
     if (p->timerQ12 < 0) p->timerQ12 = 0;
 }
 
@@ -701,7 +714,10 @@ static int sh1_dms_dump_csv(const Sh1Dms *d, const char *path) {
             "(224 = the 53.1301 deg NTSC default); fovDeg = 2*atan(112/proj)\n");
     fprintf(fp, "frame,time_s,cam_px,cam_py,cam_pz,cam_lx,cam_ly,cam_lz,"
                 "projDist,fovDeg,actor,ax,ay,az,arx_deg,ary_deg,arz_deg\n");
-    for (int32_t frame = 0; frame <= d->totalFrames; frame++) {
+    for (int32_t frame = 0; frame < d->totalFrames; frame++) {
+        /* B1-F4: the LAST playback frame is totalFrames-1 — the engine
+         * samples 0..totalFrames-1; the old `<=` row emitted one
+         * extrapolated frame past the timeline as if it were content */
         int32_t t = DMS_Q12(frame);
         int32_t pos[3], look[3];
         int32_t proj = dms_camera_targets_get(pos, look, t, d);
@@ -759,8 +775,10 @@ static int sh1_dms_dump_csv(const Sh1Dms *d, const char *path) {
  *     i.e. the aim is a Q3.12-angle pair (4096 = 360 deg) aimed from the
  *     LIGH position at the L_IN interest — pitch from the height delta
  *     over the XZ distance (y-down engine frame), yaw from the XZ vector.
- * 19 of the 44 rip DMS files carry LIGH (22 entries incl. AMUSE2's 224-key
- * track); 19 carry L_IN (they pair, ENDC is the LIGH-only exception).
+ * B1-F7 (measured, all 44 files): 26 of the rip DMS files carry LIGH,
+ * 26 carry L_IN — every LIGH file also has L_IN and vice versa (no
+ * asymmetric file exists; the old "19/19, ENDC the exception" claim was
+ * stale).
  * sh1_dms_light_sample() returns the RAW pair (engine frame, Q12 m +
  * Q3.12 rot); the aim math + the userLight wiring live with the playback
  * tick (sh1_playback_selfview.c — the r2_ratan2 policy site).             */
@@ -848,7 +866,8 @@ int sh1_dms_light_dump_csv(const Sh1Dms *d, const char *path)
     fprintf(fp, "frame,time_s,ligh_px,ligh_py,ligh_pz,ligh_rx_deg,ligh_ry_deg,"
                 "ligh_rz_deg,lin_px,lin_py,lin_pz,"
                 "aim_pitch_q12,aim_yaw_q12,aim_pitch_deg,aim_yaw_deg\n");
-    for (int32_t frame = 0; frame <= d->totalFrames; frame++) {
+    for (int32_t frame = 0; frame < d->totalFrames; frame++) {
+        /* B1-F4: same one-frame overrun fix as the camera dump */
         int32_t t = DMS_Q12(frame);
         int32_t lp[3] = { 0, 0, 0 }, lr[3] = { 0, 0, 0 }, li[3] = { 0, 0, 0 };
         Sh1DmsPlayer tmp;

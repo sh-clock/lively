@@ -988,9 +988,24 @@ static void sh1x_anims_tick(Sh1x *sx, double dt, const v3 *camGltf) {
                 int speedQ = (int)(a->rate * 4096.0f);
                 a->slideVelRaw += (int)(((int64_t)dtRaw * accelQ) >> 12);
                 if (a->slideVelRaw > speedQ) a->slideVelRaw = speedQ;
-                int add = (int)(((int64_t)dtRaw * a->slideVelRaw) >> 12);
-                a->cur[2] += (float)(((a->slideIdx & 1) ? add : -add)
-                                     / 4096.0);
+                /* V45 (E1-F1): floor the NEGATED product for the
+                 * even-parity door, not negate the floored positive.
+                 * The engine evaluates Q12_MULT_PRECISE(dt, -vx) =
+                 * floor(dt*(-vx)/4096) directly (sharedFunc_800D15F0_3_s01
+                 * .h:336, the i&1==0 branch); the old `-add` form is
+                 * -floor(dt*vx/4096) — one raw Q12 count (0.24 mm) short
+                 * per tick whenever dt*vx is not an exact multiple of
+                 * 4096 (the norm with dt=136 and the ramped vx),
+                 * accumulating ~2-7 mm over the slide. Every other
+                 * negative-multiplier site in this file computes the
+                 * negative product's floor directly (case 0 spin
+                 * :603-604, case 13 :802-804, case 10 sub 3/4 :1102/
+                 * :1114, sh_tv_8620 case 4 :199-200) — this was the lone
+                 * inconsistent site. */
+                int step = (a->slideIdx & 1)
+                    ? (int)(((int64_t)dtRaw * a->slideVelRaw) >> 12)
+                    : (int)(((int64_t)dtRaw * -(int64_t)a->slideVelRaw) >> 12);
+                a->cur[2] += (float)step / 4096.0;
             }
             break;
         }
