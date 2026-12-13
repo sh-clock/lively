@@ -41,6 +41,19 @@ int  vcam_cutscene_tick(const int32_t camTgtQ12[3], const int32_t watchTgtQ12[3]
  * spent on the FIRST dynamics tick — no spring-up from a stale position */
 static int s_cutDynWarp = 1;
 
+/* W96: the cutscene anim-script state (the SetState row evaluation above)
+ * — the active row index (-1 = none fired yet) + the one-shot map-ANM
+ * load latch. Reset by every arm (cutscene_arm_loaded -> the reset call). */
+static int s_cutAnimState = -1;
+static int s_cutMapAnmLoaded = 0;
+
+/* the arm's script reset: the fresh-session contract (a booted/re-armed
+ * cutscene replays its SetState rows from the timer's own start) */
+void sh1_cutscene_anim_script_reset(void) {
+    s_cutAnimState = -1;
+    s_cutMapAnmLoaded = 0;
+}
+
 /* the DMS cutscene light's userLight takeover: the boot resolution (CLI
  * --userlight/--userlightrot > camdat light > GLB EXTRAs > the constants,
  * sh1_main.c) is snapshotted before the LIGH/L_IN stream drives the
@@ -156,6 +169,54 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
          * warp on the first tick only — see sh1_vcam.c's W90b block).   */
         if (ovr->cut) {
             if (!P->paused && dt > 0) sh1_dms_player_step(ovr->cut, dt);
+            /* W96: the ported driver's anim-state script (the SetState
+             * rows, sh1_dms.c's Sh1DmsDriver) — edge-triggered like the
+             * event steps themselves: the LAST row whose atQ12 <= timer
+             * is the ACTIVE state; the status write fires only on a
+             * CHANGE (the machinery's own blend-in continues undisturbed
+             * while the state holds — Model_AnimStatusSet writes the
+             * status only). A backward scrub re-fires the earlier row
+             * (the driver's own step-wise re-run). The map ANM loads
+             * lazily HERE: the boot arms the cutscene BEFORE the --chara
+             * block creates the player instance (sh1_main.c:3956
+             * precedes the anmCharaCount loop). */
+            {
+                int st = sh1_dms_driver_anim_state(ovr->cut, ovr->cut->timerQ12);
+                if (st >= 0 && st != s_cutAnimState) {
+                    int status = sh1_dms_driver_anim_status(ovr->cut, st);
+                    if (status >= 76 && !s_cutMapAnmLoaded) {
+                        /* map-table row: the headerless map ANM must sit
+                         * beside the DMS (the rip's ANIM folder holds
+                         * both) or in the standard input dirs */
+                        int baseKf = 0;
+                        const char *mn = sh1_dms_driver_map_anm(ovr->cut, &baseKf);
+                        if (mn) {
+                            char cand[600];
+                            const char *dp = ovr->cut->dms.path;
+                            char dir[512];
+                            snprintf(dir, sizeof(dir), "%s", dp && dp[0] ? dp : ".");
+                            char *slash = strrchr(dir, '/');
+                            if (slash) *slash = 0; else snprintf(dir, sizeof(dir), ".");
+                            const char *dirs[3] = { dir, "input/anim", "input" };
+                            int ok = 0;
+                            for (int d = 0; d < 3 && !ok; d++) {
+                                snprintf(cand, sizeof(cand), "%s/%s", dirs[d], mn);
+                                if (sh1_anm_player_map_load(cand, baseKf)) ok = 1;
+                            }
+                            s_cutMapAnmLoaded = ok;
+                            if (!ok)
+                                printf("[cutscene] map ANM %s not found — the "
+                                       "map anim rows stay on the base anim\n", mn);
+                        }
+                    }
+                    if (status < 76 || s_cutMapAnmLoaded) {
+                        sh1_anm_player_set_status(status);
+                        s_cutAnimState = st;
+                    } else {
+                        s_cutAnimState = st;   /* the row is skipped, not retried */
+                    }
+                }
+            }
             if (!P->paused && dt > 0) {
                 int32_t dtQ12 = (int32_t)(dt * 4096.0 + 0.5);  /* g_DeltaTime (136 @ 1/30, 273 @ the stall) */
                 sh1_cutscene_border_tick(dtQ12);

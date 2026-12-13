@@ -1483,6 +1483,15 @@ void sh1_screen_fade_start(int reset, int fadeIn, int isWhite)
     Screen_FadeStart(reset, fadeIn, isWhite);
 }
 
+/** Screen_FadeTimestepReset() (fade.h:57-59) — the driver-boot form the
+ *  map0_s00 opening's Initialize step calls (map0_s00_2.c:112): clears
+ *  the fade's authored timestep and parks the fade at FULL (the screen
+ *  black), ready for the step-2 black fade-in. */
+void sh1_screen_fade_timestep_reset(void)
+{
+    Screen_FadeTimestepReset();
+}
+
 /** The Event_ScreenFadeCmd triggers the map drivers actually call
  *  (events_util.c:215-298). The --cutscene boot uses the CutsceneBorders
  *  START form (fadeType 3 + fadeOut=true) = CutsceneBorder_FadeInStart +
@@ -1527,7 +1536,16 @@ static void cut_border_row(Frame *fb, int y, int y0, int y1,
      * color1 edge (the PSX gouraud interpolation is linear in 8-bit vertex
      * color space; both bars interpolate outer(color0) -> inner(color1)) */
     int span = y1 - y0;
-    if (span < 1) span = 1;
+    /* W96: the bottom-bar call passes the edges DESCENDING (y0 = the
+     * color0 edge at the screen bottom 224, y1 = the color1 edge at
+     * 208) — the t formula is direction-correct for a NEGATIVE span
+     * (t = 0 at y0, 256 at y1); the old `span < 1 -> 1` guard broke
+     * it: span -16 became 1, t went negative for every row, clamped
+     * to 0, and the WHOLE bottom bar rendered at the outer color0 —
+     * no gradient, and (the user-visible bug) the bottom bar read
+     * pitch-black from the first shade step while the top bar faded
+     * in properly. Only the degenerate span == 0 needs the guard. */
+    if (span == 0) span = 1;
     int t = ((y - y0) * 256) / span;
     if (t < 0) t = 0;
     if (t > 256) t = 256;

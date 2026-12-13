@@ -446,11 +446,20 @@ static int dms_character_transform_get(int32_t posQ12[3], int32_t rotQ12[3],
  * per-step rates 10x/8x/5x/4x/1x being state-machine constants. The PoC
  * exposes the rate directly (--cutscene-rate); the timer stays the engine's
  * own Q19.12 playback-frame counter. */
+/* W96: forward — the driver script type (defined below, after the
+ * player; the player carries a const pointer to it) */
+typedef struct Sh1DmsDriver Sh1DmsDriver;
+
 typedef struct Sh1DmsPlayer {
     Sh1Dms   dms;
     int32_t  timerQ12;      /* g_Cutscene_Timer (playback frames, Q19.12) */
     int32_t  rateQ12;       /* Q12(rate) — playback frames per second     */
     int      ended;         /* timer >= the last segment's end           */
+    /* W96: the ported map-driver script (the per-step rate schedule +
+     * the anim-state rows), NULL = the single-rate fallback (--cutscene-
+     * rate / the runtime UP/DOWN rate) */
+    const Sh1DmsDriver *driver;
+    int                  driverRow;   /* the schedule's current row */
 } Sh1DmsPlayer;
 
 /* the singleton --cutscene player (sh1_main.c boots it; the LiveApp copies
@@ -463,9 +472,134 @@ static void sh1_dms_player_init(Sh1DmsPlayer *p, double rate) {
      * playback state is initialized. */
     p->timerQ12 = 0;
     p->ended = 0;
+    p->driver = NULL;
+    p->driverRow = 0;
     p->rateQ12 = (int32_t)(rate * (double)(1 << DMS_Q12_SHIFT));
     if (p->rateQ12 < 1) p->rateQ12 = 1;    /* 0 would freeze the cutscene */
 }
+
+/* ---- W96: the ported map-driver scripts ---------------------------------
+ * The event-step state machines that DRIVE a .DMS are compiled C in each
+ * map overlay (the design doc §1: "a cutscene is a map event state
+ * machine"); the DMS alone carries camera+actor keyframes, NOT the
+ * timer's rate schedule, the anim-state switches, or the map messages.
+ * The player below ports the drivers' own timer law VERBATIM — the
+ * opening (MapEvent_CutsceneOpening, map0_s00_2.c:105-226):
+ *   step 3:  Event_CharaAnimCmdExecute(SetState, PLAYER, 53, false)
+ *            -> PlayerState_WalkForward -> sharedFunc_800CDAA8_0_s02
+ *               clamps moveSpeed Q12(1.4) and sets anim status
+ *               ANIM_STATUS(HarryAnim_WalkForward=2,false)=4 — the base
+ *               walk blend (HARRY_BASE_ANIM_INFOS row 4 -> 5, kf 1-23,
+ *               variable duration 22.0 kf/s)
+ *   step 4:  g_Cutscene_Timer = MIN(timer + dt*Q12(10.0), Q12(22.0))
+ *   step 5:  SetState(74) -> PlayerState_Unk74 -> func_8007FB94 scans
+ *            g_MapHeaderTable_38, row 14 {0x6968, 0x15E, 0x39E, 0x3CC}
+ *            -> status 0x68=104 — the map0_s00 map anim 52 blend
+ *            (HARRY_M0S00_ANIM_INFOS rows 28 -> 29: PlayOnce kf 926-972
+ *            @4.0 kf/s, the self-link holds the final frame; global kf
+ *            676+ = the headerless HB_M0S00.ANM block, FS_BUFFER_4)
+ *   step 6:  MIN(timer + dt*Q12(8.0),  Q12(26.0))
+ *   steps 7-10: MIN(timer + dt*Q12(4.0), Q12(72.0))
+ * (the timer law and the caps are map0_s00_2.c:142-177 VERBATIM; the
+ * 926-972 one-shot is 46 kf @ 4 kf/s = 11.5 s == the 26->72 rate-4
+ * span — the driver's own lockstep).
+ * Other .DMS files keep the single-rate fallback until their map
+ * drivers are ported (each is its own overlay function). */
+typedef struct Sh1DmsDriverRate {
+    int32_t fromQ12;   /* the row owns timer >= from */
+    int32_t capQ12;    /* the step's own MIN(timer, cap) */
+    int32_t rateQ12;   /* Q12(rate) — playback frames per second */
+} Sh1DmsDriverRate;
+
+typedef struct Sh1DmsDriverAnim {
+    int32_t atQ12;        /* the SetState fires when the timer reaches it */
+    int     playerState;  /* the e_PlayerState value (53/74, player.h:125/:146) */
+    int     status;       /* the resolved packed anim status (the chain above) */
+} Sh1DmsDriverAnim;
+
+typedef struct Sh1DmsDriver {
+    const char            *dmsName;    /* the upper-cased base-name match */
+    const Sh1DmsDriverRate *rates;
+    int                    rateCount;
+    const Sh1DmsDriverAnim *anims;      /* timer-sorted, the LAST atQ12<=timer wins */
+    int                    animCount;
+    const char            *mapAnmName; /* the headerless map ANM (NULL = base only) */
+    int32_t                mapAnmBaseKf; /* its global keyframe base (676) */
+} Sh1DmsDriver;
+
+/* the OPEN.DMS script (MapEvent_CutsceneOpening, VERBATIM rows) */
+static const Sh1DmsDriverRate s_openRates[] = {
+    { DMS_Q12(0.0),  DMS_Q12(22.0), DMS_Q12(10.0) },
+    { DMS_Q12(22.0), DMS_Q12(26.0), DMS_Q12(8.0)  },
+    { DMS_Q12(26.0), DMS_Q12(72.0), DMS_Q12(4.0)  },
+};
+static const Sh1DmsDriverAnim s_openAnims[] = {
+    { DMS_Q12(0.0),  53, 4   },  /* WalkForward -> base walk blend  */
+    { DMS_Q12(22.0), 74, 104 },  /* Unk74 -> map anim 52 blend     */
+};
+static const Sh1DmsDriver s_openDriver = {
+    "OPEN.DMS", s_openRates, 3, s_openAnims, 2, "HB_M0S00.ANM", 676,
+};
+
+/* the driver-table attach: keyed by the file's upper-cased base name
+ * ("OPEN.DMS" matches "input/anim/OPEN.DMS" and "open.dms") — PUBLIC:
+ * the arm (cutscene_arm_loaded, sh1_main.c) calls it right after
+ * sh1_dms_player_init, once the file is loaded into p->dms */
+void sh1_dms_driver_attach(Sh1DmsPlayer *p) {
+    p->driver = NULL;
+    p->driverRow = 0;
+    if (!p->dms.path[0]) return;
+    char base[64];
+    const char *slash = strrchr(p->dms.path, '/');
+    const char *b = slash ? slash + 1 : p->dms.path;
+    size_t n = 0;
+    while (b[n] && b[n] != '.' && n < sizeof(base) - 1) {
+        base[n] = (char)toupper((unsigned char)b[n]);
+        n++;
+    }
+    base[n] = 0;
+    if (!strcmp(base, "OPEN"))
+        p->driver = &s_openDriver;
+}
+
+/* the schedule's row at a given timer (monotone; the scrub-safe
+ * re-derivation — a backward jump re-walks from row 0) */
+static int sh1_dms_driver_row(const Sh1DmsPlayer *p, int32_t timerQ12) {
+    if (!p->driver) return -1;
+    int row = 0;
+    while (row < p->driver->rateCount - 1 &&
+           timerQ12 >= p->driver->rates[row + 1].fromQ12)
+        row++;
+    return row;
+}
+
+/* the anim row active at a timer (the LAST atQ12 <= timer; -1 = before
+ * the first row — the pre-step-3 idle), for the tick's edge-triggered
+ * SetState application */
+int sh1_dms_driver_anim_state(const Sh1DmsPlayer *p, int32_t timerQ12) {
+    if (!p->driver) return -1;
+    int state = -1;
+    for (int i = 0; i < p->driver->animCount; i++)
+        if (timerQ12 >= p->driver->anims[i].atQ12) state = i;
+    return state;
+}
+
+/* the anim row's resolved packed status (4 / 104 for the opening) */
+int sh1_dms_driver_anim_status(const Sh1DmsPlayer *p, int row) {
+    if (!p->driver || row < 0 || row >= p->driver->animCount) return -1;
+    return p->driver->anims[row].status;
+}
+
+/* the driver's map-ANM needs (NULL/0 = none) — the tick loads it lazily
+ * (the boot arms the cutscene BEFORE the --chara block creates the
+ * player instance; sh1_main.c:3956 precedes the anmCharaCount loop) */
+const char *sh1_dms_driver_map_anm(const Sh1DmsPlayer *p, int *baseKf) {
+    if (!p->driver || !p->driver->mapAnmName) { if (baseKf) *baseKf = 0; return NULL; }
+    if (baseKf) *baseKf = p->driver->mapAnmBaseKf;
+    return p->driver->mapAnmName;
+}
+
+int sh1_dms_driver_has(const Sh1DmsPlayer *p) { return p->driver != NULL; }
 
 /* one game tick (dt seconds — 1/30 in lockstep; 0 = hold, the paused/scrub
  * path): the engine's own accumulation + the MIN(timer, end) clamp. */
@@ -473,9 +607,45 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
     if (dt <= 0.0) return;                 /* Anim_TimestepGet: unlocked only */
     int32_t dtQ12 = DMS_DT_Q12(dt);
     int32_t end = DMS_Q12(p->dms.totalFrames);
-    p->timerQ12 += DMS_Q12_MULT_PRECISE(dtQ12, p->rateQ12);
+    int32_t rate = p->rateQ12, cap = end;
+    if (p->driver) {
+        /* W96: the ported event-step rate schedule — the driver's own
+         * per-step law (e.g. map0_s00_2.c:142 `MIN(timer + dt*Q12(10.0),
+         * Q12(22.0))`): the row is re-derived from the timer every tick
+         * (scrub-safe, monotone forward), the rate is the row's own, and
+         * the cap is the LAST row's (the script's final MIN cap). */
+        int row = sh1_dms_driver_row(p, p->timerQ12);
+        if (row >= 0) {
+            rate = p->driver->rates[row].rateQ12;
+            cap  = p->driver->rates[p->driver->rateCount - 1].capQ12;
+            if (cap > end) cap = end;
+            p->driverRow = row;
+        }
+    }
+    p->timerQ12 += DMS_Q12_MULT_PRECISE(dtQ12, rate);
+    if (p->timerQ12 >= cap) p->timerQ12 = cap;
     if (p->timerQ12 >= end) { p->timerQ12 = end; p->ended = 1; }
     if (p->timerQ12 < 0) p->timerQ12 = 0;
+}
+
+/* the wall-clock total of the armed player: the schedule's own sum
+ * (sum over rows of (cap-from)/rate) when a driver is attached — the
+ * opening's 2.2 + 0.5 + 11.5 = 14.2 s — else totalFrames/rate (the
+ * single-rate semantics: "rate playback frames per SECOND", NOT the
+ * 30-fps-scaled misprint the arm used to emit). */
+double sh1_dms_player_wall_total(const Sh1DmsPlayer *p) {
+    if (p->driver) {
+        double t = 0.0;
+        for (int i = 0; i < p->driver->rateCount; i++) {
+            double span = (double)(p->driver->rates[i].capQ12 -
+                                   p->driver->rates[i].fromQ12) / 4096.0;
+            double r    = (double)p->driver->rates[i].rateQ12 / 4096.0;
+            t += (r > 0.0) ? span / r : 0.0;
+        }
+        return t;
+    }
+    double r = (double)p->rateQ12 / 4096.0;
+    return (r > 0.0) ? (double)p->dms.totalFrames / r : 0.0;
 }
 
 /* The render camera: DMS engine frame (Y-down, meters Q12) -> the PoC's

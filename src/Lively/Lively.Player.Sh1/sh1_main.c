@@ -223,17 +223,29 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
     /* re-arm mid-cutscene keeps the original pre-arm camera)             */
     if (!ovr->cut) g_cutPrevUseFixed = ovr->useFixed;
     sh1_dms_player_init(&g_cutPlayer, rate);
+    sh1_dms_driver_attach(&g_cutPlayer);
     sh1_cutscene_ui_reset();
-    sh1_cutscene_event_fade_cmd(1, 1, 3 /*CutsceneBorders*/, 0);
-    sh1_screen_fade_start(1, 1, 0);
+    sh1_cutscene_anim_script_reset();
+    /* W96: the map0_s00 case-0 boot VERBATIM (map0_s00_2.c:108-131):
+     * CutsceneBorder_ForceShow() — the letterbox SNAPS to full shade (the
+     * old CutsceneBorders FadeInStart armed a 1.0 s bar fade the opening
+     * never runs) + Screen_FadeTimestepReset() + the one ResetTimestep
+     * tick (the engine's own async-load gap parks the fade at FULL) +
+     * Event_ScreenFadeCmd(Start, false, Black, Q12(3.0)) — the black
+     * fade-in at timestep 3.0 (full reveal in 1/3 s). */
+    sh1_cutscene_border_force_show();
+    sh1_screen_fade_timestep_reset();
+    sh1_screen_fade_tick(0, 0);
+    sh1_cutscene_event_fade_cmd(1, 0, 0 /*Black*/, 3 * 4096 /*Q12(3.0)*/);
     if (ovr->useFixed)
         printf("note: --cutscene overrides --cam/--fixcam\n");
     ovr->cutDynamics = dynamics;
     ovr->useFixed = 1;
     ovr->cut = &g_cutPlayer;
     printf("cutscene: camera track active, rate %.6g playback frames / s "
-            "(total %.2f s wall)%s\n", rate,
-            g_cutPlayer.dms.totalFrames / 30.0 / rate,
+            "(total %.2f s wall)%s%s\n", rate,
+            sh1_dms_player_wall_total(&g_cutPlayer),
+            g_cutPlayer.driver ? " [driver script: the per-step rates]" : "",
             dynamics ? ", dynamics (cam_mv_prm_user/deflt_watch, "
             "warp first tick only)" : "");
 }
@@ -268,6 +280,9 @@ static int live_cutscene_arm(LiveApp *A, const char *path, const char *name) {
  * read is gated on the cut pointer, sh1_chara_tick).                      */
 static void live_cutscene_disarm(LiveApp *A) {
     sh1_cutscene_ui_reset();
+    sh1_cutscene_anim_script_reset();
+    /* W96: the player's anim status returns to the standing default */
+    sh1_anm_player_set_status(4);
     A->ovr.cut = NULL;
     A->ovr.useFixed = g_cutPrevUseFixed;
     printf("[cutscene] disarmed — camera back to %s\n",

@@ -117,6 +117,16 @@ typedef struct {
     int8_t rotIdx[ANM_MAX_BONES];
     int8_t traIdx[ANM_MAX_BONES];
     int8_t traInit[ANM_MAX_BONES][3];
+    /* W96: the headerless MAP ANM block (HB_M0S00.ANM etc.) — the engine
+     * loads it raw at FS_BUFFER_4 (player_control.c:8290-8304) = global
+     * keyframe 676 in the unified space the anim tables index (the map
+     * rows' kf 676-1026, map0_s00_anim_info.c). No header, no bind poses —
+     * the BASE file's bone tables apply (one skeleton, two buffers). */
+    uint8_t *mapBuf;              /* NULL = not loaded */
+    size_t   mapSize;
+    int32_t  mapKfBase;           /* the global kf where the block sits (676) */
+    int32_t  mapKfCount;           /* usable kf = size / keyframeDataSize */
+    char mapPath[512];
     char path[512];
 } Sh1Anm;
 
@@ -271,17 +281,30 @@ static void anm_bones_init(const Sh1Anm *a, AnmBoneCoord *bc) {
     }
 }
 
+/* W96: the unified keyframe addressing — the engine's ONE keyframe space
+ * (Anim_BonesUpdate: anmHdr + dataOffset + kfDataSize*kf, anim.c:94-96
+ * — anmHdr is the base file; the map rows' kf 676+ live in the FS_BUFFER_4
+ * map block instead). kf < keyframeCount -> the base file; kf >= mapKfBase
+ * -> the map block (the base file's own kf 0-567 + the weapon ANM gap
+ * 568-675 stay base-file-only, exactly the engine's own buffers). */
+static const uint8_t *anm_frame_data(const Sh1Anm *a, int32_t kf) {
+    if (a->mapBuf && kf >= a->mapKfBase &&
+        kf < a->mapKfBase + a->mapKfCount)
+        return a->mapBuf +
+            (size_t)a->keyframeDataSize * (size_t)(kf - a->mapKfBase);
+    return a->buf + a->dataOffset +
+        (size_t)a->keyframeDataSize * (size_t)kf;
+}
+
 /* Anim_BonesUpdate (anim.c:71-179, VERBATIM; the player identity + the
  * disabled mask come from the model — see the AnmModel note above). */
 static void anm_bones_update(const Sh1Anm *a, const AnmModel *model,
                              AnmBoneCoord *boneCoords,
                              int32_t keyframe0, int32_t keyframe1,
                              int32_t alpha) {
-    const uint8_t *frame0Data = a->buf + a->dataOffset +
-        (size_t)a->keyframeDataSize * (size_t)keyframe0;
+    const uint8_t *frame0Data = anm_frame_data(a, keyframe0);
     const uint8_t *frame0RotData = frame0Data + a->translationBoneCount * 3;
-    const uint8_t *frame1Data = a->buf + a->dataOffset +
-        (size_t)a->keyframeDataSize * (size_t)keyframe1;
+    const uint8_t *frame1Data = anm_frame_data(a, keyframe1);
     const uint8_t *frame1RotData = frame1Data + a->translationBoneCount * 3;
     uint32_t activeBoneFlags = model->isPlayer
         ? ~model->disabledMask    /* anim.c:103 */
@@ -503,7 +526,12 @@ static void anm_blend_ease_out(AnmModel *model, const Sh1Anm *anmHdr,
 #define HA_Idle 26
 #define HA_IdleExhausted 27
 
-static AnmInfo HARRY_BASE_ANIM_INFOS[57] = {
+static AnmInfo HARRY_BASE_ANIM_INFOS[110] = {
+    /* rows 0-56: the base table VERBATIM (player_control.c:206-264). The
+     * W96 map rows 76-109 (the func_8007E8C0 copy of the map tables) are
+     * appended at the table tail below; slots 57-75 stay zero-filled
+     * exactly like the engine's own uncopied gap (the weapon ANM rows
+     * 568-675 kf are a separate FS_BUFFER_12 block, not ported). */
     { anm_blend_linear, ANIM_STATUS(HA_Still,                   false), 0, ANIM_STATUS(HA_Still,                   true),  ANM_Q12(10.0f), ANM_NO_VALUE, 0   },
     { anm_play_loop,    ANIM_STATUS(HA_Still,                   true),  0, ANM_NO_VALUE,                                      ANM_Q12(30.0f), ANM_NO_VALUE, 1   },
     { anm_blend_linear, ANIM_STATUS(HA_TransitionToStill,       false), 0, ANIM_STATUS(HA_TransitionToStill,       true),  ANM_Q12(10.0f), ANM_NO_VALUE, 0   },
@@ -560,7 +588,59 @@ static AnmInfo HARRY_BASE_ANIM_INFOS[57] = {
     { anm_play_loop,    ANIM_STATUS(HA_Idle,                    true),  0, ANM_NO_VALUE,                                      ANM_Q12(10.0f), 503,         542 },
     { anm_blend_linear, ANIM_STATUS(HA_IdleExhausted,           false), 0, ANIM_STATUS(HA_IdleExhausted,           true),  ANM_Q12(5.0f),  ANM_NO_VALUE, 543 },
     { anm_play_loop,    ANIM_STATUS(HA_IdleExhausted,           true),  1, ANM_NO_VALUE,                                      ANM_Q12(30.0f), 543,         567 },
-    { NULL, 0, 0, 0, 0, 0, 0 }
+    /* W96: slots 57-75 = the WEAPON-ANM rows' own table region
+     * (weapon_anim_data.c; the weapon ANMs are a separate FS_BUFFER_12
+     * block, statuses the gameplay weapon code drives) — NOT PORTED:
+     * zero rows (the 56-row base table's own old sentinel slot + these), exactly the engine's uncopied slots for a map that
+     * carries no weapon data (nothing valid indexes them; a PlayLoop
+     * stand-in would be INVENTED engine data). */
+    { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },
+    { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },
+    /* W96: HARRY_M0S00_ANIM_INFOS (map0_s00_anim_info.c:5-38, VERBATIM),
+     * copied at indices 76-109 exactly like the engine's own boot patch
+     * (func_8007E8C0, player_control.c:8193-8205: HARRY_BASE_ANIM_INFOS
+     * [76+i] = harryMapAnimInfos[i]; mapAnimStatusStart = ANIM_STATUS
+     * (38,false) = 76). The map kf 676-1026 resolve through the headerless
+     * HB_M0S00.ANM block (Sh1Anm.mapBuf, FS_BUFFER_4). Rows 76-95 = map
+     * anims 38-47, 96-109 = 48-54; the opening's SetState(74) chain lands
+     * on 104->105 (map anim 52: PlayOnce kf 926-972, the self-link HOLDS
+     * the final frame). */
+    { anm_blend_linear, ANIM_STATUS(38, false), 0, ANIM_STATUS(38, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 676 },
+    { anm_play_once,    ANIM_STATUS(38, true),  0, ANIM_STATUS(38, true),  ANM_Q12(10.0f), 676,         677 },
+    { anm_blend_linear, ANIM_STATUS(39, false), 0, ANIM_STATUS(39, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 678 },
+    { anm_play_once,    ANIM_STATUS(39, true),  0, ANIM_STATUS(39, true),  ANM_Q12(10.0f), 678,         713 },
+    { anm_blend_linear, ANIM_STATUS(40, false), 0, ANIM_STATUS(40, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 718 },
+    { anm_play_once,    ANIM_STATUS(40, true),  0, ANIM_STATUS(40, true),  ANM_Q12(15.0f), 718,         732 },
+    { anm_blend_linear, ANIM_STATUS(41, false), 0, ANIM_STATUS(41, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 737 },
+    { anm_play_once,    ANIM_STATUS(41, true),  0, ANIM_STATUS(41, true),  ANM_Q12(15.0f), 737,         751 },
+    { anm_blend_linear, ANIM_STATUS(42, false), 0, ANIM_STATUS(42, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 758 },
+    { anm_play_once,    ANIM_STATUS(42, true),  0, ANIM_STATUS(42, true),  ANM_Q12(15.0f), 758,         770 },
+    { anm_blend_linear, ANIM_STATUS(43, false), 0, ANIM_STATUS(43, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 777 },
+    { anm_play_once,    ANIM_STATUS(43, true),  0, ANIM_STATUS(43, true),  ANM_Q12(15.0f), 777,         789 },
+    { anm_blend_linear, ANIM_STATUS(44, false), 0, ANIM_STATUS(44, true),  ANM_Q12(8.0f),  ANM_NO_VALUE, 790 },
+    { anm_play_loop,    ANIM_STATUS(44, true),  0, ANM_NO_VALUE,                               ANM_Q12(18.0f), 790,         807 },
+    { anm_blend_linear, ANIM_STATUS(45, false), 0, ANIM_STATUS(45, true),  ANM_Q12(8.0f),  ANM_NO_VALUE, 808 },
+    { anm_play_loop,    ANIM_STATUS(45, true),  0, ANM_NO_VALUE,                               ANM_Q12(18.0f), 808,         825 },
+    { anm_blend_linear, ANIM_STATUS(46, false), 0, ANIM_STATUS(46, true),  ANM_Q12(8.0f),  ANM_NO_VALUE, 826 },
+    { anm_play_once,    ANIM_STATUS(46, true),  0, ANIM_STATUS(46, true),  ANM_Q12(18.0f), 826,         843 },
+    { anm_blend_linear, ANIM_STATUS(47, false), 0, ANIM_STATUS(47, true),  ANM_Q12(8.0f),  ANM_NO_VALUE, 844 },
+    { anm_play_once,    ANIM_STATUS(47, true),  0, ANIM_STATUS(47, true),  ANM_Q12(18.0f), 844,         861 },
+    { anm_blend_linear, ANIM_STATUS(48, false), 0, ANIM_STATUS(48, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 862 },
+    { anm_play_once,    ANIM_STATUS(48, true),  0, ANIM_STATUS(48, true),  ANM_Q12(15.0f), 862,         882 },
+    { anm_blend_linear, ANIM_STATUS(49, false), 0, ANIM_STATUS(49, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 883 },
+    { anm_play_once,    ANIM_STATUS(49, true),  0, ANIM_STATUS(49, true),  ANM_Q12(15.0f), 883,         903 },
+    { anm_blend_linear, ANIM_STATUS(50, false), 0, ANIM_STATUS(50, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 904 },
+    { anm_play_once,    ANIM_STATUS(50, true),  0, ANIM_STATUS(50, true),  ANM_Q12(15.0f), 904,         914 },
+    { anm_blend_linear, ANIM_STATUS(51, false), 0, ANIM_STATUS(51, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 915 },
+    { anm_play_once,    ANIM_STATUS(51, true),  0, ANIM_STATUS(51, true),  ANM_Q12(15.0f), 915,         925 },
+    { anm_blend_linear, ANIM_STATUS(52, false), 0, ANIM_STATUS(52, true),  ANM_Q12(2.0f),  ANM_NO_VALUE, 926 },
+    { anm_play_once,    ANIM_STATUS(52, true),  0, ANIM_STATUS(52, true),  ANM_Q12(4.0f),  926,         972 },
+    { anm_blend_linear, ANIM_STATUS(53, false), 0, ANIM_STATUS(53, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 973 },
+    { anm_play_once,    ANIM_STATUS(53, true),  0, ANIM_STATUS(53, true),  ANM_Q12(15.0f), 973,         993 },
+    { anm_blend_linear, ANIM_STATUS(54, false), 0, ANIM_STATUS(54, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 994 },
+    { anm_play_once,    ANIM_STATUS(54, true),  0, ANIM_STATUS(54, true),  ANM_Q12(25.0f), 994,         1026 },
+    /* (no sentinel: the table is INDEXED by status, never iterated — the
+     * [110] fill is exact: 56 base + 20 gap + 34 map) */
 };
 
 /* the s_AnimInfo.playbackFunc call (anim.c:210, Anim_CharaUpdate) */
@@ -1382,11 +1462,17 @@ static int sh1_chara_dms_pairs(const Sh1Dms *dms, const char *glbPath) {
         jat(jarr(g.json, "scenes"), jint(g.json, "scene", 0));
     const char *name =
         jstr(jget(jget(sceneDef, "extras"), "chara"), "name", "?");
+    /* W96: the jstr pointer lives in the GLB's JSON tree — copy BEFORE
+     * glb_close frees it (a heap-use-after-free that rode on the freed
+     * block staying intact; the map-ANM read shifted the heap and made
+     * it crash). */
+    char nameBuf[64];
+    snprintf(nameBuf, sizeof(nameBuf), "%s", name);
     glb_close(&g);
     for (int a = 0; a < dms->charaCount; a++)
         for (int t = 0; ANM_DMS_NAMES[t].dms; t++)
             if (!strncmp(dms->charas[a].name, ANM_DMS_NAMES[t].dms, 4) &&
-                !strcmp(name, ANM_DMS_NAMES[t].chara))
+                !strcmp(nameBuf, ANM_DMS_NAMES[t].chara))
                 return 1;
     return 0;
 }
@@ -1419,6 +1505,59 @@ static void sh1_chara_bind_dms(const Sh1Dms *dms) {
     }
     /* no DMS record: the room's charaSpawns fallback lives in the boot
      * (sh1_chara_bind_spawns — it needs the Scene's mapData) */
+}
+
+/* ==================================================================== */
+/* W96 — the cutscene anim-script surface (the ported map drivers'         */
+/* Event_CharaAnimCmdExecute(SetState) rows; sh1_dms.c's Sh1DmsDriver)     */
+/* ==================================================================== */
+
+/* the headerless map ANM block into the PLAYER chara (HB_M0S00.ANM: the
+ * engine's own Fs_QueueStartRead(FILE_ANIM_HB_M0S00_ANM + mapIdx,
+ * FS_BUFFER_4), player_control.c:8290-8304 — raw 156-B keyframes, the
+ * base file's bone tables apply). Returns 1 = loaded (or already was),
+ * 0 = no player chara / unreadable file. */
+int sh1_anm_player_map_load(const char *path, int baseKf) {
+    for (int i = 0; i < g_anmCharaCount; i++) {
+        AnmChara *c = &g_anmCharas[i];
+        /* (the struct's own gate: a filled name + the player table + a
+         * loaded ANM — the `loaded` field is a dead slot, never set) */
+        if (!c->name[0] || !c->isPlayer || !c->hasAnm) continue;
+        Sh1Anm *a = &c->anm;
+        if (a->mapBuf) return 1;   /* already loaded this session */
+        long len = 0;
+        uint8_t *buf = (uint8_t *)read_whole_file(path, &len);
+        if (!buf || (size_t)len < (size_t)a->keyframeDataSize) {
+            fprintf(stderr, "[anm-chara] map ANM %s not usable\n", path);
+            free(buf);
+            return 0;
+        }
+        a->mapBuf    = buf;
+        a->mapSize   = (size_t)len;
+        a->mapKfBase = baseKf;
+        a->mapKfCount = (int32_t)(a->mapSize / (size_t)a->keyframeDataSize);
+        snprintf(a->mapPath, sizeof(a->mapPath), "%s", path);
+        printf("[anm-chara] map ANM %s: %d kf at global %d\n",
+               path, a->mapKfCount, a->mapKfBase);
+        return 1;
+    }
+    return 0;
+}
+
+/* the PLAYER instance status write — the engine's own form (Model_
+ * AnimStatusSet, model.h:146-151: the status write ONLY; the blend rows
+ * read the live pose (anim.keyframeIdx/alpha) and blend from it, the
+ * active loop's own mid-play state is exactly the SetState precondition).
+ * Both halves take the status (PLAYER_CHARA() is one model; the upper/
+ * lower split is the disabled-mask pass, player_control.c:1248-1262). */
+void sh1_anm_player_set_status(int packedStatus) {
+    if (packedStatus < 0) return;
+    for (int i = 0; i < g_anmInstCount; i++) {
+        AnmCharaInst *inst = &g_anmInsts[i];
+        if (!inst->c || !inst->c->isPlayer) continue;
+        inst->lower.anim.status = (uint8_t)packedStatus;
+        inst->upper.anim.status = (uint8_t)packedStatus;
+    }
 }
 
 /* the charaSpawns fallback: one instance per matching spawn (COC-bearing
