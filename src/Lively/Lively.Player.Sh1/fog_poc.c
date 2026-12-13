@@ -13,11 +13,35 @@
  * construction:
  *   cat sh1_*.c (in include order) == the PoC's cat src/sh1_*.c, modulo
  *   the LIVELY_PLAYER seam ONLY (sh1_main.c's #ifdef LIVELY_PLAYER
- *   regions + the D5-1 printf-silencer at the top of sh1_preview.c —
- *   both compile away in the plain build, so the plain gcc build is
- *   byte-identical to the PoC's, the W65/W68 twin-parity contract).
+ *   regions + the D5-1 printf-silencer prelude in THIS file, right
+ *   after the platform TU — both compile away in the plain build, so
+ *   the plain gcc build is byte-identical to the PoC's, the W65/W68
+ *   twin-parity contract).
  * ============================================================================ */
 #include "sh1_platform.c"
+
+/* w8-audit (D5-1), re-grafted at W97/V46-F7: in LIVELY_PLAYER builds stdout
+ * IS the JSON IPC wire (the C# host tolerates non-JSON lines by logging them,
+ * but the seam's own contract is a CLEAN wire). The silencer lived at the
+ * top of sh1_preview.c from D5-1 until the W95-T1b byte-copy made that TU
+ * PoC-identical and dropped it; re-grafted HERE — right after the platform
+ * TU (which defines _POSIX_C_SOURCE and pulls in stdio.h FIRST, so the
+ * printf DECLARATION — and any system redirection of the name, e.g.
+ * mingw-w64's ANSI-STDIO form, #undef'd clean — is parsed before the
+ * macro shadows it; every later #include <stdio.h> hits the include
+ * guard), and ahead of EVERY engine component #include, so it shadows
+ * printf for all of them, not just the live-helper tail: the
+ * scene/camdat/audio/mapdata boot chatter rides TUs included long
+ * before sh1_preview.c. ONLY the plain `printf` token is shadowed: the
+ * IPC JSON out path is lp_ipc()'s single fputs(line, stdout)+fflush
+ * (audit A-D7) — not printf — and fprintf(stderr,...) diagnostics are a
+ * different token, so both are untouched. The plain build strips this
+ * whole block (the TU's preprocessed form stays PoC-identical, the
+ * W65/W68 parity contract).                                              */
+#ifdef LIVELY_PLAYER
+#undef printf
+#define printf(...) ((void)0)   /* chatter silenced; stderr untouched    */
+#endif
 #include "sh1_json.c"
 #include "sh1_inflate.c"
 #include "sh1_math.c"

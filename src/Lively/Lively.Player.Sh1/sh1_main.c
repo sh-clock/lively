@@ -2134,10 +2134,15 @@ static void lp_send_console(int error, const char *msg) {
 }
 
 /* in LIVELY_PLAYER builds the engine's printf(...) chatter is silenced
- * — hoisted ABOVE the live_* helper region (w8-audit D5-1) so the
- * userlight/env/r2view printfs there cannot pollute stdout either.
- * The C# players keep stdout clean for the IPC wire; Android's seam did
- * the same to logcat. fprintf(stderr,...) stays.                        */
+ * — the D5-1 silencer (w8-audit) lives in fog_poc.c's LIVELY_PLAYER
+ * prelude, right after the platform TU and ahead of every engine
+ * component #include, so it covers EVERY TU: the userlight/env/r2view
+ * printfs in the live_* helpers AND the scene/camdat/audio/mapdata
+ * chatter from the components included before sh1_preview.c (the
+ * W95-T1 form sat at the top of sh1_preview.c and covered only the
+ * tail TUs; the W95-T1b byte-copy dropped it — re-grafted at
+ * W97/V46-F7). The C# players keep stdout clean for the IPC wire;
+ * Android's seam did the same to logcat. fprintf(stderr,...) stays.     */
 
 static const char *g_lp_glb_path = NULL;
 static const char *g_lp_camdat_path = NULL;
