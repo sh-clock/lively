@@ -59,9 +59,13 @@ typedef struct {
      * state itself is NOT here: it is A->ovr.cut (== &g_cutPlayer when
      * armed) — the runtime toggle flips that pointer, exactly the field
      * the --cutscene boot sets. */
-    char cutDmsNames[32][24];   /* "OPEN.DMS" (the file NAME only)          */
-    char cutDmsPaths[32][600];  /* the resolved path (the arm's input)      */
-    int  cutDmsCount;           /* <= 32 (the search paths here carry 1)     */
+    char cutDmsNames[64][24];   /* "OPEN.DMS" (the file NAME only) — W97:
+                                 * 64 (the staged 44-file DMS corpus fits;
+                                 * the old 32 cap TRUNCATED the list at
+                                 * NURSE1 and silently moved the Z default
+                                 * off OPEN.DMS) */
+    char cutDmsPaths[64][600];  /* the resolved path (the arm's input)      */
+    int  cutDmsCount;           /* <= 64 (the staged corpus: 44)            */
     int  cutDmsSel;            /* the Z-key/browser selection within the
                                  * list (default 0 — OPEN.DMS, the boot
                                  * cutscene)                               */
@@ -230,6 +234,13 @@ static CamPose live_advance(LiveApp *A, double dt) {
         }
         fired = 1;
         A->tickPending -= stepT;
+        /* v45 (N1-F1): this output frame actually advanced a game tick —
+         * arm the flare-rate easing gate (the engine eases once per
+         * MainLoop iteration, game_main.c:222; fx_pass consumes and
+         * clears the flag, so a 2-tick stall frame eases ONCE like the
+         * engine's single stall iteration, and a between-tick render
+         * at --fps 60 / live_render's save-final paint holds the rate). */
+        g_fxEasePending = 1;
         cp = playback_step(&A->play, A->track, stepT,
                            A->sc->bounds.diag, &A->ovr);
         /* v23: the engine SELF_VIEW tick (vcExecCamera discipline — one
@@ -401,7 +412,8 @@ static void live_title(LiveApp *A) {
         "Silent Hill PoC (GLTF) v23 |  t=%7.2fs  x%-5.3g %s  %5.1f fps  %dx%d%s%s%s%s%s%s%s%s  |  "
         "ESC quit  SPACE pause  R restart  +/- speed  L/R scrub  N night/nightmare  F flashlight  "
         "M fog  B snow  P PSX-wobble  D dither  W weather  L lightning  S shot  |  v9+: Tab mode-browser  "
-        "[ ] preset  , . pair  H hud  |  v23: %c R2 self-view (Y toggle, arrows pan)",
+        "[ ] preset  , . pair  H hud  |  v23: %c R2 self-view (Y toggle, arrows pan)  "
+        "|  Z cutscene: %s",
         A->play.t, A->play.speed, A->play.paused ? "PAUSED" : "play  ",
         A->play.fps, A->fb.w, A->fb.h,
         A->r2.active ? "  [R2 VIEW]" :
@@ -415,7 +427,11 @@ static void live_title(LiveApp *A) {
         A->R.dither ? "  [DITHER]" : "",
         (A->snow.rainEnable && A->snow.addedCount1 > 0) ? "  [RAIN]" :
         (A->snow.snowEnable && A->snow.addedCount > 0) ? "  [SNOW]" : "",
-        A->r2.viewKey);
+        A->r2.viewKey,
+        /* W97: the cutscene-mode discoverability hint (the user's "no way
+         * of launching this" — the Z key was undocumented in the title) */
+        A->ovr.cut ? "ON (Z again = off)" :
+        (A->cutDmsCount > 0 ? "Z arms the staged list" : "none staged"));
     /* v22 diagnostics: FOGPOC_FPSDBG prints the true presentation-rate
      * meter to stderr (proof the 30 fps lock reports ~30.0, not the old
      * busy-throughput "111"). No effect when unset.                     */

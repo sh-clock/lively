@@ -104,6 +104,24 @@ typedef struct {
 
 static LensFlareWork g_flaresys;
 static int g_fxLightPos[3];   /* v26: the engine-anchored FX light pos (Q12, glTF) */
+/* v45 (N1-F1): the tick-fired easing gate. The ENGINE eases the rate
+ * once per 30 Hz MainLoop iteration (shLensFlareDraw inside the single
+ * while(true) body, game_main.c:222 — one iteration = one displayed
+ * frame; there is no second easing between displayed frames). The PoC
+ * had the easing in fx_pass = PER RENDERED FRAME: at --fps 60 that is
+ * 2 easings per tick (the flare ramps/fades 2x too fast, and the
+ * duplicated frame F(2k+1) is no longer byte-identical to F(2k)), and
+ * live_save_final's extra live_render eased one step past the loop's
+ * last frame (same class the v40 C-F3 fix closed for the water pair).
+ * Gate: live_advance sets the flag when a game tick actually fired;
+ * fx_pass eases ONLY on a tick-fired render (once per fired tick) and
+ * clears it. The deterministic --shot/--r2shot paths never set it —
+ * the W60 walk twin already eases once per walked tick, so the final
+ * paint renders the held rate exactly: N eases for N ticks, the
+ * engine's tick-N state (the old paint-time ease made every golden
+ * one halving-step ahead of the engine: t=1/30 showed 75% where the
+ * engine displays 50%). */
+static int g_fxEasePending;
 /* shLensFlareMakeEffectTargetRate — lens_flare.c:225-250 VERBATIM (tables
  * copied 1:1; vwOresenHokan over the exact ranges).                    */
 static int fx_flare_target_rate(int light_eff_pow, int scr_z, int scr_ang_z) {

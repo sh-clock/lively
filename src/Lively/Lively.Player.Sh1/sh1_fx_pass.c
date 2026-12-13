@@ -91,10 +91,21 @@ static void fx_pass(Frame *fb, const Renderer *R, const CamPose *cam) {
                       g_flaresys.scrLAngZ >= fx_q12_angle(75.0f);
         }
         g_flaresys.centerVisible = visible;
-        /* rate easing (lens_flare.c:182-192): now += (tgt-now)/2 or ->0 */
-        int add = visible ? g_flaresys.tgtEffRate - g_flaresys.nowEffRate
-                          : -g_flaresys.nowEffRate;
-        g_flaresys.nowEffRate += fx_div_fast(add, 2);
+        /* rate easing (lens_flare.c:182-192): now += (tgt-now)/2 or ->0.
+         * v45 (N1-F1): ONCE PER GAME TICK, not per rendered frame — the
+         * engine's shLensFlareDraw runs once per 30 Hz MainLoop iteration
+         * (game_main.c:222). The flag is armed by live_advance when a tick
+         * actually fired; the deterministic shot paths ease via the W60
+         * walk twin instead, so their final paint holds the rate (N eases
+         * for N ticks — the engine's tick-N state, no halving-step-ahead).
+         * A --fps 60 duplicate render and live_render's save-final paint
+         * now hold the eased rate (F(2k)==F(2k+1) byte-identity). */
+        if (g_fxEasePending) {
+            int add = visible ? g_flaresys.tgtEffRate - g_flaresys.nowEffRate
+                              : -g_flaresys.nowEffRate;
+            g_flaresys.nowEffRate += fx_div_fast(add, 2);
+            g_fxEasePending = 0;
+        }
         /* PoC is never the engine's VC_MV_CHASE cam (camera-track modes
          * are the equivalent of the engine's road cams); chase-kill N/A  */
     }

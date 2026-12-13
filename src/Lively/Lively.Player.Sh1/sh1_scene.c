@@ -2313,6 +2313,7 @@ static void glb_close(Glb *g) {
 #define GL_FLOAT 5126
 #define GL_UNSIGNED_INT 5125
 #define GL_UNSIGNED_SHORT 5123
+#define GL_UNSIGNED_BYTE 5121   /* W97: the spec's JOINTS_0 VEC4/UBYTE */
 
 typedef struct {
     const uint8_t *ptr;
@@ -2360,7 +2361,7 @@ static int glb_accessor(Glb *g, int accIdx, AccView *out) {
     if (accOffI < 0 || out->count < 0) return 0;        /* V42 D-5 */
     size_t accOff = (size_t)accOffI;
     int compSize = out->compType == GL_FLOAT ? 4 : out->compType == GL_UNSIGNED_SHORT ? 2 :
-                   out->compType == GL_UNSIGNED_INT ? 4 : 0;
+                   out->compType == GL_UNSIGNED_INT ? 4 : out->compType == GL_UNSIGNED_BYTE ? 1 : 0;
     if (!out->comps || !compSize) return 0;
     out->byteStride = stride ? stride : out->comps * compSize;
     out->ptr += accOff;
@@ -2390,7 +2391,8 @@ static int glb_accessor(Glb *g, int accIdx, AccView *out) {
 }
 static double acc_get(const AccView *a, int i, int comp) {
     const uint8_t *p = a->ptr + (size_t)i * (size_t)a->byteStride + (size_t)comp *
-                       (size_t)(a->compType == GL_FLOAT ? 4 : a->compType == GL_UNSIGNED_SHORT ? 2 : 4);
+                       (size_t)(a->compType == GL_FLOAT ? 4 : a->compType == GL_UNSIGNED_SHORT ? 2 :
+                        a->compType == GL_UNSIGNED_BYTE ? 1 : 4);
     if (a->compType == GL_FLOAT) {
         float f;
         memcpy(&f, p, 4);
@@ -2400,6 +2402,9 @@ static double acc_get(const AccView *a, int i, int comp) {
         uint16_t v;
         memcpy(&v, p, 2);
         return (double)v;
+    }
+    if (a->compType == GL_UNSIGNED_BYTE) {   /* W97 */
+        return (double)*p;
     }
     if (a->compType == GL_UNSIGNED_INT) {
         uint32_t v;

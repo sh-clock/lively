@@ -601,6 +601,22 @@ const char *sh1_dms_driver_map_anm(const Sh1DmsPlayer *p, int *baseKf) {
 
 int sh1_dms_driver_has(const Sh1DmsPlayer *p) { return p->driver != NULL; }
 
+/* W97: the DMS's own actor roster — the parsed characterEntries' 4-char
+ * names ("HERO", "MSB", "L_IN"...), for the boot's auto-chara-load (the
+ * game's own Chara_Load in the cutscene drivers, map0_s00_2.c:121).
+ * Returns the count; name[i] (NUL-terminated, 4 chars max). */
+int sh1_dms_chara_roster(const Sh1DmsPlayer *p, char names[][5], int cap) {
+    if (!p || !p->dms.buf) return 0;
+    int n = p->dms.charaCount;
+    if (n > cap) n = cap;
+    if (n > DMS_MAX_CHARAS) n = DMS_MAX_CHARAS;
+    for (int i = 0; i < n; i++) {
+        names[i][0] = 0;
+        strncat(names[i], p->dms.charas[i].name, 4);
+    }
+    return n;
+}
+
 /* one game tick (dt seconds — 1/30 in lockstep; 0 = hold, the paused/scrub
  * path): the engine's own accumulation + the MIN(timer, end) clamp. */
 static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {

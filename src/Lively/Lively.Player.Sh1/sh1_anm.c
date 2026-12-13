@@ -658,9 +658,32 @@ static void anm_playback_exec(AnmModel *model, const Sh1Anm *anmHdr,
 /* case) is not reachable here: the PoC exposes the two statuses          */
 /* directly (--anm-status / --anm-status-upper).                          */
 /* ==================================================================== */
+/* W97: the chara tick counter (the vert/bone dumps' tick column;
+ * declared early for the two-pass trace below) */
+static int          g_anmTick = 0;
+
 static void anm_player_two_pass(const Sh1Anm *a, AnmBoneCoord *bc,
                                 AnmModel *lower, AnmModel *upper,
                                 int32_t dtQ12) {
+    /* W97 trace: the live two-pass state (env-guarded, no contract change) */
+    if (getenv("FOGPOC_ANM_TRACE")) {
+        const AnmInfo *li = anm_info_get(lower, HARRY_BASE_ANIM_INFOS);
+        const AnmInfo *ui = anm_info_get(upper, HARRY_BASE_ANIM_INFOS);
+        fprintf(stderr, "[anm-trace] t%03d low st=%3d time=%7.3f kf=%4d "
+                "a=%4d row[%3d] %s kf %5d..%5d | up st=%3d time=%7.3f kf=%4d "
+                "a=%4d row[%3d] %s kf %5d..%5d\n",
+                g_anmTick,
+                lower->anim.status, lower->anim.time / 4096.0,
+                lower->anim.keyframeIdx, lower->anim.alpha,
+                lower->anim.status, li->playbackFunc == anm_play_once ? "ONCE" :
+                li->playbackFunc == anm_play_loop ? "LOOP" : "BLEND",
+                li->startKeyframeIdx, li->endKeyframeIdx,
+                upper->anim.status, upper->anim.time / 4096.0,
+                upper->anim.keyframeIdx, upper->anim.alpha,
+                upper->anim.status, ui->playbackFunc == anm_play_once ? "ONCE" :
+                ui->playbackFunc == anm_play_loop ? "LOOP" : "BLEND",
+                ui->startKeyframeIdx, ui->endKeyframeIdx);
+    }
     /* :1250-1254 — PLAYER_EXTRA().disabledAnimBoneFlags =
      * HARRY_UPPER_BODY_BONE_MASK, then the player model's playbackFunc */
     lower->disabledMask = ANM_HARRY_UPPER_MASK;
@@ -723,7 +746,6 @@ static int          g_anmCharaCount = 0;
 static AnmCharaInst g_anmInsts[ANM_MAX_INSTANCES];
 static int          g_anmInstCount = 0;
 static FILE        *g_anmDump = NULL;
-static int          g_anmTick = 0;
 
 /* the drivers' own 4-char DMS names (Dms_CharacterTransformGet callers,
  * map0_s00_2.c:229 "HERO" etc.) -> the CHARA_FILE_INFOS chara names
@@ -858,7 +880,19 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
     }
     /* the inverseBindMatrices (MAT4 float, GLB frame) — glb_accessor's
      * MAT4 type maps to comps 16 (one 64-byte element per joint); the
-     * flat float read below walks the 16 entries of each matrix */
+     * flat float read below walks the 16 entries of each matrix.
+     * W97: the bytes are laid out per the glTF 2.0 SPEC — COLUMN-major
+     * (spec 5.24.3; the translation of a pure-translation IBM sits at
+     * flat[12],[13],[14]). The legacy pre-W97 files were emitted
+     * ROW-major (translation at flat[3],[7],[11] — the W97-A2 oracle
+     * proved a spec consumer reads those as a projective garbage
+     * transform: the "noodle arms" symptom, maxDev 2.482 m). Both
+     * layouts are detected here — the chara IBM is a pure translation
+     * at bind (ilm2gltf.py: inverse(bind world), identity rotations, a
+     * documented invariant of the emission), so exactly one of the two
+     * translation slots is non-zero — and the LEGACY bytes are
+     * transposed in place to the canonical spec layout, so the skin
+     * write reads one layout only. */
     c->ibm = (float *)calloc((size_t)c->boneCount * 16, sizeof(float));
     {
         int ibmAcc = jint(skin, "inverseBindMatrices", -1);
@@ -875,6 +909,32 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
                 float f;
                 memcpy(&f, p + (size_t)k * (size_t)v.byteStride + 4u * (size_t)e, 4);
                 c->ibm[b * 16 + e] = f;
+            }
+        }
+        /* the layout verdict on the first non-identity joint (k=1: the
+         * torso's IBM always carries the root translation; every joint
+         * with a zero row 4th-col AND a non-zero 4th-row translation is
+         * legacy). The pure-translation bind invariant makes this
+         * deterministic: identity matrices are layout-agnostic. */
+        int legacy = 0;
+        for (int k = 0; k < nJoints && !legacy; k++) {
+            const float *m = &c->ibm[jointBone[k] * 16];
+            int colT = (m[12] != 0.0f || m[13] != 0.0f || m[14] != 0.0f);
+            int rowT = (m[3] != 0.0f || m[7] != 0.0f || m[11] != 0.0f);
+            int ident3 = (m[0] == 1.0f && m[5] == 1.0f && m[10] == 1.0f);
+            if (ident3 && rowT && !colT) legacy = 1;   /* translation in row 4 = row-major bytes */
+        }
+        if (legacy) {
+            printf("[anm-chara] %s: legacy row-major inverseBindMatrices "
+                   "(pre-W97 emission) - normalized to the spec layout\n", path);
+            for (int k = 0; k < nJoints; k++) {
+                float *m = &c->ibm[jointBone[k] * 16];
+                for (int r = 0; r < 4; r++)
+                    for (int cc = r + 1; cc < 4; cc++) {
+                        float t = m[r * 4 + cc];
+                        m[r * 4 + cc] = m[cc * 4 + r];
+                        m[cc * 4 + r] = t;
+                    }
             }
         }
     }
@@ -903,7 +963,11 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
             continue;
         if (pv.count != uvv.count || pv.comps != 3 || uvv.comps != 2)
             continue;
-        if (jntAcc < 0 || !glb_accessor(g, jntAcc, &jv) || jv.comps != 1) {
+        if (jntAcc < 0 || !glb_accessor(g, jntAcc, &jv) ||
+            (jv.comps != 1 && jv.comps != 4)) {
+            /* W97: the spec's JOINTS_0 is VEC4 (one influence: (j,0,0,0));
+             * comps 1 = the legacy pre-W97 SCALAR emission (same joint
+             * index in component 0 — both read the same way) */
             fprintf(stderr, "chara %s: primitive %d has no JOINTS_0\n", path, p);
             continue;
         }
@@ -1046,22 +1110,25 @@ static void anm_inst_skin_write(const AnmCharaInst *inst) {
         wTgl[b][1] = -(float)wT[b][1] / 256.0f;
         wTgl[b][2] = -(float)wT[b][2] / 256.0f;
     }
-    /* skin: skinned = R_gl * (IBM * v) + t_gl (WEIGHTS_0 == 1) */
+    /* skin: skinned = R_gl * (IBM * v) + t_gl (WEIGHTS_0 == 1)
+     * W97: the IBM bytes are read per the glTF 2.0 SPEC — COLUMN-major
+     * (spec 5.24.3), translation at flat[12],[13],[14], row r at
+     * flat[r], flat[r+4], flat[r+8], flat[r+12]. The emitted GLBs are
+     * re-encoded to this layout (ilm2gltf.py W97); the legacy pre-W97
+     * row-major files (translation at flat[3,7,11]) are detected by the
+     * pure-translation bind invariant below and read the old way for
+     * one release (the committed corpus is re-emitted with this change,
+     * the tolerance only covers user-held old files). */
     for (int v = 0; v < c->vertCount; v++) {
         int b = c->joint[v];
         if (b < 0 || b >= remaining || !have[b]) continue;
-        /* the IBM bytes as EMITTED (F1b's ilm2gltf.py :760-766: numpy
-         * eye(4) + m[:3,3] = -t, flattened C-order = ROW-major): the
-         * translation sits at flat[3],[7],[11]. A glTF-spec column-major
-         * read would find flat[12..14] (zeros) - the emitted layout is the
-         * de-facto contract of the committed, 778/778-audited GLBs (the
-         * F1b audit D reads it the same row-major way); read as emitted.
-         * (A future emitter should write the spec's column-major form.) */
+        /* the spec column-major IBM: l = IBM * v with the translation at
+         * flat[12..14] (row r = flat[r],flat[r+4],flat[r+8],flat[r+12]) */
         const float *ib = &c->ibm[b * 16];
         const float *pv = &c->bindPos[v * 3];
-        float lx = ib[0] * pv[0] + ib[1] * pv[1] + ib[2] * pv[2] + ib[3];
-        float ly = ib[4] * pv[0] + ib[5] * pv[1] + ib[6] * pv[2] + ib[7];
-        float lz = ib[8] * pv[0] + ib[9] * pv[1] + ib[10] * pv[2] + ib[11];
+        float lx = ib[0] * pv[0] + ib[4] * pv[1] + ib[8]  * pv[2] + ib[12];
+        float ly = ib[1] * pv[0] + ib[5] * pv[1] + ib[9]  * pv[2] + ib[13];
+        float lz = ib[2] * pv[0] + ib[6] * pv[1] + ib[10] * pv[2] + ib[14];
         const float *R = wRgl[b];
         float *dst = inst->sceneVerts + (size_t)(inst->sceneVertBase + v) * 8;
         dst[0] = R[0] * lx + R[3] * ly + R[6] * lz + wTgl[b][0];
@@ -1093,6 +1160,38 @@ static void anm_chara_dump_row(const AnmChara *c, int instIdx,
         for (int i = 0; i < 3; i++) fprintf(g_anmDump, ",%d", bones[b].t[i]);
         for (int i = 0; i < 9; i++) fprintf(g_anmDump, ",%d", bones[b].m[i]);
         fprintf(g_anmDump, "\n");
+    }
+}
+
+/* W97: the post-skin WORLD vertex audit — one row per (tick x chara x
+ * instance x vertex): the engine-frame world position the skin write
+ * actually produced (dst[0..2], GLB frame, meters) + the per-vertex joint
+ * index. For the A2-style replica cross-check: any independent compose of
+ * the same dumped LOCALS must reproduce these to float rounding. */
+static FILE *g_anmVertDump = NULL;
+static int g_anmVertBaseSeen = -1;
+void sh1_anm_vert_dump_open(const char *path) {
+    if (g_anmVertDump) fclose(g_anmVertDump);
+    g_anmVertDump = fopen(path, "w");
+    if (!g_anmVertDump) { perror("vert-dump open"); return; }
+    fprintf(g_anmVertDump,
+            "# tick,chara,inst,vert,joint,wx,wy,wz (GLB frame, meters, post-skin)\n");
+    g_anmVertBaseSeen = -1;
+}
+static void sh1_anm_vert_dump_rows(const AnmChara *c, int instIdx,
+                                   const AnmCharaInst *inst) {
+    if (!g_anmVertDump) return;
+    if (g_anmVertBaseSeen != inst->sceneVertBase) {
+        fprintf(g_anmVertDump, "# inst %d sceneVertBase %d (W97 frame-of-ref marker)\n",
+                instIdx, inst->sceneVertBase);
+        g_anmVertBaseSeen = inst->sceneVertBase;
+    }
+    for (int v = 0; v < c->vertCount; v++) {
+        const float *dst = inst->sceneVerts +
+                           (size_t)(inst->sceneVertBase + v) * 8;
+        fprintf(g_anmVertDump, "%d,%s,%d,%d,%d,%.6f,%.6f,%.6f\n",
+                g_anmTick, c->dumpName, instIdx, v, c->joint[v],
+                dst[0], dst[1], dst[2]);
     }
 }
 
@@ -1141,6 +1240,8 @@ static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
         }
         /* 3. the skinned write */
         anm_inst_skin_write(inst);
+        /* 3b. W97: the post-skin world-vertex audit rows */
+        sh1_anm_vert_dump_rows(c, i, inst);
         /* 4. the audit row (the LOCAL bone coords, Q8 t + Q12 m) */
         if (c->hasAnm) anm_chara_dump_row(c, i, inst->bones);
     }
@@ -1316,6 +1417,17 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
     for (int i = 0; i < instances; i++) {
         AnmCharaInst *inst = &g_anmInsts[firstInst + i];
         inst->sceneVerts = dst->verts;
+    }
+    if (getenv("FOGPOC_CHARA_TRACE")) {
+        for (int i = dst->itemCount - 8; i < dst->itemCount; i++) {
+            DrawItem *it = &dst->item[i];
+            fprintf(stderr, "[chara-item] %d '%s' vbase %d vcount %d ibase %d "
+                    "icount %d matIdx %d buffer %d nbMerged %d bb %d "
+                    "mode %d\n",
+                    i, it->name[0] ? it->name : "?", it->vbase, it->vcount,
+                    it->ibase, it->icount, it->matIdx, it->buffer,
+                    it->nbMerged, it->isBillboard, (int)sizeof(it->model));
+        }
     }
     /* the sanity: the merged slice must match the parsed vertex count */
     if (dst->vertCount - g_anmInsts[firstInst].sceneVertBase <

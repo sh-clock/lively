@@ -531,6 +531,36 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
     const Scene *sc = R->sc;
     const float *V = sc->verts;
     mat4 mv = mat4_mul(view, &it->model);
+    /* W97 trace: the HERO chara item's transform inputs/outputs */
+    static int heroTraceDone = 0;
+    if (getenv("FOGPOC_CHARA_TRACE") && !heroTraceDone &&
+        strstr(it->name, "HERO")) {
+        heroTraceDone = 1;
+        fprintf(stderr, "[hero-xf] item '%s' vbase %d vcount %d model T "
+                "(%.3f %.3f %.3f)\n", it->name, it->vbase, it->vcount,
+                it->model.m[12], it->model.m[13], it->model.m[14]);
+        /* the view matrix's camera eye (eye = -R^T * t of the view) */
+        {
+            const float *v = mv.m;
+            float ex = -(v[0]*v[12] + v[1]*v[13] + v[2]*v[14]);
+            float ey = -(v[4]*v[12] + v[5]*v[13] + v[6]*v[14]);
+            float ez = -(v[8]*v[12] + v[9]*v[13] + v[10]*v[14]);
+            fprintf(stderr, "[hero-xf]   camera eye (GLB) (%.3f %.3f %.3f)"
+                    " view row0 (%.3f %.3f %.3f)\n", ex, ey, ez,
+                    v[0], v[4], v[8]);
+        }
+        for (int k = 0; k < 3 && k < it->vcount; k++) {
+            const float *sv = V + (size_t)(it->vbase + k) * 8;
+            fprintf(stderr, "[hero-xf]   raw v%d (%.3f %.3f %.3f)\n", k,
+                    sv[0], sv[1], sv[2]);
+            const float *mvv = mv.m;
+            float vx = mvv[0]*sv[0]+mvv[4]*sv[1]+mvv[8]*sv[2]+mvv[12];
+            float vy = mvv[1]*sv[0]+mvv[5]*sv[1]+mvv[9]*sv[2]+mvv[13];
+            float vz = mvv[2]*sv[0]+mvv[6]*sv[1]+mvv[10]*sv[2]+mvv[14];
+            fprintf(stderr, "[hero-xf]   view v%d (%.3f %.3f %.3f)\n", k,
+                    vx, vy, vz);
+        }
+    }
     /* W80-c: with G (R->opts.ps1 — the DEFAULT) the fixed-point GTE
      * transform is the raster path; the float mvp/NDC block is computed
      * only when it can still be read — the --modern opt-out (G == NULL) or

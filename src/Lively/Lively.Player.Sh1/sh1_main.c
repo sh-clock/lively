@@ -199,15 +199,57 @@ static void sh1_cutscene_dir_of(char *out, size_t cap, const char *glbPath) {
 static int sh1_cutscene_name_resolve(char *out, size_t cap,
                                      const char *name, const char *glbDir) {
     if (!name || !name[0]) return 0;
+    /* the bounded-name contract: the CLI's own 512-char arg bound (the
+     * memcpy joins below carry the checks explicitly — no format math) */
+    size_t nl = strlen(name);
+    if (nl > 512) return 0;
     FILE *f = fopen(name, "rb");
     if (f) { fclose(f); snprintf(out, cap, "%s", name); return 1; }
+    /* W97: the game-name forms — the user types the CUTSCENE's own name
+     * ("OPEN", "amuse1"): try the .DMS-suffixed, the upper-cased
+     * .DMS-suffixed, then the raw (the staged corpus files are ALL-CAPS
+     * .DMS; the raw-name dir listing stays the first-class path). */
+    char forms[3][600];
+    int nf = 0;
+    {
+        char *d = forms[nf++];
+        if (nl + 4 >= sizeof(forms[0])) return 0;
+        memcpy(d, name, nl);
+        memcpy(d + nl, ".DMS", 5);
+    }
+    {
+        char up[600];
+        size_t n = 0;
+        for (; name[n] && n < sizeof(up) - 5; n++)
+            up[n] = (name[n] >= 'a' && name[n] <= 'z') ? (char)(name[n] - 32) : name[n];
+        up[n] = 0;
+        char *d = forms[nf++];
+        memcpy(d, up, n);
+        memcpy(d + n, ".DMS", 5);
+    }
     const char *cands[3] = { "input/anim", "input",
                              glbDir[0] ? glbDir : "." };
+    char cand[1300];
     for (int c = 0; c < 3; c++) {
-        char cand[600];
-        snprintf(cand, sizeof(cand), "%s/%s", cands[c], name);
-        FILE *g = fopen(cand, "rb");
-        if (g) { fclose(g); snprintf(out, cap, "%s", cand); return 1; }
+        size_t dl = strlen(cands[c]);
+        if (dl > 512) continue;
+        /* cand = cands[c] + "/" + form (name or a .DMS form) */
+        const char *tries[4] = { name, forms[0], forms[1], NULL };
+        for (int ti = 0; tries[ti]; ti++) {
+            size_t tl = strlen(tries[ti]);
+            if (dl + 1 + tl >= sizeof(cand)) continue;
+            memcpy(cand, cands[c], dl);
+            cand[dl] = '/';
+            memcpy(cand + dl + 1, tries[ti], tl + 1);
+            FILE *g = fopen(cand, "rb");
+            if (g) {
+                fclose(g);
+                size_t cl = strlen(cand);
+                if (cl >= cap) return 0;
+                memcpy(out, cand, cl + 1);
+                return 1;
+            }
+        }
     }
     return 0;
 }
@@ -3532,6 +3574,7 @@ int main(int argc, char **argv) {
     float anmPosSet = 0, anmPosX = 0, anmPosY = 0, anmPosZ = 0; /* --chara-pos */
     float anmRotX = 0, anmRotY = 0, anmRotZ = 0;          /* --chara-rot   */
     const char *anmDumpPath = NULL;                     /* --anm-dump F   */
+    const char *charaVertDumpPath = NULL;               /* --chara-vert-dump F (W97) */
     (void)anmCharaAnmSet;
 
     for (int i = 1; i < argc; i++) {
@@ -4614,6 +4657,11 @@ int main(int argc, char **argv) {
              * numeric-vs-independent-decoder proof's engine side */
             anmDumpPath = argv[++i];
         }
+        else if (!strcmp(a, "--chara-vert-dump") && i + 1 < argc) {
+            /* W97: the post-skin WORLD vertex audit CSV - one row per
+             * (tick x chara x vertex), the skin write's own output */
+            charaVertDumpPath = argv[++i];
+        }
         else if (!strcmp(a, "--track") && i + 1 < argc) {
             if (!cli_int(argv[++i], &trackSel)) {       /* V41 (E-8) */
                 fprintf(stderr, "bad --track (not a number: '%s')\n", argv[i]);
@@ -5618,6 +5666,43 @@ int main(int argc, char **argv) {
          * tools/tests/cutscene_mode_test.py. */
         cutscene_arm_loaded(&ovr, cutRate, cutDynamics);
     }
+    /* W97: the cutscene's own ACTOR auto-load — the game's Chara_Load in
+     * the cutscene drivers (map0_s00_2.c:121 loads Cheryl for the OPENING
+     * after the DMS read; every driver loads the charas its DMS names).
+     * A --cutscene/--cutscene-mode boot that passed NO --chara gets the
+     * DMS's named actors from the staged chara corpus (glbs_chara/
+     * <NAME>.glb — the 4-char DMS name == the ILM stem for HERO/AR/SRL/
+     * COC); a name with no staged GLB (LIGH/L_IN/MSB... the light/helper
+     * entries and the unripped charas) is a graceful no-op with a note
+     * (the game's own unshipped chara class). Explicit --chara wins: the
+     * user's cast is authoritative. */
+    if (cutPath && anmCharaCount == 0 && g_cutPlayer.dms.buf) {
+        char roster[16][5];
+        int n = sh1_dms_chara_roster(&g_cutPlayer, roster, 16);
+        for (int a = 0; a < n && anmCharaCount < 4; a++) {
+            const char *dirs[3] = { "glbs_chara", "input", NULL };
+            char cand[600];
+            int found = 0;
+            for (int d = 0; d < 2 && !found; d++) {
+                snprintf(cand, sizeof(cand), "%s/%s.glb", dirs[d], roster[a]);
+                FILE *f = fopen(cand, "rb");
+                if (f) { fclose(f); found = 1; }
+            }
+            if (found) {
+                snprintf(anmCharaGlbs[anmCharaCount],
+                         sizeof(anmCharaGlbs[0]), "%.511s", cand);
+                anmCharaCounts[anmCharaCount] = -1;
+                anmCharaCount++;
+                printf("[cutscene] auto-actor %s -> %s (the DMS roster's "
+                       "own chara load)\n", roster[a], cand);
+            } else if (strcmp(roster[a], "L_IN") && strcmp(roster[a], "LIGH")) {
+                /* the light entries are EXPECTED (every lit cutscene has
+                 * them); anything else is worth a note */
+                printf("[cutscene] actor %s: no staged chara GLB (glbs_chara/"
+                       "%s.glb) — skipped\n", roster[a], roster[a]);
+            }
+        }
+    }
     /* ---- W94-F2: the ANM chara boot (--chara F.GLB ...) ----
      * The LAST scene merges of the boot: the per-instance skin slices
      * record sc.verts AFTER this (a later scene_merge would realloc it).
@@ -5663,6 +5748,8 @@ int main(int argc, char **argv) {
                                          anmRotX, anmRotY, anmRotZ);
         if (anmDumpPath)
             sh1_anm_dump_open(anmDumpPath);
+        if (charaVertDumpPath)
+            sh1_anm_vert_dump_open(charaVertDumpPath);
     }
     printf("GLB %s: %d draw items, %d verts, %d indices, %d textures, bounds "
            "(%.1f..%.1f, %.1f..%.1f, %.1f..%.1f) diag %.2f m\n",
@@ -6400,6 +6487,15 @@ int main(int argc, char **argv) {
          * THRFF03 opening). */
         live_cutscene_scan(&A);
         A.cutDmsSel = 0;
+        /* W97: the boot log discoverability line — the cutscene corpus
+         * scan result (the user's "no way of launching this in the PoC":
+         * the surface existed but the boot log never said Z existed) */
+        if (A.cutDmsCount > 0) {
+            printf("[cutscene] %d cutscene(s) staged (input/anim, input, the "
+                   "GLB dir) — Z arms the browser selection, Tab's CUTSCENES "
+                   "rows pick another, --cutscene-mode NAME boots one "
+                   "directly (e.g. OPEN)\n", A.cutDmsCount);
+        }
         /* v8: --lightning arms the func_8003EDA8 one-shot                */
         if (armLightning) A.env.flashEffect = 1;
         sh_flashlight_set(&A.env, flOn);

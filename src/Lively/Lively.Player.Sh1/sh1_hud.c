@@ -510,8 +510,18 @@ static void live_draw_overlay(LiveApp *A) {
             snprintf(c4, sizeof(c4), "R2 %s Y%+05.1f P%+04.1f L82/7",
                      st, hy, hp);
         }
-        snprintf(c5, sizeof(c5), "TAB menu H hud Y r2 %c + arrows",
-                 A->r2.viewKey);
+        {
+            /* W97: the Z cutscene hint — the staged count (or ON when
+             * armed); the old line never mentioned Z (the user's "no way
+             * of launching this" discoverability gap) */
+            char zh[8];
+            if (A->ovr.cut) snprintf(zh, sizeof(zh), "ON");
+            else if (A->cutDmsCount > 0)
+                snprintf(zh, sizeof(zh), "%d", (unsigned)(A->cutDmsCount & 63));
+            else snprintf(zh, sizeof(zh), "--");
+            snprintf(c5, sizeof(c5), "TAB menu H hud Y r2 %c Z cut %s + arrows",
+                     A->r2.viewKey, zh);
+        }
         int wMax = 0;
         const char *ls[6] = { cutLineN, c1, c2, c3, c4, c5 };
         for (int i = 0; i < 6; i++) {
