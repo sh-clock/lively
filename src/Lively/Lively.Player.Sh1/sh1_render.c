@@ -23,6 +23,11 @@ typedef struct {
     Acid *acid;                  /* W83: NULL = no acid particle family (mutable: the
                                  * collect's c == 0 verdict sets killNext)  */
     const Smoke *smoke;          /* W83: NULL = no smoke particle family  */
+    const Drool *drool;          /* W102 A1-F2: NULL = no drool family (MAP1_S05/
+                                 * MAP1_S06). Read-only: every drool kill/free
+                                 * verdict happens in the tick (the splat death,
+                                 * the strand's own one-shot free) — the collect
+                                 * has no c == 0-class verdict. */
 } Renderer;
 
 /* debug helper for the flake dump: is the flake center occluded? */
@@ -1701,7 +1706,15 @@ typedef struct {
                                              * g_acidTexClut[clutRow], the BLOOD.TIM
                                              * 2x2 glob grid, 2 clut rows), 3 = the
                                              * SMOKE sheet (g_smokeTexIdx / g_smokeTexClut,
-                                             * the BLD.TIM 32x96 puff region) */
+                                             * the BLD.TIM 32x96 puff region)
+                                             * W102 A1-F2: 4 = the DROOL BLD region
+                                             * (g_droolBldIdx / g_droolBldClut, the
+                                             * 64x256 droplet/splat grid of BLD.TIM's
+                                             * page 11, ONE clut row 0x0053), 5 = the
+                                             * DROOL EF strand sheet (g_droolEfIdx /
+                                             * g_droolEfClut, EF.TIM 128x48, row 0x010E)
+                                             * — both ABR-3 = B + F/4 (tpages 0x6B/0x6D,
+                                             * drool.c:118/:494) */
 } FireDraw;
 
 /* the PS1 semi-transparency modes on one 5-bit channel (B = framebuffer,
@@ -1768,6 +1781,9 @@ static void fire_blit_tri(Frame *fb, const FireDraw *fd,
     if (fd->sheet == 1) sh_glasstex_default();     /* W82: the GLASS sheet */
     if (fd->sheet == 2) sh_acidtex_default();      /* W83: the ACID sheet  */
     if (fd->sheet == 3) sh_smoketex_default();     /* W83: the SMOKE sheet */
+    /* W102 A1-F2: the DROOL sheets are the VERBATIM compiled-in TIM
+     * regions (drool_tim_data.h) — no EXTRAs override exists, so there
+     * is no default-init indirection (no sh_drooltex_default). */
     int minx = x0 < x1 ? (x0 < x2 ? x0 : x2) : (x1 < x2 ? x1 : x2);
     int maxx = x0 > x1 ? (x0 > x2 ? x0 : x2) : (x1 > x2 ? x1 : x2);
     int miny = y0 < y1 ? (y0 < y2 ? y0 : y2) : (y1 < y2 ? y1 : y2);
@@ -1811,10 +1827,14 @@ static void fire_blit_tri(Frame *fb, const FireDraw *fd,
     const int glassSheet = (fd->sheet == 1);
     const int acidSheet  = (fd->sheet == 2);       /* W83 */
     const int smokeSheet = (fd->sheet == 3);       /* W83 */
+    const int droolBldSheet  = (fd->sheet == 4);   /* W102 A1-F2 */
+    const int droolEfSheet   = (fd->sheet == 5);   /* W102 A1-F2 */
     int sheetW = FIRE_TEX_W, sheetH = FIRE_TEX_H;
     if (glassSheet) { sheetW = GLASS_TEX_W; sheetH = GLASS_TEX_H; }
     else if (acidSheet) { sheetW = ACID_TEX_W; sheetH = ACID_TEX_H; }
     else if (smokeSheet) { sheetW = SMOKE_TEX_W; sheetH = SMOKE_TEX_H; }
+    else if (droolBldSheet) { sheetW = DROOL_TIM_SPLAT_W; sheetH = DROOL_TIM_SPLAT_H; }
+    else if (droolEfSheet) { sheetW = DROOL_TIM_EF_W; sheetH = DROOL_TIM_EF_H; }
     for (int y = miny; y <= maxy; y++) {
         for (int x = minx; x <= maxx; x++) {
             long w0 = (long)(x1 - x) * (y2 - y) - (long)(x2 - x) * (y1 - y);
@@ -1847,6 +1867,12 @@ static void fire_blit_tri(Frame *fb, const FireDraw *fd,
             } else if (smokeSheet) {                    /* W83: clut 0x0113: ONE row */
                 idx = g_smokeTexIdx[v][u];
                 entry = g_smokeTexClut[idx & 0xF];
+            } else if (droolBldSheet) {                 /* W102: clut 0x0053: ONE row */
+                idx = g_droolBldIdx[v][u];
+                entry = g_droolBldClut[idx & 0xF];
+            } else if (droolEfSheet) {                  /* W102: clut 0x010E: ONE row */
+                idx = g_droolEfIdx[v][u];
+                entry = g_droolEfClut[idx & 0xF];
             } else {
                 idx = g_fireTexIdx[v][u];
                 entry = g_fireTexClut[row][idx & 0xF];

@@ -776,6 +776,17 @@ typedef struct {
     float     spawnX, spawnZ, spawnRotDeg;  /* the charaSpawn fallback */
     float     spawnFloorY;      /* the walkable-floor Y (npc_main.c:149-150) */
     int       hasSpawn;
+    /* W103-B: the last skin write's composed bone WORLDS — the engine's
+     * Vw_CoordHierarchyMatrixCompute product (GsGetLws: world R Q12 + t Q8,
+     * engine frame). Persisted for the PLAYER insts (isPlayer) only — the
+     * camera runtime's head law (vcMakeHeroHeadPos,
+     * sh1_vcam.c) reads bone 2 = HarryBone_Head exactly like the engine
+     * reads g_SysWork.playerBoneCoords[HarryBone_Head].workm; the non-player
+     * charas' worlds stay in the skin-write locals (nothing consumes them).
+     * worldCount = the bones composed by the LAST write (0 before the first). */
+    int32_t   worldT[ANM_MAX_BONES][3];   /* Q8 meters, engine frame */
+    int32_t   worldR[ANM_MAX_BONES][9];   /* Q12, engine frame */
+    int       worldCount;
     /* the render target: this instance's merged vertex slice (the last
      * scene_merge realloc rule: recorded AFTER the final merge) */
     float   *sceneVerts;        /* the Scene.verts pointer (8 floats/v) */
@@ -1178,8 +1189,13 @@ static void anm_bones_init_glb(const AnmChara *c, AnmBoneCoord *bc) {
 
 /* one instance's per-tick skin write: composes the bone worlds in the
  * engine's Q12/Q8 integers (the GsGetLws discipline), conjugates to the
- * GLB frame and skins every vertex through the joint IBM. */
-static void anm_inst_skin_write(const AnmCharaInst *inst) {
+ * GLB frame and skins every vertex through the joint IBM. W103-B: for the
+ * PLAYER insts the composed worlds are ALSO persisted (the engine's
+ * camera reads the player's bone coords off the same compose —
+ * Vw_CoordHierarchyMatrixCompute in vcMakeHeroHeadPos/vcMixSelfView-
+ * EffectToWatchTgtPos, vc_util.c:174-194 / vc_main.c:1409-1410) — the
+ * const drops for that write. */
+static void anm_inst_skin_write(AnmCharaInst *inst) {
     const AnmChara *c = inst->c;
     if (!c || !inst->sceneVerts || !c->vertCount) return;
     const Sh1Anm *a = &c->anm;
@@ -1305,6 +1321,19 @@ static void anm_inst_skin_write(const AnmCharaInst *inst) {
         if (nl > 1e-12f) { nx /= nl; ny /= nl; nz /= nl; }
         dst[5] = nx; dst[6] = ny; dst[7] = nz;
     }
+
+    /* W103-B: persist the composed worlds (the player insts only — the
+     * block comment at the struct). The worlds are the engine's own
+     * GsGetLws product in the ENGINE frame: R Q12 + t Q8; the consumer is
+     * the camera runtime's head law (sh1_vcam.c vcMakeHeroHeadPos). */
+    if (c->isPlayer) {
+        for (int b = 0; b < remaining; b++) {
+            if (!have[b]) continue;
+            memcpy(inst->worldT[b], wT[b], sizeof(wT[b]));
+            memcpy(inst->worldR[b], wR[b], sizeof(wR[b]));
+        }
+        inst->worldCount = remaining;
+    }
 }
 
 /* ==================================================================== */
@@ -1407,6 +1436,73 @@ static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
         if (c->hasAnm) anm_chara_dump_row(c, i, inst->bones);
     }
     g_anmTick++;
+}
+
+/* ==================================================================== */
+/* W103 — the camera-runtime reads over the live instances                */
+/* (the vcam's nearest-enemy scan + the head-bone laws, sh1_vcam.c)       */
+/* ==================================================================== */
+
+/* the live chara instance census — the positions + charaIds the camera's
+ * vcSetNearestEnemyDataInVC_WORK port scans. The engine scans the NPC array
+ * (g_SysWork.npcs — s_SubCharacter records with model.charaId, position,
+ * health, deathTimer, flags, vc_main.c:900-948); the PoC's instances are
+ * the staged chara GLBs (the charaSpawns + the DMS auto-actors), all
+ * "alive" (no health/deathTimer/flag state exists to gate them). The
+ * positions are the CURRENT tick's TRS (the chara tick that composes them
+ * runs inside playback_step, before the vcam tick in the same iteration —
+ * the engine's camera also reads the current frame's NPC positions:
+ * updateWorldObjects at game_sys_states.c:139 precedes vcMoveAndSetCamera
+ * at :151).
+ *
+ * Fills at most maxOut entries {posQ12 (engine frame, Q19.12), charaId}
+ * and returns the live instance count. */
+int sh1_chara_inst_list(int maxOut, int32_t posQ12[][3], int *charaIds) {
+    int n = 0;
+    for (int i = 0; i < g_anmInstCount && n < maxOut; i++) {
+        const AnmCharaInst *inst = &g_anmInsts[i];
+        if (!inst->c) continue;
+        for (int k = 0; k < 3; k++) posQ12[n][k] = inst->posQ12[k];
+        charaIds[n] = inst->c->charaId;
+        n++;
+    }
+    return n;
+}
+
+/* the PLAYER instance's composed bone-b world — the engine's
+ * g_SysWork.playerBoneCoords[HarryBone_Head].workm analog (bone 2,
+ * harry.h:83): the world rotation R (Q12, row-major 3x3) + the world
+ * translation t (Q8 meters), ENGINE frame (y-down). Returns 1 when a
+ * player instance has composed worlds (the first player inst; the
+ * engine's playerBoneCoords are likewise singular), else 0 (no player
+ * chara / no skin write yet — the caller falls back to its documented
+ * approximation). boneIdx 0 = the actor root, 1 = torso, 2 = the head. */
+int sh1_anm_player_bone_world(int boneIdx, int32_t outR[9], int32_t outT[3]) {
+    if (boneIdx < 0 || boneIdx >= ANM_MAX_BONES) return 0;
+    for (int i = 0; i < g_anmInstCount; i++) {
+        AnmCharaInst *inst = &g_anmInsts[i];
+        if (!inst->c || !inst->c->isPlayer) continue;
+        if (boneIdx >= inst->worldCount) return 0;
+        memcpy(outR, inst->worldR[boneIdx], sizeof(inst->worldR[boneIdx]));
+        memcpy(outT, inst->worldT[boneIdx], sizeof(inst->worldT[boneIdx]));
+        return 1;
+    }
+    return 0;
+}
+
+/* the player instance's packed LOWER anim status (ANIM_STATUS(animIdx,
+ * isActive), anim.h:50-51 — the HARRY_BASE_ANIM_INFOS row index) — the
+ * value the engine passes vcMixSelfViewEffectToWatchTgtPos as
+ * PLAYER_CHARA().model.anim.status (vc_main.c:1410). Returns 0 when no
+ * player instance exists (outLower untouched). */
+int sh1_anm_player_anim_status(int *outLower) {
+    for (int i = 0; i < g_anmInstCount; i++) {
+        const AnmCharaInst *inst = &g_anmInsts[i];
+        if (!inst->c || !inst->c->isPlayer) continue;
+        if (outLower) *outLower = inst->lower.anim.status;
+        return 1;
+    }
+    return 0;
 }
 
 /* ==================================================================== */

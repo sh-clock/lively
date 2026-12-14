@@ -263,6 +263,83 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
              * relative flag stays a waterLive-only contract. */
             s->mat[i].waterLiveUvTile = !s->mat[i].waterAdd &&
                                         jget(sx, "floor") != NULL;
+            /* W103: SH1X.rawTex — the raw engine texture payload (the
+             * converter's ADDITIVE per-material emission: the 4bpp/8bpp
+             * sheet + the packet's own CLUT row + the GPU texture
+             * window). Parsed here, consumed by the mesh raster as the
+             * GPU's own texel source (sh1_raster.c rawtex_entry — the
+             * runtime nibble/byte -> CLUT lookup + the TWIN mask law,
+             * replacing the converter's offline RGBA8 pre-expansion for
+             * mesh quads). Any malformed block (wrong bpp, a short
+             * sheet, a missing clut row) is a LOUD no-op: the material
+             * keeps the RGBA8 fallback path — the graceful contract for
+             * the GLBs predating W103. */
+            const JValue *rtx = jget(sx, "rawTex");
+            if (rtx && rtx->type == JV_OBJ) {
+                int rw = jint(rtx, "width", 0), rh = jint(rtx, "height", 0);
+                int bpp = jint(rtx, "bpp", 0);
+                const JValue *cl = jarr(rtx, "clut");
+                int clN = jcount(cl);
+                int stride = (bpp == 8) ? rw : (bpp == 4) ? rw / 2 : 0;
+                size_t expect = stride > 0 && rh > 0
+                                ? (size_t)stride * (size_t)rh : 0;
+                if (bpp != 4 && bpp != 8) {
+                    if (!quiet)
+                        fprintf(stderr, "sh1x: rawTex: bpp %d (expect 4 "
+                                        "or 8) — RGBA8 fallback\n", bpp);
+                } else if (rw <= 0 || rw > 256 || rh <= 0 || rh > 256 ||
+                           (rw & 1)) {
+                    if (!quiet)
+                        fprintf(stderr, "sh1x: rawTex: %dx%d out of range "
+                                        "— RGBA8 fallback\n", rw, rh);
+                } else if (clN < (bpp == 4 ? 16 : 1)) {
+                    if (!quiet)
+                        fprintf(stderr, "sh1x: rawTex: clut row has %d "
+                                        "entries — RGBA8 fallback\n", clN);
+                } else {
+                    if (clN > 256) clN = 256;
+                    uint8_t *sheet = (uint8_t *)malloc(expect);
+                    uint16_t *clut =
+                        (uint16_t *)calloc((size_t)256, sizeof(uint16_t));
+                    const char *b64 = jstr(rtx, "pixels", "");
+                    int nb = sheet ? sh_b64_decode(b64, sheet,
+                                                  (int)expect) : -1;
+                    if (!sheet || !clut || nb != (int)expect) {
+                        if (!quiet)
+                            fprintf(stderr, "sh1x: rawTex: decoded %d of "
+                                            "%d sheet bytes — RGBA8 "
+                                            "fallback\n", nb, (int)expect);
+                        free(sheet); free(clut);
+                    } else {
+                        for (int k = 0; k < clN; k++) {
+                            const JValue *cv = jat(cl, k);
+                            if (cv)
+                                clut[k] = (uint16_t)((int)cv->num & 0xFFFF);
+                        }
+                        /* the 4bpp nibble read masks to the row's own 16;
+                         * an 8bpp index beyond a short row reads the
+                         * 0x0000 pad (the stale-VRAM-as-0 convention)   */
+                        const JValue *tw = jget(rtx, "twin");
+                        RawTexInfo *rt = &s->mat[i].rawTex;
+                        rt->sheet = sheet;
+                        rt->sheetW = rw; rt->sheetH = rh;
+                        rt->bpp = bpp;
+                        rt->clut = clut;
+                        rt->clutN = clN;
+                        rt->stp = jint(rtx, "stp", 0);
+                        /* the GPU texture-window mask: the extras carry
+                         * the engine's own register state (the power-on
+                         * default identity 255/0); absent fields keep
+                         * the same default — a hand-trimmed block cannot
+                         * smuggle in a different wrap law unnoticed   */
+                        rt->andX = (uint8_t)jint(tw, "andX", 255);
+                        rt->orX  = (uint8_t)jint(tw, "orX", 0);
+                        rt->andY = (uint8_t)jint(tw, "andY", 255);
+                        rt->orY  = (uint8_t)jint(tw, "orY", 0);
+                        s->mat[i].hasRawTex = 1;
+                    }
+                }
+            }
         }
     }
 
@@ -396,6 +473,14 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
 }
 
 static void scene_free(Scene *s) {
+    /* W103: the per-material raw payload (SH1X.rawTex) is owned by the
+     * material array — release the sheets/rows before the array itself */
+    for (int i = 0; i < s->matCount; i++) {
+        if (s->mat[i].hasRawTex) {
+            free(s->mat[i].rawTex.sheet);
+            free(s->mat[i].rawTex.clut);
+        }
+    }
     free(s->tex); free(s->mat); free(s->item);
     free(s->verts); free(s->idxs); free(s->texBlob);
     sh1x_free(&s->sh1x);
@@ -545,9 +630,79 @@ static int sh1x_load_neighbors(Scene *sc, const char *glbPath) {
     char *slash = strrchr(dir, '/');
     if (slash) *slash = 0;
     else snprintf(dir, sizeof(dir), ".");
+    /* the ACTIVE room's own stem ("<ROOM>.glb" minus the extension) —
+     * the self-reference guard compares against it (the ripper derives
+     * neighbors from the filename GRID, WorldMap_MakeGrid map.c:405-422,
+     * and skips dx==0&&dz==0 — ipd2gltf.py:_room_maplink — so a self
+     * entry is purely the hostile/hand-edited class) */
+    char selfName[24];
+    {
+        const char *base = glbPath;
+        const char *sl2 = strrchr(glbPath, '/');
+        if (sl2) base = sl2 + 1;
+        snprintf(selfName, sizeof(selfName), "%s", base);
+        /* strip a ".glb"/".GLB" extension (hand-rolled: strcasecmp is not
+         * strict-ANSI portable — the mingw twin byte-copies this TU) */
+        size_t sl = strlen(selfName);
+        if (sl > 4 && selfName[sl-4] == '.') {
+            char e0 = selfName[sl-3], e1 = selfName[sl-2], e2 = selfName[sl-1];
+            if (e0 >= 'A' && e0 <= 'Z') e0 += 32;
+            if (e1 >= 'A' && e1 <= 'Z') e1 += 32;
+            if (e2 >= 'A' && e2 <= 'Z') e2 += 32;
+            if (e0 == 'g' && e1 == 'l' && e2 == 'b') selfName[sl-4] = 0;
+        }
+    }
     int loaded = 0;
     for (int n = 0; n < sc->sh1x.mapLink.nNbs; n++) {
         const Sh1xMapLinkNb *nb = &sc->sh1x.mapLink.nbs[n];
+        /* W102 A7-F1 (the hostile-mapLink battery class — same family as
+         * W89-e/W65/V42 D-5): the mapLink block is JSON in the GLB, so
+         * neighbors[] is attacker-controlled even though the ripper only
+         * emits the filename-grid form. THREE hostile shapes each merged
+         * their room BEFORE this guard (verified: a list of [legit, dup,
+         * self] printed "3 neighbor room(s) merged"):
+         *  (a) SELF-REFERENCE (room == the active room): the whole room
+         *      merged ONTO ITSELF — every item duplicated (z-fighting on
+         *      the alpha prims, double the draw load);
+         *  (b) DUPLICATE entries: the same neighbor merged twice — same
+         *      duplication;
+         *  (c) PATH-TRAVERSAL room ("../x/y"): the probe escapes the
+         *      search dir (the engine's own form is tag + 4 hex digits,
+         *      ConvertHexToS8 map.c:415-416 — no separators ever).
+         * All three now skip SILENTLY (the mapLink contract: absent or
+         * invalid neighbor = no-op). */
+        int bad = 0;
+        if (!nb->room[0]) bad = 1;                       /* empty name  */
+        for (const char *c = nb->room; *c && !bad; c++)   /* separators  */
+            if (*c == '/' || *c == '\\') bad = 1;
+        if (!bad && nb->room[0] == '.' && nb->room[1] == '.') bad = 1;
+        if (!bad) {                                      /* self        */
+            int k, same = 1;
+            for (k = 0; nb->room[k] || selfName[k]; k++) {
+                char a = nb->room[k], b = selfName[k];
+                if (a >= 'a' && a <= 'z') a -= 32;      /* case-blind   */
+                if (b >= 'a' && b <= 'z') b -= 32;
+                if (a != b) { same = 0; break; }
+            }
+            if (same) bad = 1;
+        }
+        if (!bad) {                                      /* duplicates   */
+            /* W102 V5: case-blind like the self check — a case-variant
+             * duplicate ([SU0203, su0203]) still merged twice pre-fix,
+             * and on the case-insensitive Windows/mingw twin both probe
+             * the same file anyway. */
+            for (int p = 0; p < n; p++) {
+                int k, same = 1;
+                for (k = 0; sc->sh1x.mapLink.nbs[p].room[k] || nb->room[k]; k++) {
+                    char a = sc->sh1x.mapLink.nbs[p].room[k], b = nb->room[k];
+                    if (a >= 'a' && a <= 'z') a -= 32;  /* case-blind   */
+                    if (b >= 'a' && b <= 'z') b -= 32;
+                    if (a != b) { same = 0; break; }
+                }
+                if (same) { bad = 1; break; }
+            }
+        }
+        if (bad) continue;
         char p[1024];
         int found = 0;
         /* W90c: probe the GLB's own dir first (the unchanged default —

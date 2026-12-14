@@ -134,11 +134,37 @@ static void present_argb_nearest(const Frame *fb, const uint32_t *argb,
 }
 #endif
 
-static void user_light_aim(int axis, float d) {
+static void user_light_aim(LiveApp *A, int axis, float d) {
     g_userLightHasRot = 1;           /* the first press AUTHORS the aim      */
+    /* W102 A3-F1b: a user keypress IS a creative authoring — the W54
+     * g_userLightRotGlbDefault flag ("the rot is ONLY the GLB's unbiased
+     * SH1X userLightRot copy, NOT a creative authoring") was NEVER
+     * cleared here, so sh_env_update_pose's rotIsAuthored test
+     * (g_userLightHasRot && !g_userLightRotGlbDefault, sh1_billboard.c:437)
+     * kept the beam at the fixed SH_LIGHT_DIR_CAM_Q12 -15deg constant
+     * on every room whose GLB carries the userLight EXTRAs (ALL of
+     * them — ipd2gltf.py:7293 emits the verbatim attribs in every
+     * room): the runtime aim keys (T/G/A/E) were dead both paused and
+     * live. Clear the flag with the same press that authors the rot. */
+    g_userLightRotGlbDefault = 0;
     g_userLightRot[axis] += d;       /* pitch deg (0) / yaw deg (1)          */
     printf("[userlight] rot now pitch %.1f, yaw %.1f\n",
            g_userLightRot[0], g_userLightRot[1]);
+    /* W102 A3-F1 (the v49-audit A3-4 class, missed for the AIM keys): while
+     * PAUSED no tick fires, so the light pose (env.light.dir/pos/field_28 —
+     * the beam BOTH the mesh per-vertex path and fx_lens_exec's direction
+     * read) stays latched at the pre-aim pose until unpause.
+     * user_light_nudge (sh1_hud.c:594-626) refreshes the pose for the MOVE
+     * keys (its A3-4 note); the aim pair (T/G pitch, A/E yaw) needs the
+     * identical refresh from the same held-tick camera — the R2 self-view
+     * pose when engaged, the vcam hold via playback_current_pose. */
+    if (A && A->play.paused) {
+        CamPose cp = playback_current_pose(&A->play, A->track, &A->ovr);
+        if (A->r2.active || A->r2.returning)
+            cp = r2view_pose(&A->r2, &cp);
+        sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
+        sh_env_update_pose(&A->env, cp.pos, cp.q);
+    }
 }
 
 #ifndef _WIN32
@@ -628,15 +654,15 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
     case K_LRIGHT: user_light_nudge(A, 0, +1.0f); break;
     case K_LUP:    user_light_nudge(A, 1, +1.0f); break;
     case K_LDOWN:  user_light_nudge(A, 1, -1.0f); break;
-    case K_LPITUP: user_light_aim(0, +5.0f); break;
-    case K_LPITDN: user_light_aim(0, -5.0f); break;
+    case K_LPITUP: user_light_aim(A, 0, +5.0f); break;
+    case K_LPITDN: user_light_aim(A, 0, -5.0f); break;
     /* v49-audit (A3-1): the engine rot math (func_8003F4DC, the
      * verbatim sh_light_dir_from_rot) maps +yaw to engine +x = the
      * camera's RIGHT — 'yaw left' must SUBTRACT (the pitch pair and the
      * J/O movement pair are label=visual; the shipped signs contradicted
      * the labels and the three key-map comments). */
-    case K_LYAWL:  user_light_aim(1, -5.0f); break;
-    case K_LYAWR:  user_light_aim(1, +5.0f); break;
+    case K_LYAWL:  user_light_aim(A, 1, -5.0f); break;
+    case K_LYAWR:  user_light_aim(A, 1, +5.0f); break;
     case K_QUIT: return 1;
     case K_ESC:
         /* v9: when the mode browser is open, ESC closes it (the classic
@@ -825,6 +851,10 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         /* W83: the acid + smoke families restart engine-fresh too */
         acid_reset(&A->acid);
         smoke_reset(&A->smoke);
+        /* W102 A1-F2: the drool family restarts engine-fresh too (the
+         * stand-in emitter + the strand window re-fire on the
+         * re-simulated 30 Hz grid from tick 0) */
+        drool_reset(&A->drool);
         /* v41-ENGFX bug 3b: the fresh-session flashlight fade + the boot
          * dt=0 prime. The restart had been carrying the env's converged
          * flashlightIntensity (4096) while a fresh session ramps 0->4096
@@ -870,6 +900,11 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
                                           * six-globals list also resets
                                           * the flare easing accumulator
                                           * (restart == fresh session) */
+        g_flaresys.chaseKill = 0;         /* W102 A2: the chase-kill carry
+                                          * restarts with it (a stale 1
+                                          * from a pre-restart --vcam walk
+                                          * would zero the first post-
+                                          * restart paint's flare) */
         g_fxEasePending = 0;              /* V46 (A3 §6.2): the PR #348
                                           * tick-ease gate restarts too.
                                           * The flag is armed by EVERY
@@ -1449,6 +1484,17 @@ static int run_window_win32(LiveApp *A, int winW, int winH) {
     }
     printf("realtime: Win32 window %dx%d (render %dx%d, engine fog+snow, camtrack camera)\n",
            winW, winH, A->fb.w, A->fb.h);
+    /* W104-A: THE WINDOWS AUDIO ROOT CAUSE — this backend never opened
+     * any audio device (sh1_audio_device_open lived only in the SDL
+     * path below), so "nothing comes out on Windows" even with SDL2
+     * present. Open it HERE with the same contract: the sh1_audio.c
+     * W104 fallback resolves SDL2.dll first, then the Windows-native
+     * winmm waveOut (needs nothing shipped). Absent both = a silent
+     * no-op, never an error — the run_window_sdl contract.          */
+    if (sh1_audio_device_open(44100))
+        printf("realtime: ambient bed audio ON (M mutes)\n");
+    else
+        printf("realtime: audio unavailable (no SDL2, no waveOut device) — silent\n");
 
     MSG msg;
     double prev = now_sec(), statT = 0;
@@ -1465,6 +1511,7 @@ static int run_window_win32(LiveApp *A, int winW, int winH) {
         double dt = t0 - prev;
         prev = t0;
         sh1_bgm_tick(dt);   /* W99-G: the KDT BGM event clock (the frame delta) */
+        sh1_audio_tick();   /* W104-A: the device top-up on the Windows path */
         /* v20: whole-tick 30 Hz lockstep (see live_advance) — the camera,
          * light pose and snow advance together on the engine tick grid,
          * and the between-tick output frames duplicate the tick state. */
@@ -1494,6 +1541,7 @@ static int run_window_win32(LiveApp *A, int winW, int winH) {
     if (IsWindow(hwnd)) DestroyWindow(hwnd);
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE))
         if (msg.message == WM_QUIT) break;
+    sh1_audio_device_close();   /* W104-A: the Windows path closes too */
     g_win32_app = NULL;
     if (tep) tep(1u);
     live_save_final(A);
@@ -1633,6 +1681,16 @@ static int run_window_sdl(LiveApp *A, int winW, int winH) {
      * engine math touched. Pair with FOGPOC_HUDSNAP for the HUD/browser
      * captures (the HUD line + the CUTSCENES rows).                     */
     int cutTest = getenv("FOGPOC_CUTTEST") ? 1 : 0;
+    /* W102 A3 test facility (FOGPOC_LIGHTTEST=1): the scripted key
+     * sequence SPACE pause @10, T aim-up @13, held-check @16 — drives the
+     * REAL live_action path (the same code the window key events take)
+     * and prints the env light pose around the PAUSED aim press: the
+     * A3-F1 gate (user_light_aim must refresh the mesh-light pose while
+     * paused, the user_light_nudge A3-4 discipline). Deterministic
+     * integration test of the interactive feature; no engine math
+     * touched. */
+    int ltTest = getenv("FOGPOC_LIGHTTEST") ? 1 : 0;
+    int ltAim[3] = {0,0,0};
     while (!quit) {
         sh1_audio_tick();      /* W95: the ambient bed top-up (150 ms) */
         if (cutTest) {
@@ -1698,6 +1756,77 @@ static int run_window_sdl(LiveApp *A, int winW, int winH) {
                 printf("[cuttest] frame 85: junk arm refused, cut=%s "
                        "(still the OPEN cutscene, no crash)\n",
                        A->ovr.cut ? "ON" : "OFF");
+            }
+        }
+        if (ltTest) {
+            if (r2testN == 10 && !A->play.paused) {
+                live_action(A, K_SPACE, 1); live_action(A, K_SPACE, 0);
+                printf("[lighttest] frame 10: SPACE -> paused=%d; light "
+                       "dir=(%d,%d,%d) pos=(%d,%d,%d)\n", A->play.paused,
+                       A->env.light.dir[0], A->env.light.dir[1],
+                       A->env.light.dir[2], A->env.light.pos[0],
+                       A->env.light.pos[1], A->env.light.pos[2]);
+            }
+            if (r2testN == 13) {
+                ltAim[0] = A->env.light.dir[0];
+                ltAim[1] = A->env.light.dir[1];
+                ltAim[2] = A->env.light.dir[2];
+                live_action(A, K_LPITUP, 1); live_action(A, K_LPITUP, 0);
+                printf("[lighttest] frame 13: T (paused=%d) rot=(%.1f,%.1f) "
+                       "dir %d,%d,%d -> %d,%d,%d %s\n", A->play.paused,
+                       (double)g_userLightRot[0], (double)g_userLightRot[1],
+                       ltAim[0], ltAim[1], ltAim[2],
+                       A->env.light.dir[0], A->env.light.dir[1],
+                       A->env.light.dir[2],
+                       (A->env.light.dir[0] != ltAim[0] ||
+                        A->env.light.dir[1] != ltAim[1] ||
+                        A->env.light.dir[2] != ltAim[2])
+                           ? "[REFRESHED — A3-F1 PASS]"
+                           : "[STALE — A3-F1 FAIL]");
+            }
+            if (r2testN == 16) {
+                printf("[lighttest] frame 16 (held, paused=%d): dir=(%d,%d,%d)"
+                       " %s\n", A->play.paused,
+                       A->env.light.dir[0], A->env.light.dir[1],
+                       A->env.light.dir[2],
+                       (A->env.light.dir[0] != ltAim[0] ||
+                        A->env.light.dir[1] != ltAim[1] ||
+                        A->env.light.dir[2] != ltAim[2])
+                           ? "[still the refreshed pose]" : "[REVERTED — FAIL]");
+                live_action(A, K_SPACE, 1); live_action(A, K_SPACE, 0);
+                printf("[lighttest] frame 16: SPACE -> paused=%d (resume)\n",
+                       A->play.paused);
+            }
+            if (r2testN == 18) {
+                /* LIVE aim (unpaused): the per-tick sh_env_update_pose must
+                 * consume the now-authored rot (A3-F1b: the GLB-default
+                 * flag was the live-path kill). */
+                ltAim[0] = A->env.light.dir[0];
+                ltAim[1] = A->env.light.dir[1];
+                ltAim[2] = A->env.light.dir[2];
+                live_action(A, K_LPITDN, 1); live_action(A, K_LPITDN, 0);
+                printf("[lighttest] frame 18: G live (paused=%d) "
+                       "rot=(%.1f,%.1f) dir %d,%d,%d -> %d,%d,%d %s\n",
+                       A->play.paused,
+                       (double)g_userLightRot[0], (double)g_userLightRot[1],
+                       ltAim[0], ltAim[1], ltAim[2],
+                       A->env.light.dir[0], A->env.light.dir[1],
+                       A->env.light.dir[2],
+                       (A->env.light.dir[0] != ltAim[0] ||
+                        A->env.light.dir[1] != ltAim[1] ||
+                        A->env.light.dir[2] != ltAim[2])
+                           ? "[LIVE-AIM PASS]"
+                           : "[STALE — ticks will catch up; see frame 21]");
+            }
+            if (r2testN == 21) {
+                printf("[lighttest] frame 21: dir=(%d,%d,%d) %s\n",
+                       A->env.light.dir[0], A->env.light.dir[1],
+                       A->env.light.dir[2],
+                       (A->env.light.dir[0] != ltAim[0] ||
+                        A->env.light.dir[1] != ltAim[1] ||
+                        A->env.light.dir[2] != ltAim[2])
+                           ? "[LIVE-AIM PASS (post-tick)]" : "[LIVE-AIM FAIL]");
+                quit = 1;
             }
         }
         if (rtTest && !rtFired && r2testN == 60) {
@@ -1787,7 +1916,7 @@ static int run_window_sdl(LiveApp *A, int winW, int winH) {
         live_pace(t0, A->maxFps > 0 ? 1.0 / A->maxFps : 0.0);
         double t1 = now_sec();
         frames++; statT += t1 - t0;
-        if (r2test || rtTest || cutTest) r2testN++;
+        if (r2test || rtTest || cutTest || ltTest) r2testN++;
         if (statT >= 0.25) {
             A->play.fps = (double)frames / statT;
             frames = 0; statT = 0;
@@ -3706,6 +3835,19 @@ int main(int argc, char **argv) {
     unsigned smokeSeed = SMOKE_SEED_DEFAULT; /* --smoke-seed               */
     int smokeAtSet = 0;                      /* --smoke-at X,Y,Z (glTF m)  */
     float smokeAt[3] = { 0.0f, 0.0f, 0.0f };
+    /* W102 A1-F2: the drool family's debug staging — the flags sh1_drool.c's
+     * header documents (lines 161-199: --drool-seed, --drool-at, the strand
+     * window --drool-strand/--drool-strand-close/--drool-strand-width, and
+     * the verbatim idle drip's speed/heading --drool-speed/--drool-heading). */
+    int droolForced = -1;               /* -1 CLI-silent (--drool / --no-drool) */
+    unsigned droolSeed = DROOL_SEED_DEFAULT;   /* --drool-seed             */
+    int droolAtSet = 0;                 /* --drool-at X,Y,Z (glTF m)     */
+    float droolAt[3] = { 0.0f, 0.0f, 0.0f };
+    double droolStrandT = 0.0;          /* --drool-strand (s; the window opens) */
+    double droolStrandCloseT = 3.0;     /* --drool-strand-close (s)         */
+    int droolStrandWidth = 0;           /* --drool-strand-width (0..3)      */
+    long droolSpeedL = 0;               /* --drool-speed (Q12, raw)          */
+    long droolHeadingL = DROOL_Q12_ANGLE_180; /* --drool-heading (Q12, raw) */
     unsigned glassSeed = GLASS_SEED_DEFAULT;   /* W82: --glass-seed       */
     double glassBreakT = 0.0;          /* W82: --glass-break (seconds on the tick grid) */
     int glassAtSet = 0;                /* W82: --glass-at X,Y,Z (glTF metres, debug) */
@@ -3776,6 +3918,12 @@ int main(int argc, char **argv) {
      * straight on from the door at V m/s).                                 */
     int farWatchOn = 0, farWatchHeld = 0, doorRailOn = 0, doorRailIdx = 0, doorRailWalkMps = 0;
     double farWatchAt = 0.0;
+    /* W103-A: --far-chara X,Y,Z — force ONE far chara (GLB metres) into the
+     * camera's nearest-enemy scan (vcSetNearestEnemyDataInVC_WORK's analog),
+     * the debug proof of the far-watch enemy branch; pairs with --far-watch 1
+     * (the look button) to shift the watch target                              */
+    int farCharaSet = 0;
+    double farCharaX = 0, farCharaY = 0, farCharaZ = 0;
     /* v23: the R2 (self) view boot state (--r2view default ON: the feature
      * the user asked to see = the options-screen "Extra View Mode:
      * Self_View" ON; --no-r2view reverts to the engine's Normal)      */
@@ -4357,6 +4505,80 @@ int main(int argc, char **argv) {
             }
             smokeAtSet = 1;
         }
+        /* W102 A1-F2: the drool debug surfaces — VERBATIM the flags
+         * sh1_drool.c's header documents (the --acid/--smoke discipline:
+         * the seed/seconds/number validation forms; the triple takes the
+         * --glass-at cli_xyz form). */
+        else if (!strcmp(a, "--no-drool")) { droolForced = 0; }
+        else if (!strcmp(a, "--drool")) { droolForced = 1; }
+        else if (!strcmp(a, "--drool-seed") && i + 1 < argc) {
+            const char *v = argv[++i];
+            char *end = NULL;
+            unsigned long n = strtoul(v, &end, 0);
+            if (*v == '-' || end == v || *end != '\0') {
+                fprintf(stderr, "bad --drool-seed (not a number: '%s')\n", v);
+                return 1;
+            }
+            droolSeed = (unsigned)n;
+        }
+        else if (!strcmp(a, "--drool-at") && i + 1 < argc) {
+            i++;                               /* the triple's first argument */
+            if (!cli_xyz(argc, argv, &i, droolAt)) {
+                fprintf(stderr, "bad --drool-at (expect X,Y,Z glTF metres)\n");
+                return 1;
+            }
+            droolAtSet = 1;
+        }
+        else if (!strcmp(a, "--drool-strand") && i + 1 < argc) {
+            const char *v = argv[++i];
+            char *end = NULL;
+            double d = strtod(v, &end);
+            if (*v == '-' || end == v || *end != '\0' || !isfinite(d) || d < 0.0) {
+                fprintf(stderr, "bad --drool-strand (must be a finite >= 0 number of seconds: '%s')\n", v);
+                return 1;
+            }
+            droolStrandT = d;
+        }
+        else if (!strcmp(a, "--drool-strand-close") && i + 1 < argc) {
+            const char *v = argv[++i];
+            char *end = NULL;
+            double d = strtod(v, &end);
+            if (*v == '-' || end == v || *end != '\0' || !isfinite(d) || d < 0.0) {
+                fprintf(stderr, "bad --drool-strand-close (must be a finite >= 0 number of seconds: '%s')\n", v);
+                return 1;
+            }
+            droolStrandCloseT = d;
+        }
+        else if (!strcmp(a, "--drool-strand-width") && i + 1 < argc) {
+            const char *v = argv[++i];
+            char *end = NULL;
+            long n = strtol(v, &end, 0);
+            if (end == v || *end != '\0' || n < 0 || n > 3) {
+                fprintf(stderr, "bad --drool-strand-width (expect 0..3: '%s')\n", v);
+                return 1;
+            }
+            droolStrandWidth = (int)n;
+        }
+        else if (!strcmp(a, "--drool-speed") && i + 1 < argc) {
+            const char *v = argv[++i];
+            char *end = NULL;
+            long n = strtol(v, &end, 0);
+            if (end == v || *end != '\0') {
+                fprintf(stderr, "bad --drool-speed (not a Q12 number: '%s')\n", v);
+                return 1;
+            }
+            droolSpeedL = n;
+        }
+        else if (!strcmp(a, "--drool-heading") && i + 1 < argc) {
+            const char *v = argv[++i];
+            char *end = NULL;
+            long n = strtol(v, &end, 0);
+            if (end == v || *end != '\0') {
+                fprintf(stderr, "bad --drool-heading (not a Q12 angle: '%s')\n", v);
+                return 1;
+            }
+            droolHeadingL = n;
+        }
         else if (!strcmp(a, "--glass-seed") && i + 1 < argc) {
             const char *v = argv[++i];
             char *end = NULL;
@@ -4789,6 +5011,33 @@ int main(int argc, char **argv) {
             }
             farWatchAt = v;
         }
+        else if (!strcmp(a, "--far-chara") && i + 3 < argc) {
+            /* W103-A: force ONE far chara (GLB metres, y-up) into the vcam's
+             * nearest-enemy scan — the vcMakeFarWatchTgtPos enemy branch
+             * fires on it (use_dist shrinks toward it, the watch y anchors
+             * to its CHARA_FILE_INFOS offset); the scan's window law is the
+             * engine's (15 m)                                     */
+            double x, y, z;
+            if (!cli_dbl(argv[++i], &x) || !cli_dbl(argv[++i], &y) || !cli_dbl(argv[++i], &z) ||
+                fabs(x) > 1e5 || fabs(y) > 1e5 || fabs(z) > 1e5) {
+                fprintf(stderr, "bad --far-chara (three finite GLB metres, e.g. --far-chara 4 1.5 0)\n");
+                return 1;
+            }
+            farCharaX = x; farCharaY = y; farCharaZ = z;
+            farCharaSet = 1;
+        }
+        else if (!strncmp(a, "--far-chara,", 12)) {
+            /* the comma form: --far-chara X,Y,Z in ONE argv token        */
+            double x, y, z;
+            char tail[2];
+            if (sscanf(a + 12, "%lf,%lf,%lf%1s", &x, &y, &z, tail) != 3 ||
+                fabs(x) > 1e5 || fabs(y) > 1e5 || fabs(z) > 1e5) {
+                fprintf(stderr, "bad --far-chara (three finite GLB metres, e.g. --far-chara 4,1.5,0)\n");
+                return 1;
+            }
+            farCharaX = x; farCharaY = y; farCharaZ = z;
+            farCharaSet = 1;
+        }
         else if (!strcmp(a, "--door-rail")) {
             /* W84: arm the THROUGH-DOOR rail at the boot — the room event's
              * setCameraRail (game_sys_states.c:646-653 -> SysFlag_SetCameraRail
@@ -5203,6 +5452,14 @@ int main(int argc, char **argv) {
                    "                     warped every held tick, the character-in-screen\n"
                    "                     bias off; THROUGH_DOOR -> 1 held, else the 0.9->0\n"
                    "                     fall-off with the distance from the rail start\n"
+                   "  --far-chara X,Y,Z  W103: force ONE far chara (GLB metres; also the\n"
+                   "                     three-arg form --far-chara X Y Z) into the nearest-\n"
+                   "                     enemy scan (vcSetNearestEnemyDataInVC_WORK): with\n"
+                   "                     --far-watch the ENEMY branch of the far-watch target\n"
+                   "                     runs (use_dist pulls toward it within the 15 m\n"
+                   "                     window, the watch y anchors to its cameraOffsetY)\n"
+                   "                     — the debug proof; --chara instances feed the same\n"
+                   "                     scan when staged\n"
                    "  --door-rail [N]    W84: arm the THROUGH-DOOR rail at the boot (the room\n"
                    "                     event's setCameraRail -> SysFlag_SetCameraRail ->\n"
                    "                     vcSetFirstCamWork). N = the Nth setCameraRail map\n"
@@ -6332,18 +6589,24 @@ int main(int argc, char **argv) {
         V->viewHeld         = farWatchHeld;
         V->viewHeldFromTick = farWatchOn ? (int)(farWatchAt * 30.0 + 0.5) : 0;
         V->doorRailWalk     = doorRailWalkMps;
+        /* W103-A: the forced far chara (the debug proof of the enemy branch).
+         * With --chara staged instances the scan keys off those too — the
+         * forced one is the no-chara-GLB proof path                          */
+        if (farCharaSet)
+            vcam_set_far_chara((float)farCharaX, (float)farCharaY, (float)farCharaZ);
         if (ovr.useFixed || ovr.cut)
             printf("note: --vcam overrides --cam/--fixcam/--cutscene (the per-tick "
                    "game camera renders)\n");
         ovr.useFixed = 0;
         ovr.cut = NULL;
-        printf("vcam: %d camera zones (%s), Harry %s (%.3f,%.3f,%.3f) facing (%.3f,%.3f)%s%s%s\n",
+        printf("vcam: %d camera zones (%s), Harry %s (%.3f,%.3f,%.3f) facing (%.3f,%.3f)%s%s%s%s\n",
                V->roadCount, sc.sh1x.hasCameras ? "SH1X.cameras.zones" : "-",
                vcamHarrySet ? "static" : "on the camdat track",
                harry.x, harry.y, harry.z, fwd.x, fwd.z,
                useRail ? ", the through-door rail ARMED" : "",
                farWatchOn ? (farWatchHeld ? (farWatchAt > 0.0 ? ", the look button held from the press time" : ", the look button HELD") :
                                          ", the look button released") : "",
+               farCharaSet ? ", a forced far chara in the enemy scan" : "",
                doorRailWalkMps ? ", walking on from the door" : "");
     }
     /* v13: report the v2 env object when present */
@@ -7257,6 +7520,37 @@ int main(int argc, char **argv) {
 #ifdef LIVELY_PLAYER
     g_lp_smoke_forced = smokeForced;    /* W83: same */
 #endif
+    /* ---- W102 A1-F2: the DROOL particle family (drool.c — MAP1_S05 the
+     * Balkan classroom + MAP1_S06 the boiler basement, the Split Head's
+     * drool; the W84 module's render wiring). Gated on the overlay binding
+     * (SH1X.env.overlay -> sh1_scene.c's droolOverlay); --drool forces it
+     * on for the overlay (the test-render switch), --no-drool forces it
+     * off. The debug staging globals (the module's own defaults verbatim:
+     * the strand window [0, 3) s, width class 0, the stationary speed /
+     * heading 180 deg — the module header's documented stand-in) are set
+     * BEFORE the init (the --glass seed discipline, v41-ENGFX bug 2). */
+    g_droolSeed = droolSeed;
+    g_droolAtSet = droolAtSet;
+    for (int c = 0; c < 3; c++) g_droolAt[c] = droolAt[c];
+    g_droolStrandT = droolStrandT;
+    g_droolStrandCloseT = droolStrandCloseT;
+    g_droolStrandWidth = droolStrandWidth;
+    g_droolSpeed = (int32_t)droolSpeedL;
+    g_droolHeading = (int32_t)droolHeadingL;
+    drool_init(&A.drool, sc.sh1x.droolOverlay);
+    A.drool.enabled = sc.sh1x.droolOverlay >= 0;
+    if (droolForced >= 0) A.drool.enabled = droolForced && sc.sh1x.droolOverlay >= 0;
+    printf("[drool] %s (overlay=%s, buffer=%d, sheet=%s, seed=%u, at=(%.2f,%.2f,%.2f), "
+           "strand=[%.3g,%.3g) s width=%d, speed=%d heading=%d)\n",
+           A.drool.enabled ? "enabled" : "disabled",
+           sc.sh1x.droolOverlay == 0 ? "MAP1_S05" : sc.sh1x.droolOverlay == 1 ? "MAP1_S06" : "none",
+           A.drool.count, "drool_tim_data.h (EF.TIM + BLD.TIM, verbatim)",
+           g_droolSeed,
+           g_droolAtSet ? droolAt[0] : 0.0f,
+           g_droolAtSet ? droolAt[1] : 1.5f,
+           g_droolAtSet ? droolAt[2] : 0.0f,
+           g_droolStrandT, g_droolStrandCloseT, g_droolStrandWidth,
+           g_droolSpeed, g_droolHeading);
     /* the env light anchors to the virtual camera (HERO, per the task
      * spec); establish the initial env state (the engine runs
      * Gfx_EffectsUpdate on the first frame; dt = 0 keeps the flashlight
@@ -7367,6 +7661,7 @@ int main(int argc, char **argv) {
     A.R.snow = A.snow.enabled ? &A.snow : NULL;
     A.R.fire = A.fire.enabled ? &A.fire : NULL;
     A.R.glass = A.glass.enabled ? &A.glass : NULL;
+    A.R.drool = A.drool.enabled ? &A.drool : NULL;   /* W102 A1-F2 */
     frame_alloc(&A.fb, w, h);
     A.argb = (uint32_t *)malloc((size_t)w * h * 4);
     A.play.t = tStart; A.play.speed = 1.0;
@@ -7416,18 +7711,27 @@ int main(int argc, char **argv) {
         Smoke Sm = A.smoke;
         Sm.ticksDone = 0; Sm.lastTickT = 0;
         smoke_reset(&Sm);
+        /* W102 A1-F2: the drool copy for the deterministic shot */
+        Drool Dd = A.drool;
+        Dd.ticksDone = 0; Dd.lastTickT = 0;
+        drool_reset(&Dd);
         /* v41-ENGFX bug 2: the CLI seed goes INTO the reset (the old
          * pre-reset assignment was clobbered by the default re-seed) */
         snow_reset_seed(&Ss, snowSeed);
         ShEnv Es = A.env;
         sh_env_reset(&Es, 0.0);
-        Es.envDump = NULL;
+        /* W102 A3-F2 (the audit surface): the same --env-dump routing as the
+         * --shot loop below — the r2shot path ticks THIS Es too. */
+        Es.envDump = A.env.envDump;
+        if (Es.envDump)
+            fprintf(Es.envDump, "# r2shot t=%f\n", r2Shot.t);
         Renderer R = A.R;
         R.snow = Ss.enabled ? &Ss : NULL;
         R.fire = Fs.enabled ? &Fs : NULL;
         R.glass = Gs.enabled ? &Gs : NULL;
         R.acid = As.enabled ? &As : NULL;     /* W83 */
         R.smoke = Sm.enabled ? &Sm : NULL;    /* W83 */
+        R.drool = Dd.enabled ? &Dd : NULL;    /* W102 A1-F2 */
         R.env = &Es;
         R.fog = &Es.fog;
         R2View Vr = A.r2;
@@ -7468,6 +7772,7 @@ int main(int argc, char **argv) {
             if (Gs.enabled) glass_sync_live(&Gs, P.t);   /* W82 */
             if (As.enabled) acid_sync_live(&As, P.t);     /* W83 */
             if (Sm.enabled) smoke_sync_live(&Sm, P.t);    /* W83 */
+            if (Dd.enabled) drool_sync_live(&Dd, P.t);    /* W102 A1-F2 */
             sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
             sh_env_sync_live(&Es, P.t, cp.pos, cp.q, 0);
             fx_flare_walk_tick(&R, &cp); /* W60: the per-tick flare exec+ease */
@@ -7594,6 +7899,10 @@ int main(int argc, char **argv) {
         g_propRngSeed = 1u;
         g_flaresys.counter = 0;
         g_flaresys.nowEffRate = 0;
+        g_flaresys.chaseKill = 0;   /* W102 V2: the carry joins the per-shot
+                                       reset — defense-in-depth (every consuming
+                                       paint already clears it; residue cannot
+                                       reach a later paint — belt and braces) */
         g_waterTileEverUpdated = 0;
         g_sh1xBeltScroll = 0;
         g_tvpaint_pad = 0;
@@ -7655,18 +7964,33 @@ int main(int argc, char **argv) {
         Smoke Sm = A.smoke;
         Sm.ticksDone = 0; Sm.lastTickT = 0;
         smoke_reset(&Sm);
+        /* W102 A1-F2: the drool copy for the deterministic shot */
+        Drool Dd = A.drool;
+        Dd.ticksDone = 0; Dd.lastTickT = 0;
+        drool_reset(&Dd);
         /* v41-ENGFX bug 2: the CLI seed goes INTO the reset (the old
          * pre-reset assignment was clobbered by the default re-seed) */
         snow_reset_seed(&Ss, snowSeed);
         ShEnv Es = A.env;                 /* fresh env simulation (v4)     */
         sh_env_reset(&Es, 0.0);
-        Es.envDump = NULL;                /* per-shot dump not supported   */
+        /* W102 A3-F2 (the audit surface): the --env-dump CLI was
+         * benchmark/live-only — the deterministic --shot path (the one the
+         * A3 flashlight gates actually use) NULLed its dump copy, so
+         * `--shot + --env-dump` wrote only the boot dt=0 prime line. The
+         * shot's Es is the env that really ticks here (A.env never advances
+         * past boot in a --shot-only run), so route the dump into it and
+         * mark each shot's tick-grid restart (sh_env_reset zeroes
+         * ticksDone per shot, the fresh-session sim). */
+        Es.envDump = A.env.envDump;
+        if (Es.envDump)
+            fprintf(Es.envDump, "# shot %d t=%f\n", i, shots[i].t);
         Renderer R = A.R;
         R.snow = Ss.enabled ? &Ss : NULL;
         R.fire = Fs.enabled ? &Fs : NULL;
         R.glass = Gs.enabled ? &Gs : NULL;
         R.acid = As.enabled ? &As : NULL;     /* W83 */
         R.smoke = Sm.enabled ? &Sm : NULL;    /* W83 */
+        R.drool = Dd.enabled ? &Dd : NULL;    /* W102 A1-F2 */
         R.env = &Es;
         /* v8 FIX (latent v7 shot-path bug): R.fog must follow the SIMULATED
          * env (Es), not the boot-state A.env.fog. For every v7-reachable
@@ -7706,7 +8030,10 @@ int main(int argc, char **argv) {
             /* W82: --vcam — the per-tick game camera on the same whole-tick
              * grid (vcExecCamera once per game tick, exactly live_advance) */
             if (vcamOn) {
-                cp = vcam_tick(vcam_global(), track, P.t);
+                /* W103-C: tickDt is this tick's step (the nominal whole
+                 * 1/30 tick — the engine's g_DeltaTime law reads 136, the
+                 * pre-W103 constant; the deterministic paths identical) */
+                cp = vcam_tick(vcam_global(), track, P.t, tickDt);
                 if (lensFlareFollowRoad) Es.lensFlareType = vcam_lens_flare(vcam_global());
             } else if (lensFlareFollowZone) {
                 /* W94-E: the zone-driven default — the verbatim zone resolve
@@ -7727,6 +8054,7 @@ int main(int argc, char **argv) {
             if (Gs.enabled) glass_sync_live(&Gs, P.t);   /* W82 */
             if (As.enabled) acid_sync_live(&As, P.t);     /* W83 */
             if (Sm.enabled) smoke_sync_live(&Sm, P.t);    /* W83 */
+            if (Dd.enabled) drool_sync_live(&Dd, P.t);    /* W102 A1-F2 */
             sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
             sh_env_sync_live(&Es, P.t, cp.pos, cp.q, 0);
             fx_flare_walk_tick(&R, &cp); /* W60: the per-tick flare exec+ease */

@@ -1390,11 +1390,23 @@ static void fx_light_anchor(const Sh1x *sx, const CamPose *cam) {
  * state for a static light once the VRAM feedback stabilises (frame 2+:
  * the white TILE reads the PREVIOUS frame's identical position). */
 static void fx_lens_exec(Frame *fb, const Renderer *R, const CamPose *cam);
+/* W102 A2: the vcam chase-kill read (lens_flare.c:199) — defined in
+ * sh1_vcam.c, later in the unity TU (the sh1_preview.c declaration
+ * pattern for the vcam accessors). */
+int vcam_flare_chase_kill(void);
 
 static void fx_flare_walk_tick(const Renderer *R, const CamPose *cp) {
     fx_lens_exec(NULL, R, cp);
     int add = g_flaresys.tgtEffRate - g_flaresys.nowEffRate;
     g_flaresys.nowEffRate += fx_div_fast(add, 2);
+    /* W102 A2: the shLensFlareDraw chase-kill (lens_flare.c:197-203) —
+     * AFTER the ease, exactly the engine order (`now += DIV_FAST(add,2)`
+     * then the `vcRetCamMvSmoothF() == VC_MV_CHASE` zeroing). The
+     * verdict is stored in chaseKill so the FINAL paint's re-probe
+     * cannot resurrect the visible branch the engine killed for this
+     * frame; fx_pass consumes + clears it. */
+    g_flaresys.chaseKill = vcam_flare_chase_kill();
+    if (g_flaresys.chaseKill) g_flaresys.nowEffRate = 0;
 }
 
 static void fx_lens_exec(Frame *fb, const Renderer *R, const CamPose *cam) {

@@ -18,6 +18,8 @@ typedef struct {
     Glass glass;             /* W82: the glass particle family (30Hz ticks) */
     Acid acid;               /* W83: the acid particle family (30Hz ticks) */
     Smoke smoke;             /* W83: the smoke particle family (30Hz ticks) */
+    Drool drool;             /* W102 A1-F2: the drool family (drool.c, 30Hz
+                              * ticks — the Split Head's drool, MAP1_S05/S06) */
     ShEnv env;               /* v4: night/flashlight env (30Hz ticks)    */
     Frame fb;
     uint32_t *argb;          /* fb.w*fb.h; DIB / ZPixmap pixel layout    */
@@ -78,7 +80,7 @@ typedef struct {
  * vcExecCamera once with Harry resolved from the track pose / the static
  * --vcam-harry spot and returns the new pose.                      */
 int vcam_held(Sh1Vcam *V, CamPose *cp);
-CamPose vcam_tick(Sh1Vcam *V, const CamTrack *track, double t);
+CamPose vcam_tick(Sh1Vcam *V, const CamTrack *track, double t, double stepSec);
 Sh1Vcam *vcam_global(void);
 int vcam_lens_flare(Sh1Vcam *V);   /* Vc_LensFlareTypeGet() of the last tick */
 
@@ -258,7 +260,11 @@ static CamPose live_advance(LiveApp *A, double dt) {
          * like the engine (Gfx_EffectsUpdate reads the active view). The
          * off path is untouched — bit-identical to the pre-W82 engine. */
         if (A->vcam) {
-            cp = vcam_tick(A->vcam, A->track, A->play.t);
+            /* W103-C: stepT is THIS tick's step — the nominal whole tick or
+             * the 2-tick stall frame — feeding the engine's own g_DeltaTime
+             * law (vcam_set_step_dt): the stall frame's camera runs dt 273
+             * exactly like the particle path (the v43 E-09-4 discipline)  */
+            cp = vcam_tick(A->vcam, A->track, A->play.t, stepT);
             if (A->vcamFlareFollow) A->env.lensFlareType = vcam_lens_flare(A->vcam);
         } else if (A->zoneFlareFollow) {
             /* W94-E: the zone-driven default — the verbatim zone resolve
@@ -310,6 +316,14 @@ static CamPose live_advance(LiveApp *A, double dt) {
             else       smoke_sync_live(&A->smoke, A->play.t);
         }
         A->R.smoke = A->smoke.enabled ? &A->smoke : NULL;
+        /* W102 A1-F2: the drool family ticks on the same whole-tick grid
+         * (the same func_8005E89C slot loop as the fire/glass/acid/smoke;
+         * the stall frame is the module's own drool_sync_live_stall) */
+        if (A->drool.enabled) {
+            if (stall) drool_sync_live_stall(&A->drool, A->play.t);
+            else       drool_sync_live(&A->drool, A->play.t);
+        }
+        A->R.drool = A->drool.enabled ? &A->drool : NULL;
         sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
         sh_env_sync_live(&A->env, A->play.t, cp.pos, cp.q, 0);
         /* v38 FIX (the RUN_SU0203.bat 'no fan spin' root cause): the

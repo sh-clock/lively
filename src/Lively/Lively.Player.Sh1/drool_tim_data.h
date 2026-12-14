@@ -21,8 +21,10 @@
  * g_droolEfIdx[v][u] = the nibble at EF-sheet texel (u, v) = (prim u, prim v -
  * 64) — the EF.TIM upload origin VRAM (832, 64) tpage 13; g_droolEfClut[k] =
  * its CLUT row (224, 4) = clut 0x010E. The STRAND = the 128x12 strip at sheet
- * row field_B 0..3 (drool.c:493-496). A SH1X.droolTex EXTRAs block can
- * OVERRIDE these at load. */
+ * row field_B 0..3 (drool.c:493-496). W102 A1-F6: there is NO SH1X.droolTex
+ * EXTRAs override — ipd2gltf.py emits none and sh1x_load parses none (the
+ * compiled-in VERBATIM sheets ARE the engine content; the fireTex/glassTex/
+ * acidTex/smokeTex/waterTex override blocks were not extended to this family). */
 #define DROOL_TIM_DROPLET_W  32
 #define DROOL_TIM_DROPLET_H  32
 #define DROOL_TIM_SPLAT_W   64
