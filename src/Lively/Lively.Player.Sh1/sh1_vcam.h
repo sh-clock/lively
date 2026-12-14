@@ -161,7 +161,15 @@ typedef struct {
     VcNearRoadData near_road_ary[VC_CAMERA_PATH_COLL_COUNT_MAX];
     int32_t      near_road_suu;
     VcNearRoadData cur_near_road;
-    int32_t      nearest_enemy_xz_dist;     /**< no NPCs in the PoC          */
+    /* W103-A: the nearest-enemy scan state — the engine's `s_SubCharacter*
+     * nearest_enemy` pointer is a record reference; the PoC's instances
+     * live in the ANM system, so the workspace carries the record's VALUE
+     * (position q19_12 + the CHARA_FILE_INFOS key charaId) + the presence
+     * flag. The scan: vcSetNearestEnemyDataInVC_WORK (vc_main.c:871-963). */
+    int32_t      nearest_enemy_xz_dist;     /**< ENEMY_DIST_MAX when none */
+    int          nearest_enemy_f;           /**< the pointer != NULL      */
+    VcVec3       nearest_enemy_pos;         /**< s_SubCharacter.position  */
+    int32_t      nearest_enemy_chara_id;    /**< model.charaId            */
     int32_t      watch_pos_y;
     /* the matrix the last vcSetDataToVwSystem handed to the view system
      * (vwViewPointInfo.vwcoord.coord — the camera WORLD matrix: rotation

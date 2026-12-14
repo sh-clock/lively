@@ -37,6 +37,19 @@
  * The scene switch stops the bed; the audio device is optional (the
  * dynamic-SDL contract of run_window_sdl: absent SDL2 audio = a silent
  * no-op, never an error). FOGPOC_AUDIO=0 disables audio entirely.
+ *
+ * W104-A: the WINDOWS ROOT CAUSE — the SDL2 path dlopens "SDL2.dll",
+ * which stock Windows machines DO NOT HAVE (the release zips bundle no
+ * DLL), so on Windows the device open silently failed and NOTHING
+ * played. THE FIX: a Windows-native winmm waveOut fallback (winmm.dll
+ * ships with every Windows, loaded dynamically the same way — no
+ * import lib, no bundled DLL). The queue law mirrors the SDL path: a
+ * fixed ring of WO_NBUF x 2048-frame buffers; each tick reclaims
+ * WHDR_DONE headers and keeps up to WO_NBUF-2 in flight (~278 ms at
+ * 44.1 kHz — the same jitter-tolerant top-up contract as the 150 ms
+ * SDL queue). SDL2 (when present) stays preferred; waveOut is the
+ * fallback. The audio status line now carries the backend (sdl2 /
+ * waveOut / none).
  */
 
 #include <stdio.h>
@@ -71,6 +84,14 @@ typedef struct {
 
 #define SH1_AUDIO_MAX_VOICES 16
 #define SH1_AUDIO_MAX_BED    16
+/* W104-F: the VOICE POOL. The old code capped VOICES PER ROW (16) but
+ * indexed g_voices[g_voiceCount] with NO total bound — a room whose bed
+ * rows sum past 16 voices wrote past the 16-entry pool (latent heap
+ * corruption; the audit found no shipped room trips it, but the
+ * birthday was loaded). The pool is now 256 entries with a loud
+ * one-time drop note — the PLAYER'S OWN limit, not an engine law (the
+ * engine's SdVoKeyOn plays every tone of every bootPlay row).        */
+#define SH1_AUDIO_VOICE_POOL 256
 
 typedef struct {
     char sfx[40];
@@ -81,7 +102,7 @@ typedef struct {
     int voiceCount;
 } Sh1AudioBedRow;
 
-static Sh1AudioVoice g_voices[SH1_AUDIO_MAX_VOICES];
+static Sh1AudioVoice g_voices[SH1_AUDIO_VOICE_POOL];
 static int g_voiceCount = 0;
 static Sh1AudioBedRow g_bed[SH1_AUDIO_MAX_BED];
 static int g_bedCount = 0;
@@ -96,11 +117,13 @@ static int g_reverbDepth = -1;
 static void *g_sdlso = NULL;
 static unsigned int g_audiodev = 0;
 static int g_audioRate = 44100;
+static const char *g_backend = "none";   /* W104: sdl2 | waveOut | none */
 
 /* dlopen/dlsym (the sh1_platform sys_dlopen wrapper is declared in
  * fog_poc.c's include list; the wallpaper JNI build provides its own)  */
 #if defined(_WIN32)
 #include <windows.h>
+#include <mmsystem.h>   /* W104-A: the waveOut structs (winmm types)    */
 #define SYS_DLOPEN(n) (void *)LoadLibraryA(n)
 #define SYS_DLSYM(h, n) (void *)GetProcAddress((HMODULE)(h), n)
 #else
@@ -212,7 +235,18 @@ int sh1_audio_parse(const JValue *json) {
         r->weatherDependent = jintb(row, "weatherDependent", 0);
         const JValue *vs = jarr(row, "voices");
         int nv = jcount(vs);
+        int poolWarned = 0;
         for (int k = 0; k < nv && k < SH1_AUDIO_MAX_VOICES; k++) {
+            /* W104-F: the TOTAL pool bound (was: no bound — over-read)  */
+            if (g_voiceCount >= SH1_AUDIO_VOICE_POOL) {
+                if (!poolWarned) {
+                    fprintf(stderr, "sh1_audio: voice pool full (%d) - "
+                            "extra bed voices dropped\n",
+                            SH1_AUDIO_VOICE_POOL);
+                    poolWarned = 1;
+                }
+                break;
+            }
             const JValue *vj = jat(vs, k);
             if (!vj || vj->type != JV_OBJ) continue;
             const char *b64 = jstr(vj, "wav", "");
@@ -370,8 +404,116 @@ static sdl_qsize_t p_GetQueuedAudioSize;
 static sdl_pause_t p_PauseAudioDevice;
 static sdl_closedev_t p_CloseAudioDevice;
 
-int sh1_audio_device_open(int rate) {
-    if (g_disabled || g_audiodev) return g_audiodev ? 1 : 0;
+/* ------------------------------------------------------------------ */
+/* W104-A: the Windows-native winmm waveOut fallback                    */
+/* winmm.dll ships WITH Windows (unlike SDL2.dll) — loaded dynamically */
+/* like the SDL2 path: no import lib, no bundled DLL, no new Makefile  */
+/* link flags. The queue law mirrors the SDL top-up: a fixed ring of  */
+/* WO_NBUF buffers of WO_FRAMES frames; each tick reclaims WHDR_DONE   */
+/* headers and keeps up to WO_NBUF-2 prepared+queued (~278 ms at      */
+/* 44.1 kHz). CALLBACK_NULL polling — no callbacks, no threads.        */
+/* ------------------------------------------------------------------ */
+#if defined(_WIN32)
+#define WO_NBUF 8
+#define WO_FRAMES 2048
+static void *g_mmsys = NULL;         /* winmm.dll module handle            */
+static void *g_waveout = NULL;      /* the HWAVEOUT                       */
+/* MMRESULT (u32) prototypes; DWORD_PTR callback args as void* (same  */
+/* register width on both Windows ABIs)                                */
+static unsigned int (*p_woOpen)(void **, unsigned int, const void *,
+                                void *, void *, unsigned int);
+static unsigned int (*p_woPrepare)(void *, void *, unsigned int);
+static unsigned int (*p_woUnprepare)(void *, void *, unsigned int);
+static unsigned int (*p_woWrite)(void *, void *, unsigned int);
+static unsigned int (*p_woReset)(void *);
+static unsigned int (*p_woClose)(void *);
+static WAVEHDR g_woHdr[WO_NBUF];
+static short g_woBuf[WO_NBUF][WO_FRAMES];
+static WAVEFORMATEX g_woFx;
+
+static int wo_open(void) {
+    if (!g_mmsys) {
+        g_mmsys = SYS_DLOPEN("winmm.dll");
+        if (!g_mmsys) return 0;
+        p_woOpen = (void *)SYS_DLSYM(g_mmsys, "waveOutOpen");
+        p_woPrepare = (void *)SYS_DLSYM(g_mmsys, "waveOutPrepareHeader");
+        p_woUnprepare = (void *)SYS_DLSYM(g_mmsys, "waveOutUnprepareHeader");
+        p_woWrite = (void *)SYS_DLSYM(g_mmsys, "waveOutWrite");
+        p_woReset = (void *)SYS_DLSYM(g_mmsys, "waveOutReset");
+        p_woClose = (void *)SYS_DLSYM(g_mmsys, "waveOutClose");
+        if (!p_woOpen || !p_woPrepare || !p_woUnprepare || !p_woWrite ||
+            !p_woReset || !p_woClose)
+            return 0;
+    }
+    memset(&g_woFx, 0, sizeof(g_woFx));
+    g_woFx.wFormatTag = 1;                       /* WAVE_FORMAT_PCM      */
+    g_woFx.nChannels = 1;                       /* mono (the mixer law) */
+    g_woFx.nSamplesPerSec = (unsigned int)g_audioRate;
+    g_woFx.wBitsPerSample = 16;
+    g_woFx.nBlockAlign = 2;
+    g_woFx.nAvgBytesPerSec = (unsigned int)(g_audioRate * 2);
+    g_woFx.cbSize = 0;
+    void *h = NULL;
+    /* WAVE_MAPPER = (UINT)-1; CALLBACK_NULL = 0 (the polling contract) */
+    if (p_woOpen(&h, 0xFFFFFFFFu, &g_woFx, 0, 0, 0) != 0) return 0;
+    g_waveout = h;
+    memset(g_woHdr, 0, sizeof(g_woHdr));
+    for (int i = 0; i < WO_NBUF; i++) {
+        g_woHdr[i].lpData = (char *)g_woBuf[i];
+        g_woHdr[i].dwBufferLength = (unsigned long)(WO_FRAMES * 2);
+    }
+    return 1;
+}
+
+/* the waveOut top-up (the winmm mirror of the SDL 150 ms queue law)   */
+static void wo_tick(void) {
+    if (!g_waveout || !p_woPrepare || !p_woWrite || !p_woUnprepare)
+        return;
+    /* 1. reclaim finished headers (WHDR_DONE = 0x1) */
+    for (int i = 0; i < WO_NBUF; i++) {
+        if (g_woHdr[i].dwFlags & 0x1u) {
+            if (g_woHdr[i].dwFlags & 0x2u)      /* WHDR_PREPARED       */
+                p_woUnprepare(g_waveout, &g_woHdr[i], sizeof(WAVEHDR));
+            g_woHdr[i].dwFlags = 0;
+            g_woHdr[i].dwBufferLength = (unsigned long)(WO_FRAMES * 2);
+        }
+    }
+    /* 2. count in-flight (prepared+queued) headers */
+    int inflight = 0;
+    for (int i = 0; i < WO_NBUF; i++)
+        if (g_woHdr[i].dwFlags & 0x2u) inflight++;
+    /* 3. fill + queue any free header while below the cap */
+    for (int i = 0; i < WO_NBUF && inflight < WO_NBUF - 2; i++) {
+        WAVEHDR *h = &g_woHdr[i];
+        if (h->dwFlags & 0x2u) continue;        /* still queued         */
+        mix_frame_at(g_woBuf[i], WO_FRAMES);
+        h->dwFlags = 0;
+        h->dwLoops = 0;
+        h->dwBytesRecorded = 0;
+        if (p_woPrepare(g_waveout, h, sizeof(WAVEHDR)) != 0) continue;
+        if (p_woWrite(g_waveout, h, sizeof(WAVEHDR)) != 0) {
+            p_woUnprepare(g_waveout, h, sizeof(WAVEHDR));
+            h->dwFlags = 0;
+            continue;
+        }
+        inflight++;
+    }
+}
+
+static void wo_close(void) {
+    if (!g_waveout) return;
+    if (p_woReset) p_woReset(g_waveout);   /* return all buffers done   */
+    if (p_woUnprepare)
+        for (int i = 0; i < WO_NBUF; i++)
+            if (g_woHdr[i].dwFlags & 0x2u)
+                p_woUnprepare(g_waveout, &g_woHdr[i], sizeof(WAVEHDR));
+    if (p_woClose) p_woClose(g_waveout);
+    g_waveout = NULL;
+    memset(g_woHdr, 0, sizeof(g_woHdr));
+}
+#endif /* _WIN32 */
+
+static int sdl_device_open(int rate) {
     if (!g_sdlso) {
         const char *libs[] = { "libSDL2-2.0.so.0", "libSDL2.so",
                               "SDL2.dll", NULL };
@@ -415,23 +557,52 @@ int sh1_audio_device_open(int rate) {
     return 1;
 }
 
+/* ------------------------------------------------------------------ */
+/* the public device open: SDL2 preferred, the Windows-native winmm    */
+/* waveOut as the fallback (W104-A — the "no audio on Windows" root  */
+/* cause was the absent SDL2.dll; waveOut needs nothing shipped).      */
+/* ------------------------------------------------------------------ */
+int sh1_audio_device_open(int rate) {
+    if (g_audiodev) return 1;
+#if defined(_WIN32)
+    if (g_waveout) return 1;
+#endif
+    if (g_disabled) return 0;
+    g_audioRate = rate > 0 ? rate : 44100;
+    if (sdl_device_open(rate)) { g_backend = "sdl2"; return 1; }
+#if defined(_WIN32)
+    if (wo_open()) { g_backend = "waveOut"; return 1; }
+#endif
+    return 0;
+}
+
 /* per-tick top-up: keep ~150 ms queued (jitter-tolerant, the queue
- * path needs no callback)                                             */
+ * path needs no callback). The winmm path mirrors the law.           */
 void sh1_audio_tick(void) {
-    if (!g_audiodev || !p_GetQueuedAudioSize || !p_QueueAudio) return;
-    unsigned have = p_GetQueuedAudioSize(g_audiodev);
-    unsigned wantBytes = (unsigned)(g_audioRate * 2 * 0.15);
-    if (have >= wantBytes) return;
-    short buf[2048];
-    int n = (int)((wantBytes - have) / 2);
-    if (n > 2048) n = 2048;
-    mix_frame_at(buf, n);
-    p_QueueAudio(g_audiodev, buf, (unsigned)(n * 2));
+    if (g_audiodev && p_GetQueuedAudioSize && p_QueueAudio) {
+        unsigned have = p_GetQueuedAudioSize(g_audiodev);
+        unsigned wantBytes = (unsigned)(g_audioRate * 2 * 0.15);
+        if (have < wantBytes) {
+            short buf[2048];
+            int n = (int)((wantBytes - have) / 2);
+            if (n > 2048) n = 2048;
+            mix_frame_at(buf, n);
+            p_QueueAudio(g_audiodev, buf, (unsigned)(n * 2));
+        }
+        return;
+    }
+#if defined(_WIN32)
+    wo_tick();
+#endif
 }
 
 void sh1_audio_device_close(void) {
     if (g_audiodev && p_CloseAudioDevice) p_CloseAudioDevice(g_audiodev);
     g_audiodev = 0;
+#if defined(_WIN32)
+    wo_close();
+#endif
+    g_backend = "none";
 }
 
 /* ------------------------------------------------------------------ */
@@ -495,7 +666,7 @@ void sh1_audio_status(char *out, int cap) {
     else
         snprintf(out, (size_t)cap,
                  "audio: %s bed rows=%d voices=%d playable=%d (vab %s, "
-                 "reverb %d)", g_active ? "PLAYING" : "idle",
+                 "reverb %d, backend %s)", g_active ? "PLAYING" : "idle",
                  bed, g_voiceCount, playable,
-                 g_vabName[0] ? g_vabName : "-", g_reverbDepth);
+                 g_vabName[0] ? g_vabName : "-", g_reverbDepth, g_backend);
 }

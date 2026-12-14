@@ -247,11 +247,51 @@ static int32_t vc_vector2_mag(int32_t x, int32_t z) {
 }
 
 /* ---- the engine globals the camera reads (game.h / screen/data.h) ----- */
-static int32_t g_vc_delta_time = 136;     /* g_DeltaTime at interval 2 (vCount 526 * 1063 >> 12, game_main.c:289) */
+/* g_DeltaTime — W103-C: the engine's own law is VARIABLE with the frame
+ * load (game_main.c:287-293):
+ *     vCount     = MIN(GsGetVcount(), H_BLANKS_PER_FRAME_MIN);   // 1052 = 4 VBlanks
+ *     g_DeltaTime = Q12_MULT(vCount, H_BLANKS_Q12_TO_SEC_SCALE); // vCount * 1063 >> 12
+ * GsGetVcount() is the HBLANK count since the previous frame's
+ * GsClearVcount (the measured wall-clock frame duration), so a frame that
+ * overruns its 2-VBlank slot reads a LARGER dt, capped at the 4-VBlank
+ * V_BLANKS_MAX stall frame (1052 hblanks -> 273). The value here is the
+ * LAST tick's (set per tick by vcam_set_step_dt below); 136 is the
+ * nominal steady state (526 hblanks at the in-game interval 2).         */
+static int32_t g_vc_delta_time = 136;     /* g_DeltaTime (the last tick's; nominal 526 hblanks * 1063 >> 12) */
 static int32_t g_vc_screen_width = 320;   /* g_GameWork.gsScreenWidth (SCREEN_WIDTH, data.h:11) */
 static int32_t g_vc_screen_height = 224;  /* g_GameWork.gsScreenHeight (FRAMEBUFFER_HEIGHT_PROGRESSIVE NTSC, draw.c:35) */
 #define VC_SCREEN_GEOM_DIST  g_vc_screen_height   /* SCREEN_GEOM_DIST (data.h:49, NTSC) */
 #define VC_TIMESTEP_60_FPS   VC_Q12F(1.0f / 60.0f) /* 68 */
+
+/* W103-C — vcam_set_step_dt: THE ENGINE'S OWN g_DeltaTime LAW applied to
+ * this tick's step (MainLoop's per-frame computation, game_main.c:
+ *   #define H_BLANKS_PER_SECOND               15780              // :130
+ *   #define H_BLANKS_PER_TICK                 (H_BLANKS_PER_SECOND / TICKS_PER_SECOND)        // 263 :131
+ *   #define H_BLANKS_PER_FRAME_MIN            (H_BLANKS_PER_SECOND / TICKS_PER_SECOND_MIN)    // 1052 :133
+ *   #define H_BLANKS_Q12_TO_SEC_SCALE         (s32)(H_BLANKS_TO_SEC_CONVERSION_FACTOR * (float)Q12(1.0f))   // 1063 :134
+ *   #define V_BLANKS_MAX                      4                  // :136
+ *   vCount     = MIN(GsGetVcount(), H_BLANKS_PER_FRAME_MIN);   // :287
+ *   g_DeltaTime = Q12_MULT(vCount, H_BLANKS_Q12_TO_SEC_SCALE); // :292
+ * ). The PoC's frame grid feeds the law the tick's step time in the same
+ * hblank units the VSync counter measures (H_BLANKS_PER_SECOND 15780 =
+ * 60 x 263): the nominal whole tick 1/30 s = 526 hblanks -> dt 136 (the
+ * pre-W103 constant — every deterministic path bit-identical), the 2-tick
+ * stall frame the particle path already runs (live_advance v43 E-09-4,
+ * sh1_preview.c) 1052 -> 273 (the same value that path's own comment
+ * cites). No new dt law is invented — the vCount source is the only
+ * substitution (the engine measures the real frame; the PoC's grid is
+ * the deterministic analog of "the frame fit its slot").                  */
+#define VC_H_BLANKS_PER_SECOND      15780.0   /* game_main.c:130 */
+#define VC_H_BLANKS_PER_FRAME_MIN   1052      /* game_main.c:133 (H_BLANKS_PER_SECOND / TICKS_PER_SECOND_MIN) */
+#define VC_H_BLANKS_Q12_TO_SEC_SCALE 1063     /* game_main.c:134 (0.25956907477f * 4096, truncated) */
+static void vcam_set_step_dt(double stepSec) {
+    int32_t vCount = (int32_t)(stepSec * VC_H_BLANKS_PER_SECOND + 0.5);
+    if (vCount > VC_H_BLANKS_PER_FRAME_MIN) vCount = VC_H_BLANKS_PER_FRAME_MIN;
+    g_vc_delta_time = vc_q12_mult(vCount, VC_H_BLANKS_Q12_TO_SEC_SCALE);
+}
+#undef VC_H_BLANKS_PER_SECOND
+#undef VC_H_BLANKS_PER_FRAME_MIN
+#undef VC_H_BLANKS_Q12_TO_SEC_SCALE
 
 /* ====================================================================
  * C. THE vw_calc.c FAMILY (verbatim)
@@ -991,8 +1031,107 @@ static void vc_set_through_door_cam_param(VcWork *w_p, int set_cmd_type) {
     }
 }
 
-/* vcPreSetDataInVC_WORK (vc_main.c:800-834, 0x80081B6C) — no NPCs
- * (vcSetNearestEnemyDataInVC_WORK :871-963 leaves ENEMY_DIST_MAX)       */
+/* ====================================================================
+ * W103-A — THE NEAREST-ENEMY SCAN (vcSetNearestEnemyDataInVC_WORK,
+ * vc_main.c:871-963, 0x80081D90) — VERBATIM in its distance law
+ *
+ * THE ENGINE (cited verbatim):
+ *   #define ENEMY_DEATH_TIME_MAX Q12(1.5f)
+ *   #define ENEMY_DIST_MAX       Q12(15.0f)
+ *   ...
+ *   if (g_SysWork.sysFlags & SysFlag_NoEventWorldFreeze) {
+ *       w_p->nearest_enemy         = NULL;
+ *       w_p->nearest_enemy_xz_dist = ENEMY_DIST_MAX;
+ *       return;
+ *   }
+ *   for (sc_p = &NPC_CHARA(0); sc_p < &NPC_CHARA(ARRAY_SIZE(g_SysWork.npcs)); sc_p++) {
+ *       if (sc_p->model.charaId >= Chara_AirScreamer &&
+ *           sc_p->model.charaId <= CHARA_LAST_ENEMY_ID &&
+ *           (sc_p->deathTimer <= ENEMY_DEATH_TIME_MAX || sc_p->health >= Q12(0.0f)) &&
+ *           !(sc_p->flags & CharaFlag_Unk5)) {
+ *           ofs_x = sc_p->position.vx - w_p->chara_pos.vx;
+ *           ofs_z = sc_p->position.vz - w_p->chara_pos.vz;
+ *           if (abs(ofs_x) >= ENEMY_DIST_MAX || abs(ofs_z) >= ENEMY_DIST_MAX)
+ *               continue;
+ *           xz_dist = vwRet3DLength(ofs_x, 0, ofs_z);
+ *           ratan2(ofs_x, ofs_z);                       // @unused result
+ *           if (xz_dist < all_min_dist) { all_min_dist = xz_dist; all_min_sc_p = sc_p; }
+ *           ... the active/all split (CharaFlag_Unk2 / targetNpcIdx /
+ *               PLAYER_COMBAT().isAiming — the "prefer an ACTIVE enemy"
+ *               heuristic, vc_main.c:927-946) ...
+ *           if (set_active_data_f && xz_dist < active_min_dist) { ... }
+ *       }
+ *   }
+ *   if (active_min_sc_p) { w_p->nearest_enemy = active_min_sc_p; ...; }
+ *   else { w_p->nearest_enemy = all_min_sc_p; w_p->nearest_enemy_xz_dist = all_min_dist; }
+ *
+ * THE PoC SUBSTITUTION (documented, the task's own framing): the PoC has
+ * no NPCs with health/deathTimer/CharaFlag state — the staged chara GLBs
+ * (the charaSpawns + the DMS auto-actors) ARE the analog, so the scan
+ * keys off ANY spawned instance (the engine's Chara_AirScreamer..
+ * Chara_MonsterCybil charaId gate would leave the PoC empty-handed: of
+ * the staged ids only Creeper 11 is an engine enemy id). Every instance
+ * is "alive" (no health/deathTimer/flag gates exist to fail), and every
+ * instance is both an all_min and an active_min candidate — the engine's
+ * active/all split (its Unk2/targetNpcIdx/isAiming gates) therefore
+ * collapses to the single nearest, exactly the form below. The ENEMY_DIST_
+ * MAX window law (the |ofs| pre-culls + the XZ length + the 15 m cap) is
+ * the engine's own, verbatim. The one debug extension: --far-chara
+ * X,Y,Z registers ONE synthetic instance (the scan cannot tell).
+ * ==================================================================== */
+#define VC_ENEMY_DIST_MAX       VC_Q12F(15.0f)   /* vc_main.c:874 (ENEMY_DEATH_TIME_MAX :873 has no analog — the PoC insts have no death timers) */
+/* the debug forced chara (--far-chara X,Y,Z, GLB metres): one extra scan
+ * candidate so the enemy branch is provable without a spawned chara GLB */
+static int      g_vc_far_chara_set = 0;
+static int32_t  g_vc_far_chara_q12[3];
+
+static void vc_set_nearest_enemy_data_in_vc_work(VcWork *w_p) {
+    int32_t pos[VC_CAMERA_PATH_COLL_COUNT_MAX * 2][3];
+    int     ids[VC_CAMERA_PATH_COLL_COUNT_MAX * 2];
+    int     n = sh1_chara_inst_list((int)(sizeof(pos) / sizeof(pos[0])), pos, ids);
+    if (g_vc_far_chara_set && n < (int)(sizeof(pos) / sizeof(pos[0]))) {
+        for (int k = 0; k < 3; k++) pos[n][k] = g_vc_far_chara_q12[k];
+        ids[n] = 0 /* Chara_None: the CHARA_FILE_INFOS[0] row (0.0/Character) */;
+        n++;
+    }
+    /* SysFlag_NoEventWorldFreeze: the PoC's no-event analog never freezes */
+    {
+        int32_t all_min_dist = VC_ENEMY_DIST_MAX;
+        int     all_min_i = -1;
+        for (int i = 0; i < n; i++) {
+            int32_t ofs_x = pos[i][0] - w_p->chara_pos.vx;
+            int32_t ofs_z = pos[i][2] - w_p->chara_pos.vz;
+            /* the engine's pre-cull (vc_main.c:910-914) */
+            if (VC_ABS(ofs_x) >= VC_ENEMY_DIST_MAX || VC_ABS(ofs_z) >= VC_ENEMY_DIST_MAX)
+                continue;
+            {
+                int32_t xz_dist = vc_ret_3d_length(ofs_x, 0, ofs_z);
+                /* `ratan2(ofs_x, ofs_z)` result unused (vc_main.c:919) */
+                if (xz_dist < all_min_dist) { all_min_dist = xz_dist; all_min_i = i; }
+            }
+        }
+        if (all_min_i >= 0) {
+            w_p->nearest_enemy_f        = 1;
+            w_p->nearest_enemy_xz_dist  = all_min_dist;
+            w_p->nearest_enemy_pos.vx   = pos[all_min_i][0];
+            w_p->nearest_enemy_pos.vy   = pos[all_min_i][1];
+            w_p->nearest_enemy_pos.vz   = pos[all_min_i][2];
+            w_p->nearest_enemy_chara_id = ids[all_min_i];
+        } else {
+            w_p->nearest_enemy_f       = 0;
+            w_p->nearest_enemy_xz_dist = VC_ENEMY_DIST_MAX;
+        }
+    }
+}
+#undef VC_ENEMY_DIST_MAX
+
+/* vcPreSetDataInVC_WORK (vc_main.c:800-834, 0x80081B6C) — W103-A: the
+ * nearest-enemy scan now runs (vcSetNearestEnemyDataInVC_WORK :832) and
+ * the road-array build passes its own near_enemy_f argument
+ * (vcSetNearRoadAryByCharaPos(..., w_p->nearest_enemy != NULL), :833 —
+ * the USE_NO_ENEMY / USE_NEAR_ENEMY road flag read, no longer the
+ * constant 0 of the no-NPC PoC)                                            */
+
 static void vc_pre_set_data_in_vc_work(VcWork *w_p, const VcRoadData *vc_road_ary_list) {
     /* the look button (vc_main.c:802-821): OLD_PRS <= PRS, PRS <= the pad —
      * only on a tick with time flowing (g_DeltaTime != 0: paused/menus
@@ -1007,9 +1146,8 @@ static void vc_pre_set_data_in_vc_work(VcWork *w_p, const VcRoadData *vc_road_ar
     vc_work.scr_half_ang_wy = vc_s16(vc_ratan2(g_vc_screen_height, vc_work.geom_screen_dist) >> 1);
     if (vc_work.through_door_activate_init_f) vc_set_through_door_cam_param(&vc_work, VC_TDSC_START);
     vc_set_through_door_cam_param(&vc_work, VC_TDSC_MAIN);
-    /* vcSetNearestEnemyDataInVC_WORK: no enemy -> ENEMY_DIST_MAX (Q12(15)) */
-    w_p->nearest_enemy_xz_dist = VC_Q12F(15.0f);
-    vc_set_near_road_ary_by_chara_pos(w_p, vc_road_ary_list, VC_Q12F(20.0f), 0);
+    vc_set_nearest_enemy_data_in_vc_work(w_p);
+    vc_set_near_road_ary_by_chara_pos(w_p, vc_road_ary_list, VC_Q12F(20.0f), w_p->nearest_enemy_f);
 }
 
 /* vcGetUseWatchAndCamMvParam (vc_main.c:2517-2558, 0x80084A34) */
@@ -1459,13 +1597,71 @@ static void vc_make_normal_watch_tgt_pos(int32_t watch_tgt_pos[3], int16_t *watc
         vc_set_watch_tgt_y_param(watch_tgt_pos, w_p, cam_mv_type, watch_y);
     }
 }
-/* vcMakeFarWatchTgtPos (vc_main.c:1695-1786, 0x800832B4); no enemies */
+/* vcMakeFarWatchTgtPos (vc_main.c:1695-1786, 0x800832B4) — W103-A: the
+ * enemy branch is now live. The engine (cited verbatim, :1721-1781):
+ *   if (w_p->nearest_enemy != NULL) {
+ *       sc_p = w_p->nearest_enemy;
+ *       dist = w_p->nearest_enemy_xz_dist;
+ *       if (dist < Q12(1.7f)) { adj_dist = (dist * Q12(-0.7f)) / Q12(1.7f); }
+ *       else                  { adj_dist = Q12(-0.7f); }
+ *       dist += adj_dist;
+ *       if (dist < use_dist) { use_dist = dist; }
+ *       if (use_dist < Q12(0.4f)) { use_dist = Q12(0.4f); }
+ *       ofs_y = Q8_TO_Q12(CHARA_FILE_INFOS[sc_p->model.charaId].cameraOffsetY);
+ *       switch (CHARA_FILE_INFOS[sc_p->model.charaId].cameraAnchor) {
+ *           default: case CameraAnchor_Character:
+ *               watch_y = sc_p->position.vy + ofs_y; break;
+ *           case CameraAnchor_Floor:
+ *               Collision_SurfaceGet(&surface, sc_p->position.vx, sc_p->position.vz);
+ *               if (surface.floorType == FloorType_Default) { watch_y = sc_p->position.vy + ofs_y; }
+ *               else { watch_y = surface.floorHeight + ofs_y; }
+ *               break;
+ *           case CameraAnchor_Camera: watch_y = w_p->watch_pos_y + ofs_y; break;
+ *       }
+ *       lim_y = (w_p->nearest_enemy_xz_dist >> 1) - Q12(0.5f);
+ *       if ((w_p->chara_pos.vy + lim_y) < watch_y) { watch_y = w_p->chara_pos.vy + lim_y; }
+ *   }
+ * The anchor/offset rows are the engine's own CHARA_FILE_INFOS
+ * (chara_file_infos.c:11-15 — the PoC-staged subset: Harry -0.7 /
+ * Character, Creeper -0.5 / Character, Cheryl -0.5 / Character, Alessa
+ * -0.5 / Character; the None row 0.0 / Character covers anything else).
+ * The Floor anchor runs the engine's own FloorType_Default fallback (the
+ * chara's own Y — no floor query exists in the vcam runtime; no staged
+ * chara is a Floor/Camera anchor chara).                                            */
 static void vc_make_far_watch_tgt_pos(int32_t watch_tgt_pos[3], VcWork *w_p, int32_t cur_rd_area_size) {
     int32_t use_dist, watch_y;
     if (cur_rd_area_size == VC_AREA_TINY)       use_dist = VC_Q12F(2.8f);
     else if (cur_rd_area_size == VC_AREA_SMALL) use_dist = VC_Q12F(5.5f);
     else                                        use_dist = VC_Q12F(10.0f);
     watch_y = w_p->chara_pos.vy - VC_Q12F(0.8f);
+    if (w_p->nearest_enemy_f) {
+        int32_t dist = w_p->nearest_enemy_xz_dist;
+        int32_t adj_dist, ofs_y, lim_y;
+        if (dist < VC_Q12F(1.7f)) adj_dist = (dist * VC_Q12F(-0.7f)) / VC_Q12F(1.7f);
+        else                      adj_dist = VC_Q12F(-0.7f);
+        dist += adj_dist;
+        if (dist < use_dist) use_dist = dist;
+        if (use_dist < VC_Q12F(0.4f)) use_dist = VC_Q12F(0.4f);
+        /* CHARA_FILE_INFOS[id].cameraOffsetY / .cameraAnchor (the rows cited
+         * above; Q8 values, Q8_TO_Q12 = <<4 — the negative offsets are
+         * negated around the POSITIVE shift (the W87-E2 unsigned-shift
+         * doctrine): Q8(-0.7f)=(s32)(-179.2)=-179 -> -2864, Q8(-0.5f)=-128
+         * -> -2048, the exact engine values) */
+        switch (w_p->nearest_enemy_chara_id) {
+        case 1:  ofs_y = -VC_Q8_TO_Q12(179); break;  /* Chara_Harry   : Q8(-0.7) */
+        case 11: ofs_y = -VC_Q8_TO_Q12(128); break;  /* Chara_Creeper : Q8(-0.5) */
+        case 28: ofs_y = -VC_Q8_TO_Q12(128); break;  /* Chara_Cheryl  : Q8(-0.5) */
+        case 34: ofs_y = -VC_Q8_TO_Q12(128); break;  /* Chara_Alessa  : Q8(-0.5) */
+        default: ofs_y = 0;                       break;  /* Chara_None row: Q8(0.0) */
+        }
+        /* every staged row is CameraAnchor_Character (=0, enums.h:111);
+         * the Camera anchor (=2) would read w_p->watch_pos_y, the Floor
+         * anchor (=1) the engine's FloorType_Default fallback (the chara's
+         * own Y) — the engine's exact forms, no staged chara selects them */
+        watch_y = w_p->nearest_enemy_pos.vy + ofs_y;
+        lim_y = (w_p->nearest_enemy_xz_dist >> 1) - VC_Q12F(0.5f);
+        if ((w_p->chara_pos.vy + lim_y) < watch_y) watch_y = w_p->chara_pos.vy + lim_y;
+    }
     watch_tgt_pos[0] = w_p->chara_pos.vx + vc_q12_mult_precise(use_dist, vc_sin(w_p->chara_eye_ang_y));
     watch_tgt_pos[1] = watch_y;
     watch_tgt_pos[2] = w_p->chara_pos.vz + vc_q12_mult_precise(use_dist, vc_cos(w_p->chara_eye_ang_y));
@@ -1483,10 +1679,16 @@ static void vc_make_far_watch_tgt_pos(int32_t watch_tgt_pos[3], VcWork *w_p, int
  * to the literal rate 0 and dropped the y/z terms entirely — a hard no-op
  * for every nonzero rate).
  *
- * The engine derives cam_ang from the HEAD BONE matrix, then re-shapes it
- * per the anim status in four switches (vc_main.c:1527-1680). The PoC has
- * no head bone, so the mix models the two reachable statuses by cam_mv
- * type (the PoC's anim-status proxy):
+ * W103-B — THE HEAD-BONE LAW. The engine derives cam_ang from the HEAD
+ * BONE matrix (vc_main.c:1410 passes &g_SysWork.playerBoneCoords[
+ * HarryBone_Head].workm; :1522 `vwMatrixToAngleYXZ(&cam_ang, head_mat)`)
+ * and re-shapes it per the anim status in four switches (:1527-1680). The
+ * PoC now has that matrix — the ANM skin write's composed bone-2 world
+ * (sh1_anm_player_bone_world, the GsGetLws product) — plus the inst's
+ * packed anim status (PLAYER_CHARA().model.anim.status's analog). The
+ * verbatim chain runs whenever the player ANM inst provides them; without
+ * a player inst the two documented bone-less models below stand (the
+ * bone-less head has no look angle of its own):
  *   - THROUGH_DOOR: the door anims are per-map (HarryAnim 38+, harry.h:46)
  *     = unlisted, so every switch takes its DEFAULT branch: vz >>= 1 (the
  *     bone-less head has no roll -> 0), vy = PLAYER_CHARA().rotation.vy
@@ -1495,25 +1697,153 @@ static void vc_make_far_watch_tgt_pos(int32_t watch_tgt_pos[3], VcWork *w_p, int
  *     Q12_ANGLE(252)) replaces the head pitch outright (vc_main.c:1663) —
  *     the default path needs no head matrix at all, which is what makes
  *     the verbatim port possible.
- *   - SELF_VIEW: the PoC's standing-IDLE centered-head model is kept (the
- *     head look == the far-watch direction, i.e. `new` == the current
- *     watch target — the position terms are a no-op, documented). The full
- *     IDLE-branch mix IS modelled where a head exists: the R2 self-view
- *     path (r2_idle_yaw_correct + the headPitch-8deg+vertical/2 chain,
- *     sh1_playback_selfview.c, V46-B6 verified). The vcam's road-SELF_VIEW
- *     (a static spot Harry) would need the live head-bone pitch the vcam
- *     runtime does not carry — registered as a modelling delta, NOT part
- *     of B6-F2 (the standing vcam_convergence SELF_VIEW expectation — the
- *     far-watch point — encodes this model).                            */
+ *   - SELF_VIEW: the standing-IDLE centered-head model (the head look ==
+ *     the far-watch direction, i.e. `new` == the current watch target —
+ *     the position terms are a no-op, documented; the full IDLE-branch
+ *     mix lives in the R2 self-view path — r2_idle_yaw_correct + the
+ *     headPitch-8deg+vertical/2 chain, sh1_playback_selfview.c, V46-B6). */
 static void vc_mix_self_view_effect_to_watch_tgt_pos(int32_t watch_tgt_pos[3], int16_t *watch_tgt_ang_z_p,
                                                      int32_t effect_rate, int32_t cam_mv_type, VcWork *w_p) {
     int32_t delta_x, delta_y, delta_z, dist_to_target, vertical_angle;
     int32_t cam_ang_vx, cam_ang_vy, cam_ang_vz, new_x, new_y, new_z;
     if (effect_rate == 0) return;   /* every term below scales by effect_rate */
-    /* vc_main.c:1518-1682 — the anim-status chain, modelled per the block
-     * comment: the head roll (vz) is 0 in the PoC's bone-less head for both
-     * statuses, so the Z mix below relaxes the roll toward 0 (the same term
-     * the old stub ran — it is NOT part of the B6-F2 no-op)            */
+
+    /* ---- W103-B: THE VERBATIM ENGINE CHAIN (vc_main.c:1490-1693) when the
+     * player ANM inst provides the head bone matrix + the anim status      */
+    {
+        int32_t hR[9], hT[3], anim_status;
+        if (sh1_anm_player_bone_world(2 /* HarryBone_Head, harry.h:83 */, hR, hT) &&
+            sh1_anm_player_anim_status(&anim_status)) {
+            VcSVec cam_ang;        /* q3_12 (SVECTOR, the engine's)         */
+            int32_t angle_delta_y, abs_angle_delta_y, corrected_angle_y, temp_dir;
+            /* vwMatrixToAngleYXZ(&cam_ang, head_mat) (vc_main.c:1522) — the
+             * PoC's own verbatim port above, on the bone-2 world rotation   */
+            {
+                VcMatrix head_mat;
+                for (int i = 0; i < 3; i++)
+                    for (int j = 0; j < 3; j++)
+                        head_mat.m[i][j] = vc_s16(hR[i * 3 + j]);
+                head_mat.t[0] = hT[0]; head_mat.t[1] = hT[1]; head_mat.t[2] = hT[2];
+                vw_matrix_to_angle_yxz(&cam_ang, &head_mat);
+            }
+            /* angle_delta_y = Math_AngleNormalize(cam_ang.vy -
+             * sys_work->playerWork.player.rotation.vy) (:1523) — the vcam's
+             * body-yaw stand-in is chara_eye_ang_y (the documented subject
+             * model: vcSetSubjChara receives the same yaw, vc_util.c:144-
+             * 147)                                                            */
+            angle_delta_y = vc_angle_normalize(cam_ang.vy - w_p->chara_eye_ang_y);
+
+            /* --- switch 1 (:1527-1544): the head ROLL */
+            switch (anim_status) {
+            case 6: case 7:            /* ANIM_STATUS(RunForward, 0/1)      */
+                break;
+            case 34: case 35:          /* ANIM_STATUS(LookAround, 0/1)      */
+                if (w_p->nearest_enemy_f) cam_ang.vz = 0;
+                break;
+            default:
+                cam_ang.vz >>= 1;
+                break;
+            }
+
+            /* --- switch 2 (:1546-1618): the head YAW */
+            switch (anim_status) {
+            case 44: case 45: case 46: case 47:   /* FallForward/FallBackward */
+                break;
+            default:
+                cam_ang.vy = w_p->chara_eye_ang_y;   /* PLAYER rotation (:1555) */
+                break;
+            case 34: case 35:          /* LookAround */
+                if (w_p->nearest_enemy_f) cam_ang.vy = w_p->chara_eye_ang_y;
+                else                     cam_ang.vy += VC_ANGF(30.0f);
+                break;
+            case 52: case 53:          /* Idle — the dead zone + 1/8 slope */
+                abs_angle_delta_y = angle_delta_y < 0 ? -angle_delta_y : angle_delta_y;
+                if (abs_angle_delta_y > VC_ANGF(4.0f)) {
+                    corrected_angle_y = ((abs_angle_delta_y - VC_ANGF(4.0f)) >> 3) + VC_ANGF(4.0f);
+                    if (angle_delta_y < 0) corrected_angle_y = -corrected_angle_y;
+                } else {
+                    corrected_angle_y = angle_delta_y;
+                }
+                cam_ang.vy = vc_s16(w_p->chara_eye_ang_y + corrected_angle_y);
+                break;
+            case 4: case 5: case 6: case 7:            /* WalkForward/RunForward */
+            case 24: case 25: case 26: case 27:        /* TurnLeft/TurnRight     */
+                angle_delta_y >>= 3;
+                if (angle_delta_y >= VC_ANGF(-10.0f)) {
+                    corrected_angle_y = angle_delta_y;
+                    if (corrected_angle_y > VC_ANGF(10.0f)) corrected_angle_y = VC_ANGF(10.0f);
+                } else {
+                    corrected_angle_y = VC_ANGF(-10.0f);
+                }
+                cam_ang.vy = vc_s16(w_p->chara_eye_ang_y + corrected_angle_y);
+                break;
+            }
+
+            /* --- switch 3 (:1620-1658): the head PITCH (pre-correction) */
+            switch (anim_status) {
+            case 4:                     /* WalkForward (inactive) */
+                break;
+            case 54: case 55:           /* IdleExhausted -> >>1, FALLS THROUGH to Idle */
+                cam_ang.vx >>= 1;
+                /* fall through */
+            case 52: case 53:           /* Idle */
+                cam_ang.vx -= VC_ANGF(8.0f);
+                break;
+            case 34: case 35:           /* LookAround */
+                if (w_p->nearest_enemy_f) cam_ang.vx = VC_ANGF(-7.0f);
+                else                      cam_ang.vx -= VC_ANGF(8.0f);
+                break;
+            case 24: case 25: case 26: case 27:   /* TurnLeft/TurnRight */
+                temp_dir = (w_p->chara_eye_ang_y >> 7) & 0xF;
+                if (temp_dir == 0 || temp_dir == 5) cam_ang.vx -= VC_ANGF(1.0f);
+                cam_ang.vx -= VC_ANGF(6.0f);
+                break;
+            default:
+                break;
+            }
+
+            /* the current watch target relative to the camera (:1509-1516) */
+            delta_x = watch_tgt_pos[0] - w_p->cam_pos.vx;
+            delta_y = watch_tgt_pos[1] - w_p->cam_pos.vy;
+            delta_z = watch_tgt_pos[2] - w_p->cam_pos.vz;
+            dist_to_target = vc_ret_3d_length(delta_x, delta_y, delta_z);
+            vertical_angle = vc_ratan2(-delta_y, vc_ret_3d_length(delta_x, 0, delta_z));
+            if (vertical_angle > VC_ANGF(70.0f))  vertical_angle = VC_ANGF(70.0f);
+            if (vertical_angle < VC_ANGF(-70.0f)) vertical_angle = VC_ANGF(-70.0f);
+            /* `ratan2(delta_x, delta_z)` result unused (:1518) */
+
+            /* --- switch 4 (:1660-1680): the vertical blend */
+            switch (anim_status) {
+            default:
+                cam_ang.vx = vc_q12_mult(vertical_angle, VC_ANGF(252.0f));
+                break;
+            case 4: case 5: case 6: case 7:            /* Walk/RunForward */
+            case 24: case 25: case 26: case 27:        /* TurnLeft/Right   */
+            case 34: case 35: case 52: case 53:       /* LookAround/Idle  */
+                cam_ang.vx = vc_s16(cam_ang.vx + (vertical_angle >> 1));
+                break;
+            }
+
+            VC_LIMIT_RANGE(cam_ang.vx, VC_ANGF(-80.0f), VC_ANGF(80.0f));   /* :1682 */
+
+            /* :1684 — the Z roll mix */
+            *watch_tgt_ang_z_p = vc_s16(*watch_tgt_ang_z_p +
+                vc_mul_fixed(vc_angle_normalize(cam_ang.vz - *watch_tgt_ang_z_p), effect_rate, VC_Q12_SHIFT));
+
+            /* :1686-1688 — `new`: the aim point dist_to_target along
+             * (vx, vy) from the camera                                        */
+            new_x = w_p->cam_pos.vx + vc_q12_mult(vc_cos(cam_ang.vx), vc_q12_mult(dist_to_target, vc_sin(cam_ang.vy)));
+            new_z = w_p->cam_pos.vz + vc_q12_mult(vc_cos(cam_ang.vx), vc_q12_mult(dist_to_target, vc_cos(cam_ang.vy)));
+            new_y = w_p->cam_pos.vy - vc_q12_mult(dist_to_target, vc_sin(cam_ang.vx));
+            /* :1690-1692 — the rate-scaled approach toward `new`           */
+            watch_tgt_pos[0] += vc_mul_fixed(new_x - watch_tgt_pos[0], effect_rate, VC_Q12_SHIFT);
+            watch_tgt_pos[1] += vc_mul_fixed(new_y - watch_tgt_pos[1], effect_rate, VC_Q12_SHIFT);
+            watch_tgt_pos[2] += vc_mul_fixed(new_z - watch_tgt_pos[2], effect_rate, VC_Q12_SHIFT);
+            return;
+        }
+    }
+
+    /* ---- the bone-less models (documented above; the pre-W103 forms) */
     cam_ang_vz = 0;                     /* head roll 0 (default: >>= 1, vc_main.c:1542) */
     if (cam_mv_type == VC_MV_SELF_VIEW) {
         /* the centered-head model: the position mix is the documented no-op
@@ -1912,12 +2242,20 @@ struct Sh1Vcam {
     int      doorRail;           /* the boot armed the rail                        */
     int      doorRailWalk;       /* --door-rail-walk V * 1000 (m/s)                */
     v3       doorFwd;            /* the door facing (GLB), for the walk           */
+    int32_t  railWalkQ12;       /* W103-C: the walked distance (Q12 m) — the engine's own
+                                 * integration (position += moveSpeed * g_DeltaTime per tick,
+                                 * player_control.c:6887), replacing the old constant-dt
+                                 * ticks*dt form that assumed the 136 steady state    */
     int32_t  farWatchRate;       /* the last vcRetFarWatchRate (Q12)              */
     int32_t  camMvNow;           /* the last vcRetCurCamMvType (THROUGH_DOOR live) */
     int      railActive;         /* through_door.active_f after the last tick      */
     int32_t  railDist;           /* rail_sta_to_chara_dist (Q12) after the tick   */
     int32_t  railPosQ12[3];      /* the rail start pose (decomp frame, Q12)       */
     int32_t  railAngY;           /* the rail angle (q3_12)                        */
+    /* W103-A/B: the audit reads — the nearest-enemy scan hit + the head law's source */
+    int      enemyHit;           /* the scan found a chara this tick               */
+    int32_t  enemyDist;          /* nearest_enemy_xz_dist (Q12) — for the report  */
+    int      headFromBone;       /* 1: chara_head_pos came from the bone-2 world  */
     /* the rendered pose (held between ticks — the live_advance contract) */
     CamPose  pose;
     int      hasPose;
@@ -2105,9 +2443,14 @@ static CamPose vcam_pose_from_matrix(const Sh1Vcam *V) {
     return cp;
 }
 
-CamPose vcam_tick_pose(Sh1Vcam *V, v3 feetGlb, v3 fwdGlb) {
+CamPose vcam_tick_pose(Sh1Vcam *V, v3 feetGlb, v3 fwdGlb, double stepSec) {
     int32_t px = VC_Q12F(feetGlb.x), py = VC_Q12F(-feetGlb.y), pz = VC_Q12F(-feetGlb.z);
     int32_t yaw = vc_ratan2(VC_Q12F(fwdGlb.x), VC_Q12F(-fwdGlb.z));
+    /* W103-C: the engine's own per-frame g_DeltaTime law on this tick's step
+     * (vcam_set_step_dt above — the nominal whole tick 1/30 s reads 136, the
+     * pre-W103 constant; the stall step reads 273). vcam_tick already armed
+     * it for the whole tick; the direct-call form re-arms it identically.  */
+    vcam_set_step_dt(stepSec);
     if (!V->hasPrev) {
         V->prevPosQ12[0] = px; V->prevPosQ12[1] = py; V->prevPosQ12[2] = pz;
         V->prevYaw = yaw; V->hasPrev = 1;
@@ -2122,12 +2465,47 @@ CamPose vcam_tick_pose(Sh1Vcam *V, v3 feetGlb, v3 fwdGlb) {
         V->angSpd = (int32_t)(((int64_t)dyaw * 4096) / g_vc_delta_time);   /* << 12 of a negative dyaw is UB (W87-E2); the multiply is the same Q12 scale */
     }
     /* vcMoveAndSetCamera's normal-play inputs (vc_util.c:131-147): top =
-     * feet - 1.7, bottom = feet (ev_cam_rate 0), head = the head bone
-     * (vcMakeHeroHeadPos — approximated 1.75 above the feet, the
-     * tools/camera_roads.py head_h), grnd = the feet (no floor query)   */
+     * feet - 1.7, bottom = feet (ev_cam_rate 0), grnd = the feet (no floor
+     * query). W103-B — THE HEAD: the engine's own vcMakeHeroHeadPos
+     * (vc_util.c:174-194, 0x8004047C), VERBATIM, when the player ANM inst
+     * provides the bone-2 world:
+     *   Vw_CoordHierarchyMatrixCompute(&g_SysWork.playerBoneCoords[HarryBone_Head], &neck_lwm);
+     *   fpos.vx = Q8(0.0f); fpos.vy = Q8(-0.1f); fpos.vz = Q8(0.0f);
+     *   ApplyMatrix(&neck_lwm, &fpos, &vec);
+     *   head_pos->vx = Q8_TO_Q12(vec.vx + neck_lwm.t[0]);
+     *   head_pos->vy = Q8_TO_Q12(vec.vy + neck_lwm.t[1]) + OFFSET_Y;   // Q12(-0.3)
+     *   head_pos->vz = Q8_TO_Q12(vec.vz + neck_lwm.t[2]);
+     * (ApplyMatrix = gte_ApplyMatrix: SetRotMatrix + rtv0 — the ROTATION
+     * only, the translation added after, gtemac.h:335-339.) The PoC's
+     * bone-2 world is the skin write's GsGetLws product (sh1_anm.c) — the
+     * same compose. Without a player inst the documented 1.75 m
+     * approximation stands (the tools/camera_roads.py head_h) — the
+     * standing subject has no bone of its own. NOTE (the one-frame order):
+     * the engine's camera reads the locals the PREVIOUS frame's
+     * Player_Update wrote (vcMoveAndSetCamera at game_sys_states.c:151
+     * precedes Player_Update at :161); the PoC's chara tick (inside
+     * playback_step) precedes the vcam tick in the same iteration, so the
+     * PoC reads the CURRENT tick's compose — a 1/30 s fresher head, sub-cm
+     * at walk speeds, documented here.                                          */
     {
         int32_t pos[3] = { px, py, pz };
         int32_t head[3] = { px, py - VC_Q12F(1.75f), pz };
+        int32_t hR[9], hT[3];
+        V->headFromBone = 0;
+        if (sh1_anm_player_bone_world(2 /* HarryBone_Head, harry.h:83 */, hR, hT)) {
+            int32_t fpos[3] = { 0, (int32_t)(-0.1f * 256.0f), 0 };   /* Q8(0, -0.1, 0) */
+            int32_t vec[3] = { 0, 0, 0 };
+            for (int i = 0; i < 3; i++) {
+                int64_t acc = 0;
+                for (int j = 0; j < 3; j++)
+                    acc += (int64_t)hR[i * 3 + j] * (int64_t)fpos[j];
+                vec[i] = (int32_t)(acc >> 12);   /* rtv0: one shift of the summed products */
+            }
+            head[0] = VC_Q8_TO_Q12(vec[0] + hT[0]);
+            head[1] = VC_Q8_TO_Q12(vec[1] + hT[1]) + VC_Q12F(-0.3f);   /* + OFFSET_Y */
+            head[2] = VC_Q8_TO_Q12(vec[2] + hT[2]);
+            V->headFromBone = 1;
+        }
         vc_set_subj_chara(pos, py, py - VC_Q12F(1.7f), py, head, V->mvSpd, yaw, V->angSpd, yaw,
                           VC_ANGF(120.0f), VC_Q12F(11.0f));
     }
@@ -2148,6 +2526,8 @@ CamPose vcam_tick_pose(Sh1Vcam *V, v3 feetGlb, v3 fwdGlb) {
      * runs — it is NOT a road type), the far-watch rate, the rail state  */
     V->camMvNow     = g_vc_last_cam_mv_type;
     V->farWatchRate = g_vc_last_far_watch_rate;
+    V->enemyHit     = vc_work.nearest_enemy_f;
+    V->enemyDist    = vc_work.nearest_enemy_xz_dist;
     V->railActive   = vc_work.through_door.active_f;
     V->railDist     = vc_work.through_door.rail_sta_to_chara_dist;
     V->railPosQ12[0] = vc_work.through_door.rail_sta_pos[0];
@@ -2159,14 +2539,23 @@ CamPose vcam_tick_pose(Sh1Vcam *V, v3 feetGlb, v3 fwdGlb) {
              V->camMvType == VC_MV_SELF_VIEW ? "VC_MV_SELF_VIEW" : V->camMvType == VC_MV_THROUGH_DOOR ? "VC_MV_THROUGH_DOOR" : "VC_MV_CHASE");
     if (getenv("FOGPOC_VCAMDBG")) {
         const VcMatrix *M = &vc_work.view_mat;
-        fprintf(stderr, "[vcamdbg] t=%d ang=(%d,%d,%d) base=(%d,%d,%d) ofs=(%d,%d,%d) "
-                "campos=(%d,%d,%d) tgt=(%d,%d,%d) watch=(%d,%d,%d)\n  M rows: [%d %d %d] [%d %d %d] [%d %d %d] t=[%d %d %d]\n",
-                V->ticks, vc_work.cam_mat_ang.vx, vc_work.cam_mat_ang.vy, vc_work.cam_mat_ang.vz,
+        fprintf(stderr, "[vcamdbg] t=%d dt=%d ang=(%d,%d,%d) base=(%d,%d,%d) ofs=(%d,%d,%d) "
+                "campos=(%d,%d,%d) tgt=(%d,%d,%d) watch=(%d,%d,%d)\n"
+                "  enemy=%s dist=%d pos=(%d,%d,%d) id=%d head=%s far_rate=%d\n"
+                "  M rows: [%d %d %d] [%d %d %d] [%d %d %d] t=[%d %d %d]\n",
+                V->ticks, g_vc_delta_time,
+                vc_work.cam_mat_ang.vx, vc_work.cam_mat_ang.vy, vc_work.cam_mat_ang.vz,
                 vc_work.base_cam_ang.vx, vc_work.base_cam_ang.vy, vc_work.base_cam_ang.vz,
                 vc_work.ofs_cam_ang.vx, vc_work.ofs_cam_ang.vy, vc_work.ofs_cam_ang.vz,
                 vc_work.cam_pos.vx, vc_work.cam_pos.vy, vc_work.cam_pos.vz,
                 vc_work.cam_tgt_pos.vx, vc_work.cam_tgt_pos.vy, vc_work.cam_tgt_pos.vz,
                 vc_work.watch_tgt_pos.vx, vc_work.watch_tgt_pos.vy, vc_work.watch_tgt_pos.vz,
+                vc_work.nearest_enemy_f ? "on" : "off",
+                vc_work.nearest_enemy_xz_dist,
+                vc_work.nearest_enemy_pos.vx, vc_work.nearest_enemy_pos.vy, vc_work.nearest_enemy_pos.vz,
+                vc_work.nearest_enemy_chara_id,
+                V->headFromBone ? "bone" : "approx",
+                g_vc_last_far_watch_rate,
                 M->m[0][0], M->m[0][1], M->m[0][2], M->m[1][0], M->m[1][1], M->m[1][2],
                 M->m[2][0], M->m[2][1], M->m[2][2], M->t[0], M->t[1], M->t[2]);
     }
@@ -2181,9 +2570,18 @@ CamPose vcam_tick_pose(Sh1Vcam *V, v3 feetGlb, v3 fwdGlb) {
 }
 
 /* resolve this tick's Harry from the mode: the static --vcam-harry spot
- * or the camdat track pose (the walk path; facing = the track's look)   */
-CamPose vcam_tick(Sh1Vcam *V, const CamTrack *track, double t) {
+ * or the camdat track pose (the walk path; facing = the track's look).
+ * stepSec = this tick's step on the frame grid (the engine's per-frame
+ * g_DeltaTime source — vcam_set_step_dt; the callers pass the playback
+ * step they themselves advanced on: the nominal 1/30 whole tick, or the
+ * 2-tick stall frame live_advance runs)                                */
+CamPose vcam_tick(Sh1Vcam *V, const CamTrack *track, double t, double stepSec) {
     v3 feet, fwd;
+    /* W103-C: the engine's g_DeltaTime law FIRST — the frame's dt is
+     * computed at the MainLoop top and every consumer of the frame (the
+     * camera at :151, the player position += moveSpeed * g_DeltaTime in
+     * Player_Update at :161) reads the SAME value (game_main.c:292)    */
+    vcam_set_step_dt(stepSec);
     if (V->hasStatic) {
         feet = V->harryGlb;
         if (V->hasFace) {
@@ -2193,10 +2591,16 @@ CamPose vcam_tick(Sh1Vcam *V, const CamTrack *track, double t) {
             fwd = (v3){0.0f, 0.0f, -1.0f};
         }
         /* --door-rail-walk V: Harry walks straight on from the door pose at
-         * V m/s on the engine's own clock (ticks * g_DeltaTime), so the
-         * rail's distance / yaw fall-offs and its 2.3 m END run live      */
+         * V m/s on the engine's own clock — W103-C: the per-tick integration
+         * position += moveSpeed * g_DeltaTime (player_control.c:6887), the
+         * same g_DeltaTime vcam_set_step_dt just armed for THIS tick (the old
+         * ticks*dt form re-applied the last dt to every past tick — a
+         * constant-dt assumption), so the rail's distance / yaw fall-offs
+         * and its 2.3 m END run live                                       */
         if (V->doorRail && V->doorRailWalk > 0) {
-            float s = (float)(V->doorRailWalk / 1000.0) * (float)V->ticks * ((float)g_vc_delta_time / 4096.0f);
+            int32_t spdQ12 = (int32_t)(((int64_t)V->doorRailWalk * 4096) / 1000);
+            V->railWalkQ12 += vc_mul_fixed(spdQ12, g_vc_delta_time, VC_Q12_SHIFT);
+            float s = (float)(V->railWalkQ12 / 4096.0);
             feet = v3_add(feet, v3_scale(V->doorFwd, s));
             fwd = V->doorFwd;
         }
@@ -2217,12 +2621,26 @@ CamPose vcam_tick(Sh1Vcam *V, const CamTrack *track, double t) {
             fwd = (v3){(float)-sin(y), 0.0f, (float)-cos(y)};   /* three.js YXZ yaw */
         }
     }
-    return vcam_tick_pose(V, feet, fwd);
+    return vcam_tick_pose(V, feet, fwd, stepSec);
 }
 
 Sh1Vcam *vcam_global(void) { return &g_vcam; }
 
 int vcam_lens_flare(Sh1Vcam *V) { return V ? V->lensFlare : 0; }
+
+/* W102 A2 — the shLensFlareDraw chase-kill read (lens_flare.c:199-203):
+ * `if (vcRetCamMvSmoothF() == VC_MV_CHASE) { now = 0; center = false; }`
+ * — while the camera is IN MOTION this frame (vcRetSmoothCamMvF,
+ * vc_main.c:398-445: the per-tick position jump > Q12(0.0125) of the Q8
+ * length / a >20/30-deg rotation snap; e.g. the FIRST road-camera tick's
+ * ~1.4 m settle jump, zone-cut warps, door rails) the engine zeroes the
+ * eased rate AND the center visibility. Modeled in --vcam — the one mode
+ * that runs the engine's own road cameras; the authored-camera playback
+ * (the W94-E zone tier) has no engine road camera to read, so the kill
+ * stays N/A there exactly as the pre-W102 note documented. */
+int vcam_flare_chase_kill(void) {
+    return (g_vcam.on && g_vcam.smoothF == VC_MV_CHASE) ? 1 : 0;
+}
 
 /* ====================================================================
  * W94-E — THE ZONE-DRIVEN LENS FLARE READ for the DEFAULT playback
@@ -2362,7 +2780,25 @@ void vcam_report(const Sh1Vcam *V, FILE *out) {
         fprintf(out, "(sta=(%.4f,%.4f,%.4f) ang=%.2fdeg dist=%.3f)",
                 V->railPosQ12[0] / 4096.0, -V->railPosQ12[1] / 4096.0, -V->railPosQ12[2] / 4096.0,
                 V->railAngY * 360.0 / 4096.0, V->railDist / 4096.0);
+    /* W103: the nearest-enemy scan + the head law's source — the far-watch
+     * enemy branch's audit reads (the demo proof: the enemy dist + the
+     * watch shift); head=bone marks the vcMakeHeroHeadPos bone-2 path    */
+    fprintf(out, " enemy=%s dist=%.3f head=%s",
+            V->enemyHit ? "on" : "off", V->enemyDist / 4096.0,
+            V->headFromBone ? "bone" : "approx");
     fprintf(out, "\n");
+}
+
+/* W103-A: --far-chara X,Y,Z (GLB metres, y-up — the same frame every other
+ * GLB input uses) registers ONE synthetic scan candidate for the nearest-
+ * enemy law: the debug proof of the far-watch enemy branch without a
+ * spawned chara GLB. The chara id is Chara_None (the CHARA_FILE_INFOS[0]
+ * row: offset 0.0 / the Character anchor).                                   */
+void vcam_set_far_chara(float x, float y, float z) {
+    g_vc_far_chara_set = 1;
+    g_vc_far_chara_q12[0] = VC_Q12F(x);
+    g_vc_far_chara_q12[1] = VC_Q12F(-y);   /* GLB y-up -> the engine y-down */
+    g_vc_far_chara_q12[2] = VC_Q12F(-z);
 }
 
 /* ====================================================================
@@ -2440,12 +2876,17 @@ void vcam_cutscene_boot(const int32_t camPosQ12[3])
 /** One cutscene tick: set the DMS camera + watch targets (warp only on the
  *  first tick), run vcExecCamera, and return the view as a CamPose. The
  *  fovDeg stays the fixed 53.1301 — the caller overrides it from the DMS
- *  projectionDistance (the drivers' own vcChangeProjectionValue). */
+ *  projectionDistance (the drivers' own vcChangeProjectionValue).
+ *  W103-C: dtSec routes the tick's delta through the engine's own
+ *  g_DeltaTime law (vcam_set_step_dt — MainLoop's Q12_MULT(vCount, 1063)
+ *  with the 1052-hblank cap, game_main.c:287-293); the caller passes the
+ *  SAME step it advanced the DMS timer on (the nominal 1/30 whole tick,
+ *  the stall frame on the live path — both read the engine's value). */
 int vcam_cutscene_tick(const int32_t camTgtQ12[3], const int32_t watchTgtQ12[3],
-                       int32_t dtQ12, int warp, CamPose *outPose)
+                       double dtSec, int warp, CamPose *outPose)
 {
     if (!g_cutDynBooted) return 0;
-    g_vc_delta_time = dtQ12;
+    vcam_set_step_dt(dtSec);
     vcam_user_cam_target(camTgtQ12, NULL, warp);
     vcam_user_watch_target(watchTgtQ12, NULL, warp);
     vc_exec_camera();

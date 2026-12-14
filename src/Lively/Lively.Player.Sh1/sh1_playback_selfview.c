@@ -34,7 +34,7 @@ typedef struct {
 void vcam_cutscene_boot(const int32_t camPosQ12[3]);
 int  vcam_cutscene_booted(void);
 int  vcam_cutscene_tick(const int32_t camTgtQ12[3], const int32_t watchTgtQ12[3],
-                        int32_t dtQ12, int warp, CamPose *outPose);
+                        double dtSec, int warp, CamPose *outPose);
 
 /* the --cutscene-dynamics warp: armed at the boot (the map-load warp form
  * of vcSetFirstCamWork + the drivers' first vcUserCamTarget(true) tick),
@@ -295,7 +295,7 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
                 CamPose cp;
                 memset(&cp, 0, sizeof(cp));
                 if (!vcam_cutscene_tick(camTgt, watchTgt,
-                                        (int32_t)(dt * 4096.0),
+                                        (!P->paused && dt > 0) ? dt : 0.0,
                                         s_cutDynWarp, &cp)) {
                     /* never reached (booted above); keep the pure fallback */
                     sh1_dms_player_apply(ovr->cut, ovr);

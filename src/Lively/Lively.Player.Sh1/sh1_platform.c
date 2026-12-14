@@ -167,6 +167,14 @@
  * VERBATIM region (tools/extract_smoke_tim.py on input/BLD.TIM; a
  * SH1X.smokeTex EXTRAs block overrides it at load). */
 #include "smoke_tim_data.h"
+/* W102 A1-F2 (drool): the DROOL family's TWO sheets — the droplet/splat
+ * region of BLD.TIM (the boot-time common sheet at VRAM (704,0) tpage 11,
+ * u 0..63 v 0..255 + CLUT row (304,1) = clut 0x0053) and the EF.TIM strand
+ * sheet (VRAM (832,64) tpage 13 + CLUT (224,4) = clut 0x010E, the family's
+ * own TIM FILE_TIM_EF_TIM 1832, loaded only on MAP1_S05); both VERBATIM
+ * (tools/extract_drool_tim.py on input/EF.TIM + input/BLD.TIM; there is no
+ * SH1X.droolTex override — see sh1_drool.c's header). */
+#include "drool_tim_data.h"
 /* the engine's VERBATIM sine LUT (g_SineTable from libkmath.s) — v8:
  * Math_Sin/Math_Cos are RAW 4096-entry lookups (no interpolation); needed
  * for the weather-transition sine driver (Particle_SystemUpdate) and the

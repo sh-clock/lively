@@ -403,8 +403,83 @@ static inline const uint8_t *tex_sample_engine(const uint8_t *tex, int tw, int t
     return tex + ((size_t)iv * tw + iu) * 4;
 }
 
+/* W103 — THE GPU'S OWN TEXEL PIPELINE (the runtime CLUT decode + the
+ * texture-window mask law), verbatim from swanstation's software backend
+ * (gpu_sw_backend.cpp:87-124, ShadePixel's texture step):
+ *   texcoord_x = (texcoord_x & window.and_x) | window.or_x;      (:87-88)
+ *   Palette4Bit:  index = (VRAM(page_x+u/4, page_y+v)
+ *                        >> ((u%4)*4)) & 0xF;                     (:91-96)
+ *   Palette8Bit:  index = (VRAM(page_x+u/2, page_y+v)
+ *                        >> ((u%2)*8)) & 0xFF;                    (:99-113)
+ *   entry = VRAM(clut_x + index, clut_y) — the FIXED row, the u
+ *           address alone wrapping % VRAM_WIDTH                   (:96/:111)
+ * The converter folds the page base away (the standalone sheet at the
+ * TIM's own origin — the page-local coordinate IS the sheet coordinate),
+ * so the fetch reads the material's raw sheet bytes directly: the 4bpp
+ * nibble at (u,v) is row[v] byte [u>>1] nibble (u&1)*4 (the LOW nibble =
+ * the even texel — the TIM's own packing, TimFile.decode's law), the 8bpp
+ * index is row[v] byte [u] (the low byte = the even texel).
+ *
+ * THE TWO BEHAVIOR LAWS THIS REPLACES (the pre-W103 RGBA8 route):
+ *   1. The CLUT lookup ran OFFLINE in the converter (the RGBA8 blob);
+ *      the runtime 4bpp decode existed only for the particle/fx sheets
+ *      and the 8bpp decode NOWHERE. Here the 16/256-entry row lookup is
+ *      live, on the packet's own clut word (the material's cba row).
+ *   2. The wrap was `iu %= tw` — a bend back into the sheet's own left
+ *      edge that the GPU NEVER performs. The GPU law is the TWIN mask
+ *      above; the engine NEVER writes the register (no SetTexWindow/
+ *      DR_TWIN call anywhere in the decomp src — the mesh packets of
+ *      func_8005AC50 bodyprog_80056D8C.c:1923-1931 carry only their own
+ *      cba/tpage words), so it holds the power-on default
+ *      (gpu.cpp:121 SetTextureWindow(0) -> and_x=~0=0xFF, or_x=0) — the
+ *      IDENTITY on the u8 coordinate (the extras carry the same 255/0).
+ *      A coordinate that steps OUTSIDE the sheet — only possible for
+ *      TIMs narrower than the u8 texel range (the 128-wide half-page
+ *      sheets; the full-page 256x256 corpus is always in-range) — reads
+ *      the REST of the tpage on hardware (whatever stale VRAM/neighbor
+ *      texture the load left there). The PoC models that read as 0x0000
+ *      (the established stale-VRAM-as-0 convention — the TV-paint plane
+ *      sh1_scene.c sh_tvpaint_vram and TimFile.palette's out-of-block
+ *      row): the texel is a transparent hole.                       */
+static inline uint16_t rawtex_entry(const RawTexInfo *rt, int tu, int tv) {
+    tu = (tu & rt->andX) | rt->orX;         /* the TWIN mask law        */
+    tv = (tv & rt->andY) | rt->orY;
+    if ((unsigned)tu >= (unsigned)rt->sheetW ||   /* the neighbor-VRAM  */
+        (unsigned)tv >= (unsigned)rt->sheetH)     /* read -> the hole    */
+        return 0x0000;
+    int idx;
+    if (rt->bpp == 8)
+        idx = rt->sheet[(size_t)tv * (size_t)rt->sheetW + (size_t)tu];
+    else
+        idx = (rt->sheet[(size_t)tv * (size_t)(rt->sheetW >> 1)
+                         + (size_t)(tu >> 1)] >> ((tu & 1) * 4)) & 0xF;
+    return (unsigned)idx < (unsigned)rt->clutN ? rt->clut[idx] : 0x0000;
+}
+
+/* W103: the raw texel's RGBA unpack — the converter TimFile.decode's own
+ * alpha law, applied LIVE: the full-16-bit 0x0000 texel is the
+ * transparent hole (DuckStation `texture_color.bits == 0 -> return`,
+ * gpu_sw_backend.cpp:124); the STP bit (bit 15) marks the blend-class
+ * texel for the material's stp variant (alpha 127); every other entry is
+ * opaque (255). Color is 5-bit BGR555 with the DAC's bit replication
+ * (v<<3 | v>>2) — bit-identical to the pre-expanded RGBA8 blob texel. */
+static inline void rawtex_unpack(uint16_t entry, int stp,
+                                 int *tr, int *tg, int *tb, int *ta) {
+    if (entry == 0x0000) {
+        *tr = *tg = *tb = *ta = 0;
+        return;
+    }
+    int r5 = entry & 31, g5 = (entry >> 5) & 31, b5 = (entry >> 10) & 31;
+    *tr = (r5 << 3) | (r5 >> 2);
+    *tg = (g5 << 3) | (g5 >> 2);
+    *tb = (b5 << 3) | (b5 >> 2);
+    *ta = (stp && (entry & 0x8000u)) ? 127 : 255;
+}
+
+
 static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert *vC,
                        const uint8_t *tex, int tw, int th,
+                       const RawTexInfo *rt,   /* W103: NULL = the RGBA8 blob */
                        PassMode pass, const RenderOpts *opts, int quantize, int dither,
                        float engScaleX, float engScaleY) {
     /* accept BOTH windings (the glTF converter emits either order, matching
@@ -692,7 +767,15 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
             int og = (int)(gw0 * V0.ocol[1] + gw1 * V1.ocol[1] + gw2 * V2.ocol[1] + 0.5f);
             int ob = (int)(gw0 * V0.ocol[2] + gw1 * V1.ocol[2] + gw2 * V2.ocol[2] + 0.5f);
 
-            const uint8_t *tp;
+            /* ---- the texel sample: W103's TWO SOURCES ----------------------
+             * rt (the material's raw payload) = the GPU's own texel pipeline
+             * (rawtex_entry + rawtex_unpack — the LIVE nibble/byte -> CLUT
+             * row lookup + the TWIN mask law) on the SAME u8 lattice the DDA
+             * evaluates; rt == NULL = the converter's pre-expanded RGBA8
+             * blob (tex_sample_engine / tex_sample — the legacy paths,
+             * byte-identical). The DDA accumulators are computed ONCE
+             * (the v21 block) and read out by whichever source samples. */
+            uint32_t uq24 = 0, vq24 = 0;
             if (ddaValid) {
                 /* v21 GPU-verbatim UV: evaluate the Q24 accumulator at the
                  * PIXEL'S OWN coordinate (cell start — DuckStation's integer
@@ -719,12 +802,50 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
                 int64_t vsum = (int64_t)ddaV0
                              + (((int64_t)(int32_t)ddaDvdx * dxq) >> 12)
                              + (((int64_t)(int32_t)ddaDvdy * dyq) >> 12);
-                tp = tex_sample_engine(tex, tw, th,
-                                       (uint32_t)usum, (uint32_t)vsum);
-            } else {
-                tp = tex_sample(tex, tw, th, u, v);
+                uq24 = (uint32_t)usum;
+                vq24 = (uint32_t)vsum;
             }
-            int tr = tp[0], tg = tp[1], tb = tp[2], ta = tp[3];
+            int tr, tg, tb, ta;
+            if (rt) {
+                /* W103: the RAW decode — the GPU's own CLUT lookup on the
+                 * Truncate8 texel coordinate (the DDA accumulator's own u8
+                 * readout; the float fallback keeps the plane's texel
+                 * coordinate through the same u8 wrap). The TWIN mask +
+                 * the out-of-sheet hole law live in rawtex_entry.           */
+                int tu, tv;
+                if (ddaValid) {
+                    tu = (int)((uq24 >> 24) & 0xFFu);
+                    tv = (int)((vq24 >> 24) & 0xFFu);
+                } else {
+                    tu = (int)floorf(u * (float)rt->sheetW);
+                    tv = (int)floorf(v * (float)rt->sheetH);
+                    tu %= 256; if (tu < 0) tu += 256;   /* the u8 texcoord  */
+                    tv %= 256; if (tv < 0) tv += 256;   /* wrap             */
+                }
+                rawtex_unpack(rawtex_entry(rt, tu, tv), rt->stp,
+                              &tr, &tg, &tb, &ta);
+                /* W103 evidence probe (FOGPOC_RAWTEXDBG, A/B proof only):
+                 * count the LIVE rawtex samples — the path's liveness proof
+                 * (the render itself must stay byte-identical to the RGBA8
+                 * fallback for in-range quads). */
+                /* W103 evidence probe (FOGPOC_RAWTEXDBG, A/B proof only):
+                 * dump the first LIVE rawtex samples — the path's liveness
+                 * proof (the render itself must stay byte-identical to the
+                 * RGBA8 fallback for in-range quads, the md5 A/B gate). */
+                if (getenv("FOGPOC_RAWTEXDBG")) {
+                    static long nRaw;
+                    if (nRaw < 8)
+                        fprintf(stderr, "[RAWTEX] sample #%ld uv=(%d,%d) "
+                                "bpp=%d sheet=%dx%d\n", nRaw, tu, tv,
+                                rt->bpp, rt->sheetW, rt->sheetH);
+                    nRaw++;
+                }
+            } else {
+                const uint8_t *tp = ddaValid
+                    ? tex_sample_engine(tex, tw, th, uq24, vq24)
+                    : tex_sample(tex, tw, th, u, v);
+                tr = tp[0]; tg = tp[1]; tb = tp[2]; ta = tp[3];
+            }
 
             /* engine two-layer fog, identical formula for OPAQUE and STP
              * quads (Gfx_MeshDraw path B computes the same per-vertex
@@ -797,23 +918,55 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
              *      hole = min(31, B5 + V5), the SAME per-pixel veil value
              *      (dither LUT quantize8(ocol)) the texels take.
              * The billboard MASK class gets the identical treatment
-             * (Gfx_BillboardDraw billboard.c:303-335: the semi-trans veil
-             * G4 addPrim'd after the leaf GT4 = drawn ON TOP over the
-             * whole diamond incl. its ~67.6% 0x0000 holes). The water
+             * (Gfx_BillboardDraw billboard.c:303-335: the fog G4 rides the
+             * same DR_PRIO mask ladder as Gfx_MeshDraw's STP branch —
+             * see the ta == 0 block below). The water
              * family is exempt (func_80059E34 replaces the veil draw —
              * ocol = 0 there, so the zero-veil test below skips them). */
             if (ta == 0) {
-                /* PSX 0x0000 hole (DuckStation: `texture_color == 0 ->
-                 * return`) — plus the fog G4 veil over it when the fog
-                 * branch emitted one (veil != 0), the engine's OT order:
-                 * the GT4 first, then the veil G4 on top of the hole.
-                 * W93-A evidence toggle (FOGPOC_STPVEILOFF=1, A/B proof
-                 * only): the PRE-W79 behavior — holes take NOTHING (the
-                 * veil skipped), so the veil-over-hole delta can be
-                 * measured pixel-exact. Default OFF = engine-verbatim
-                 * (bodyprog_80056D8C.c:851-869/1153-1166: the veil G4
-                 * addPrim'd after the GT4 = drawn on top of the holes). */
-                if ((orr | og | ob) && !getenv("FOGPOC_STPVEILOFF")) {
+                /* W104b — THE TREE-WHITE-HALO FIX. PSX 0x0000 hole
+                 * (DuckStation: `texture_color == 0 -> return`,
+                 * gpu_sw_backend.cpp:124). The hole takes NOTHING: the
+                 * engine's fog-veil G4 is DR_PRIO-MASK-GATED away from
+                 * the holes, so on hardware a hole shows the pure fog-wall
+                 * background — never background + veil (the white halo).
+                 *
+                 * The engine ladder (decomp verbatim):
+                 *   fog wall: WorldGfx_2dEffectsDraw
+                 *     bodyprog_80055028.c:134-165 — the bucket chain is
+                 *     DR_MODE -> SetPriority(prio1, 0, 1) -> the fog-wall
+                 *     G4 -> SetPriority(prio0, 0, 0); the wall is drawn
+                 *     with the prio1 state = SET-MASK ON, so the
+                 *     full-screen fog wall MARKS every background pixel
+                 *     (VRAM bit 15).
+                 *   STP mesh quads: Gfx_MeshDraw
+                 *     bodyprog_80056D8C.c:1153-1166 — chain: textured GT4
+                 *     -> SetPriority(1,1) -> fog G4 -> SetPriority(0,0);
+                 *     the veil draws with CHECK-MASK ON.
+                 *   leaf billboards: Gfx_BillboardDraw billboard.c:303-335
+                 *     — the identical GT4 -> prio(1,1) -> veil -> prio0
+                 *     ladder.
+                 * SetPriority(p, pbc, pbw) IS GP0 0xE6 (the old-SDK DR_PRIO;
+                 * disassembled from the retail Psy-Q libgpu sys.o:0x1200-
+                 * 0x1224: word = 0xE6000000 | (pbc?2:0) | (pbw?1:0)):
+                 * pbc = bit 1 = CHECK mask before draw, pbw = bit 0 = SET
+                 * mask while drawing (swanstation gpu_commands.cpp:316-325
+                 * -> GPUSTAT bits 12/11; gpu_sw_backend.cpp:212-216:
+                 * `if ((bg_color.bits & mask_and) != 0) return;` — a
+                 * pixel whose DESTINATION carries bit 15 is NOT drawn).
+                 * So the veil can never paint the marked background under
+                 * a hole: it lands on the quad's own drawn texels only
+                 * (check-gated to the unmarked pixels the GT4 just wrote);
+                 * every 0x0000 hole stays the exact fog-wall color.
+                 * W79/W93-A's "veil over the whole quad incl. the holes"
+                 * reading missed the DR_PRIO packets of this very ladder
+                 * and brightened the hole pixels background+veil — the
+                 * reported white halo / pale billboard diamonds around the
+                 * trees.
+                 *
+                 * FOGPOC_STPVEILON=1 restores the W79/W93-A composite for
+                 * A/B proof (holes take background + veil). */
+                if ((orr | og | ob) && getenv("FOGPOC_STPVEILON")) {
                     if (quantize) {
                         /* the veil G4's own two-step form: the gouraud
                          * color through the dither LUT

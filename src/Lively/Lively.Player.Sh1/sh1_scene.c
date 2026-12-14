@@ -7,8 +7,38 @@ typedef struct {
     uint32_t off;             /* RGBA8 blob in Scene.texBlob */
 } TexInfo;
 
+/* W103 (the CLUT/4-8bpp/texture-window pipeline item): the raw engine
+ * texture payload, verbatim from the material extras' SH1X.rawTex block
+ * (the converter's additive emission — the RGBA8 image stays the glTF
+ * default). The mesh raster consumes it as the GPU's own texel source:
+ * the 4bpp/8bpp sheet bytes, the packet's own CLUT row, and the GPU
+ * texture-window {and,or} mask pair. See sh1_raster.c rawtex_entry for
+ * the decode law (swanstation gpu_sw_backend.cpp:87-124).             */
+typedef struct {
+    uint8_t  *sheet;        /* owned: the TIM img_data bytes, row-major    */
+    int       sheetW, sheetH; /* texel dims (4bpp: img_w * 4)             */
+    int       bpp;          /* 4 or 8                                     */
+    uint16_t *clut;         /* owned: the packet's own CLUT row            */
+    int       clutN;        /* the row's entry count (16 for 4bpp)        */
+    int       stp;          /* the material's STP class (the variant key) */
+    uint8_t   andX, orX;    /* the GPU texture-window mask, X axis        */
+    uint8_t   andY, orY;    /* ... Y axis — the engine's never-written    */
+} RawTexInfo;               /* register default = 255/0 (the identity)    */
+
 typedef struct {
     int texIdx;
+    /* W103 (the CLUT/4-8bpp/texture-window pipeline item): the raw engine
+     * texture payload the converter now ALSO embeds per-material (the
+     * material extras' SH1X.rawTex block — the 4bpp/8bpp sheet bytes, the
+     * packet's own CLUT row, the GPU texture window). Present = the mesh
+     * raster decodes every texel through the GPU's own texel pipeline (the
+     * runtime nibble/byte -> CLUT lookup + the TWIN mask law, sh1_raster.c
+     * rawtex_entry); absent = the pre-expanded RGBA8 blob (the converter's
+     * offline CLUT+TWIN expansion — the graceful no-op fallback for GLBs
+     * predating W103 and for the families the raw emission does not cover
+     * — the leaf billboards, the waterLive/waterAdd special paths).       */
+    int hasRawTex;          /* 1 = rawTex below is valid                   */
+    RawTexInfo rawTex;      /* the raw payload (see the struct above)      */
     /* v14: three engine-exact STP classes (derived from the decomp draw
      * paths + the converter's material encoding, v10ipd2gltf.py):
      *   0 = OPAQUE — engine non-STP prims (Gfx_MeshDraw else-branch:

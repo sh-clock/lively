@@ -106,8 +106,29 @@ static void fx_pass(Frame *fb, const Renderer *R, const CamPose *cam) {
             g_flaresys.nowEffRate += fx_div_fast(add, 2);
             g_fxEasePending = 0;
         }
-        /* PoC is never the engine's VC_MV_CHASE cam (camera-track modes
-         * are the equivalent of the engine's road cams); chase-kill N/A  */
+        /* W102 A2: the shLensFlareDraw chase-kill (lens_flare.c:197-203) —
+         * `if (vcRetCamMvSmoothF() == VC_MV_CHASE) { now = 0;
+         * center_visible_f = false; }` AFTER the ease (the engine order:
+         * readback -> ease -> kill). vcRetCamMvSmoothF is the per-frame
+         * CAMERA MOTION verdict (vcRetSmoothCamMvF, vc_main.c:398-445: the
+         * Q8 length of the per-tick camera jump > Q12(0.0125)/the 20/30-deg
+         * rotation snaps -> CHASE) — in-game it kills the flare during
+         * camera WARPS/zone cuts (the first road-camera settle jump, door
+         * rails) while settled tracking keeps it. Modeled in --vcam (the
+         * one mode that runs the engine's own road cameras — the live
+         * per-paint read) and carried by the W60 walk twin's chaseKill
+         * flag (the deterministic shot paths paint only at the end); the
+         * authored-camera playback (the W94-E zone tier) has no engine
+         * road camera, so the kill stays N/A there — the pre-W102 note's
+         * claim was wrong only for --vcam. */
+        {
+            int chaseKill = vcam_flare_chase_kill() | g_flaresys.chaseKill;
+            g_flaresys.chaseKill = 0;
+            if (chaseKill) {
+                g_flaresys.nowEffRate = 0;
+                g_flaresys.centerVisible = 0;
+            }
+        }
     }
 
     /* ---- shLensFlareEffect_Draw (lens_flare.c:296-487) — sprites ----- */

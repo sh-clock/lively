@@ -82,6 +82,14 @@
 #include "sh1_acid.c"      /* W83: the ACID family (acid.c) — the same post-pass
                           * quad architecture as the fire/glass */
 #include "sh1_smoke.c"     /* W83: the SMOKE family (smoke.c) */
+#include "sh1_drool.c"     /* W102 A1-F2 (drool): the DROOL family (drool.c —
+                          * MAP1_S05/MAP1_S06, the Split Head's drool) — the
+                          * module + tick landed W84; the render wiring (the
+                          * sh1_water.c pass-2 collect + the Renderer member +
+                          * the fire-blit sheets 4/5) is this wave. AFTER
+                          * sh1_smoke.c (the family order) and BEFORE
+                          * sh1_render.c (the Renderer's `const Drool *drool`)
+                          * and sh1_water.c (the collect). */
 #include "sh1_raster.c"
 #include "sh1_lens_flare.c"
 #include "sh1_render.c"

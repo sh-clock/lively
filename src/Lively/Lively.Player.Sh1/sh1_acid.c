@@ -133,7 +133,10 @@
 /*              is Q12(8.0f) — collision.c:137/:161 — which never lands  */
 /*              anything); the stand-in is the floor PLANE y = 0 of the */
 /*              decomp's Y-DOWN world (the glass family's Default-floor  */
-/*              rule): a glob at vy >= 0 has reached the floor. The      */
+/*              rule): a glob STRICTLY PAST y = 0 (vy > 0) has reached  */
+/*              the floor — the engine's `surface.floorHeight < vy_8`   */
+/*              (acid.c:204) with floorHeight 0 is vy > 0 (the drool    */
+/*              twin's own form, drool.c:69). The                        */
 /*              geometry/character ray trace (Ray_GeomAndCharaTraceGet) */
 /*              has no runtime here -> never hits (the player-hit        */
 /*              branch is unreachable).                                  */
@@ -371,11 +374,14 @@ static void acid_stream_advance(Acid *A, int idx, int32_t dt) {
     if (p->landed != 0) {
         /* the landed fade: alpha -= dt << 2 (CLAMP_LOW 0) (:200-203) */
         p->alpha = acid_s16(ACID_CLAMP_LOW((int32_t)p->alpha - (dt << 2), 0));
-    } else if (p->vy >= 0) {
+    } else if (p->vy > 0) {
         /* the landing test (:204-228): Ray_GeomAndCharaTraceGet never hits
          * here (no geometry trace) and Collision_SurfaceGet's floor is the
-         * y = 0 plane (floorHeight < vy) — see the header. The player-hit
-         * branch (two arg1 = 1 sprays + the attack) is unreachable. */
+         * y = 0 plane (floorHeight < vy — acid.c:204, with the stand-in
+         * floorHeight 0 a STRICT > test; the >= form landed a glob resting
+         * exactly ON the plane one tick early — W102 A1-F5). The
+         * player-hit branch (two arg1 = 1 sprays + the attack) is
+         * unreachable. */
         p->landed++;
         acid_spray(A, p->vx, p->vy, p->vz, 0);    /* sharedFunc_800CBE54_4_s03(&rayFrom, 0) */
     }
