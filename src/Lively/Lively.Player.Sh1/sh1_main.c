@@ -2014,6 +2014,9 @@ static int lp_getc_raw(void) { unsigned char ch; return read(0, &ch, 1) == 1 ? (
 #define WM_PAINT 0x000F
 #define WM_KEYDOWN 0x0100
 #define WM_KEYUP 0x0101
+/* V47 (W10-C/A5-M2): VK_TAB joins the routed set — the real winuser.h
+ * value, so the stub build and the shipped exe agree on it.            */
+#define VK_TAB 0x09
 #define VK_ESCAPE 0x1B
 #define VK_SPACE 0x20
 #define VK_LEFT 0x25
@@ -2565,15 +2568,22 @@ static LRESULT CALLBACK lp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
      * live_wndproc map (the PR's form) was rejected by audit: it made
      * Q/ESC TERMINATE the wallpaper, mutated pause/weather/preset state
      * desynced from the panel checkboxes, and referenced 8 VK_ codes
-     * the LP_POSIX_STUB does not define (VK_TAB/VK_UP/VK_DOWN/VK_RETURN/
+     * the LP_POSIX_STUB did not define (VK_UP/VK_DOWN/VK_RETURN/
      * VK_OEM_4/VK_OEM_6/VK_OEM_COMMA/VK_OEM_PERIOD) — the Linux
      * -DLIVELY_PLAYER ipc16-gate build went red. The LIGHT surface (the
-     * shipped task-3 feature, NO panel substitute) is all we route: the
+     * shipped task-3 feature, NO panel substitute) is what we route: the
      * nudge (I/K/J/O/U/C — fwd/back/left/right/up/down) + the aim
      * (T/G pitch, A/E yaw) — all plain letters, no VK_ defines needed.
-     * Unhandled keys reach DefWindowProcA (the host keeps them);
-     * live_action returns 1 only for quit-class keys, which this set
-     * never contains — the wallpaper never terminates on a light key. */
+     * V47 (W10-C/A5-M2): the BROWSER pair joins them — Z (the cutscene
+     * toggle, W95-P4b) and Tab (the mode browser, v9) are advertised by
+     * the boot HUD (sh1_hud.c "Tab mode-browser ... Z cutscene") and
+     * the preview panel, but were never routed here — dead keys. Z is a
+     * plain letter (no define); VK_TAB is now stub-defined above (the
+     * real winuser.h value 0x09) — the stub build stays green. Both are
+     * display-interactive, non-quit-class (live_action returns 1 only
+     * for quit-class keys — the wallpaper never terminates on them) and
+     * both are subject to the engine's own W98 key-edge repeat filter.
+     * Unhandled keys still reach DefWindowProcA (the host keeps them). */
     if ((msg == WM_KEYDOWN || msg == WM_KEYUP) && g_lp_app) {
         LiveKey k = K_NONE;
         switch ((int)wp) {
@@ -2587,6 +2597,8 @@ static LRESULT CALLBACK lp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 'G': k = K_LPITDN; break;
         case 'A': k = K_LYAWL;  break;
         case 'E': k = K_LYAWR;  break;
+        case 'Z': k = K_Z;      break;  /* W95-P4b: cutscene toggle   */
+        case VK_TAB: k = K_TAB; break;  /* v9: the mode browser       */
         default: break;
         }
         if (k != K_NONE) {
