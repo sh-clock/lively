@@ -96,6 +96,12 @@ typedef struct {
     int scrLAngXY;        /* Q12 angle */
     int scrLAngZ;         /* Q12 angle */
     int centerVisible;
+    int chaseKill;        /* W102 A2: the shLensFlareDraw chase-kill
+                             (lens_flare.c:199-203) — the WALK twin's
+                             per-tick carry (the last walked tick's
+                             vcRetCamMvSmoothF()==CHASE verdict); fx_pass
+                             consumes + clears it, and ORs in the LIVE
+                             same-frame read (vcam_flare_chase_kill) */
     int counter;          /* D_800AFDAC (water wave scroll counter) */
     int skipWater;        /* v43: the Gate-2 verdict (lens_flare.c:73-75) —
                               the z<=proj/2 early-return skips the water
