@@ -70,6 +70,68 @@ paragraphs that open PR #40 (D5-1 printf-silencer, ee0d014f) refreshes to the W9
 nor PR #41's lp_wndproc routing hunks (both PR branches are based on pre-W100-b
 core-separation and will need a routine rebase at merge).
 
+## W102 TW2 — the audit-v49/integration wave-1 twin sync (water/drool render emit, lens-flare chase-kill, flashlight aim keys, vcam variable-dt, mapLink hostile guard, mapmsg ~L/\n)
+
+The merged, verified PoC wave-1 fixes (branch `audit-v49/integration` @ 48ddb3b, the
+`1dc67be..48ddb3b` src/ delta — 16 engine files) ported per the SH1_PORT.md laws:
+**14 byte-copies + the fog_poc.c 3-way + the sh1_main.c 3-way.** The byte-copy class
+held exactly as the W102 V6 census predicted: sh1_water.c, sh1_drool.c, drool_tim_data.h,
+sh1_acid.c, sh1_fx_pass.c, sh1_lens_flare.c, sh1_render.c, sh1_preview.c, sh1_tvnoise.c,
+sh1_platform.c, sh1_vcam.c, sh1_vcam.h, sh1_sh1x_ot.c, sh1_mapmsg.c — all verified
+cmp-identical to PoC main BEFORE the copy, then the integration versions copied wholesale
+(post-copy cmp-identical 14/14). **fog_poc.c is NOT byte-copy class anymore** (verified
+first, as the V6 census was stale): PR #40's reimpl (6225d1a8, in this tree since the base)
+re-grafted the D5-1 printf-silencer as fog_poc.c's LIVELY_PLAYER prelude — ported as a
+3-WAY (base PoC main, theirs integration, ours the prelude tree): the sh1_drool.c include
+(AFTER sh1_smoke.c, BEFORE sh1_raster.c) lands, the prelude preserved; plain-view
+(conditional regions evaluated for the plain build + comments stripped) line-identical
+to the PoC reference. **sh1_main.c 3-WAY** (base PoC main 1dc67be, theirs integration,
+ours the twin seam tree): 1 conflict, seam-adjacency only (theirs' drool-init insertion
+point == ours' W83 `g_lp_smoke_forced` graft point) — resolved keep-both (the seam graft
+compiles away in the plain build; the hunk content lands whole). PROOFS: the seam diff
+pre == post — the same 21-hunk seam (11 `#ifdef LIVELY_PLAYER` guard regions + graft
+padding + the comment re-anchors), the 1709 graft-added lines and 28 replaced base lines
+BYTE-IDENTICAL pre == post; merged-vs-ours delta BODY (295 lines) == EXACTLY the PoC
+delta BODY (set-identical); the plain-view of the merged twin sh1_main.c == the PoC
+reference LINE-IDENTICAL (4013 lines). The fixes: the A3-F1/F1b flashlight AIM-KEY fix
+(user_light_aim takes LiveApp + clears g_userLightRotGlbDefault — the beam was stuck at
+the SH_LIGHT_DIR_CAM constant on every GLB-default room — + the PAUSED pose refresh),
+the A2 lens-flare CHASE-KILL (vcam_flare_chase_kill + the chaseKill carry, consumed in
+fx_pass after the ease), the A1-F1/F2/F5/F6/F7 drool set (the strand Q8 endpoints, the
+render collect + sheets 4/5, the strict acid landing, the no-EXTRAs truth), the A5 vcam
+VARIABLE-DT (VCAM_DT_Q12_TICK/STALL, the railWalkT integer accumulator), the A7 mapLink
+HOSTILE GUARD + case-blind dup, the A7-F2/F3 mapmsg ~L/`\n` laws, the A3-F2 --env-dump
+routing into the deterministic shot paths, the FOGPOC_LIGHTTEST facility.
+
+**THE PARITY MD5 (the W100-b contract, honestly stated):** the plain
+`gcc -O2 -std=c99 -Wall -Wextra -Wno-unused-parameter` build is 0 warnings, and the twin
+binary md5 `99bfc9e20a4450e52838e17ce1e1e126` **== the PoC build of (integration 48ddb3b
++ the w102-animstatus wave 8de18d4, merged with base 1dc67be — the twin's own committed
+engine vintage since the W102 sync)** — byte-identical binaries, and the twin minus the
+seam minus the animstatus wave == the integration engine exactly (all 56 files: only
+fog_poc.c (the prelude) + sh1_main.c (the seam + the FONT16 dir[5] hunk) differ from the
+reference; the 5 animstatus files == the PoC main 8de18d4 content). The STOCK
+integration build (a90bc7388389a316cd6a5e5b0f7ca02c) differs from the twin by exactly the
+w102-animstatus wave (sh1_anm.c transpose fix, sh1_bgm.c V48 pair, sh1_dms.c/
+sh1_dms_dr_tab.h/sh1_playback_selfview.c anim-status schedules, the sh1_main.c FONT16
+hunk) — PoC main content since v33.205 that the integration branch (based on v33.204)
+predates: NOT a seam leak, NOT a missing hunk (the decomposition above proves it), and
+reverting it would put the twin BEHIND PoC main. Render determinism: the twin `--shot`
+== the reference build's `--shot` BYTE-IDENTICAL (and == the stock integration build on
+the SUFFFE water scene — the animstatus paths are cutscene/BGM, not exercised by the
+water render). The `-DLIVELY_PLAYER` host (LP_POSIX_STUB) build EXIT=0, 22 warnings vs
+21 pre-port — the ONLY delta `ltAim` set-but-not-used (the D5-1 silencer class: printf is
+((void)0) in the LP build, so a variable read only inside printf args reads as unused) —
+plus the known lp_wndproc pointer-cast + stub-macro classes, unchanged. GATES: the 3 CI
+regression gates **0.2892 / 38790 / 1014 ALL PASS** (gate1/gate2 exactly the recorded
+values; gate3 1014 = the A9 host reading, inside the 1001-1014 recorded band — the
+drool/flare fixes did not shift the SUFFFE water render); E-7 `w70_zip_update --sync-root
+--check` **118 source files 0 drift**; nested-props PASS; type16-logic PASS; ipc16
+end-to-end PASS (the zig→gcc shim: handshake + scene switches SU0203/THRF9FE/SU0203 +
+both reload acks + 0 errors + clean exit 0). No asset change, no 2.zip repack, no schema
+change, no version bump (the lively scheme). This section is additive; PR #40 owns the
+vintage paragraphs.
+
 ## CI
 
 `.github/workflows/sh1-app.yml` (windows-latest): zig cc builds the native player, dotnet builds the app, the bundle + player are staged, three regression gates run (render non-blank, SU0203 motion, SUFFFE waterfall), and tag pushes publish a release.
