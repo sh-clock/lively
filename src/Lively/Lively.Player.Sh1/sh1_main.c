@@ -304,7 +304,15 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
         if (!s_font16Tried) {
             s_font16Tried = 1;
             char cand[512];
-            const char *dir[4] = { "input/anim", "input", ".", NULL };
+            /* V48 (D-F2): the array was dir[4] with NULL at [3] — the
+             * dir[3] = dmsDir assignment OVERWROTE the sentinel, so when
+             * all 4 candidates failed the search loop read dir[4]... past
+             * the 32-byte array (ASAN stack-buffer-overflow READ, the
+             * uncontrolled stack scan -> SEGV rc=139 — the TRUE root
+             * cause of the CI v33.197 RUN_CUTSCENE crash; staging
+             * FONT16.TIM only cured it by the early ok=1 exit). The 5th
+             * slot keeps the NULL sentinel alive after the assignment. */
+            const char *dir[5] = { "input/anim", "input", ".", NULL, NULL };
             char dmsDir[512] = ".";
             if (g_cutPlayer.dms.path[0]) {
                 snprintf(dmsDir, sizeof(dmsDir), "%s", g_cutPlayer.dms.path);
@@ -343,7 +351,9 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
     printf("cutscene: camera track active, rate %.6g playback frames / s "
             "(total %.2f s wall)%s%s\n", rate,
             sh1_dms_player_wall_total(&g_cutPlayer),
-            g_cutPlayer.driver ? " [driver script: the per-step rates]" : "",
+            g_cutPlayer.driver ? " [driver script: the per-step rates]" :
+            (g_cutPlayer.tabIdx >= 0 ? " [table schedule: the file's own "
+            "decomp-proven rates]" : ""),
             dynamics ? ", dynamics (cam_mv_prm_user/deflt_watch, "
             "warp first tick only)" : "");
 }
@@ -441,14 +451,32 @@ static void sh1_dms_scrub(Sh1DmsPlayer *p, double dirS) {
      * exit condition) + the CURRENT row's rate when a driver script
      * owns the advance: the session rate is a silent no-op under a
      * driver, and the scrub must step the schedule's own playback
-     * seconds or it cannot keep pace with the running cutscene. */
-    int32_t end = DMS_Q12(p->dms.totalFrames);
+     * seconds or it cannot keep pace with the running cutscene.
+     * W101: the same law on the table schedules + the A1-F1 end fix
+     * (the LAST keyframe index, never totalFrames). */
+    int32_t end = DMS_Q12(p->dms.totalFrames > 0 ?
+                           p->dms.totalFrames - 1 : 0);
     int32_t rate = p->rateQ12;
     if (p->driver) {
         int32_t dEnd = p->driver->rates[p->driver->rateCount - 1].capQ12;
         if (dEnd < end) end = dEnd;
         int row = sh1_dms_driver_row(p, p->timerQ12);
         if (row >= 0) rate = p->driver->rates[row].rateQ12;
+    } else if (p->tabIdx >= 0) {
+        const Sh1DmsTabFile *tf = &k_dmsTabFiles[p->tabIdx];
+        const Sh1DmsTabRow *rows = &k_dmsTabRows[tf->first];
+        int32_t dEnd = rows[tf->count - 1].capQ12;
+        if (dEnd < end) end = dEnd;
+        int row = p->tabRow;
+        if (row >= tf->count) row = tf->count - 1;
+        rate = rows[row].rateQ12;
+        /* re-derive the cursor from the scrubbed timer: the first row
+         * (state order) whose range covers it, else the last row */
+        int cand = tf->count - 1;
+        for (int i = 0; i < tf->count; i++)
+            if (p->timerQ12 >= rows[i].fromQ12 &&
+                p->timerQ12 <= rows[i].capQ12) { cand = i; break; }
+        p->tabRow = cand;
     }
     p->timerQ12 += (int32_t)(dirS * (double)rate);
     if (p->timerQ12 >= end) { p->timerQ12 = end; }
@@ -639,6 +667,7 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         if (A->ovr.cut) {
             g_cutPlayer.timerQ12 = 0;
             g_cutPlayer.ended = 0;
+            g_cutPlayer.tabRow = 0;   /* W101: the table cursor re-arms */
             sh1_cutscene_ui_reset();
             sh1_cutscene_anim_script_reset();
             sh1_cutscene_light_restore();   /* the LIGH boot snapshot */
@@ -1083,25 +1112,26 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         if (A->menuOpen)
             A->menuSel = clampi(A->menuSel - 1, 0, live_menu_rows(A) - 1);
         else if (A->ovr.cut) {
-            /* W95-P4b: the cutscene RATE ladder Up (0.5 -> 1 -> 2 x —
-             * the --cutscene-rate scale, the Q12(rate) write the boot's
-             * own init performs; reached only when the R2 view is not
-             * engaged, the arrows-as-pan branch above)                  */
-            double r = (double)g_cutPlayer.rateQ12 / 4096.0;
-            r = r < 0.75 ? 1.0 : (r < 1.5 ? 2.0 : r);
-            g_cutPlayer.rateQ12 = (int32_t)(r * (double)(1 << DMS_Q12_SHIFT));
-            printf("[cutscene] rate x%g (the --cutscene-rate scale)\n", r);
+            /* W101: the rate ladder is now a SCALE on the ACTIVE rate
+             * (the driver's row, the table schedule's row, or the
+             * fallback) — the old rateQ12 write was a silent no-op
+             * under every attached schedule (A1-F3/A2-F3); the scale
+             * applies in sh1_dms_player_step + the scrub. */
+            double s = (double)g_cutPlayer.rateScaleQ12 / 4096.0;
+            s = s < 0.75 ? 1.0 : (s < 1.5 ? 2.0 : s);
+            g_cutPlayer.rateScaleQ12 = (int32_t)(s * (double)(1 << DMS_Q12_SHIFT));
+            printf("[cutscene] rate x%g (the active schedule's scale)\n", s);
         }
         break;
     case K_DOWN:
         if (A->menuOpen)
             A->menuSel = clampi(A->menuSel + 1, 0, live_menu_rows(A) - 1);
         else if (A->ovr.cut) {
-            /* W95-P4b: the rate ladder Down (2 -> 1 -> 0.5 x)            */
-            double r = (double)g_cutPlayer.rateQ12 / 4096.0;
-            r = r > 1.5 ? 1.0 : (r > 0.75 ? 0.5 : r);
-            g_cutPlayer.rateQ12 = (int32_t)(r * (double)(1 << DMS_Q12_SHIFT));
-            printf("[cutscene] rate x%g (the --cutscene-rate scale)\n", r);
+            /* W101: the rate ladder Down (2 -> 1 -> 0.5 x scale)          */
+            double s = (double)g_cutPlayer.rateScaleQ12 / 4096.0;
+            s = s > 1.5 ? 1.0 : (s > 0.75 ? 0.5 : s);
+            g_cutPlayer.rateScaleQ12 = (int32_t)(s * (double)(1 << DMS_Q12_SHIFT));
+            printf("[cutscene] rate x%g (the active schedule's scale)\n", s);
         }
         break;
     case K_ENTER:
@@ -3746,7 +3776,12 @@ int main(int argc, char **argv) {
                                        * the runtime-toggle surface's boot
                                        * form; resolved from the search
                                        * paths into cutPath at the boot    */
-    double cutRate = 1.0;             /* --cutscene-rate R (playback fr/s) */
+    double cutRate = 10.0;            /* --cutscene-rate R (playback fr/s)
+                                       * W101/A1-F2: 10.0 — the corpus's
+                                       * dominant engine rate (map0_s00_2
+                                       * :142; the 1.0 fallback crawled
+                                       * every non-OPEN cutscene 4-12x
+                                       * slower than the engine) */
     const char *cutDumpPath = NULL;   /* --cutscene-dump FILE.csv         */
     /* W90b — the cutscene frame's engine systems: the border/fade UI
      * (--cutscene arms them; the state machines are verbatim, sh1_raster.c),

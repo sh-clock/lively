@@ -1277,16 +1277,30 @@ static void anm_inst_skin_write(const AnmCharaInst *inst) {
         float lz = ib[2] * pv[0] + ib[6] * pv[1] + ib[10] * pv[2] + ib[14];
         const float *R = wRgl[b];
         float *dst = inst->sceneVerts + (size_t)(inst->sceneVertBase + v) * 8;
-        dst[0] = R[0] * lx + R[3] * ly + R[6] * lz + wTgl[b][0];
-        dst[1] = R[1] * lx + R[4] * ly + R[7] * lz + wTgl[b][1];
-        dst[2] = R[2] * lx + R[5] * ly + R[8] * lz + wTgl[b][2];
+        /* W102-C: ROW-DOT the application — dst[r] = R[r*3+0]*lx +
+         * R[r*3+1]*ly + R[r*3+2]*lz + t — the SAME orientation the
+         * translation compose two blocks up applies pr[i*3+j]*lt[j]
+         * (the engine's gte_rtir row-dot MAC law, vw_calc.c:264-280).
+         * The old COLUMN-dot form (R[0]*lx + R[3]*ly + R[6]*lz) applied
+         * R-TRANSPOSED = the INVERSE rotation (a rotation matrix's
+         * transpose IS its inverse): every animated limb's world
+         * rotation was applied INVERTED — the "arms and movement go
+         * the OPPOSITE WAY" defect, 0.668 m max deviation on the
+         * t=8 OPEN pose (engine-dst -0.1705,1.3676,-0.4743 vs the old
+         * code's 0.1795,1.1359,-0.9933; the row-dot form reproduces
+         * the engine dst to 0.000 m). Invisible at the bind (identity
+         * rotations are symmetric) and to frontal-camera walk checks
+         * (the counter-phase limb cycle mirrors bilaterally). */
+        dst[0] = R[0] * lx + R[1] * ly + R[2] * lz + wTgl[b][0];
+        dst[1] = R[3] * lx + R[4] * ly + R[5] * lz + wTgl[b][1];
+        dst[2] = R[6] * lx + R[7] * ly + R[8] * lz + wTgl[b][2];
         /* the skinned normal: the bone rotation applied to the bind
          * normal (IBM is a pure translation at bind, so the local normal
-         * IS the bind normal), renormalized */
+         * IS the bind normal), renormalized — ROW-dot like the position */
         const float *nv = &c->bindNrm[v * 3];
-        float nx = R[0] * nv[0] + R[3] * nv[1] + R[6] * nv[2];
-        float ny = R[1] * nv[0] + R[4] * nv[1] + R[7] * nv[2];
-        float nz = R[2] * nv[0] + R[5] * nv[1] + R[8] * nv[2];
+        float nx = R[0] * nv[0] + R[1] * nv[1] + R[2] * nv[2];
+        float ny = R[3] * nv[0] + R[4] * nv[1] + R[5] * nv[2];
+        float nz = R[6] * nv[0] + R[7] * nv[1] + R[8] * nv[2];
         float nl = sqrtf(nx * nx + ny * ny + nz * nz);
         if (nl > 1e-12f) { nx /= nl; ny /= nl; nz /= nl; }
         dst[5] = nx; dst[6] = ny; dst[7] = nz;

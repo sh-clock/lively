@@ -103,7 +103,12 @@ static void sh1_cutscene_light_tick(Sh1DmsPlayer *p)
 {
     int32_t lp[3], lr[3], li[3], aim[3];
     int have = sh1_dms_light_sample(p, lp, lr, li);
-    if (have & 1) {
+    /* A2-F2: the scripted beam must STOP driving at `ended` — the
+     * old unconditional (have & 1) kept the LIGH carrier pinned
+     * forever after the driver returned (26 lit corpus files); the
+     * engine's drivers stop writing the light when the driver returns
+     * and WorldEnv_Update resumes. */
+    if ((have & 1) && !p->ended) {
         if (!s_cutLightBoot.armed) {
             s_cutLightBoot.armed  = 1;
             s_cutLightBoot.mode    = g_userLightMode;
@@ -197,11 +202,23 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
              * (the driver's own step-wise re-run). The map ANM loads
              * lazily HERE: the boot arms the cutscene BEFORE the --chara
              * block creates the player instance (sh1_main.c:3956
-             * precedes the anmCharaCount loop). */
+             * precedes the anmCharaCount loop).
+             * W102: the SAME law drives the TABLE files' anim rows (the
+             * 40 non-OPEN drivers — sh1_dms_driver_anim_state/status/
+             * map_anm's table branch; the one-tick-later firing: the row
+             * latches the tick the timer crosses its atQ12, exactly
+             * when the engine's case body would run). The UNRESOLVED
+             * rows (status -1) never become the active row — the
+             * engine's no-row-matching law writes NOTHING, the
+             * previous status stands (sh1_dms.c's anim_state filter). */
             {
                 int st = sh1_dms_driver_anim_state(ovr->cut, ovr->cut->timerQ12);
                 if (st >= 0 && st != s_cutAnimState) {
                     int status = sh1_dms_driver_anim_status(ovr->cut, st);
+                    if (getenv("FOGPOC_CUTTRACE"))
+                        printf("[cuttrace] anim row %d fires at timer=%0.2f -> "
+                               "status %d\n",
+                               st, (double)ovr->cut->timerQ12 / 4096.0, status);
                     if (status >= 76 && !s_cutMapAnmLoaded) {
                         /* map-table row: the headerless map ANM must sit
                          * beside the DMS (the rip's ANIM folder holds

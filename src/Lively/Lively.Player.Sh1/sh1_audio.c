@@ -7,7 +7,8 @@
  *              citations (verbatim data), bootPlay, weatherDependent,
  *              voices: [ { vag, center, shift, keyRange, toneVol, pan,
  *                          mode, adsr, pitch, sampleRate, rateLaw, gain,
- *                          frames, loop:{start,end,sustain}, wav(b64) } ] } ],
+ *                          frames, loop:{start,end,sustain}, wav(b64),
+ *                          vagBytes(b64) } ] } ],
  *     events: [ ... data-only (W95: no WAV) ... ],
  *     vab: the bank identity }
  *
@@ -24,6 +25,14 @@
  * the SPU playback rate 44100*pitch/0x1000 (see ipd2gltf _room_audio).
  * The players resample to the device rate (linear interpolation — the
  * modern-DAC approximation of the SPU's fractional-step output).
+ *
+ * W101: vagBytes is the RAW 4-bit SPU-ADPCM VAG payload, base64 — the
+ * byte-exact game data (the SAME law the KDT BGM's bgm.vags table
+ * established, W99-G1). It rides BESIDE the wav for the "closest to
+ * the original" archival contract; the players today consume the wav
+ * (a future player decodes vagBytes with the DuckStation
+ * SPU::Voice::DecodeBlock law — 16 B block = 28 samples, the block
+ * flags carrying the SPU loop points — exactly how the wav was made).
  *
  * The scene switch stops the bed; the audio device is optional (the
  * dynamic-SDL contract of run_window_sdl: absent SDL2 audio = a silent

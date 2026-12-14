@@ -1504,7 +1504,13 @@ void sh1_cutscene_event_fade_cmd(int cmdStart, int fadeOut, int fadeType,
                                  int32_t fadeTimestep)
 {
     if (!cmdStart) return;
-    if (fadeType != 2 /*ScreenBorders*/ && fadeType != 3 /*CutsceneBorders*/)
+    /* A2-F4: the engine writes the timestep for every type but
+     * ScreenBorders(2) (events_util.c:232-235 `if (fadeType !=
+     * ScreenFadeType_ScreenBorders)`) — the old `&& fadeType != 3`
+     * skipped CutsceneBorders too; harmless for the opening (its
+     * commands use 0 and 2) but a latent divergence for fadeType-3
+     * drivers. */
+    if (fadeType != 2 /*ScreenBorders*/)
         g_ScreenFadeTimestep = fadeTimestep;
     if (fadeOut) {
         if (fadeType == 0)      Screen_FadeStart(0, 0, 0);

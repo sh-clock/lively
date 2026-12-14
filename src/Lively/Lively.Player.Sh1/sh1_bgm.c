@@ -631,6 +631,24 @@ int sh1_bgm_parse(const JValue *aud) {
                 if (sr <= 0)
                     sr = (int)((44100LL * (long long)dv->pitch + 0x800LL)
                                >> 12);
+                if (sr <= 0) {
+                    /* V48 (C-F1): the fallback's OUTPUT was unguarded — a
+                     * hostile pitch (negative, or >= ~199.8M where
+                     * 44100*pitch overflows the int32 fallback) produced a
+                     * NEGATIVE rate and the mix walk read pcm[negative]
+                     * (ASAN heap-buffer-overflow READ, sh1_bgm.c:498 — via
+                     * the REAL realtime path sh1_bgm_mix <- mix_frame_at <-
+                     * sh1_audio_tick <- run_window_sdl, not just the dump
+                     * walk). The engine's reject-not-crash law at every
+                     * other hostile field applies: the voice drops as
+                     * payload-less (the wav_parse else-branch free class,
+                     * sh1_audio.c:147-149; bgm_fire's cacheIdx < 0 drop). */
+                    dv->rate = 0.0;
+                    dv->cacheIdx = -1;   /* memset left 0 — a VALID index */
+                    g_bgmSilentVoices++;
+                    d->nVoices++;
+                    continue;
+                }
                 dv->rate = (double)sr;
                 /* W99-G1: the payload resolves from the per-song vags
                  * table by vag number (the emitted once-per-VAG dedupe);

@@ -461,6 +461,13 @@ typedef struct Sh1DmsPlayer {
      * rate / the runtime UP/DOWN rate) */
     const Sh1DmsDriver *driver;
     int                  driverRow;   /* the schedule's current row */
+    /* W101: the generic table schedule (the 40 non-OPEN files) — the
+     * row cursor into k_dmsTabFiles[tabIdx]'s rows; -1 = no table
+     * entry (the fallback law). rateScaleQ12 = the runtime rate
+     * ladder's Q12 multiplier on the ACTIVE rate (1.0 = 4096). */
+    int                  tabIdx;
+    int                  tabRow;
+    int32_t              rateScaleQ12;
     /* W99: the OPENING's post-26 sub-state machine (map0_s00_2.c's
      * EventStates 7..13 — the map-message gating + the terminal holds
      * BEFORE the default-step release): phase = 0 pre-26, 7..13 the
@@ -485,6 +492,9 @@ static void sh1_dms_player_init(Sh1DmsPlayer *p, double rate) {
     p->ended = 0;
     p->driver = NULL;
     p->driverRow = 0;
+    p->tabIdx = -1;
+    p->tabRow = 0;
+    p->rateScaleQ12 = DMS_Q12(1.0);
     p->drvPhase = 0;
     p->phaseWait = 0.0;
     memset(&p->msg, 0, sizeof(p->msg));
@@ -565,6 +575,24 @@ typedef struct Sh1DmsDriver {
     double                 waitState13; /* Q12(1.0) */
 } Sh1DmsDriver;
 
+/* W101: the generated per-DMS timer-schedule table — the 40 decomp-proven
+ * non-OPEN files (tools/gen_cutscene_drivers.py from room_cutscene_table
+ * .json; HIDDEN1/KITCHEN1/LAST12 have no extracted rows yet — the fallback
+ * law covers them). The generic walk in sh1_dms_player_step replays each
+ * file's OWN rate schedule: the engine's Event_CutsceneTimerAdvance /
+ * inline MIN / add idioms, one row per distinct timer law in
+ * state-machine order (consecutive duplicates collapsed).
+ * W102: the table now ALSO carries each file's PLAYER anim-status
+ * schedule (k_dmsTabAnims — the SetState rows from tools/cutscene_anim
+ * _status.json, timer-sorted {atQ12, status}) + the map-ANM name/base
+ * for the files whose resolved statuses are >= the map range 76. The
+ * anim application rides the SAME edge-triggered law the OPEN driver's
+ * Sh1DmsDriverAnim rows use (the selfview call site, unchanged); the
+ * APIs below grew the table branch only. status -1 = UNRESOLVED (the
+ * map's g_MapHeaderTable_38 unreconstructed in the decomp — the
+ * engine's own no-row-matching write-nothing law). */
+#include "sh1_dms_dr_tab.h"
+
 /* the OPEN.DMS script (MapEvent_CutsceneOpening, VERBATIM rows) */
 static const Sh1DmsDriverRate s_openRates[] = {
     { DMS_Q12(0.0),  DMS_Q12(22.0), DMS_Q12(10.0) },
@@ -603,8 +631,22 @@ void sh1_dms_driver_attach(Sh1DmsPlayer *p) {
         n++;
     }
     base[n] = 0;
-    if (!strcmp(base, "OPEN"))
+    if (!strcmp(base, "OPEN")) {
         p->driver = &s_openDriver;
+        return;
+    }
+    /* W101: the generated table — the file's OWN decomp-proven rate
+     * schedule drives the generic walk in sh1_dms_player_step (the
+     * single-rate 1.0 fallback crawled every non-OPEN cutscene 4-12x
+     * slower than the engine: the ANM legs walked at their own 30 kf/s
+     * cadence while the DMS actor track crawled — the "disjointed
+     * arms and movement" symptom). */
+    for (int i = 0; k_dmsTabFiles[i].name; i++)
+        if (!strcmp(base, k_dmsTabFiles[i].name)) {
+            p->tabIdx = i;
+            p->tabRow = 0;
+            return;
+        }
 }
 
 /* the schedule's row at a given timer (monotone; the scrub-safe
@@ -620,26 +662,68 @@ static int sh1_dms_driver_row(const Sh1DmsPlayer *p, int32_t timerQ12) {
 
 /* the anim row active at a timer (the LAST atQ12 <= timer; -1 = before
  * the first row — the pre-step-3 idle), for the tick's edge-triggered
- * SetState application */
+ * SetState application. W102: the TABLE files (the 40 non-OPEN drivers)
+ * consult their OWN k_dmsTabAnims span — the SAME last-row-wins law
+ * (the rows are timer-sorted at generation), returning the row index
+ * within the file's span. The UNRESOLVED rows (status -1 — the map's
+ * g_MapHeaderTable_38 unreconstructed) NEVER become the active row: the
+ * engine's own no-row-matching law writes NOTHING (func_8007FB94's loop
+ * finds no row and returns), so the PREVIOUS status stands — a -1 row
+ * between two resolved rows (RSU: Idle 52 @23 then Unk126's unresolved
+ * write @23) does not displace the earlier row's standing status. */
 int sh1_dms_driver_anim_state(const Sh1DmsPlayer *p, int32_t timerQ12) {
-    if (!p->driver) return -1;
+    if (!p->driver) {
+        if (p->tabIdx >= 0 && k_dmsTabFiles[p->tabIdx].animCount > 0) {
+            const Sh1DmsTabFile *tf = &k_dmsTabFiles[p->tabIdx];
+            int state = -1;
+            for (int i = 0; i < tf->animCount; i++)
+                if (timerQ12 >= k_dmsTabAnims[tf->animFirst + i].atQ12 &&
+                    k_dmsTabAnims[tf->animFirst + i].status >= 0)
+                    state = i;
+            return state;
+        }
+        return -1;
+    }
     int state = -1;
     for (int i = 0; i < p->driver->animCount; i++)
         if (timerQ12 >= p->driver->anims[i].atQ12) state = i;
     return state;
 }
 
-/* the anim row's resolved packed status (4 / 104 for the opening) */
+/* the anim row's resolved packed status (4 / 104 for the opening);
+ * W102: the TABLE row's status — -1 = UNRESOLVED (the write is skipped:
+ * sh1_anm_player_set_status guards it; the engine's no-row-matching
+ * write-nothing law). */
 int sh1_dms_driver_anim_status(const Sh1DmsPlayer *p, int row) {
-    if (!p->driver || row < 0 || row >= p->driver->animCount) return -1;
+    if (!p->driver) {
+        if (p->tabIdx >= 0) {
+            const Sh1DmsTabFile *tf = &k_dmsTabFiles[p->tabIdx];
+            if (row < 0 || row >= tf->animCount) return -1;
+            return k_dmsTabAnims[tf->animFirst + row].status;
+        }
+        return -1;
+    }
+    if (row < 0 || row >= p->driver->animCount) return -1;
     return p->driver->anims[row].status;
 }
 
 /* the driver's map-ANM needs (NULL/0 = none) — the tick loads it lazily
  * (the boot arms the cutscene BEFORE the --chara block creates the
- * player instance; sh1_main.c:3956 precedes the anmCharaCount loop) */
+ * player instance; sh1_main.c:3956 precedes the anmCharaCount loop).
+ * W102: the TABLE file's own map-ANM name/base (the files whose resolved
+ * statuses are >= the map range 76; NULL = base-only statuses). */
 const char *sh1_dms_driver_map_anm(const Sh1DmsPlayer *p, int *baseKf) {
-    if (!p->driver || !p->driver->mapAnmName) { if (baseKf) *baseKf = 0; return NULL; }
+    if (!p->driver) {
+        if (p->tabIdx >= 0) {
+            const Sh1DmsTabFile *tf = &k_dmsTabFiles[p->tabIdx];
+            if (!tf->mapAnmName) { if (baseKf) *baseKf = 0; return NULL; }
+            if (baseKf) *baseKf = tf->mapAnmBaseKf;
+            return tf->mapAnmName;
+        }
+        if (baseKf) *baseKf = 0;
+        return NULL;
+    }
+    if (!p->driver->mapAnmName) { if (baseKf) *baseKf = 0; return NULL; }
     if (baseKf) *baseKf = p->driver->mapAnmBaseKf;
     return p->driver->mapAnmName;
 }
@@ -667,9 +751,21 @@ int sh1_dms_chara_roster(const Sh1DmsPlayer *p, char names[][5], int cap) {
 static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
     if (dt <= 0.0) return;                 /* Anim_TimestepGet: unlocked only */
     int32_t dtQ12 = DMS_DT_Q12(dt);
-    int32_t end = DMS_Q12(p->dms.totalFrames);
+    /* W101/A1-F1 (MAJOR): the timeline END is the LAST keyframe index
+     * (totalFrames - 1), never totalFrames — the engine's own exit law
+     * (map0_s00_2.c:162's Q12(72.0) on OPEN's 73 frames; CAFE's last
+     * table row caps at 308 = 309 - 1). The old totalFrames cap left
+     * the whole final window (end-1, end) inside the sampler's Ending
+     * state, whose alpha law is Q12_FRACT(time) + Q12(1.0) (dms.c:247)
+     * — alpha up to 2.0: every bone's matrix elements extrapolate a
+     * FULL keyframe-step PAST the final keyframe (limbs overshooting
+     * opposite the final pose), then snap back to it at the ended
+     * tick. The engine never samples there — the drivers cap the timer
+     * at the last index and hold alpha exactly 1.0. */
+    int32_t end = DMS_Q12(p->dms.totalFrames > 0 ? p->dms.totalFrames - 1 : 0);
     int32_t rate = p->rateQ12, cap = end;
     int32_t dEnd = end;    /* the END the `ended` flag keys on          */
+    int      tabWalk = 0;   /* the W101 table schedule owns the timer */
     if (p->driver) {
         /* W96/B3-F2: the ported event-step rate schedule — the driver's
          * own PER-STEP law (map0_s00_2.c:142 `MIN(timer + dt*Q12(10.0),
@@ -699,10 +795,55 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
          * fires from the phase walk. */
         dEnd = p->driver->rates[p->driver->rateCount - 1].capQ12;
         if (dEnd > end) dEnd = end;
+    } else if (p->tabIdx >= 0) {
+        /* W101: the generated table schedule — the file's OWN decomp-
+         * proven rows (room_cutscene_table.json's rates, one row per
+         * distinct timer law in state-machine order). The walk is the
+         * engine's own law per row (Event_CutsceneTimerAdvance + the
+         * inline MIN/add idioms — the table's fields doc):
+         *   floor: timer < from -> timer = from (the clamp-up; the
+         *          engine RETURNS without advancing that tick)
+         *   advance: timer += dt * rate
+         *   cap: timer > cap -> timer = cap, the autoAdvance to the
+         *        next row — the timer RESETS to its from (the table's
+         *        from is "derived from the preceding reset/hold
+         *        value": a forward gap skips frames — CAFE 194->207;
+         *        a backward gap REPLAYS a segment — CHRC 253->24 — the
+         *        engine's own multi-pass camera-cut editing)
+         * The LAST row's cap is the driver's own exit point (CAFE 308
+         * = totalFrames-1, the A1-F1 law). */
+        const Sh1DmsTabFile *tf = &k_dmsTabFiles[p->tabIdx];
+        if (p->tabRow >= tf->count) p->tabRow = tf->count - 1;
+        const Sh1DmsTabRow *rows = &k_dmsTabRows[tf->first];
+        const Sh1DmsTabRow *r = &rows[p->tabRow];
+        if (p->timerQ12 < r->fromQ12) {
+            p->timerQ12 = r->fromQ12;           /* the floor clamp-up */
+        } else {
+            int32_t trate = DMS_Q12_MULT_PRECISE(r->rateQ12, p->rateScaleQ12);
+            p->timerQ12 += DMS_Q12_MULT_PRECISE(dtQ12, trate);
+            if (p->timerQ12 > r->capQ12) {
+                p->timerQ12 = r->capQ12;
+                if (p->tabRow + 1 < tf->count) {
+                    p->tabRow++;
+                    p->timerQ12 = rows[p->tabRow].fromQ12; /* the reset */
+                } else {
+                    p->tabRow = tf->count - 1;  /* the latch holds */
+                }
+            }
+        }
+        dEnd = rows[tf->count - 1].capQ12;
+        if (dEnd > end) dEnd = end;
+        tabWalk = 1;
     }
-    p->timerQ12 += DMS_Q12_MULT_PRECISE(dtQ12, rate);
-    if (p->timerQ12 >= cap) p->timerQ12 = cap;
-    if (p->timerQ12 >= dEnd) p->timerQ12 = dEnd;
+    /* W101: the runtime rate ladder's SCALE on the active law (the old
+     * rateQ12 ladder write was a silent no-op under any attached driver
+     * or table — the row rate overrode it every tick; A1-F3/A2-F3) */
+    if (!tabWalk) {
+        rate = DMS_Q12_MULT_PRECISE(rate, p->rateScaleQ12);
+        p->timerQ12 += DMS_Q12_MULT_PRECISE(dtQ12, rate);
+        if (p->timerQ12 >= cap) p->timerQ12 = cap;
+        if (p->timerQ12 >= dEnd) p->timerQ12 = dEnd;
+    }
     if (p->timerQ12 < 0) p->timerQ12 = 0;
 
     /* W99-F2: the OPENING sub-state machine (map0_s00_2.c's EventStates
@@ -737,6 +878,12 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
             if (p->drvPhase == 0) {
                 p->drvPhase = 7;
                 sh1_mapmsg_start(&p->msg, dr->msgState7);
+                /* A2-F5: the engine's Gfx_MapMsg_Draw init tick does not
+                 * advance the display (map_msg.c:81-120) — the phases
+                 * 8->9 / 11->12 entries only start, ticking from the
+                 * NEXT tick; msg 15 was the lone same-tick start+tick
+                 * (a one-tick lead on its 2.5-s window). */
+                break;
             }
             /* Event_DisplayMapMsg(15) per tick: advances on the > Idle
              * return (the message FINISHED — events_util.c:185-196) */
@@ -819,8 +966,23 @@ double sh1_dms_player_wall_total(const Sh1DmsPlayer *p) {
         }
         return t;
     }
+    if (p->tabIdx >= 0) {
+        /* W101: the table schedule's own sum — the wall total of the
+         * file's own rate rows (the segments actually played; the
+         * inter-row waits/messages are not in the table) */
+        const Sh1DmsTabFile *tf = &k_dmsTabFiles[p->tabIdx];
+        double t = 0.0;
+        for (int i = 0; i < tf->count; i++) {
+            const Sh1DmsTabRow *r = &k_dmsTabRows[tf->first + i];
+            double span = (double)(r->capQ12 - r->fromQ12) / 4096.0;
+            double rr   = (double)r->rateQ12 / 4096.0;
+            t += (rr > 0.0) ? span / rr : 0.0;
+        }
+        return t;
+    }
     double r = (double)p->rateQ12 / 4096.0;
-    return (r > 0.0) ? (double)p->dms.totalFrames / r : 0.0;
+    return (r > 0.0) ? (double)(p->dms.totalFrames > 0 ?
+                                p->dms.totalFrames - 1 : 0) / r : 0.0;
 }
 
 /* The render camera: DMS engine frame (Y-down, meters Q12) -> the PoC's
