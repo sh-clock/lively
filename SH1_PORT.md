@@ -20,6 +20,56 @@ Fork of [Lively Wallpaper](https://github.com/lively-community/lively) (GPL-3.0)
 - **`--map-data-debug`** (W80, the collision/speed-zone/map-point overlay): exposed as the **`mapdata` checkbox** ("Map data overlay (debug)") — the overlay's draw gate is the plain global the CLI flag sets; toggled LIVE and restored at boot.
 - **`--cutscene`** (W80, the DMS playback): **no panel surface** — it requires a `.DMS` file from the rip's ANIM folder, which the bundle does not ship and Lively's property schema has no file-picker; the mode stays CLI-reachable on the shipped exe (`Lively.Player.Sh1.exe --cutscene F.DMS …`). The DMS TU (`sh1_dms.c`) rides the plain build like every other engine component.
 
+## W102 A9 — the post-W100-b drift audit (PoC 3228925 → 0e14f03, v33.203): FULL PARITY, nothing to port
+
+The W100-b sync (PoC 3228925) is still current: the PoC delta since is docs/tests only —
+`git diff --stat 3228925..0e14f03 -- src/` is EMPTY (the V46 Y1/R4 citation-drift wave
+(0735f04) touched AUDIT.md/MODES_GUIDE.md/README.md/corpus_recipe.md/docs/* + tools/tests/*
+only; the rest is WORKLOG + version bumps 33.201→33.203). Measured, TU-by-TU, against PoC
+main 0e14f03: **55/56 twin files byte-identical (`cmp`)** — the whole engine incl. the
+w101-fleet TUs `sh1_anm.c`/`sh1_dms.c`/`sh1_playback_selfview.c`/`sh1_bgm.c` (no drift
+there either) — and `sh1_main.c` differs ONLY by the seam: 21 diff hunks = the 11
+`LIVELY_PLAYER` guard regions (19 marker lines, pre == post == 19) + graft padding + 8
+comment-only deltas (2 shortened comments + 6 line-number citation re-anchors that point
+at the TWIN's own shifted line numbers, e.g. PoC `:3513` → twin `:5107`, the graft's
+~1590-line offset). **The plain-view proof:** with all `#if` regions evaluated for the
+plain build (LIVELY_PLAYER undefined) and comments stripped, twin `sh1_main.c` ==
+PoC 0e14f03 `sh1_main.c` LINE-IDENTICAL (3796 == 3796 lines, 0 diff) — the seam compiles
+away completely and leaves the PoC TU. **PARITY: the plain
+`gcc -O2 -std=c99 -Wall -Wextra -Wno-unused-parameter` build 0 warnings BOTH, binary md5
+`67e8474323457a3f17ba48483f7d6514` == the PoC 0e14f03 build == the recorded W100-b value.**
+The `-DLIVELY_PLAYER` host (LP_POSIX_STUB) build EXIT=0 with the known `lp_wndproc`
+pointer-cast warning (the W87-V4 class; also present, the stub-macro unused-value pair +
+the 2 unused `run_window_*` alternates — all test-stub-only, zero engine impact). GATES:
+E-7 `w70_zip_update --sync-root --check` **118 source files 0 drift**; picker == bundle
+61/61 order-sensitive (`g_lp_scenes` == `LivelyProperties.json` items == the 2.zip room
+GLBs; the 4 chara GLBs the only extras; camdat 61 models, 0 dead rows, 0 orphans);
+LivelyProperties.json **jsonschema-PASS** vs `schemas/livelyPropertiesSchema.json`;
+the 3 CI regression gates **0.2892 / 38790 / 1014 ALL PASS** (gate1/gate2 exactly the
+recorded W98/W100-b values; gate3 1014 vs the recorded 1001 — deterministic on this host
+(rerun-identical), the host-libm/Pillow variance class, threshold >300); ipc16 end-to-end
+PASS (the zig→gcc shim: handshake + scene switches SU0203/THRF9FE/SU0203 + both reload
+acks + 0 Category:1 errors + clean exit 0); type16-logic PASS; nested-props PASS; yaml
+PASS. The Lively-surfaces verdicts (aims 3/5/6): the schema exposes EXACTLY the 10 keys
+the seam consumes (scene/envpair dropdowns, fog/snow/dither/wobble/flashlight/vcam/
+mapdata checkboxes, the fps slider) — 0 dead settings, 0 missing consumers; **aim 3
+(flashlight) EXPOSED as a default-on checkbox and wired live** (`lp_chekbox` →
+`sh_flashlight_toggle`, gated by the engine's own `sh_env_flashlight_allowed` law — the
+"disableable" contract holds); **aim 5 (special anims — fan/TVs/rides) deliberately NOT
+a panel toggle**: the propAnims family (fanArray/tvNoise/…, parsed `sh1_scene.c`) is
+data-driven from GLB extras and the v33 upstream law is default-ON with the CLI-only
+opt-out (`--no-anims`, `g_animsForced`; the camdat `envAnimsDemo` checkbox is parsed
+but IGNORED — "the schema doc + editor stop emitting the field" after the v33
+silent-kill regression), so a panel checkbox defaulting off would REPRODUCE that
+regression class — correct as-is; **aim 6 (mapLink/related-map) WIRED but not a panel
+option**: the neighbor merge runs unconditionally-silent at BOTH seam load sites (boot
+`sh1x_load_neighbors` + the live `lp_dropdown` switch, W87-K; `--maplink 0` is the
+CLI-only regression A/B) — no schema key, so no dead-setting risk. COLLISIONS: none —
+zero drift ports were needed; this section is additive and does not touch the vintage
+paragraphs that open PR #40 (D5-1 printf-silencer, ee0d014f) refreshes to the W97 state,
+nor PR #41's lp_wndproc routing hunks (both PR branches are based on pre-W100-b
+core-separation and will need a routine rebase at merge).
+
 ## CI
 
 `.github/workflows/sh1-app.yml` (windows-latest): zig cc builds the native player, dotnet builds the app, the bundle + player are staged, three regression gates run (render non-blank, SU0203 motion, SUFFFE waterfall), and tag pushes publish a release.
