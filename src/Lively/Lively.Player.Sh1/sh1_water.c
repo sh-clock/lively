@@ -2177,6 +2177,294 @@ static int sh_acidsmoke_emit(PostEnt *post, int nPost, int nPostCap, int *seq,
     return nPost;
 }
 
+/* ---- W102 A1-F2: THE DROOL FAMILY COLLECT — the render half of drool.c's
+ * three fused advance+draw drawers (the tick half is src/sh1_drool.c, the
+ * W84 module; this emit is THE REMAINS #2 wiring):
+ *   the DROPLET (sharedFunc_800CBF74_1_s05, drool.c:85-129): the player-
+ *   distance Manhattan cull (`ABS(PLAYER_CHARA().position.vx - ...vx_0) +
+ *   ABS(...vz - ...vz_4) > Q12(20.0f)` :85-89), the center projection, the
+ *   culls `(ptr->field_140 - 16) <= 0 || ((ptr->field_140 - 16) >> 3) >=
+ *   ORDERING_TABLE_SIZE || ABS(ptr->field_144.vx) > 200 || ABS(ptr->
+ *   field_144.vy) > 160` (:101-102), the half-sizes `field_148 =
+ *   field_2C * 4 / SZ` + `field_14C = ((((cameraRotation.vx +
+ *   Q12_ANGLE(90.0f)) >> 9) + 7) * field_2C) / SZ` (:109-110 — the pitch
+ *   is vwGetViewAngle's vx, Vw_SetLookAtMatrix's `rot.vx = ratan2(-deltaY,
+ *   Math_Vector2MagCalc(deltaX, deltaZ))` vw_main.c:46-47), the 32x32
+ *   droplet cell (0,0) of the BLD page, the brightness `MIN(func_80055D78
+ *   (...) * 0x31 >> 5, 0xC4)` (:122-123), the OT bucket `(SZ - 8) >> 3`
+ *   (:126);
+ *   the SPLAT (sharedFunc_800CC618_1_s05, :179-358): the same Manhattan
+ *   cull, the growing half-size `CLAMP_HIGH(radius, (age * radius) / 2456
+ *   + 8)` on the POST-advance age (:186), the 4-corner world-offset
+ *   projection (±168 in camera-relative Q8, corners (x-,z+) (x+,z+)
+ *   (x-,z-) (x+,z-), :188-209), the merged SZ = the 4-corner mean
+ *   (:220), the culls on corner D's sxy (:222-223), the 2x8 drying-frame
+ *   grid + the orientation flips (the VERBATIM boolean blocks :233-346),
+ *   the brightness `CLAMP_HIGH(field_160, field_160 * light >> 7)`
+ *   (:230-231 — field_160 = the tick's PRE-advance record), the bucket
+ *   `(SZ - 16) >> 3` (:354);
+ *   the STRAND (sharedFunc_800CCF30_1_s05, :434-519): the TWO endpoint
+ *   projections (the raw Q8 records, `<< 4` to the Q12 world scale),
+ *   the LOOSER culls `ABS(field_13C.vx) > 320 || ABS(...) > 240` on
+ *   endpoint A only (:444-447 — NO Manhattan gate), the merged SZ =
+ *   `(3 * near + far) >> 2` (:459-470), the screen-space ratan2 strand
+ *   angle (:477), the half-width `CLAMP_LOW(Q12_MULT_PRECISE(Q12(1.0f)
+ *   - |AB|, 24) * field_2C / SZ, 1)` (:479-483 — |AB| in the records'
+ *   own Q8 scale: Math_Vector2MagCalcSafeQ6 is scale-preserving, the
+ *   >>6/<<6 round trip), the 128x12 EF strip at row field_B, the
+ *   brightness `MIN(alpha, alpha * light >> 6)` at the Q19.12 midpoint
+ *   (:498-512), the bucket `SZ >> 3` (:515).
+ * All three prims: clut 0x0053 / tpage 0x006B (droplet+splat, the BLD
+ * page 11 ABR-3) and clut 0x010E / tpage 0x006D (strand, the EF page 13
+ * ABR-3) — B + F/4, the flat FT4 (setRGBC0 c,c,c + RECT_BLEND). The
+ * engine projects from the PLAYER's integer position (func_8005E89C
+ * posX/Y/Z, env_effects.c:399-406); the PoC projects from the real camera
+ * (the fire family's documented deviation) — the Manhattan cull keeps
+ * the player proxy (the camera) in the same Q12 form. Emitted through
+ * sh_acidsmoke_emit as fire-blit sheets 4 (BLD) / 5 (EF).            */
+static int32_t r2_ratan2(int32_t y, int32_t x);   /* the TU's libkmath
+                                                   * ratan2 (defined in
+                                                   * sh1_playback_selfview.c;
+                                                   * the acid/glass fwd
+                                                   * decl discipline) */
+
+/* SquareRoot0 (libkmath): floor(sqrt), the glass/acid twin */
+static uint32_t sh_drool_sqrt0(uint32_t a) {
+    uint32_t r = (uint32_t)sqrt((double)a);
+    while (r > 0 && r * r > a) r--;
+    while ((uint64_t)(r + 1) * (r + 1) <= a) r++;
+    return r;
+}
+
+static int sh1x_drool_fx_collect(const Renderer *R, const CamPose *cam,
+                                 const mat4 *viewProj, const mat4 *view,
+                                 const ShGteView *gteViewP, Frame *fb,
+                                 PostEnt *post, int nPost, int nPostCap,
+                                 int *seq) {
+    const Drool *D = R->drool;
+    if (!D || !D->enabled) return nPost;
+    float scaleX = R->enginePixScale > 1e-6f ? R->enginePixScale : 1.0f;
+    float scaleY = R->enginePixScaleY > 1e-6f ? R->enginePixScaleY : 1.0f;
+    /* the player proxy (engine Q12) for the Manhattan culls */
+    int32_t pvx = (int32_t)(cam->pos.x * 4096.0f);
+    int32_t pvz = (int32_t)(-cam->pos.z * 4096.0f);
+    /* the camera pitch (vwGetViewAngle's vx): the engine-frame forward is
+     * f_e = (-view.m[2], view.m[6], view.m[10]) (the axis map's own yaw
+     * derivation, cam_yaw_deg above); rot.vx = ratan2(-f_e.y, |f_e.xz|) */
+    int32_t pitchQ12;
+    {
+        float fx = -view->m[2], fy = view->m[6], fz = view->m[10];
+        float mag = sqrtf(fx * fx + fz * fz);
+        pitchQ12 = r2_ratan2((int32_t)(-fy * 4096.0f),
+                             (int32_t)(mag * 4096.0f));
+    }
+    for (int i = 0; i < D->count && nPost < nPostCap; i++) {
+        const DroolPart *p = &D->p[i];
+        if (!p->draw) continue;
+        int32_t rx, ry, SZ;
+        if (getenv("FOGPOC_DROOLDBG"))
+            fprintf(stderr, "DROOLDBG slot=%d type=%u state=%u pos=(%d,%d,%d) "
+                    "B=(%d,%d,%d) alpha=%u bright=%d radius=%u orient=%u\n",
+                    i, p->type, p->state, p->dx, p->dy, p->dz,
+                    p->bx, p->by, p->bz, p->alpha, p->bright,
+                    p->radius, p->orient);
+        if (p->type == DROOL_TYPE_2 && p->state == 0) {
+            /* ---- the falling droplet (drool.c:85-129) ---- */
+            if (DROOL_ABS(p->vx - pvx) + DROOL_ABS(p->vz - pvz) >
+                DROOL_CULL_DIST)
+                continue;                                    /* :85-89 */
+            if (!sh_acidsmoke_project(R, viewProj, view, gteViewP, fb,
+                                      p->dx, p->dy, p->dz, &rx, &ry, &SZ))
+                continue;
+            if ((SZ - 16) <= 0 || ((SZ - 16) >> 3) >= DROOL_OT_SIZE ||
+                rx > 200 || rx < -200 || ry > 160 || ry < -160)
+                continue;                                    /* :101-102 */
+            int32_t hw = DROOL_GEOM_SCREEN * 4 / SZ;          /* :109 */
+            int32_t hv = ((((pitchQ12 + 1024) >> 9) + 7) *
+                          DROOL_GEOM_SCREEN) / SZ;            /* :110 */
+            const int xe[4] = { 160 + (int)rx - (int)hw, 160 + (int)rx + (int)hw,
+                               160 + (int)rx - (int)hw, 160 + (int)rx + (int)hw };
+            const int ye[4] = { 112 + (int)ry - (int)hv, 112 + (int)ry - (int)hv,
+                                112 + (int)ry + (int)hv, 112 + (int)ry + (int)hv };
+            const int uc[4] = { 0, 31, 0, 31 };               /* :117-120 */
+            const int vc[4] = { 0, 0, 31, 31 };
+            int32_t br = (sh_light_query_pos(R->env, p->dx, p->dy, p->dz)
+                          * 0x31) >> 5;                       /* :122 */
+            if (br > 0xC4) br = 0xC4;                         /* :123 */
+            if (getenv("FOGPOC_DROOLDBG"))
+                fprintf(stderr, "DROOLDBG drop emit rx=%d ry=%d SZ=%d hw=%d hv=%d "
+                        "bucket=%d br=%d\n", (int)rx, (int)ry, (int)SZ,
+                        (int)hw, (int)hv, (int)((SZ - 8) >> 3), (int)br);
+            nPost = sh_acidsmoke_emit(post, nPost, nPostCap, seq,
+                                      (int)((SZ - 8) >> 3), 4, 0, 3,
+                                      (int)br, (int)SZ, xe, ye, uc, vc,
+                                      scaleX, scaleY);       /* :126 */
+        } else if (p->type == DROOL_TYPE_2) {
+            /* ---- the landed splat (drool.c:179-358) ---- */
+            if (DROOL_ABS(p->vx - pvx) + DROOL_ABS(p->vz - pvz) >
+                DROOL_CULL_DIST)
+                continue;                                    /* :179-184 */
+            int32_t age = p->vyVel;     /* the POST-advance age (the s16 store) */
+            int32_t grown = (age * (int32_t)p->radius) / DROOL_SPLAT_RATE + 8;
+            int32_t sz168 = (int32_t)p->radius;   /* CLAMP_HIGH = MIN (:186) */
+            if (grown < sz168) sz168 = grown;
+            /* the 4 corners (x-,z+) (x+,z+) (x-,z-) (x+,z-) — ±168 in
+             * camera-relative Q8 (:188-209) -> the Q12 world record   */
+            int32_t rxc[4], ryc[4], szc[4];
+            static const int sgn[4][2] = { {-1, 1}, {1, 1}, {-1, -1}, {1, -1} };
+            int ok = 1;
+            for (int c = 0; c < 4; c++) {
+                if (!sh_acidsmoke_project(R, viewProj, view, gteViewP, fb,
+                                          p->dx + sgn[c][0] * sz168 * 16,
+                                          p->dy,
+                                          p->dz + sgn[c][1] * sz168 * 16,
+                                          &rxc[c], &ryc[c], &szc[c])) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            int32_t szAvg = (szc[0] + szc[1] + szc[2] + szc[3]) >> 2;  /* :220 */
+            if ((szAvg - 16) <= 0 || ((szAvg - 16) >> 3) >= DROOL_OT_SIZE ||
+                rxc[3] > 200 || rxc[3] < -200 ||
+                ryc[3] > 160 || ryc[3] < -160)
+                continue;                                    /* :222-223 */
+            /* the orientation flips — VERBATIM (drool.c:233-346) */
+            int temp_a0_3 = p->orient & 0x7;
+            int uOff = (!(p->orient & 8)) << 5;               /* :234 */
+            int32_t rowA = age / DROOL_SPLAT_RATE;
+            if (rowA > 7) rowA = 7;                           /* MIN(age/2456,7) */
+            int row = (int)rowA << 5;                         /* :235 */
+            int temp_v1_7, temp_v1_8, var_v0_4, fu0, fv0, fu1, fv1;
+            int fu2, fv2, fu3, fv3;
+            temp_v1_7 = temp_a0_3 ^ 0x1; temp_v1_7 &= 0x1;    /* :237-238 */
+            temp_v1_8 = (int)((unsigned)temp_a0_3 >> 1);
+            temp_v1_8 ^= 0x1; temp_v1_8 &= 0x1;               /* :240-242 */
+            temp_v1_8 = temp_v1_7 ^ temp_v1_8;                /* :244 */
+            var_v0_4 = ((!(temp_a0_3 & 4) && ((temp_v1_8 ^ 1) != 0)) ||
+                        ((temp_a0_3 & 4) && temp_v1_8 != 0)) ? 0 : 0x1F;
+            fu0 = var_v0_4;                                   /* :255 */
+            fv0 = (temp_a0_3 >= 4) ? 0x1F : 0;                /* :257-264 */
+            temp_v1_8 = temp_a0_3 ^ 0x1; temp_v1_8 &= 0x1;    /* :266-267 */
+            var_v0_4 = ((!(temp_a0_3 & 4) && ((temp_v1_8 ^ 1) != 0)) ||
+                        ((temp_a0_3 & 4) && temp_v1_8 != 0)) ? 0 : 0x1F;
+            fu1 = var_v0_4;                                   /* :269-277 */
+            temp_v1_8 = (int)((unsigned)temp_a0_3 >> 1);
+            temp_v1_8 ^= 0x1; temp_v1_8 &= 0x1;               /* :279-281 */
+            var_v0_4 = ((!(temp_a0_3 & 4) && ((temp_v1_8 ^ 1) != 0)) ||
+                        ((temp_a0_3 & 4) && temp_v1_8 != 0)) ? 0x1F : 0;
+            fv1 = var_v0_4;                                   /* :283-291 */
+            temp_v1_8 = temp_a0_3 ^ 0x1; temp_v1_8 &= 0x1;    /* :293-294 */
+            var_v0_4 = ((!(temp_a0_3 & 4) && ((temp_v1_8 ^ 1) != 0)) ||
+                        ((temp_a0_3 & 4) && temp_v1_8 != 0)) ? 0x1F : 0;
+            fu2 = var_v0_4;                                   /* :296-304 */
+            temp_v1_8 = (int)((unsigned)temp_a0_3 >> 1);
+            temp_v1_8 ^= 0x1; temp_v1_8 &= 0x1;               /* :306-308 */
+            var_v0_4 = ((!(temp_a0_3 & 4) && ((temp_v1_8 ^ 1) != 0)) ||
+                        ((temp_a0_3 & 4) && temp_v1_8 != 0)) ? 0 : 0x1F;
+            fv2 = var_v0_4;                                   /* :310-318 */
+            temp_v1_7 = temp_a0_3 ^ 0x1; temp_v1_7 &= 0x1;    /* :320-321 */
+            temp_v1_8 = (int)((unsigned)temp_a0_3 >> 1);
+            temp_v1_8 ^= 0x1; temp_v1_8 &= 0x1;               /* :323-325 */
+            temp_v1_8 = temp_v1_7 ^ temp_v1_8;                /* :327 */
+            var_v0_4 = ((!(temp_a0_3 & 4) && ((temp_v1_8 ^ 1) != 0)) ||
+                        ((temp_a0_3 & 4) && temp_v1_8 != 0)) ? 0x1F : 0;
+            fu3 = var_v0_4;                                   /* :329-337 */
+            fv3 = (temp_a0_3 < 4) ? 0x1F : 0;                 /* :339-346 */
+            const int uc[4] = { uOff + fu0, uOff + fu1, uOff + fu2, uOff + fu3 };
+            const int vc[4] = { row + fv0, row + fv1, row + fv2, row + fv3 };
+            int32_t br = p->bright;   /* the tick's PRE-advance record (:171) */
+            int32_t lit = (int32_t)(((int64_t)br *
+                    sh_light_query_pos(R->env, p->dx, p->dy, p->dz)) >> 7);
+            if (lit < br) br = lit;    /* CLAMP_HIGH(br, lit) = MIN (:230-231) */
+            const int xe[4] = { 160 + (int)rxc[0], 160 + (int)rxc[1],
+                                160 + (int)rxc[2], 160 + (int)rxc[3] };
+            const int ye[4] = { 112 + (int)ryc[0], 112 + (int)ryc[1],
+                                112 + (int)ryc[2], 112 + (int)ryc[3] };
+            if (getenv("FOGPOC_DROOLDBG"))
+                fprintf(stderr, "DROOLDBG splat emit D=(%d,%d) szAvg=%d 168=%d "
+                        "bucket=%d br=%d uv=(%d,%d)\n",
+                        (int)rxc[3], (int)ryc[3], (int)szAvg, (int)sz168,
+                        (int)((szAvg - 16) >> 3), (int)br, uc[0], vc[0]);
+            nPost = sh_acidsmoke_emit(post, nPost, nPostCap, seq,
+                                      (int)((szAvg - 16) >> 3), 4, 0, 3,
+                                      (int)br, (int)szAvg, xe, ye, uc, vc,
+                                      scaleX, scaleY);       /* :348-354 */
+        } else if (p->type == DROOL_TYPE_0 || p->type == 0) {
+            /* ---- the one-shot strand (drool.c:434-519) ----
+             * W102 A1-F2 catch: the strand's draw record lives in the
+             * Drool0 slot the tick ALREADY FREED — drool.c frees BOTH
+             * slots FIRST, then emits the quad once (`g_Particle_Buffer
+             * [idx].field_A = 0; ... [temp_s3].field_A = 0;` :431-432),
+             * so the record's type is 0 at collect time, not Drool0 —
+             * the dispatch is the draw flag (the tick clears it on every
+             * slot before the roles set it; a dead splat returns before
+             * setting it, so a draw-flagged type-0 slot is ALWAYS the
+             * one-shot strand record). */
+            int32_t rxA, ryA, SZa, rxB, ryB, SZb;
+            if (!sh_acidsmoke_project(R, viewProj, view, gteViewP, fb,
+                                      p->dx << 4, (int32_t)p->dy << 4,
+                                      p->dz << 4, &rxA, &ryA, &SZa))
+                continue;
+            if (getenv("FOGPOC_DROOLDBG"))
+                fprintf(stderr, "DROOLDBG strand projA rxA=%d ryA=%d SZa=%d\n",
+                        (int)rxA, (int)ryA, (int)SZa);
+            if (rxA > 320 || rxA < -320 || ryA > 240 || ryA < -240)
+                continue;                                    /* :444-447 */
+            if (!sh_acidsmoke_project(R, viewProj, view, gteViewP, fb,
+                                      p->bx << 4, (int32_t)p->by << 4,
+                                      p->bz << 4, &rxB, &ryB, &SZb))
+                continue;
+            int32_t merged = (SZb >= SZa) ? (((SZa * 3) + SZb) >> 2)
+                                          : (((SZb * 3) + SZa) >> 2);  /* :459-468 */
+            if (merged <= 0 || (merged >> 3) >= DROOL_OT_SIZE)
+                continue;                                    /* :472-475 */
+            int32_t ang = r2_ratan2(ryB - ryA, rxB - rxA);   /* :477 */
+            /* |AB| in the records' own Q8 scale — Math_Vector2MagCalcSafeQ6
+             * is scale-preserving (the >>6/<<6 round trip), so the Q8
+             * endpoints give the Q8 magnitude the engine feeds Q12(1.0)-  */
+            int32_t qx = (p->dx - p->bx) >> 6, qz = (p->dz - p->bz) >> 6;
+            int32_t mag = (int32_t)sh_drool_sqrt0(
+                    (uint32_t)(qx * qx + qz * qz)) << 6;    /* :480-481 */
+            int32_t hw = (int32_t)(((int64_t)(4096 - mag) * 24) >> 12) *
+                         DROOL_GEOM_SCREEN / merged;         /* :479-482 */
+            if (hw < 1) hw = 1;                              /* CLAMP_LOW */
+            int32_t offX = (int32_t)(((int64_t)hw * sh_sin_q12(ang)) >> 12);
+            int32_t offY = (int32_t)(((int64_t)hw * sh_cos_q12(ang)) >> 12);
+                                                              /* :485-486 */
+            const int xe[4] = { 160 + (int)rxA - (int)offX,
+                                160 + (int)rxB - (int)offX,
+                                160 + (int)rxA + (int)offX,
+                                160 + (int)rxB + (int)offX };
+            const int ye[4] = { 112 + (int)ryA - (int)offY,
+                                112 + (int)ryB - (int)offY,
+                                112 + (int)ryA + (int)offY,
+                                112 + (int)ryB + (int)offY };
+            int sv = (int)p->state * 12;   /* field_B: the strip row, sheet-
+                                            * local = prim v - 64 (:493-496) */
+            const int uc[4] = { 0, 127, 0, 127 };
+            const int vc[4] = { sv, sv, sv + 11, sv + 11 };
+            /* the light at the Q19.12 midpoint (:498-500) */
+            int32_t light = sh_light_query_pos(R->env,
+                    ((p->dx + p->bx) * 16) >> 1,
+                    (int32_t)(p->dy + p->by) * 8,
+                    ((p->dz + p->bz) * 16) >> 1);
+            int32_t br = (int32_t)(((int64_t)p->alpha * light) >> 6);  /* :502 */
+            if (br > (int32_t)p->alpha) br = p->alpha;       /* MIN (:504-511) */
+            if (getenv("FOGPOC_DROOLDBG"))
+                fprintf(stderr, "DROOLDBG strand emit A=(%d,%d) B=(%d,%d) merged=%d "
+                        "hw=%d ang=%d bucket=%d br=%d sv=%d\n",
+                        (int)rxA, (int)ryA, (int)rxB, (int)ryB, (int)merged,
+                        (int)hw, (int)ang, (int)(merged >> 3), (int)br, sv);
+            nPost = sh_acidsmoke_emit(post, nPost, nPostCap, seq,
+                                      (int)(merged >> 3), 5, 0, 3,
+                                      (int)br, (int)merged, xe, ye, uc, vc,
+                                      scaleX, scaleY);       /* :515 */
+        }
+    }
+    return nPost;
+}
+
 static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
     const Scene *sc = R->sc;
     if (g_lightDump && R->env) {
@@ -2358,6 +2646,13 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
         nAcidSmokeCap += ACID_COUNT_MAX * 36;
     if (R->smoke && R->smoke->enabled)
         nAcidSmokeCap += SMOKE_COUNT_MAX;
+    /* W102 A1-F2: the drool headroom — each live slot emits at most ONE
+     * quad (the droplet / the splat / the one-shot strand; the passive
+     * Drool1 partner never draws), so the buffer count IS the bound
+     * (500 = MAP1_S05's MAP_PARTICLE_COUNT_MAX, the larger of the two). */
+    int nDroolCap = 0;
+    if (R->drool && R->drool->enabled)
+        nDroolCap += DROOL_COUNT_MAX_S05;
     /* V45 B2-F1 (AUDIT_V45_B2.md F1; VERIFY_V45_V1.md finding 1): the
      * glass + TV headroom the W77/W89 accounting missed. Glass emits
      * ONE entry per live shard (the kind-7 collect below, loop bound
@@ -2378,9 +2673,9 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
      * quads + 72 kind-9 sheet quads = the g_fxWater/g_fxSheet caps). */
     PostEnt *post = (PostEnt *)malloc(sizeof(PostEnt) *
                                       (size_t)(nQuadMax + SNOW_COUNT_MAX + FIRE_COUNT_MAX +
-                                               nAcidSmokeCap + nGlassTvCap + 65 + 112));
+                                               nAcidSmokeCap + nDroolCap + nGlassTvCap + 65 + 112));
     int nPostCap = nQuadMax + SNOW_COUNT_MAX + FIRE_COUNT_MAX +
-                   nAcidSmokeCap + nGlassTvCap + 65 + 112;
+                   nAcidSmokeCap + nDroolCap + nGlassTvCap + 65 + 112;
     int nPost = 0, seq = 0;
     int nFlake = 0;
     const Snow *S = R->snow;
@@ -3240,6 +3535,28 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
         if (R->snowDump)
             fprintf(R->snowDump, "smoke frame: live=%d puffs=%d candidates=%d culled=%d quads=%d\n",
                     Sm->liveCount, Sm->puffCount, nSmokeCand, nSmokeCull, nSmokeDraw);
+    }
+
+    /* ---- W102 A1-F2: collect the DROOL family (drool.c's three draw
+     * halves — the W84 module's render emit, THE REMAINS #2 wiring). The
+     * engine dispatches the family in func_8005E89C's slot loop (the same
+     * phase as the fire/glass/acid/smoke collects above, env_effects.c:559-
+     * 654 — case 7 -> func_70 the droplet/splat, case 5 -> func_78 the
+     * strand), so the seq order is TV -> flakes -> water -> fire -> glass
+     * -> acid -> smoke -> drool -> mesh. W102 A1-F7 (the correction): the
+     * earlier 'no corpus room carries two particle families' claim was
+     * WRONG for THIS family's own room — MAP1_S05 compiles BOTH fire.c and
+     * drool.c into one overlay (map1_s05.c:61/:63) and binds them in the
+     * same header (the fire func_60/64/68 vs the drool func_6C/70/74/78,
+     * map1_s05/header.c:56-63), so the two SHARE the particle buffer and
+     * the slot loop interleaves them BY SLOT INDEX; the PoC's fixed
+     * fire->drool collect order approximates that interleave on same-
+     * bucket OT ties (the fire family's own documented deviation class —
+     * both families are event-driven and never co-live in the staged
+     * demos). */
+    if (R->drool && R->drool->enabled && R->dbgItem < 0) {
+        nPost = sh1x_drool_fx_collect(R, cam, &viewProj, &view, gteViewP,
+                                      fb, post, nPost, nPostCap, &seq);
     }
 
     /* ---- v14/v15: collect the QUADS (ALL materials) as per-quad OT entries --
