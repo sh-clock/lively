@@ -271,7 +271,15 @@ static void fx_blit_water_quad(Frame *fb, const int sx[4], const int sy[4],
              * on-edge center, and its edge sets over/under-filled the
              * oblique ripple quads by the half-pixel phase — the W79
              * D2/D3 defect class). The UV solve takes the SAME integer
-             * sample (the GPU's UV DDA lattice, DrawSpan :389-398).   */
+             * sample as the coverage (the GPU's UV DDA lattice, DrawSpan
+             * :389-398) PLUS the DDA's constant +0.5-TEXEL accumulator
+             * bias (the +2048 Q12 init at gpu_sw_backend.cpp:491-492,
+             * read back with the truncating shift at :389-393): the
+             * hardware texel is floor(exact_plane + 0.5), so the (int)
+             * truncations below carry +0.5 (v46-B5-F1 — the old plain
+             * floor read one texel lower on every pixel whose exact
+             * plane value had frac < 0.5, roughly half the covered
+             * pixels).                                                    */
             int inside = 0;
             for (int t = 0; t < 2 && !inside; t++) {
                 const int ai = (t == 0) ? 0 : 2;
@@ -283,8 +291,11 @@ static void fx_blit_water_quad(Frame *fb, const int sx[4], const int sy[4],
             double rx = (double)px - sx[0], ry = (double)py - sy[0];
             double ua = ia * rx + ib * ry;   /* along edge 0->1 (u axis)  */
             double vb = ic * rx + id2 * ry;  /* along edge 0->2 (v axis)  */
-            int u = u0 + (int)((u1 - u0) * ua);
-            int v = v0 + (int)((v1 - v0) * vb);
+            /* B5-F1: +0.5 = the GPU DDA's half-TEXEL init bias — the
+             * hardware samples floor(plane + 0.5), not floor(plane).
+             * (u0/v0 are integers, so u0 + floor(x+0.5) == floor(u0+x+0.5).) */
+            int u = u0 + (int)((u1 - u0) * ua + 0.5);
+            int v = v0 + (int)((v1 - v0) * vb + 0.5);
             if (u < 0 || u > 31 || v < 0 || v > 31) continue;
             size_t pi = (size_t)py * fb->w + px;
             /* flat FT4 modulation (the snow rule), then the ABR blend;
@@ -440,17 +451,22 @@ static void fx_blit_wsheet_q4(Frame *fb, const int sx[4], const int sy[4],
             }
             if (t < 0) continue;
             /* the per-triangle affine UV + Gouraud (corner B = index 1) —
-             * at the SAME integer sample (the GPU's DDA lattice)       */
+             * at the SAME integer sample as the coverage (the GPU's DDA
+             * lattice) + the DDA's constant +0.5 init bias on BOTH the
+             * UV and the color planes (the +2048 Q12 accumulator init,
+             * gpu_sw_backend.cpp:491-492 u/v and :494-496 r/g/b, read
+             * back truncated at :389-393) — the +0.5 roundings below
+             * (v46-B5-F1 for the UVs; the Gouraud already had it).     */
             double rx = (double)px - tAx[t], ry = (double)py - tAy[t];
             double a = tIa[t] * rx + tIb[t] * ry;   /* along A->B (u)   */
             double b = tIc[t] * rx + tId[t] * ry;   /* along A->C (v)   */
             const int ai = tAi[t], ci = tCi[t];
             int u = (int)((double)cu[ai] +
                     (double)(cu[1] - cu[ai]) * a +
-                    (double)(cu[ci] - cu[ai]) * b);
+                    (double)(cu[ci] - cu[ai]) * b + 0.5);
             int v = (int)((double)cv[ai] +
                     (double)(cv[1] - cv[ai]) * a +
-                    (double)(cv[ci] - cv[ai]) * b);
+                    (double)(cv[ci] - cv[ai]) * b + 0.5);
             if (u < 0 || u > 127 || v < 0 || v > 127) continue;
             size_t pi = (size_t)py * fb->w + px;
             unsigned short tc = sh_wspr_texel(clutRow, u, v);
@@ -4178,7 +4194,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
      * draw AFTER the whole 3D OT (GsDrawOt, game_main.c:300) and UNDER the
      * bucket-6 text (the PoC's live_draw_overlay). Both are no-ops unless
      * a --cutscene run armed them (the state machines stay None).          */
-    sh1_cutscene_ui_draw(fb);
+    sh1_cutscene_ui_draw(fb, R->dither);   /* B7-1: the border's DTE gate; the fade TILE never dithers */
     /* ---- W80 (MapDataRun): the SH1X.mapData debug overlay ----------------
      * ON TOP of everything (a debug layer — the trigger rects / speed
      * zones / map points / spawn instances at the decomp world positions;

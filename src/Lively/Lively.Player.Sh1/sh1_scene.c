@@ -634,6 +634,10 @@ typedef struct {
     int smokeOverlay;              /* W83: 0 MAP1_S01 (the hand-statue fumes),
                                      * 1 MAP6_S04 (the parasite cutscene) — from
                                      * env.overlay; -1 = a non-smoke overlay   */
+    int droolOverlay;              /* W84: 0 MAP1_S05 (the Balkan classroom),
+                                     * 1 MAP1_S06 (the boiler basement) — the
+                                     * Split Head's drool (drool.c's two map
+                                     * headers); -1 = a non-drool overlay    */
     int hasDrWave;                 /* v45: the waterRefract payload loaded */
     Sh1xWaterZone waterZones[4];    /* s_WaterZone, max 4 (decomp has <=2)  */
     int nWaterZones;
@@ -916,6 +920,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
     sx->glassOverlay = -1;         /* W82: no SH1X.env -> no glass binding (0 is MAP0_S01) */
     sx->acidOverlay = -1;          /* W83: no SH1X.env -> no acid binding (0 is MAP4_S03)   */
     sx->smokeOverlay = -1;         /* W83: no SH1X.env -> no smoke binding (0 is MAP1_S01)  */
+    sx->droolOverlay = -1;         /* W84: no SH1X.env -> no drool binding (0 is MAP1_S05)  */
     const JValue *scenes = jarr(json, "scenes");
     const JValue *sceneDef = jat(scenes, jint(json, "scene", 0));
     if (!sceneDef) return;
@@ -1133,6 +1138,11 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                  * map1_s01/header.c:78-80, map6_s04/header.c:89-91 field_7C/func_80/84) */
                 sx->smokeOverlay = !strcmp(ov, "MAP1_S01") ? 0 :
                                    !strcmp(ov, "MAP6_S04") ? 1 : -1;
+                /* W84 (drool): the two drool overlays (drool.c's two map
+                 * headers: map1_s05/header.c:59-62, map1_s06/header.c:64-67
+                 * func_6C/70/74/78) */
+                sx->droolOverlay = !strcmp(ov, "MAP1_S05") ? 0 :
+                                   !strcmp(ov, "MAP1_S06") ? 1 : -1;
             }
         }
     }

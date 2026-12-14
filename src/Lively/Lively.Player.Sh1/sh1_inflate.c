@@ -28,15 +28,28 @@ static int inf_bits(InflateState *s, int need) {
 /* canonical Huffman decoder */
 typedef struct { short count[16]; short sym[288]; } Huff;
 
-static void huff_build(Huff *h, const short *lengths, int n) {
+/* V46 (O1-b): puff.c construct() / zlib inftrees.c acceptance semantics.
+ * Returns 0 = complete set (or all-zero: usable, decode fails only if a
+ * code is actually requested), negative = over-subscribed (Kraft
+ * violation), positive = incomplete residual. Callers reject per the
+ * type rules (see inflate_dynamic). */
+static int huff_build(Huff *h, const short *lengths, int n) {
     for (int i = 0; i < 16; i++) h->count[i] = 0;
     for (int i = 0; i < n; i++) h->count[lengths[i]]++;
+    if (h->count[0] == n) return 0;   /* complete, but decode() will fail */
+    int left = 1;                     /* Kraft residual */
+    for (int len = 1; len <= 15; len++) {
+        left <<= 1;
+        left -= h->count[len];
+        if (left < 0) return left;    /* over-subscribed -- reject */
+    }                                 /* left > 0 means incomplete */
     short offs[16];
     offs[0] = offs[1] = 0;
     for (int len = 1; len < 15; len++)
         offs[len + 1] = (short)(offs[len] + h->count[len]);
     for (int i = 0; i < n; i++)
         if (lengths[i]) h->sym[offs[lengths[i]]++] = (short)i;
+    return left;
 }
 static int huff_decode(InflateState *s, const Huff *h) {
     int code = 0, first = 0, index = 0;
@@ -128,7 +141,8 @@ static int inflate_dynamic(InflateState *s) {
     }
     /* build the code-length Huffman tree */
     Huff cl;
-    huff_build(&cl, lengths, 19);
+    /* zlib: "invalid code lengths set" -- the CL tree must be complete */
+    if (huff_build(&cl, lengths, 19) != 0) { s->failed = 1; return 0; }
     int n = 0;
     while (n < nlit + ndist) {
         int sym = huff_decode(s, &cl);
@@ -152,8 +166,14 @@ static int inflate_dynamic(InflateState *s) {
         }
     }
     if (lengths[256] == 0) { s->failed = 1; return 0; }
-    Huff lc; huff_build(&lc, lengths, nlit);
-    Huff dc; huff_build(&dc, lengths + nlit, ndist);
+    Huff lc;
+    int err = huff_build(&lc, lengths, nlit);
+    if (err && (err < 0 || nlit != lc.count[0] + lc.count[1]))
+        { s->failed = 1; return 0; }  /* "invalid literal/lengths set" */
+    Huff dc;
+    err = huff_build(&dc, lengths + nlit, ndist);
+    if (err && (err < 0 || ndist != dc.count[0] + dc.count[1]))
+        { s->failed = 1; return 0; }  /* "invalid distances set" */
     return inflate_codes(s, &lc, &dc);
 }
 

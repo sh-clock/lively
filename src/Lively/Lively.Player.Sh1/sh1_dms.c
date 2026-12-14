@@ -454,12 +454,23 @@ typedef struct Sh1DmsPlayer {
     Sh1Dms   dms;
     int32_t  timerQ12;      /* g_Cutscene_Timer (playback frames, Q19.12) */
     int32_t  rateQ12;       /* Q12(rate) — playback frames per second     */
-    int      ended;         /* timer >= the last segment's end           */
+    int      ended;         /* the terminal chain completed (W99: was    */
+                           /* timer >= last cap — now states 11-13 gate)  */
     /* W96: the ported map-driver script (the per-step rate schedule +
      * the anim-state rows), NULL = the single-rate fallback (--cutscene-
      * rate / the runtime UP/DOWN rate) */
     const Sh1DmsDriver *driver;
     int                  driverRow;   /* the schedule's current row */
+    /* W99: the OPENING's post-26 sub-state machine (map0_s00_2.c's
+     * EventStates 7..13 — the map-message gating + the terminal holds
+     * BEFORE the default-step release): phase = 0 pre-26, 7..13 the
+     * engine's own state numbers, 99 = the default-step end. phaseWait
+     * = the active Event_WaitTimer's g_DeltaTimeRaw accumulator
+     * (sysStateStepData[1], events_util.c:88-95). msg = the embedded
+     * Gfx_MapMsg_Draw state (sh1_mapmsg.c). */
+    int      drvPhase;
+    double   phaseWait;
+    Sh1MapMsg msg;
 } Sh1DmsPlayer;
 
 /* the singleton --cutscene player (sh1_main.c boots it; the LiveApp copies
@@ -474,6 +485,10 @@ static void sh1_dms_player_init(Sh1DmsPlayer *p, double rate) {
     p->ended = 0;
     p->driver = NULL;
     p->driverRow = 0;
+    p->drvPhase = 0;
+    p->phaseWait = 0.0;
+    memset(&p->msg, 0, sizeof(p->msg));
+    sh1_mapmsg_clear();
     p->rateQ12 = (int32_t)(rate * (double)(1 << DMS_Q12_SHIFT));
     if (p->rateQ12 < 1) p->rateQ12 = 1;    /* 0 would freeze the cutscene */
 }
@@ -525,6 +540,29 @@ typedef struct Sh1DmsDriver {
     int                    animCount;
     const char            *mapAnmName; /* the headerless map ANM (NULL = base only) */
     int32_t                mapAnmBaseKf; /* its global keyframe base (676) */
+    /* W99: the OPENING's map-message schedule + the terminal holds —
+     * map0_s00_2.c's EventStates 7..13 (the driver's OWN overlay's
+     * map_msgs.inc — MAP0_S00's rows 15/16/19, VERBATIM strings):
+     *   state 7  (timer >= 26):  DisplayMapMsg(15) "Cheryl. Where could
+     *                             you be?" (~J0(2.5) timer)
+     *   state 8  (msg 15 done):   WaitTimer(0.8)
+     *   state 9  (wait done):    DisplayMapMsg(16) "It's strange..."
+     *                             (~J0(1.5))
+     *   state 10 (msg 16 done):  timer runs to 72
+     *   state 11 (timer >= 72):  WaitTimer(1.5)
+     *   state 12 (hold done):     DisplayMapMsg(19) "Cheryl." (~J0(3.0))
+     *   state 13 (msg 19 done):  WaitTimer(1.0) -> default: the release
+     * The messages gate the STATE (Event_DisplayMapMsg advances only on
+     * Gfx_MapMsg_Draw's > Idle return, events_util.c:185-196) while the
+     * TIMER itself keeps its rate-4 law through states 7-10 — the timer
+     * law is the rate rows'; the sub-machine only gates the terminal
+     * release. NULL msgState7 = no sub-machine (the single-rate files). */
+    const char            *msgState7;   /* MAP0_S00 msg 15 */
+    double                 waitState8;  /* Event_WaitTimer Q12(0.8) */
+    const char            *msgState9;   /* msg 16 */
+    const char            *msgState12;  /* msg 19 (the terminal) */
+    double                 waitState11; /* Q12(1.5) */
+    double                 waitState13; /* Q12(1.0) */
 } Sh1DmsDriver;
 
 /* the OPEN.DMS script (MapEvent_CutsceneOpening, VERBATIM rows) */
@@ -537,8 +575,15 @@ static const Sh1DmsDriverAnim s_openAnims[] = {
     { DMS_Q12(0.0),  53, 4   },  /* WalkForward -> base walk blend  */
     { DMS_Q12(22.0), 74, 104 },  /* Unk74 -> map anim 52 blend     */
 };
+/* W99: MAP0_S00's map_msgs.inc rows 15/16/19 — VERBATIM (map0_s00/
+ * map_msgs.inc:3-5 + the shared 0-14 block above them). The '~J0(x)'
+ * code arms the display timer; '_' is the message space. */
+static const char s_openMsg15[] = "~J0(2.5)\tCheryl.__Where_could_you_be? ~E ";
+static const char s_openMsg16[] = "~J0(1.5)\tIt's_strange... ";
+static const char s_openMsg19[] = "~J0(3.0)\tCheryl. ~E ";
 static const Sh1DmsDriver s_openDriver = {
     "OPEN.DMS", s_openRates, 3, s_openAnims, 2, "HB_M0S00.ANM", 676,
+    s_openMsg15, 0.8, s_openMsg16, s_openMsg19, 1.5, 1.0,
 };
 
 /* the driver-table attach: keyed by the file's upper-cased base name
@@ -641,20 +686,121 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
             if (cap > end) cap = end;
             p->driverRow = row;
         }
-        /* B3-F1: the END of a driver cutscene is the LAST row's cap —
-         * the engine's own exit condition is `if (g_Cutscene_Timer >=
-         * Q12(72.0f)) SysWork_StateStepIncrement(0)` (map0_s00_2.c:178)
-         * walking into the trailing states; the timer NEVER reaches
-         * totalFrames (73) in the engine. The old `end`-only test made
-         * `ended` unreachable (72 < 73): the letterbox retract and the
-         * light restore never fired for the driver cutscenes. */
+        /* B3-F1 + W99-F2: the END of a driver cutscene — the engine's
+         * own exit walk (map0_s00_2.c:178-235): `if (g_Cutscene_Timer >=
+         * Q12(72.0f)) SysWork_StateStepIncrement(0)` walks into the
+         * TRAILING states 11-13 — WaitTimer(1.5) + DisplayMapMsg(19) +
+         * WaitTimer(1.0) — BEFORE the default-step release (timer =
+         * NO_VALUE + the letterbox FadeOut + the light restore). The old
+         * form fired `ended` the tick the timer clamped at 72: the
+         * letterbox retract + the light restore landed ~2.5-3 s EARLY
+         * and the terminal message never displayed. With the W99
+         * sub-machine (below), dEnd gates the TIMER clamp only; `ended`
+         * fires from the phase walk. */
         dEnd = p->driver->rates[p->driver->rateCount - 1].capQ12;
         if (dEnd > end) dEnd = end;
     }
     p->timerQ12 += DMS_Q12_MULT_PRECISE(dtQ12, rate);
     if (p->timerQ12 >= cap) p->timerQ12 = cap;
-    if (p->timerQ12 >= dEnd) { p->timerQ12 = dEnd; p->ended = 1; }
+    if (p->timerQ12 >= dEnd) p->timerQ12 = dEnd;
     if (p->timerQ12 < 0) p->timerQ12 = 0;
+
+    /* W99-F2: the OPENING sub-state machine (map0_s00_2.c's EventStates
+     * 7..13 — the message-gated walk + the terminal holds). Runs only
+     * for drivers that carry the schedule (msgState7 != NULL); the
+     * timer law above is UNCHANGED by it (the engine's states 7-10 all
+     * run the same MIN(timer + dt*4, 72) line — the rate rows are the
+     * exact timer law; the sub-machine only gates the terminal
+     * release + the message windows). dt > 0 (checked at entry). */
+    if (p->driver && p->driver->msgState7) {
+        const Sh1DmsDriver *dr = p->driver;
+        if (getenv("FOGPOC_CUTTRACE"))
+            fprintf(stderr, "[cuttrace] t=%0.3f timer=%0.2f phase=%d wait=%0.2f "
+                    "msg(active=%d len=%d timerQ=%d roll=%d fin=%d) ended=%d\n",
+                    (double)p->timerQ12 / 4096.0 * (p->driverRow >= 0 ?
+                        (double)p->driver->rates[p->driverRow].rateQ12 / 4096.0 : 1.0),
+                    (double)p->timerQ12 / 4096.0, p->drvPhase, p->phaseWait,
+                    p->msg.active, p->msg.displayLength, p->msg.timerQ12,
+                    p->msg.rolloutDone, p->msg.finished, p->ended);
+        if (p->timerQ12 < DMS_Q12(26.0)) {
+            /* pre-state-7: a backward scrub re-derives the phase (the
+             * engine is linear — no scrub; this is the PoC's viewer
+             * semantics, documented) */
+            if (p->drvPhase != 0) {
+                p->drvPhase = 0;
+                p->phaseWait = 0.0;
+                sh1_mapmsg_clear();
+            }
+        } else switch (p->drvPhase) {
+        case 0: case 7: {
+            /* state 7 entry (timer first >= 26): start msg 15 */
+            if (p->drvPhase == 0) {
+                p->drvPhase = 7;
+                sh1_mapmsg_start(&p->msg, dr->msgState7);
+            }
+            /* Event_DisplayMapMsg(15) per tick: advances on the > Idle
+             * return (the message FINISHED — events_util.c:185-196) */
+            if (sh1_mapmsg_tick(&p->msg, dt)) {
+                p->drvPhase = 8;      /* state 8: WaitTimer(0.8) */
+                p->phaseWait = 0.0;
+            }
+            break;
+        }
+        case 8:
+            /* Event_WaitTimer(Q12(0.8)): accumulates g_DeltaTimeRaw,
+             * advances when delay < accum (events_util.c:88-95) */
+            p->phaseWait += dt;
+            if (p->phaseWait > dr->waitState8) {
+                p->drvPhase = 9;      /* state 9: DisplayMapMsg(16) */
+                sh1_mapmsg_start(&p->msg, dr->msgState9);
+            }
+            break;
+        case 9:
+            if (sh1_mapmsg_tick(&p->msg, dt)) {
+                p->drvPhase = 10;     /* state 10: the timer runs to 72 */
+            }
+            break;
+        case 10:
+            /* state 10: `if (g_Cutscene_Timer >= Q12(72.0f)) increment`
+             * (map0_s00_2.c:178-180) — the clamp above already pinned
+             * the timer at dEnd == 72 */
+            if (p->timerQ12 >= dEnd) {
+                p->drvPhase = 11;     /* state 11: WaitTimer(1.5) */
+                p->phaseWait = 0.0;
+            }
+            break;
+        case 11:
+            p->phaseWait += dt;
+            if (p->phaseWait > dr->waitState11) {
+                p->drvPhase = 12;     /* state 12: DisplayMapMsg(19) */
+                sh1_mapmsg_start(&p->msg, dr->msgState12);
+            }
+            break;
+        case 12:
+            if (sh1_mapmsg_tick(&p->msg, dt)) {
+                p->drvPhase = 13;     /* state 13: WaitTimer(1.0) */
+                p->phaseWait = 0.0;
+            }
+            break;
+        case 13:
+            p->phaseWait += dt;
+            if (p->phaseWait > dr->waitState13) {
+                p->drvPhase = 99;     /* the default step: the release */
+                p->ended = 1;         /* timer = NO_VALUE + the border
+                                       * fade + the light restore (the
+                                       * engine's default: — the PoC's
+                                       * ended consumers) */
+            }
+            break;
+        default: /* 99 — the released end: the latch holds */
+            p->ended = 1;
+            break;
+        }
+    } else {
+        /* the no-sub-machine drivers (and the single-rate fallback):
+         * the W98/B3-F1 law — `ended` at the driver's final cap */
+        if (p->timerQ12 >= dEnd) p->ended = 1;
+    }
 }
 
 /* the wall-clock total of the armed player: the schedule's own sum
@@ -753,7 +899,7 @@ static int sh1_dms_dump_csv(const Sh1Dms *d, const char *path) {
     }
     fclose(fp);
     printf("cutscene-dump: %d frames x %d actor%s -> %s\n",
-           d->totalFrames + 1, d->charaCount, d->charaCount == 1 ? "" : "s", path);
+           d->totalFrames, d->charaCount, d->charaCount == 1 ? "" : "s", path);
     return 1;
 }
 
@@ -889,7 +1035,7 @@ int sh1_dms_light_dump_csv(const Sh1Dms *d, const char *path)
     }
     fclose(fp);
     printf("cutscene-light-dump: %d frames (LIGH %s, L_IN %s) -> %s\n",
-           d->totalFrames + 1, idxL >= 0 ? "present" : "absent",
+           d->totalFrames, idxL >= 0 ? "present" : "absent",
            idxI >= 0 ? "present" : "absent", path);
     return 1;
 }

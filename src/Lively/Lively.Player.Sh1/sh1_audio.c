@@ -164,6 +164,15 @@ static const JValue *sh1_audio_node(const JValue *json) {
     return jget(sh, "audio");
 }
 
+/* ------------------------------------------------------------------
+ * W99-G (the KDT BGM): the sequencer lives in sh1_bgm.c (included
+ * AFTER this file in the unity TU) — these forward declarations let
+ * the parse + the mix ride THIS file's call sites. */
+int  sh1_bgm_parse(const JValue *aud);
+void sh1_bgm_free(void);
+void sh1_bgm_mix(short *out, int nOut);
+
+/* ------------------------------------------------------------------ */
 int sh1_audio_parse(const JValue *json) {
     sh1_audio_free();
     { const char *e = getenv("FOGPOC_AUDIO");
@@ -179,6 +188,10 @@ int sh1_audio_parse(const JValue *json) {
     const JValue *bed = jarr(aud, "bed");
     int nBed = jcount(bed);
     if (nBed > SH1_AUDIO_MAX_BED) nBed = SH1_AUDIO_MAX_BED;
+    /* W99-G: the KDT BGM rides the SAME parse (the w99-bgm-1 block of
+     * the same audio dict — the event stream + the VAG payload table);
+     * a room with no bed still carries its BGM song) */
+    sh1_bgm_parse(aud);
     for (int i = 0; i < nBed; i++) {
         const JValue *row = jat(bed, i);
         if (!row || row->type != JV_OBJ) continue;
@@ -226,6 +239,7 @@ void sh1_audio_free(void) {
     g_active = 0;
     g_vabName[0] = 0;
     g_reverbDepth = -1;
+    sh1_bgm_free();     /* W99-G: the BGM block frees with the bed */
 }
 
 /* ------------------------------------------------------------------ */
@@ -294,34 +308,39 @@ int sh1_audio_bed_row(int i, const char **sfx, int *bootPlay,
 /* ------------------------------------------------------------------ */
 static void mix_frame_at(short *out, int nOut) {
     memset(out, 0, (size_t)nOut * sizeof(short));
-    if (!g_active || g_muted) return;
-    for (int i = 0; i < g_voiceCount; i++) {
-        Sh1AudioVoice *v = &g_voices[i];
-        if (!v->playing || !v->pcm) continue;
-        double step = (double)v->rate / (double)g_audioRate;
-        for (int f = 0; f < nOut; f++) {
-            /* the SPU loop law: a sustain loop jumps from the END of the
-             * loop_end block back to the loop_start block's address
-             * (swanstation spu.cpp:1421-1428) — the wrap point is
-             * loopEnd, NOT the file end (a VAG may carry a release tail
-             * past loopEnd that the loop never plays). */
-            double end = v->looping ? (double)v->loopEnd : (double)v->frames;
-            if (v->cursor >= end) {
-                if (v->looping) {
-                    v->cursor = (double)v->loopStart;
-                } else {
-                    v->playing = 0;
-                    break;
+    if (!g_muted) {
+        if (g_active) for (int i = 0; i < g_voiceCount; i++) {
+            Sh1AudioVoice *v = &g_voices[i];
+            if (!v->playing || !v->pcm) continue;
+            double step = (double)v->rate / (double)g_audioRate;
+            for (int f = 0; f < nOut; f++) {
+                /* the SPU loop law: a sustain loop jumps from the END of
+                 * the loop_end block back to the loop_start block's
+                 * address (swanstation spu.cpp:1421-1428) — the wrap
+                 * point is loopEnd, NOT the file end (a VAG may carry a
+                 * release tail past loopEnd that the loop never plays). */
+                double end = v->looping ? (double)v->loopEnd
+                                        : (double)v->frames;
+                if (v->cursor >= end) {
+                    if (v->looping) {
+                        v->cursor = (double)v->loopStart;
+                    } else {
+                        v->playing = 0;
+                        break;
+                    }
                 }
+                int i0 = (int)v->cursor;
+                double t = v->cursor - (double)i0;
+                int i1 = i0 + 1 < v->frames ? i0 + 1 : i0;
+                double s = (double)v->pcm[i0] * (1.0 - t) +
+                           (double)v->pcm[i1] * t;
+                out[f] = (short)(out[f] + (short)(s * (double)v->gain));
+                v->cursor += step;
             }
-            int i0 = (int)v->cursor;
-            double t = v->cursor - (double)i0;
-            int i1 = i0 + 1 < v->frames ? i0 + 1 : i0;
-            double s = (double)v->pcm[i0] * (1.0 - t) +
-                       (double)v->pcm[i1] * t;
-            out[f] = (short)(out[f] + (short)(s * (double)v->gain));
-            v->cursor += step;
         }
+        /* W99-G: the KDT BGM rides the SAME frames (additive; its own
+         * gate — a room with no bed still plays its BGM song)         */
+        sh1_bgm_mix(out, nOut);
     }
 }
 

@@ -292,13 +292,45 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
     sh1_dms_driver_attach(&g_cutPlayer);
     sh1_cutscene_ui_reset();
     sh1_cutscene_anim_script_reset();
-    /* W96: the map0_s00 case-0 boot VERBATIM (map0_s00_2.c:108-131):
-     * CutsceneBorder_ForceShow() — the letterbox SNAPS to full shade (the
-     * old CutsceneBorders FadeInStart armed a 1.0 s bar fade the opening
-     * never runs) + Screen_FadeTimestepReset() + the one ResetTimestep
-     * tick (the engine's own async-load gap parks the fade at FULL) +
-     * Event_ScreenFadeCmd(Start, false, Black, Q12(3.0)) — the black
-     * fade-in at timestep 3.0 (full reveal in 1/3 s). */
+
+    /* W99 (mapmsg): the FONT16 atlas for the driver messages (the engine
+     * loads FILE_TIM_FONT16_TIM at boot, fs_queue.c:643-681; the PoC
+     * loads lazily at the FIRST cutscene arm, once — the loader is
+     * idempotent + a missing TIM is the graceful no-text warning the
+     * glyph module itself reports once). Searched beside the DMS's own
+     * dir (the rip's ANIM/1ST folders) and the standard input roots. */
+    {
+        static int s_font16Tried = 0;
+        if (!s_font16Tried) {
+            s_font16Tried = 1;
+            char cand[512];
+            const char *dir[4] = { "input/anim", "input", ".", NULL };
+            char dmsDir[512] = ".";
+            if (g_cutPlayer.dms.path[0]) {
+                snprintf(dmsDir, sizeof(dmsDir), "%s", g_cutPlayer.dms.path);
+                char *slash = strrchr(dmsDir, '/');
+                if (slash) *slash = 0; else snprintf(dmsDir, sizeof(dmsDir), ".");
+            }
+            dir[3] = dmsDir;
+            int ok = 0;
+            for (int i = 0; dir[i] && !ok; i++) {
+                snprintf(cand, sizeof(cand), "%s/FONT16.TIM", dir[i]);
+                ok = (sh1_glyph_font16_load(cand) == 0);
+            }
+            printf("[cutscene] FONT16.TIM %s (the map messages %s)\n",
+                   ok ? "loaded" : "not found",
+                   ok ? "render" : "skip the glyph pass (timing exact)");
+        }
+    }
+    /* W96: the map0_s00 case-0 boot VERBATIM (MapEvent_CutsceneOpening,
+     * map0_s00_2.c:108-131): CutsceneBorder_ForceShow() — the letterbox
+     * SNAPS to full shade (pitch-black bars at once, color0=color1=255;
+     * the OLD CutsceneBorders FadeInStart armed the WRONG variant: a 1.0 s
+     * bar fade the opening never runs) + Screen_FadeTimestepReset() +
+     * SysFlag_CutsceneActive, then step 2's Event_ScreenFadeCmd(Start,
+     * fadeOut=false, ScreenFadeType_Black, Q12(3.0)) — the black fade-in
+     * at timestep 3.0 (full reveal in 1/3 s at the empty file queue). */
+
     sh1_cutscene_border_force_show();
     sh1_screen_fade_timestep_reset();
     sh1_screen_fade_tick(0, 0);
@@ -419,9 +451,28 @@ static void sh1_dms_scrub(Sh1DmsPlayer *p, double dirS) {
         if (row >= 0) rate = p->driver->rates[row].rateQ12;
     }
     p->timerQ12 += (int32_t)(dirS * (double)rate);
-    if (p->timerQ12 >= end) { p->timerQ12 = end; p->ended = 1; }
+    if (p->timerQ12 >= end) { p->timerQ12 = end; }
     if (p->timerQ12 < 0) p->timerQ12 = 0;
     if (p->timerQ12 < end) p->ended = 0;
+    /* W99-F2: the sub-machine drivers — the walk owns `ended` (states
+     * 11-13 gate it); a forward scrub to the end enters the terminal
+     * chain (the next step tick walks state 10 -> 11); a backward scrub
+     * re-derives the phase from the timer (the engine is linear — no
+     * scrub — this is the PoC viewer's documented semantics: the mid-
+     * run message windows are skipped by a scrub, the timer law holds) */
+    if (p->driver && p->driver->msgState7) {
+        if (p->timerQ12 >= end) {
+            if (p->drvPhase < 10) { p->drvPhase = 10; p->phaseWait = 0.0; }
+        } else if (p->timerQ12 >= (26 << 12)) {
+            if (p->drvPhase < 10) { p->drvPhase = 10; p->phaseWait = 0.0; }
+        } else {
+            p->drvPhase = 0;
+            p->phaseWait = 0.0;
+            sh1_mapmsg_clear();
+        }
+    } else if (p->timerQ12 >= end) {
+        p->ended = 1;
+    }
 }
 
 /* ---- the CUTSCENES list (the search paths' .DMS inventory) ------------ */
@@ -622,8 +673,10 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         A->snow.weatherTick = 0;
         A->snow.transitionLock = 1;
         /* W95: the ambient bed re-starts with the BOOT weather too (the
-         * fresh-session contract of the K_R restart). */
+         * fresh-session contract of the K_R restart). W99-G: the BGM
+         * re-arms with it (the song restarts from its own clock 0). */
         sh1_audio_bed_start(((g_bootWeatherBits >> 14) & 3u) & 2 ? 1 : 0);
+        sh1_bgm_start();
         A->snow.weatherBits = g_bootWeatherBits;
         A->snow.weatherCurrent = A->snow.weatherBits;
         A->snow.weatherTarget = A->snow.weatherBits;
@@ -788,6 +841,24 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
                                           * six-globals list also resets
                                           * the flare easing accumulator
                                           * (restart == fresh session) */
+        g_fxEasePending = 0;              /* V46 (A3 §6.2): the PR #348
+                                          * tick-ease gate restarts too.
+                                          * The flag is armed by EVERY
+                                          * tick-fired live frame
+                                          * (live_advance, sh1_preview.c)
+                                          * and consumed only when the
+                                          * flare actually draws (fx_pass
+                                          * sits behind the syncDrawExecF
+                                          * / flareInhibit early-outs), so
+                                          * a session whose flare gate
+                                          * was off carried a stale armed
+                                          * 1 ACROSS the restart: the
+                                          * first post-restart flare
+                                          * frame consumed it and fired
+                                          * ONE ease no tick paid for —
+                                          * the rate one halving-step
+                                          * ahead of the fresh session
+                                          * this restart must equal.   */
         /* V45 audit (E-9): the R2 (self) view RUNTIME state — the restart
          * == fresh-session contract extends to the R2 feature (the engine
          * has no R key; the PoC's R models the v38/v41-E2/E3 contract, see
@@ -1363,6 +1434,7 @@ static int run_window_win32(LiveApp *A, int winW, int winH) {
         double t0 = now_sec();
         double dt = t0 - prev;
         prev = t0;
+        sh1_bgm_tick(dt);   /* W99-G: the KDT BGM event clock (the frame delta) */
         /* v20: whole-tick 30 Hz lockstep (see live_advance) — the camera,
          * light pose and snow advance together on the engine tick grid,
          * and the between-tick output frames duplicate the tick state. */
@@ -1647,6 +1719,7 @@ static int run_window_sdl(LiveApp *A, int winW, int winH) {
         double t0 = now_sec();
         double dt = t0 - prev;
         prev = t0;
+        sh1_bgm_tick(dt);   /* W99-G: the KDT BGM event clock (the frame delta) */
         /* v20: whole-tick 30 Hz lockstep — same as the Win32 loop above */
         CamPose cp = live_advance(A, dt);
         if (live_done(A)) break;
@@ -1880,6 +1953,7 @@ static int run_window_x11(LiveApp *A) {
         double t0 = now_sec();
         double dt = t0 - prev;
         prev = t0;
+        sh1_bgm_tick(dt);   /* W99-G: the KDT BGM event clock (the frame delta) */
         /* v20: whole-tick 30 Hz lockstep — same as the Win32 loop above */
         CamPose cp = live_advance(A, dt);
         if (live_done(A)) break;
@@ -3490,6 +3564,10 @@ static int cli_xyz(int argc, char **argv, int *i, float v[3]) {
         q = end;
         while (*q == ',' || *q == ' ') q++;
     }
+    /* V46-F12 (V45 A2-4 / V46-R1a A-11): "1,2,3xyz" / "1,2,3,4" — trailing
+     * text after the third value was silently dropped; the argv form below
+     * enforces *end == '\0' per word, the one-word form must too. */
+    if (nv == 3 && *q != '\0') return 0;
     while (nv < 3 && *i + 1 < argc) {
         char *end = NULL;
         double d = strtod(argv[++*i], &end);
@@ -3700,7 +3778,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--input") && i + 1 < argc) inputDir = argv[++i];
         else if (!strcmp(a, "--out") && i + 1 < argc) outdir = argv[++i];
         else if (!strcmp(a, "--res") && i + 1 < argc) {
-            if (sscanf(argv[++i], "%dx%d", &w, &h) != 2 || w < 16 || h < 16 || w > 4096 || h > 4096) {
+            int nc = 0;    /* V46-F12 (V41 E-8 completion / V46-R1a A-2):
+                            * the WHOLE argument must be exactly WxH —
+                            * sscanf("%dx%d") silently accepted "640x360abc" */
+            if (sscanf(argv[++i], "%dx%d%n", &w, &h, &nc) != 2 || argv[i][nc] != '\0' ||
+                w < 16 || h < 16 || w > 4096 || h > 4096) {
                 fprintf(stderr, "bad --res\n"); return 1;
             }
             resExplicit = 1;
@@ -3786,8 +3868,9 @@ int main(int argc, char **argv) {
              *       map0_s01_events.c:920 — DEFAULT)
              * 7,4 = the later/nightmare street (fog 9.3 m THICK black +
              *       spot 0.7; map0_s02_events.c:102, map6_s01_2.c:479)   */
-            int p0 = -1, p1 = -1;
-            if (sscanf(argv[++i], "%d,%d", &p0, &p1) == 2) {
+            int p0 = -1, p1 = -1, nc = 0;   /* V46-F12 (V41 E-8 / V46-R1a A-4):
+                                              * no trailing text — "6,3abc" was accepted */
+            if (sscanf(argv[++i], "%d,%d%n", &p0, &p1, &nc) == 2 && argv[i][nc] == '\0') {
                 int l0 = sh_preset_local_from_decomp(p0);
                 int l1 = sh_preset_local_from_decomp(p1);
                 if (l0 < 0 || l1 < 0) {
@@ -3805,8 +3888,9 @@ int main(int argc, char **argv) {
             /* v8: Gfx_MapEnvSet(A, B) — ANY pair of the 21 presets. The
              * authentic pairs (from the decomp call sites) are listed by
              * --listmodes. Boot override (the N cycle is unchanged).      */
-            int p0 = -1, p1 = -1;
-            if (sscanf(argv[++i], "%d,%d", &p0, &p1) == 2) {
+            int p0 = -1, p1 = -1, nc = 0;   /* V46-F12 (V41 E-8 / V46-R1a A-4):
+                                              * no trailing text — "6,3abc" was accepted */
+            if (sscanf(argv[++i], "%d,%d%n", &p0, &p1, &nc) == 2 && argv[i][nc] == '\0') {
                 if (sh_preset_local_from_decomp(p0) < 0 ||
                     sh_preset_local_from_decomp(p1) < 0) {
                     fprintf(stderr, "--envpair: presets %d,%d out of range 0..20\n", p0, p1);
@@ -3852,7 +3936,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--maplink") && i + 1 < argc) {
             /* v27: 1 = merge neighbor GLBs when present (default), 0 =
              * single room only (regression A/B) */
-            g_mapLinkLoad = !!atoi(argv[++i]);
+            int ml = 0;    /* V46-F12 (V41 E-8 completion / V46-R1a A-6):
+                            * atoi accepted "1abc" */
+            if (!cli_int(argv[++i], &ml)) {
+                fprintf(stderr, "bad --maplink (0 or 1: '%s')\n", argv[i]);
+                return 1;
+            }
+            g_mapLinkLoad = ml != 0;
         }
         else if (!strcmp(a, "--maplink-dir") && i + 1 < argc) {
             /* W90c (the 4-chunk composite): an EXTRA search dir for the
@@ -3891,14 +3981,19 @@ int main(int argc, char **argv) {
             g_userLightCLI = 1;
             if (!strcmp(v, "off")) { g_userLightMode = 0; }
             else if (!strncmp(v, "ahead:", 6)) {
+                /* V46-F12 (V45 A2 / V46-R1a A-7): the whole value must be
+                 * ONE finite number — atof took the "3abc" prefix silently.
+                 * cli_dbl also subsumes the old V42 D-3 NaN/Inf reject
+                 * (its !isfinite guard). The <0 clamp (the engine anchor's
+                 * own rule) is kept. */
+                double aheadD;
+                if (!cli_dbl(v + 6, &aheadD)) {
+                    fprintf(stderr, "--userlight ahead:D: D must be a finite number: '%s'\n", v + 6);
+                    return 1;
+                }
                 g_userLightMode = 2;
-                g_userLightAheadM = (float)atof(v + 6);
+                g_userLightAheadM = (float)aheadD;
                 if (g_userLightAheadM < 0) g_userLightAheadM = 0;
-                /* V42 D-3: NaN/Inf accepted here produced a silent dark
-                 * garbage frame (the E-F1 isfinite gates missed these
-                 * sites — atof("nan")/atof("inf") parse fine). */
-                if (!(g_userLightAheadM == g_userLightAheadM) || g_userLightAheadM == (float)HUGE_VAL)
-                    { fprintf(stderr, "--userlight ahead:D: D must be finite\n"); return 1; }
             } else {
                 float fx2, fy2, fz2;
                 if (sscanf(v, "%f,%f,%f", &fx2, &fy2, &fz2) == 3) {
@@ -4069,7 +4164,27 @@ int main(int argc, char **argv) {
                         "bound — capping\n", tt, CLI_T_MAX_S);
                 tt = CLI_T_MAX_S;
             }
-            if (c3) { if (sscanf(c3 + 4, "%lf,%lf", &py, &pp) != 2) py = atof(c3 + 4); }
+            if (c3) {
+                /* V46-F12 (V41 E-8/E-12 / V46-R1a A-8): each pan= number
+                 * must be a full token ending at ',' or the end (the
+                 * cli_time_kv rule) — the sscanf/atof prefix-parse silently
+                 * took "60abc" as 60 and "abc" as 0. A trailing ",file=..."
+                 * stays LEGAL (the value may end at its ',' — the field
+                 * order t=,pan=,file= is the documented form). */
+                char *e1 = NULL, *e2 = NULL;
+                py = strtod(c3 + 4, &e1);
+                if (e1 == c3 + 4 || (*e1 != '\0' && *e1 != ',')) {
+                    fprintf(stderr, "bad --r2shot pan= (values must be finite)\n");
+                    return 1;
+                }
+                if (*e1 == ',') {
+                    pp = strtod(e1 + 1, &e2);
+                    if (e2 == e1 + 1 || (*e2 != '\0' && *e2 != ',')) {
+                        fprintf(stderr, "bad --r2shot pan= (values must be finite)\n");
+                        return 1;
+                    }
+                }
+            }
             /* v41 audit (E-4, pr_25): cli_time_kv already rejects inf/nan
              * (its !isfinite(v) guard); the pan= pair feeds
              * llround(deg/360*4096) — non-finite pan is UB there. */
@@ -4124,7 +4239,10 @@ int main(int argc, char **argv) {
             const char *v = argv[++i];
             char *end = NULL;
             unsigned long n = strtoul(v, &end, 0);
-            if (end == v || *end != '\0') {
+            /* V46-F12 (V46-R1a A-9): strtoul wraps "-1" to ULONG_MAX
+             * silently (legal C negation) — reject the leading '-' like
+             * every other flag. */
+            if (*v == '-' || end == v || *end != '\0') {
                 fprintf(stderr, "bad --acid-seed (not a number: '%s')\n", v);
                 return 1;
             }
@@ -4170,7 +4288,10 @@ int main(int argc, char **argv) {
             const char *v = argv[++i];
             char *end = NULL;
             unsigned long n = strtoul(v, &end, 0);
-            if (end == v || *end != '\0') {
+            /* V46-F12 (V46-R1a A-9): strtoul wraps "-1" to ULONG_MAX
+             * silently (legal C negation) — reject the leading '-' like
+             * every other flag. */
+            if (*v == '-' || end == v || *end != '\0') {
                 fprintf(stderr, "bad --smoke-seed (not a number: '%s')\n", v);
                 return 1;
             }
@@ -4188,7 +4309,10 @@ int main(int argc, char **argv) {
             const char *v = argv[++i];
             char *end = NULL;
             unsigned long n = strtoul(v, &end, 0);
-            if (end == v || *end != '\0') {
+            /* V46-F12 (V46-R1a A-9): strtoul wraps "-1" to ULONG_MAX
+             * silently (legal C negation) — reject the leading '-' like
+             * every other flag. */
+            if (*v == '-' || end == v || *end != '\0') {
                 fprintf(stderr, "bad --glass-seed (not a number: '%s')\n", v);
                 return 1;
             }
@@ -4218,6 +4342,13 @@ int main(int argc, char **argv) {
                 q = end;
                 while (*q == ',' || *q == ' ') q++;
             }
+            /* V46-F12 (V45 A2-4 / V46-R1a A-11): the same trailing-text
+             * rule as cli_xyz — "1,2,3xyz" was silently accepted as
+             * {1,2,3}. */
+            if (nv == 3 && *q != '\0') {
+                fprintf(stderr, "bad --glass-at (expect X,Y,Z glTF metres)\n");
+                return 1;
+            }
             if (nv < 3) {
                 /* the space-separated argv form: --glass-at X Y Z */
                 while (nv < 3 && i + 1 < argc) {
@@ -4241,7 +4372,10 @@ int main(int argc, char **argv) {
             const char *v = argv[++i];
             char *end = NULL;
             unsigned long n = strtoul(v, &end, 0);
-            if (end == v || *end != '\0') {
+            /* V46-F12 (V46-R1a A-9): strtoul wraps "-1" to ULONG_MAX
+             * silently (legal C negation) — reject the leading '-' like
+             * every other flag. */
+            if (*v == '-' || end == v || *end != '\0') {
                 fprintf(stderr, "bad --fire-seed (not a number: '%s')\n", v);
                 return 1;
             }
@@ -4254,7 +4388,10 @@ int main(int argc, char **argv) {
             const char *v = argv[++i];
             char *end = NULL;
             unsigned long n = strtoul(v, &end, 0);
-            if (end == v || *end != '\0') {
+            /* V46-F12 (V46-R1a A-9): strtoul wraps "-1" to ULONG_MAX
+             * silently (legal C negation) — reject the leading '-' like
+             * every other flag. */
+            if (*v == '-' || end == v || *end != '\0') {
                 fprintf(stderr, "bad --snow-seed (not a number: '%s')\n", v);
                 return 1;
             }
@@ -4262,7 +4399,10 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(a, "--window")) wantWindow = 1;
         else if (!strcmp(a, "--window-size") && i + 1 < argc) {
-            if (sscanf(argv[++i], "%dx%d", &winW, &winH) != 2 || winW < 16 || winH < 16 || winW > 8192 || winH > 8192) {
+            int nc = 0;    /* V46-F12 (V41 E-8 completion / V46-R1a A-3):
+                            * the WHOLE argument must be exactly WxH */
+            if (sscanf(argv[++i], "%dx%d%n", &winW, &winH, &nc) != 2 || argv[i][nc] != '\0' ||
+                winW < 16 || winH < 16 || winW > 8192 || winH > 8192) {
                 fprintf(stderr, "bad --window-size\n"); return 1;
             }
             winSizeExplicit = 1;
@@ -4426,7 +4566,18 @@ int main(int argc, char **argv) {
                 ovr.eye.z = (float)atof(argv[++i]);
                 ovr.target.x = (float)atof(argv[++i]); ovr.target.y = (float)atof(argv[++i]);
                 ovr.target.z = (float)atof(argv[++i]);
-                if (i + 1 < argc && (isdigit((unsigned char)argv[i + 1][0]) || argv[i + 1][0] == '.')) ovr.fovDeg = (float)atof(argv[++i]);
+                if (i + 1 < argc && (isdigit((unsigned char)argv[i + 1][0]) || argv[i + 1][0] == '.')) {
+                    double fovA;   /* V46-F12 (V45 A2-2 / V46-R1a A-1): the
+                                     * WHOLE token is one number — atof gave
+                                     * ".png" -> 0.0, silently consumed junk
+                                     * (the V41 E-8 rule). */
+                    if (!cli_dbl(argv[i + 1], &fovA)) {
+                        fprintf(stderr, "bad --cam fov (not a finite number: '%s')\n", argv[i + 1]);
+                        return 1;
+                    }
+                    ovr.fovDeg = (float)fovA;
+                    ++i;
+                }
             }
             /* v40 audit (E-F1): NaN/Inf coordinates cast to int are UB
              * (NaN->INT_MIN feeding the Q12 pipeline — 8 UBSAN reports,
@@ -4449,6 +4600,18 @@ int main(int argc, char **argv) {
                 fabsf(ovr.eye.z) > 1e5f || fabsf(ovr.target.x) > 1e5f ||
                 fabsf(ovr.target.y) > 1e5f || fabsf(ovr.target.z) > 1e5f) {
                 fprintf(stderr, "bad --cam (out of engine domain |v| <= 1e5)\n");
+                return 1;
+            }
+            /* V46-F12 (V45 A2-2 / V46-R1a A-1): the fov DOMAIN gate (both
+             * forms) — the engine's own camera loaders bound it (sh1_scene.c
+             * gates the SH1X.cameras fov: non-finite / <= 1e-3 / > 175 ->
+             * the block default; sh1_camdat.c clamps 5..140). An explicit
+             * fov 0 (or a '.'-leading junk token via form (a) above) made
+             * mat4_perspective's 1/tan(fov/2) +inf and gte_build_view's
+             * (int)floorf(geomScreenH + 0.5f) a non-finite->int UB (the
+             * v40 E-F1 class its own comment documents). */
+            if (ovr.fovDeg < 1e-3f || ovr.fovDeg > 175.0f) {
+                fprintf(stderr, "bad --cam (fov must be in (0, 175] degrees: %g)\n", ovr.fovDeg);
                 return 1;
             }
         }
@@ -4617,9 +4780,19 @@ int main(int argc, char **argv) {
                 size_t bl = (size_t)(comma - s);
                 if (bl >= sizeof(cdBuf)) bl = sizeof(cdBuf) - 1;
                 memcpy(cdBuf, s, bl); cdBuf[bl] = 0;
-                camDumpSteps = atoi(comma + 1);
-                if (camDumpSteps < 1) camDumpSteps = 1;
-                if (camDumpSteps > 100000) camDumpSteps = 100000;
+                {
+                    /* V46-F12 (V41 E-8 completion / V46-R1a A-10): the
+                     * steps tail must be exactly ONE integer — atoi
+                     * accepted "200abc" (200) and mapped "abc" to the 1
+                     * clamp silently. */
+                    char *end = NULL;
+                    long st = strtol(comma + 1, &end, 10);
+                    if (end == comma + 1 || *end != '\0') {
+                        fprintf(stderr, "bad --cam-dump steps '%s'\n", comma + 1);
+                        return 1;
+                    }
+                    camDumpSteps = (st < 1) ? 1 : (st > 100000) ? 100000 : (int)st;
+                }
             } else {
                 snprintf(cdBuf, sizeof(cdBuf), "%s", s);
             }
@@ -5786,16 +5959,27 @@ int main(int argc, char **argv) {
          * tools/tests/cutscene_mode_test.py. */
         cutscene_arm_loaded(&ovr, cutRate, cutDynamics);
     }
-    /* W97: the cutscene's own ACTOR auto-load — the game's Chara_Load in
-     * the cutscene drivers (map0_s00_2.c:121 loads Cheryl for the OPENING
-     * after the DMS read; every driver loads the charas its DMS names).
-     * A --cutscene/--cutscene-mode boot that passed NO --chara gets the
-     * DMS's named actors from the staged chara corpus (glbs_chara/
-     * <NAME>.glb — the 4-char DMS name == the ILM stem for HERO/AR/SRL/
-     * COC); a name with no staged GLB (LIGH/L_IN/MSB... the light/helper
-     * entries and the unripped charas) is a graceful no-op with a note
-     * (the game's own unshipped chara class). Explicit --chara wins: the
-     * user's cast is authoritative. */
+    /* W97: the cutscene's own ACTOR auto-load — a PoC-side HEURISTIC,
+     * not the engine's own law (V46-V, per A2 M-3): the drivers'
+     * Chara_Load casts are HARD-CODED per-map e_CharaIds — the opening's
+     * Chara_Load(0, Chara_Cheryl, ...) at map0_s00_2.c:129 loads a chara
+     * the DMS does not even name (OPEN.DMS's roster is just HERO, the
+     * already-live player the driver never loads), and every other
+     * driver is the same hard-coded form (map5_s02_2.c:535 Kaufmann,
+     * map7_s02_2.c:523 Lisa, map3_s06_2.c:165 Dahlia). With no per-map
+     * overlay port, the PoC loads the DMS's OWN named actors from the
+     * staged chara corpus: glbs_chara/<NAME>.glb by the DIRECT name (the
+     * DMS name IS the ILM stem for HERO), then through the ANM_DMS_NAMES
+     * map (ALES -> Alessa -> glbs_chara/AR.glb; the corpus rosters spell
+     * Alessa ARSI/ARIS/ALES and never use the AR stem itself).
+     * DOCUMENTED LIMITATION: the opening's own Cheryl — hard-coded in the
+     * driver, named by no corpus roster (CHRY/SRL appear in none of the
+     * 44 staged files) — is not covered by this DMS-name heuristic; her
+     * staged glbs_chara/SRL.glb stays reachable through explicit
+     * --chara only. A name with no staged GLB (LIGH/L_IN/MSB... the
+     * light/helper entries and the unripped charas) is a graceful no-op
+     * with a note (the game's own unshipped chara class). Explicit
+     * --chara wins: the user's cast is authoritative. */
     if (cutPath && anmCharaCount == 0 && g_cutPlayer.dms.buf) {
         char roster[16][5];
         int n = sh1_dms_chara_roster(&g_cutPlayer, roster, 16);
@@ -5819,11 +6003,23 @@ int main(int argc, char **argv) {
                                    g_cutGlbDir[0] ? g_cutGlbDir : NULL, NULL };
             char cand[600];
             int found = 0;
-            for (int d = 0; dirs[d] && !found; d++) {
-                snprintf(cand, sizeof(cand), "%s/%s.glb", dirs[d], roster[a]);
-                FILE *f = fopen(cand, "rb");
-                if (f) { fclose(f); found = 1; }
-            }
+            /* V46-V (A1 F4): the DIRECT name first, then the
+             * ANM_DMS_NAMES-mapped stem — the direct probe alone
+             * silently skipped HALLWAY.DMS's "ALES" (Alessa's staged
+             * GLB is AR.glb, and the corpus rosters never use the
+             * AR/SRL/COC stems themselves) */
+            const char *stem = sh1_anm_dms_glb_stem(roster[a]);
+            const char *probe[3] = { roster[a], NULL, NULL };
+            const char *via = roster[a];
+            if (stem && strcmp(stem, roster[a]))
+                probe[1] = stem;
+            for (int t = 0; probe[t] && !found; t++)
+                for (int d = 0; dirs[d] && !found; d++) {
+                    snprintf(cand, sizeof(cand), "%s/%s.glb",
+                             dirs[d], probe[t]);
+                    FILE *f = fopen(cand, "rb");
+                    if (f) { fclose(f); found = 1; via = probe[t]; }
+                }
             if (found) {
                 snprintf(anmCharaGlbs[anmCharaCount],
                          sizeof(anmCharaGlbs[0]), "%.511s", cand);
@@ -5835,13 +6031,21 @@ int main(int argc, char **argv) {
                     anmCharaCounts[anmCharaCount] = -1;
                 anmCharaCount++;
                 printf("[cutscene] auto-actor %s -> %s (the DMS roster's "
-                       "own chara load)%s\n", roster[a], cand,
+                       "own chara load%s)%s\n", roster[a], cand,
+                       strcmp(via, roster[a]) ? ", via the ANM_DMS_NAMES map"
+                                             : "",
                        anmCharaCountSet ? " [--chara-count kept]" : "");
             } else if (strcmp(roster[a], "L_IN") && strcmp(roster[a], "LIGH")) {
                 /* the light entries are EXPECTED (every lit cutscene has
                  * them); anything else is worth a note */
-                printf("[cutscene] actor %s: no staged chara GLB (glbs_chara/"
-                       "%s.glb) — skipped\n", roster[a], roster[a]);
+                if (stem)
+                    printf("[cutscene] actor %s: no staged chara GLB "
+                           "(glbs_chara/%s.glb or the mapped stem %s.glb)"
+                           " — skipped\n", roster[a], roster[a], stem);
+                else
+                    printf("[cutscene] actor %s: no staged chara GLB "
+                           "(glbs_chara/%s.glb) — skipped\n",
+                           roster[a], roster[a]);
             }
         }
     }
@@ -6859,6 +7063,7 @@ int main(int argc, char **argv) {
     {
         int bclass = (int)((g_bootWeatherBits >> 14) & 3u);
         sh1_audio_bed_start(bclass & 2 ? 1 : 0);
+        sh1_bgm_start();    /* W99-G: the KDT BGM arms with the bed     */
         if (audioMute) sh1_audio_mute(1);
         char astat[128];
         sh1_audio_status(astat, (int)sizeof(astat));
@@ -7342,6 +7547,33 @@ int main(int argc, char **argv) {
         g_tvpaint_pad = 0;
         g_userLightLineT = 0.0;   /* v49-audit (A2-4): the LINE travel clock
                                      — shot i must match a fresh --shot run */
+        /* V47 (W10-E F-N2): the per-shot CUTSCENE fresh state. The loop
+         * reuses g_cutPlayer + the cutscene UI statics + the mapmsg
+         * singleton across shots (the driver ticks ride sh1x_anims_sync,
+         * the UI advances in render_frame), so shot i>0 rendered shot
+         * i-1's accumulated cutscene: a multi-shot t=16.5 showed the
+         * ended state (msg 19 gone, the bars already retracted) — NOT
+         * the solo t=16.5 frame. Each shot now re-enters the ARMED
+         * state exactly like the boot arm (cutscene_arm_loaded's own
+         * tail): the LIGH boot restore, the player init at the session
+         * rate, the driver re-attach, the UI + anim-script resets, and
+         * the map0_s00 case-0 boot chain (ForceShow + TimestepReset +
+         * the one park tick + the Q12(3.0) black fade-in). Shot 0 is
+         * already in this state — every call is idempotent at the armed
+         * point, so the single-shot goldens stay byte-identical.       */
+        if (ovr.cut) {
+            double cutRate = g_cutPlayer.rateQ12 > 0
+                ? (double)g_cutPlayer.rateQ12 / 4096.0 : 1.0;
+            sh1_cutscene_light_restore();
+            sh1_dms_player_init(&g_cutPlayer, cutRate);
+            sh1_dms_driver_attach(&g_cutPlayer);
+            sh1_cutscene_ui_reset();
+            sh1_cutscene_anim_script_reset();
+            sh1_cutscene_border_force_show();
+            sh1_screen_fade_timestep_reset();
+            sh1_screen_fade_tick(0, 0);
+            sh1_cutscene_event_fade_cmd(1, 0, 0 /*Black*/, 3 * 4096 /*Q12(3.0)*/);
+        }
         /* v41 (audit A-3): re-run the map-load ripple spawn AFTER the
          * seed reset — a fresh process consumed the 49 draws at scene
          * load (the Map_WorldObjectsInit stand-in above), so shot i's

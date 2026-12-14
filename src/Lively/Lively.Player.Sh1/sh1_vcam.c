@@ -1471,22 +1471,83 @@ static void vc_make_far_watch_tgt_pos(int32_t watch_tgt_pos[3], VcWork *w_p, int
     watch_tgt_pos[2] = w_p->chara_pos.vz + vc_q12_mult_precise(use_dist, vc_cos(w_p->chara_eye_ang_y));
 }
 /* vcMixSelfViewEffectToWatchTgtPos (vc_main.c:1490-1693, 0x80082DF8): the
- * effect-rate mix. With rate 0 (every CHASE / SETTLE / FIX_ANG road —
- * vcRetSelfViewEffectRate returns 0 below VC_MV_SELF_VIEW) every term the
- * head-bone matrix feeds is multiplied by the rate, so the function is a
- * no-op; the PoC has no Harry bone matrix, so the rate-0 early return is
- * exact for the PoC's reachable cameras and documented for SELF_VIEW.   */
+ * effect-rate mix toward the head-look target. With rate 0 (every CHASE /
+ * SETTLE / FIX_ANG road — vcRetSelfViewEffectRate returns 0 below
+ * VC_MV_SELF_VIEW) every term below scales by the rate, so the rate-0 early
+ * return is exact. The rate is NOT 0 on the whole SELF_VIEW..THROUGH_DOOR
+ * range: THROUGH_DOOR runs the Q8(5.6) falloff (vc_main.c:668) and the rail
+ * camera sits well inside the 0.5-1.2 m band around the head (the settled
+ * HP0001 rail: 0.2-0.3 m — max rate 1433; the spring-in transit crosses
+ * the whole band), so the rail blends the watch target toward the head-look
+ * point every active tick (V46 B6-F2: the old stub pinned the position mix
+ * to the literal rate 0 and dropped the y/z terms entirely — a hard no-op
+ * for every nonzero rate).
+ *
+ * The engine derives cam_ang from the HEAD BONE matrix, then re-shapes it
+ * per the anim status in four switches (vc_main.c:1527-1680). The PoC has
+ * no head bone, so the mix models the two reachable statuses by cam_mv
+ * type (the PoC's anim-status proxy):
+ *   - THROUGH_DOOR: the door anims are per-map (HarryAnim 38+, harry.h:46)
+ *     = unlisted, so every switch takes its DEFAULT branch: vz >>= 1 (the
+ *     bone-less head has no roll -> 0), vy = PLAYER_CHARA().rotation.vy
+ *     (= VC_WORK.chara_eye_ang_y — vcSetSubjChara passes hr_p->rotation.vy
+ *     there, vc_util.c:144-147), and vx = Q12_MULT(vertical_angle,
+ *     Q12_ANGLE(252)) replaces the head pitch outright (vc_main.c:1663) —
+ *     the default path needs no head matrix at all, which is what makes
+ *     the verbatim port possible.
+ *   - SELF_VIEW: the PoC's standing-IDLE centered-head model is kept (the
+ *     head look == the far-watch direction, i.e. `new` == the current
+ *     watch target — the position terms are a no-op, documented). The full
+ *     IDLE-branch mix IS modelled where a head exists: the R2 self-view
+ *     path (r2_idle_yaw_correct + the headPitch-8deg+vertical/2 chain,
+ *     sh1_playback_selfview.c, V46-B6 verified). The vcam's road-SELF_VIEW
+ *     (a static spot Harry) would need the live head-bone pitch the vcam
+ *     runtime does not carry — registered as a modelling delta, NOT part
+ *     of B6-F2 (the standing vcam_convergence SELF_VIEW expectation — the
+ *     far-watch point — encodes this model).                            */
 static void vc_mix_self_view_effect_to_watch_tgt_pos(int32_t watch_tgt_pos[3], int16_t *watch_tgt_ang_z_p,
-                                                     int32_t effect_rate, VcWork *w_p) {
-    (void)w_p;
+                                                     int32_t effect_rate, int32_t cam_mv_type, VcWork *w_p) {
+    int32_t delta_x, delta_y, delta_z, dist_to_target, vertical_angle;
+    int32_t cam_ang_vx, cam_ang_vy, cam_ang_vz, new_x, new_y, new_z;
     if (effect_rate == 0) return;   /* every term below scales by effect_rate */
-    /* vc_main.c:1684-1692 — the rate-scaled approach toward the head-look
-     * target `new` (the PoC models the standing IDLE head: cam_ang = the
-     * far-watch direction, i.e. new == the current watch target -> no-op
-     * beyond the Z roll term, which also scales by the rate)          */
+    /* vc_main.c:1518-1682 — the anim-status chain, modelled per the block
+     * comment: the head roll (vz) is 0 in the PoC's bone-less head for both
+     * statuses, so the Z mix below relaxes the roll toward 0 (the same term
+     * the old stub ran — it is NOT part of the B6-F2 no-op)            */
+    cam_ang_vz = 0;                     /* head roll 0 (default: >>= 1, vc_main.c:1542) */
+    if (cam_mv_type == VC_MV_SELF_VIEW) {
+        /* the centered-head model: the position mix is the documented no-op
+         * (see the block comment); only the Z roll term runs             */
+        *watch_tgt_ang_z_p = vc_s16(*watch_tgt_ang_z_p +
+            vc_mul_fixed(vc_angle_normalize(cam_ang_vz - *watch_tgt_ang_z_p), effect_rate, VC_Q12_SHIFT));
+        return;
+    }
+    /* vc_main.c:1509-1516 — the current watch target relative to the camera */
+    delta_x = watch_tgt_pos[0] - w_p->cam_pos.vx;
+    delta_y = watch_tgt_pos[1] - w_p->cam_pos.vy;
+    delta_z = watch_tgt_pos[2] - w_p->cam_pos.vz;
+    dist_to_target = vc_ret_3d_length(delta_x, delta_y, delta_z);
+    vertical_angle = vc_ratan2(-delta_y, vc_ret_3d_length(delta_x, 0, delta_z));
+    if (vertical_angle > VC_ANGF(70.0f))  vertical_angle = VC_ANGF(70.0f);
+    if (vertical_angle < VC_ANGF(-70.0f)) vertical_angle = VC_ANGF(-70.0f);
+    /* `ratan2(delta_x, delta_z)` result unused (vc_main.c:1518) */
+    /* the unlisted-anim default branches (see the block comment above)   */
+    cam_ang_vy = w_p->chara_eye_ang_y;  /* PLAYER rotation (vc_main.c:1555)   */
+    cam_ang_vx = vc_q12_mult(vertical_angle, VC_ANGF(252.0f));   /* :1663 */
+    VC_LIMIT_RANGE(cam_ang_vx, VC_ANGF(-80.0f), VC_ANGF(80.0f)); /* :1682 */
+    /* vc_main.c:1684 — the Z roll mix (vz 0 -> relaxes the roll toward 0;
+     * the same term the old stub ran)                                     */
     *watch_tgt_ang_z_p = vc_s16(*watch_tgt_ang_z_p +
-        vc_mul_fixed(vc_angle_normalize(0 - *watch_tgt_ang_z_p), effect_rate, VC_Q12_SHIFT));
-    watch_tgt_pos[0] += vc_mul_fixed(w_p->cam_pos.vx - watch_tgt_pos[0], 0, VC_Q12_SHIFT);
+        vc_mul_fixed(vc_angle_normalize(cam_ang_vz - *watch_tgt_ang_z_p), effect_rate, VC_Q12_SHIFT));
+    /* vc_main.c:1686-1688 — `new`: dist_to_target along (vx, vy) from the
+     * camera, the head-look aim point                                    */
+    new_x = w_p->cam_pos.vx + vc_q12_mult(vc_cos(cam_ang_vx), vc_q12_mult(dist_to_target, vc_sin(cam_ang_vy)));
+    new_z = w_p->cam_pos.vz + vc_q12_mult(vc_cos(cam_ang_vx), vc_q12_mult(dist_to_target, vc_cos(cam_ang_vy)));
+    new_y = w_p->cam_pos.vy - vc_q12_mult(dist_to_target, vc_sin(cam_ang_vx));
+    /* vc_main.c:1690-1692 — the rate-scaled approach toward `new`        */
+    watch_tgt_pos[0] += vc_mul_fixed(new_x - watch_tgt_pos[0], effect_rate, VC_Q12_SHIFT);
+    watch_tgt_pos[1] += vc_mul_fixed(new_y - watch_tgt_pos[1], effect_rate, VC_Q12_SHIFT);
+    watch_tgt_pos[2] += vc_mul_fixed(new_z - watch_tgt_pos[2], effect_rate, VC_Q12_SHIFT);
 }
 /* vcAdjustWatchYLimitHighWhenFarView (vc_main.c:1817-1833, 0x800835E0) */
 static void vc_adjust_watch_y_limit_high_when_far_view(int32_t *watch_pos, const int32_t *cam_pos, int32_t sy) {
@@ -1514,7 +1575,8 @@ static void vc_auto_renewal_watch_tgt_pos_and_ang_z(VcWork *w_p, int32_t cam_mv_
     } else {
         w_p->watch_tgt_pos.vx = far_watch_pos[0]; w_p->watch_tgt_pos.vy = far_watch_pos[1]; w_p->watch_tgt_pos.vz = far_watch_pos[2];
     }
-    vc_mix_self_view_effect_to_watch_tgt_pos((int32_t *)&w_p->watch_tgt_pos, &w_p->watch_tgt_ang_z, self_view_eff_rate, w_p);
+    vc_mix_self_view_effect_to_watch_tgt_pos((int32_t *)&w_p->watch_tgt_pos, &w_p->watch_tgt_ang_z,
+                                             self_view_eff_rate, cam_mv_type, w_p);
     if (w_p->watch_tgt_pos.vy > w_p->watch_tgt_max_y) w_p->watch_tgt_pos.vy = w_p->watch_tgt_max_y;
 }
 

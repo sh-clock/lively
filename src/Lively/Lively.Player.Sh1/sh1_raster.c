@@ -294,7 +294,7 @@ static inline int quantize8(int c, int dither, int x, int y) {
 /* W94-A (item 3): the E-10-1 TOP-LEFT coverage test, shared by the four
  * legacy fx blitters (fx_blit_gouraud_tri / fx_blit_sprite_quad /
  * fx_blit_water_quad / fx_blit_wsheet_q4).  VERBATIM the W79 particle
- * form (fire_blit_tri:1737-1762 / rain_blit_splash_tri:1523-1541 — the
+ * form (fire_blit_tri:1767-1792 / rain_blit_splash_tri:1553-1571 — the
  * same tie-break tuple, canonicalization first) = the GPU's own span
  * rule for integer-corner triangles: swanstation MakePolyXFP's
  * (1 - 2^-21) bias + GetPolyXFP_Int's >>32 + DrawSpan's half-open
@@ -1141,8 +1141,11 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
 /*     320 width, outer edge color0 = shade>>4, inner edge color1 =     */
 /*     shade>>5 (forced 255 at full shade) — Screen_BlackBorderDraw.    */
 /*   - the fade = ONE semi-transparent TILE (code 0x62 = TILE+STP,      */
-/*     fade.c:25-28 D_800A8E74) at 2x screen size (-320,-224,640,448 —  */
-/*     it covers any draw-env offset), color = Q12_TO_Q8(progress),     */
+/*     fade.c:25-28 D_800A8E74) at 2x screen size (-320,-240,640,480 —  */
+/*     {-SCREEN_WIDTH, -FADE_TILE_HEIGHT, SCREEN_WIDTH*2,               */
+/*     FADE_TILE_HEIGHT*2}, FADE_TILE_HEIGHT = SCREEN_HEIGHT = 240       */
+/*     (fade.c:12-16); it covers any draw-env offset), color =          */
+/*     Q12_TO_Q8(progress),                                             */
 /*     under SetDrawMode(dr,0,1,32|64): WHITE fade = tpage 32 = ABR-1   */
 /*     ADDITIVE (B+F), BLACK fade = tpage 64 = ABR-2 SUBTRACTIVE (B-F)  */
 /*     — Screen_FadeDrawModeSet (fade.c:33-43).                         */
@@ -1568,11 +1571,23 @@ static void cut_border_row(Frame *fb, int y, int y0, int y1,
  *  (live_draw_overlay = the bucket-6 analog). The geometry is the
  *  verbatim draw-env lattice (-160..160 x -112..112, center origin):
  *  the PoC's native 320x224 framebuffer maps 1:1; other sizes scale
- *  proportionally (the resampler's own discipline). */
-void sh1_cutscene_ui_draw(Frame *fb)
+ *  proportionally (the resampler's own discipline).
+ *  V46-B7-1: `dither` gates the BORDER bars only — it is the renderer's
+ *  DTE-bit stand-in (the --no-dither opt-out; the engine's DR_MODE ships
+ *  dtd=1 and a gouraud POLY_G4 dithers iff DTE is on — swanstation
+ *  gpu_sw_backend.cpp:31 dithering_enable = IsDitheringEnabled() &&
+ *  draw_mode.dither_enable; gpu_types.h:92-93 Polygon+shading -> true).
+ *  The fade TILE below NEVER dithers: PS1 RECTANGLES are always
+ *  dither-disabled (gpu_types.h:98-100 Rectangle -> false; the SW backend
+ *  hardcodes the ShadePixel dithering template param off for rectangles,
+ *  gpu_sw_backend.cpp:246) — with dithering off the LUT entry is [2][3]
+ *  and DITHER_MATRIX[2][3] = 0, so the hardware fade F5 is the CLEAN
+ *  color>>3 (no 4x4 pattern) before the ABR-1/ABR-2 blend. The dtd=1 in
+ *  both DR_MODEs (0xE1000240) is only the global gate; the
+ *  per-primitive-type veto wins for the TILE. */
+void sh1_cutscene_ui_draw(Frame *fb, int dither)
 {
     if (!fb || !fb->rgb || fb->w < 1 || fb->h < 1) return;
-    int dither = 1;   /* both DR_MODEs ship dtd=1 (0xE1000240) */
     if (g_CutUiDraw.borderActive) {
         /* draw-env y -> fb row: row = y + 112, scaled to the fb height */
         int top0 = 0, top1 = 0, bot0 = 0, bot1 = 0;
@@ -1606,10 +1621,13 @@ void sh1_cutscene_ui_draw(Frame *fb)
          * additive (B+F clamp 31), BLACK = ABR-2 subtractive (B-F clamp
          * 0) — Screen_FadeDrawModeSet's tpage 32/64. The 2x TILE rect
          * (fade.c:25-28) only exists to cover any draw offset; the PoC
-         * draws the screen rect. */
+         * draws the screen rect.
+         * B7-1: the TILE is a RECTANGLE — never dithered on hardware
+         * (dither arg 0 == the LUT's clean [2][3] entry), whatever the
+         * DR_MODE's dtd bit and the renderer flag say. */
         for (int y = 0; y < fb->h; y++) for (int x = 0; x < fb->w; x++) {
             uint8_t *p = fb->rgb + ((size_t)y * fb->w + x) * 3;
-            int f5 = quantize8((int)g_CutUiDraw.fadeColor8, dither, x, y) >> 3;
+            int f5 = quantize8((int)g_CutUiDraw.fadeColor8, 0, x, y) >> 3;
             if (g_CutUiDraw.fadeWhite) {
                 int r5 = (p[0] >> 3) + f5; if (r5 > 31) r5 = 31;
                 int g5 = (p[1] >> 3) + f5; if (g5 > 31) g5 = 31;
@@ -1627,4 +1645,8 @@ void sh1_cutscene_ui_draw(Frame *fb)
             }
         }
     }
+    /* W99 (mapmsg): the map message — the engine draws border UNDER fade
+     * UNDER TEXT, after the 3D OT walk (text_draw.c:1154's own layering
+     * note); the glyph pass writes the FONT16 atlas over everything. */
+    sh1_mapmsg_draw_fb(fb->w, fb->h, fb->rgb);
 }

@@ -82,7 +82,9 @@ static Quat quat_slerp(Quat a, Quat b, float t) {
     }
     if (cosHalf >= 1.0) return a; /* identical */
     double sqrSinHalf = 1.0 - cosHalf * cosHalf;
-    if (sqrSinHalf <= 1e-12) {   /* three.js Number.EPSILON branch: lerp */
+    /* three.js r170: the lerp branch fires at o <= Number.EPSILON
+     * (= DBL_EPSILON = 2.220446049250313e-16), not 1e-12 (V46 O1-a) */
+    if (sqrSinHalf <= 2.2204460492503131e-16) {
         Quat r;
         float s = 1.0f - t;
         r.x = s * a.x + t * target.x;
@@ -102,6 +104,10 @@ static Quat quat_slerp(Quat a, Quat b, float t) {
     r.w = (float)((double)a.w * ratioA + (double)target.w * ratioB);
     return r;
 }
+
+/* V46 K1-F3: the Shepperd basis->quat conversion, factored out of
+ * quat_from_lookat below (body follows the lookat builder). */
+static Quat quat_from_basis(v3 x, v3 y, v3 z);
 
 /* three.js Matrix4.lookAt(eye, target, up=(0,1,0)) -> camera MODEL
  * quaternion (z = normalize(eye-target), x = norm(cross(up,z)),
@@ -123,7 +129,13 @@ static Quat quat_from_lookat(v3 eye, v3 target) {
     x = v3_norm(x);
     v3 y = v3_cross(z, x);
 
-    /* rotation matrix with columns x|y|z -> quaternion (Shepperd) */
+    return quat_from_basis(x, y, z);
+}
+
+/* rotation matrix with columns x|y|z -> quaternion (Shepperd) — factored
+ * from quat_from_lookat (V46 K1-F3): the r2view noised-basis pose needs
+ * the conversion on a directly-supplied basis. */
+static Quat quat_from_basis(v3 x, v3 y, v3 z) {
     float m00 = x.x, m10 = x.y, m20 = x.z;   /* column 0 */
     float m01 = y.x, m11 = y.y, m21 = y.z;   /* column 1 */
     float m02 = z.x, m12 = z.y, m22 = z.z;   /* column 2 */

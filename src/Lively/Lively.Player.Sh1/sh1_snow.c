@@ -195,7 +195,9 @@ static float snow_gnd_at(const Scene *sc, float px, float pz,
         for (int k = 0; k + 2 < it->icount; k += 3) {
             float y = snow_gnd_tri_at(sc, it, k, px, pz);
             if (y == SNOW_GND_NOHIT) continue;
-            if (y < lo || y > hi) continue;
+            /* V46 (M1-b): total band test — NaN/Inf triangle heights
+             * (hostile GLB) pass every < comparison above; reject them */
+            if (!(y >= lo && y <= hi)) continue;
             if (best == SNOW_GND_NOHIT || y > best) best = y;
         }
     }
@@ -241,6 +243,7 @@ static void snow_ground_build(Snow *S, const CamTrack *trk) {
         if (!isfinite(T) || T <= 0) T = 8.0;
         int nSmp = 512;
         smp = (int *)malloc(sizeof(int) * (size_t)nSmp);
+        if (!smp) return;   /* w10 OOM guard — same as the LINE branch :265 */
         for (int i = 0; i < nSmp; i++) {
             double t = T * (double)i / (double)(nSmp - 1);
             TrackEv ev = camtrack_eval(trk, t);
@@ -332,6 +335,7 @@ static void snow_ground_build(Snow *S, const CamTrack *trk) {
     if (S->gnx < 1 || S->gnz < 1 || (long)S->gnx * S->gnz > 4l * 1024 * 1024)
         return;                                             /* sanity     */
     S->gh = (int16_t *)malloc(sizeof(int16_t) * (size_t)S->gnx * S->gnz);
+    if (!S->gh) { S->gnx = S->gnz = 0; return; }   /* OOM: no ground grid */
     for (long i = 0; i < (long)S->gnx * S->gnz; i++) S->gh[i] = SNOW_GND_NODATA;
 
     for (int i = 0; i < sc->itemCount; i++) {
@@ -370,7 +374,9 @@ static void snow_ground_build(Snow *S, const CamTrack *trk) {
                     float pz = minz + (cz + 0.5f) * SNOW_GND_CELL;
                     float y = snow_gnd_tri_at(sc, it, k, px, pz);
                     if (y == SNOW_GND_NOHIT) continue;
-                    if (y < lo || y > hi) continue;
+                    /* V46 (M1-b): total band test (see snow_gnd_at) —
+                     * rejects NaN BEFORE the lrintf domain error */
+                    if (!(y >= lo && y <= hi)) continue;
                     int h = (int)lrintf(y * 256.0f);
                     if (h < -32767 || h > 32767) continue;
                     int16_t *cell = &S->gh[cz * S->gnx + cx];
@@ -386,6 +392,7 @@ static void snow_ground_build(Snow *S, const CamTrack *trk) {
      * flake BELOW a nearby surface.                                      */
     int16_t *src = (int16_t *)malloc(sizeof(int16_t) *
                                      (size_t)S->gnx * S->gnz);
+    if (!src) return;   /* OOM: keep the undilated grid (seams only) */
     memcpy(src, S->gh, sizeof(int16_t) * (size_t)S->gnx * S->gnz);
     for (int cz = 0; cz < S->gnz; cz++) {
         for (int cx = 0; cx < S->gnx; cx++) {

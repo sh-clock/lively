@@ -1461,13 +1461,23 @@ static void rain_blit_streak(Frame *fb, const RainFlakeDraw *rd,
     for (int s = 0; s < len; s++) {
         int px = rd->x0 + (dx * s) / len;
         int py = rd->y0 + (dy * s) / len;
-        /* v43 E-11-5: the quad's texel rows run v=112 (tail edge) .. v=128
-         * (head edge) — the len covered pixels sample at their CENTERS:
-         * v = 112 + 16*(s+0.5)/len -> sprite row (16*s+8)/len, i.e.
-         * (s*32+16)/(2*len). The s=len HEAD pixel (center on the v=128
-         * edge) lies outside the quad and is never drawn (top-left fill
-         * rule; engine particle.c:2846 streak / :3088 drip setUV4).      */
-        int v = (s * 32 + 16) / (2 * len);
+        /* v46-B7-2: the quad's texel rows run v=112 (tail edge) .. v=128
+         * (head edge) — the GPU evaluates UV at the INTEGER pixel
+         * position with the constant +0.5-TEXEL accumulator bias
+         * (swanstation gpu_sw_backend.cpp:491-492 ig.u = (u<<12)+2048 at
+         * the core vertex, :389-393 the >>24 truncating readout), so the
+         * covered pixel s (integer offset from the tail along the major
+         * axis; the s=len HEAD pixel is excluded by the top-left fill
+         * rule) samples sprite row floor(112 + 16*s/len + 0.5) - 112 =
+         * floor(16*s/len + 0.5) = (s*32 + len)/(2*len) — the v21 DDA's
+         * own rule (the +2048 Q12 init bias, sh1_raster.c). The old
+         * pixel-center form (s*32+16)/(2*len) = floor(16*s/len + 8/len)
+         * matched ONLY at len=16 (8/len == 0.5); for every other projected
+         * length it sat one sprite row further down the 16-step CLUT
+         * gradient (len=8: rows {1,3,..,15} vs the GPU's {0,2,..,14}).
+         * Engine UVs: particle.c:2846 streak / :3088 drip setUV4(10,112,
+         * 10,128, 13,112, 13,128).                                        */
+        int v = (s * 32 + len) / (2 * len);
         if (v < 0) v = 0;
         if (v > 15) v = 15;
         if (py < 0 || py >= fb->h) continue;
@@ -1585,8 +1595,19 @@ static void rain_blit_splash_tri(Frame *fb,
             if (w2 == 0 && (y1 > y0 || (y1 == y0 && x1 < x0))) continue;
             int64_t numU = (int64_t)w0 * u0 + (int64_t)w1 * u1 + (int64_t)w2 * u2;
             int64_t numV = (int64_t)w0 * v0 + (int64_t)w1 * v1 + (int64_t)w2 * v2;
-            int u = (int)(numU / area);
-            int v = (int)(numV / area);
+            /* v46-B7-3: the GPU's +0.5-TEXEL accumulator bias — the DDA
+             * carries (u<<12)+2048 from the core vertex (gpu_sw_backend.
+             * cpp:491-492) and reads it back truncated (:389-393), so the
+             * hardware texel is floor(exact_plane + 0.5), the round-half-up
+             * of the barycentric plane below (all terms non-negative after
+             * the canonicalization, so numU/area truncation == floor).
+             * The old numU/area read one texel lower on every covered
+             * pixel whose exact plane value had frac < 0.5 — a
+             * systematic half-texel sampling shift on the 16x16 splash
+             * diamond (particle.c:2977 setUV4(16,112,16,127,31,112,31,
+             * 127)). */
+            int u = (int)((numU * 2 + area) / (2 * area));
+            int v = (int)((numV * 2 + area) / (2 * area));
             if (u < 0) u = 0;
             if (u > 15) u = 15;
             if (v < 0) v = 0;
@@ -1806,8 +1827,13 @@ static void fire_blit_tri(Frame *fb, const FireDraw *fd,
             if (w2 == 0 && (y1 > y0 || (y1 == y0 && x1 < x0))) continue;
             int64_t numU = (int64_t)w0 * u0 + (int64_t)w1 * u1 + (int64_t)w2 * u2;
             int64_t numV = (int64_t)w0 * v0 + (int64_t)w1 * v1 + (int64_t)w2 * v2;
-            int u = (int)(numU / area);
-            int v = (int)(numV / area);
+            /* v46-B7-3: the same +0.5-TEXEL DDA bias as the splash —
+             * the hardware texel is floor(exact_plane + 0.5) (the (u<<12)+
+             * 2048 accumulator init, gpu_sw_backend.cpp:491-492, read back
+             * truncated :389-393); the sheet cells (fire 64x64 tiers,
+             * glass/acid/smoke grids) sampled a half texel low before. */
+            int u = (int)((numU * 2 + area) / (2 * area));
+            int v = (int)((numV * 2 + area) / (2 * area));
             if (u < 0 || u >= sheetW || v < 0 || v >= sheetH) continue;
             size_t pi = (size_t)y * fb->w + x;
             int idx;

@@ -531,9 +531,12 @@ static void anm_blend_ease_out(AnmModel *model, const Sh1Anm *anmHdr,
 /* Player_VariableAnimDurationGet (player_control.c:344-483) — the PoC   */
 /* has no controller/savegame, so duration holds that function's own      */
 /* NEUTRAL branch (no stick, no grab, full health): WalkForward          */
-/* Q12(22.0f) (player_control.c:427), RunForward Q12(32.0f) (:451),       */
+/* Q12(22.0f) (player_control.c:427), RunForward Q12(30.0f) (:450),      */
 /* WalkBackward Q12(23.0f) (:465), IdleExhausted the fresh exhaustion    */
 /* timer, engine 30 kf/s — the documented substitution, values cited.    */
+/* W99 re-audit F3: RunForward's neutral is 30.0 (the :449-450 no-stick  */
+/* branch), not 32.0 (:441 is the stick-HELD branch) — corrected with    */
+/* the citation.                                                          */
 /* ==================================================================== */
 #define HA_Still 0
 #define HA_TransitionToStill 1
@@ -577,7 +580,7 @@ static AnmInfo HARRY_BASE_ANIM_INFOS[110] = {
     { anm_blend_linear, ANIM_STATUS(HA_WalkForward,             false), 0, ANIM_STATUS(HA_WalkForward,             true),  ANM_Q12(50.0f), ANM_NO_VALUE, 1   },
     { anm_play_loop,    ANIM_STATUS(HA_WalkForward,             true),  1, ANM_NO_VALUE,                                      ANM_Q12(22.0f), 1,           23  },
     { anm_blend_linear, ANIM_STATUS(HA_RunForward,              false), 0, ANIM_STATUS(HA_RunForward,              true),  ANM_Q12(20.0f), ANM_NO_VALUE, 26  },
-    { anm_play_loop,    ANIM_STATUS(HA_RunForward,              true),  1, ANM_NO_VALUE,                                      ANM_Q12(32.0f), 26,          45  },
+    { anm_play_loop,    ANIM_STATUS(HA_RunForward,              true),  1, ANM_NO_VALUE,                                      ANM_Q12(30.0f), 26,          45  },
     { anm_blend_linear, ANIM_STATUS(HA_WalkBackward,            false), 0, ANIM_STATUS(HA_WalkBackward,            true),  ANM_Q12(20.0f), ANM_NO_VALUE, 46  },
     { anm_play_loop,    ANIM_STATUS(HA_WalkBackward,            true),  1, ANM_NO_VALUE,                                      ANM_Q12(23.0f), 46,          69  },
     { anm_blend_linear, ANIM_STATUS(HA_SidestepLeft,            false), 0, ANIM_STATUS(HA_SidestepLeft,            true),  ANM_Q12(50.0f), ANM_NO_VALUE, 70  },
@@ -787,10 +790,14 @@ static FILE        *g_anmDump = NULL;
 
 /* the drivers' own 4-char DMS names (Dms_CharacterTransformGet callers,
  * map0_s00_2.c:229 "HERO" etc.) -> the CHARA_FILE_INFOS chara names
- * (chara_file_infos.c:9/:19/:34/:36/:42) */
+ * (chara_file_infos.c:9/:19/:34/:36/:42). V46-V: the corpus's own
+ * Alessa spellings join the map — the 44 staged rosters name her
+ * ARSI (AMUSE2/AMUSE2B/LAST12/LOOKAR), ARIS (DWSTWY) and ALES
+ * (HALLWAY) and NEVER use the "AR" ILM stem itself. */
 static const struct { const char *dms; const char *chara; } ANM_DMS_NAMES[] = {
     { "HERO", "Harry" }, { "CHRY", "Cheryl" }, { "SRL",  "Cheryl" },
     { "CYBL", "Cybil" }, { "ALES", "Alessa" }, { "AR",   "Alessa" },
+    { "ARSI", "Alessa" }, { "ARIS", "Alessa" },
     { "LISA", "Lisa" },
     { NULL, NULL }
 };
@@ -799,6 +806,33 @@ static const struct { const char *name; int id; } ANM_CHARA_IDS[] = {
     { "Harry", 1 }, { "Creeper", 11 }, { "Cheryl", 28 }, { "Alessa", 34 },
     { NULL, 0 }
 };
+/* the staged chara-GLB ILM STEMS (chara_file_infos.c:9 Harry
+ * FILE_CHARA_HERO_ILM, :19 Creeper FILE_CHARA_COC_ILM, :34 Cheryl
+ * FILE_CHARA_SRL_ILM, :42 Alessa FILE_CHARA_AR_ILM) — the fetched-GLB
+ * subset's glbs_chara/<STEM>.glb file names */
+static const struct { const char *chara; const char *stem; } ANM_CHARA_STEMS[] = {
+    { "Harry", "HERO" }, { "Creeper", "COC" }, { "Cheryl", "SRL" },
+    { "Alessa", "AR" }, { NULL, NULL }
+};
+
+/* V46-V (A2 M-3 / A1 F4): the DMS-roster auto-actor's name resolution —
+ * the drivers' own 4-char DMS name -> the STAGED chara-GLB stem.
+ * ANM_DMS_NAMES pairs the DMS name to the chara, ANM_CHARA_STEMS to the
+ * ILM stem; the corpus rosters never use the stems themselves for the
+ * non-Harry charas (Alessa is ARSI/ARIS/ALES, never "AR"), so probing
+ * glbs_chara/<DMS-NAME>.glb by direct name alone left AR/SRL/COC
+ * unreachable (HALLWAY.DMS's ALES was silently skipped). Returns NULL
+ * when the DMS name has no map entry or the chara has no staged stem
+ * (the light/helper names, the unripped charas — Lisa, Cybil...). */
+const char *sh1_anm_dms_glb_stem(const char *dmsName) {
+    for (int t = 0; ANM_DMS_NAMES[t].dms; t++)
+        if (!strncmp(dmsName, ANM_DMS_NAMES[t].dms, 4))
+            for (int s = 0; ANM_CHARA_STEMS[s].chara; s++)
+                if (!strcmp(ANM_DMS_NAMES[t].chara,
+                            ANM_CHARA_STEMS[s].chara))
+                    return ANM_CHARA_STEMS[s].stem;
+    return NULL;
+}
 
 /* ==================================================================== */
 /* the chara GLB skin parse — a parallel walk of the SAME node graph the  */
@@ -1043,6 +1077,26 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
                 }
             }
         }
+        /* V46-F1 (A1-F2): the count-mismatch gate — the vertex loop below
+         * reads acc_get(&jv, i, 0) at every POSITION index, but
+         * glb_accessor's bounds formula (V45 B-2, sh1_scene.c:2383-2389)
+         * only validates the accessor's OWN count: a JOINTS_0 count <
+         * POSITION count reads past the accessor span (and past the
+         * whole heap buffer when the bufferView sits at the BIN tail —
+         * the pre-fix ASAN heap-buffer-overflow at the old sh1_anm.c:995
+         * <- sh1_scene.c:2407). The pv/uv count gate one block up is the
+         * mirror; a mismatch skips the primitive (reject/fallback, never
+         * a crash). V46-V-anm (the W98 merge): kept as the branch's own
+         * skip form — REFUSE (W98-B's B2-F12 discipline for the
+         * missing-attribute case) would trip sh1_main's fatal
+         * ci < 0 exit 1 at boot; the skip keeps the chara's remaining
+         * primitives parsing/binding/rendering (RC=0, the graceful
+         * gate). */
+        if (jv.count != pv.count) {
+            fprintf(stderr, "chara %s: primitive %d JOINTS_0 count %d != "
+                    "POSITION count %d\n", path, p, jv.count, pv.count);
+            continue;
+        }
         int haveNrm = (nrmAcc >= 0 && glb_accessor(g, nrmAcc, &nv) &&
                        nv.count == pv.count && nv.comps == 3);
         if ((size_t)(n + pv.count) > cap) {
@@ -1204,10 +1258,13 @@ static void anm_inst_skin_write(const AnmCharaInst *inst) {
      * (spec 5.24.3), translation at flat[12],[13],[14], row r at
      * flat[r], flat[r+4], flat[r+8], flat[r+12]. The emitted GLBs are
      * re-encoded to this layout (ilm2gltf.py W97); the legacy pre-W97
-     * row-major files (translation at flat[3,7,11]) are detected by the
-     * pure-translation bind invariant below and read the old way for
-     * one release (the committed corpus is re-emitted with this change,
-     * the tolerance only covers user-held old files). */
+     * row-major files (translation at flat[3,7,11]) are detected at
+     * PARSE time — the pure-translation bind invariant in
+     * sh1anm_skin_parse above — and their bytes transposed IN PLACE to
+     * this spec layout there, so this write reads ONE layout for every
+     * file, old or new (the committed corpus is re-emitted with this
+     * change; the parse-time tolerance only covers user-held old
+     * files). */
     for (int v = 0; v < c->vertCount; v++) {
         int b = c->joint[v];
         if (b < 0 || b >= remaining || !have[b]) continue;
@@ -1427,7 +1484,17 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
      * stateStep-3+ leader form): the Idle anim plays FROM keyframe 94,
      * i.e. kfStart 94 .. the file's keyframeCount-1 (the Idle range's
      * end is not in the rip's data; 30 kf/s = the common Still/Idle
-     * rate, HARRY_BASE_ANIM_INFOS rows 1/11-14). Override: --anm-kf. */
+     * rate, HARRY_BASE_ANIM_INFOS rows 1/11-14). V46-F1: the seed is
+     * only legal when the file HAS keyframes past it - the engine's
+     * own law never drives PlayLoop with start > end (Chara_Load sets
+     * NO range at all, spawn.c:13-21 - every range is the chara's own
+     * s_AnimInfo table row; the one recovered count-bound is
+     * CLAMP(keyframeIdx, 0, keyframeCount-1), dms.c:316), so an ANM
+     * shorter than the seed (SRL.ANM, 56 kf) falls back to the
+     * count-derived full range 0..keyframeCount-1 instead of the
+     * inverted 94..55 (negative duration -> the PlayLoop wrap loops
+     * overflow int32 -> garbage kf -> anm_frame_data OOB -> SEGV).
+     * Override: --anm-kf. */
     c->lowerStatus = c->isPlayer
         ? ANIM_STATUS(HA_WalkForward, false) : -1;
     c->upperStatus = c->lowerStatus;
@@ -1442,16 +1509,44 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
     c->kfInfo.startKeyframeIdx = 0;
     c->kfInfo.endKeyframeIdx = 0;
     if (c->hasAnm && !c->isPlayer) {
-        c->kfStart = 94;
         c->kfEnd = c->anm.keyframeCount - 1;
+        if (c->kfEnd >= 94) {
+            c->kfStart = 94;    /* the Creeper Idle seed (creeper.c:69) */
+        } else {
+            /* shorter than the seed: the count-derived full range (the
+             * engine's own kf bound, dms.c:316) - never an inverted
+             * start > end range */
+            c->kfStart = 0;
+            printf("[anm-chara] %s: %d kf < the Creeper Idle seed 94 - "
+                   "defaulting the NPC range to 0..%d (the ANM's own "
+                   "count)\n", glbPath, c->anm.keyframeCount, c->kfEnd);
+        }
         c->kfInfo.startKeyframeIdx = (int16_t)c->kfStart;
         c->kfInfo.endKeyframeIdx = (int16_t)c->kfEnd;
     }
 
-    /* the per-instance setup + the merges */
+    /* the per-instance setup + the merges
+     *
+     * W99 re-audit F1 (CRITICAL): the cap clamp can yield instances == 0
+     * when all ANM_MAX_INSTANCES slots are full (e.g. --chara-count 16
+     * then a second --chara, or the spawn census filling 16 then one
+     * more auto-actor). The old form continued into the merge/bind code
+     * with firstInst == ANM_MAX_INSTANCES — g_anmInsts[16] is one PAST
+     * the array, and the sanity reads inst->c from that garbage slot
+     * (a wild pointer). Refuse the add BEFORE firstInst is ever used:
+     * the engine's own actor slots are structurally bounded the same
+     * way, so an exhaustion refusal (not a silent skip, not a wild
+     * deref) is the faithful shape. */
     if (instances < 1) instances = 1;
     if (instances > ANM_MAX_INSTANCES - g_anmInstCount)
         instances = ANM_MAX_INSTANCES - g_anmInstCount;
+    if (instances < 1) {
+        fprintf(stderr, "chara %s: the %d instance slots are all in use — "
+                "refusing the add (the engine's own actor slots are "
+                "bounded the same way; drop a --chara-count or a chara)\n",
+                glbPath, ANM_MAX_INSTANCES);
+        return -1;
+    }
     int firstInst = g_anmInstCount;
     for (int i = 0; i < instances; i++) {
         AnmCharaInst *inst = &g_anmInsts[g_anmInstCount++];
@@ -1509,11 +1604,19 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
         inst->sceneVerts = dst->verts;
     }
     if (getenv("FOGPOC_CHARA_TRACE")) {
-        for (int i = dst->itemCount - 8; i < dst->itemCount; i++) {
+        /* V46-F1 (A1-F3): a merged scene with fewer than 8 items made
+         * itemCount-8 NEGATIVE — dst->item[negative] read BEFORE the
+         * array (ASAN SEGV at the it->name fetch, the old :1424).
+         * Clamp the window start at 0 (the last-8 intent unchanged). */
+        int traceFirst = dst->itemCount > 8 ? dst->itemCount - 8 : 0;
+        for (int i = traceFirst; i < dst->itemCount; i++) {
             DrawItem *it = &dst->item[i];
+            /* v46 (A1-F5): the last field prints sizeof(it->model) (the
+             * mat4 byte size, a constant 64) — DrawItem has no 'mode'
+             * field; the old 'mode %d' label was a leftover. */
             fprintf(stderr, "[chara-item] %d '%s' vbase %d vcount %d ibase %d "
                     "icount %d matIdx %d buffer %d nbMerged %d bb %d "
-                    "mode %d\n",
+                    "modelBytes %d\n",
                     i, it->name[0] ? it->name : "?", it->vbase, it->vcount,
                     it->ibase, it->icount, it->matIdx, it->buffer,
                     it->nbMerged, it->isBillboard, (int)sizeof(it->model));
