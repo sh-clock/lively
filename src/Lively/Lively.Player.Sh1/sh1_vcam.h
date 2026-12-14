@@ -233,6 +233,18 @@ enum {
 };
 
 /* ---- the engine-side API (sh1_vcam.c) -------------------------------- */
+/* W102 A5 (the remains #5c fix): the engine's g_DeltaTime is recomputed
+ *  per MainLoop frame from the v-blank counter (game_main.c:287
+ *  `vCount = MIN(GsGetVcount(), H_BLANKS_PER_FRAME_MIN)` then :291-292
+ *  `g_DeltaTime = Q12_MULT(vCount, H_BLANKS_Q12_TO_SEC_SCALE)`). The two
+ *  reachable values on the 30 Hz lockstep: the whole interval-2 tick
+ *  (526 hblanks -> 136) and the V_BLANKS_MAX stall frame (1052 hblanks
+ *  capped -> 273 — the single 2-tick catch-up update; the paused states
+ *  carry 0, game_sys_states.c:118, modeled by NOT ticking). Consumers
+ *  pass the tick's own value into vcam_tick().                            */
+#define VCAM_DT_Q12_TICK   136   /**< Q12(1/30 s): 526*1063>>12             */
+#define VCAM_DT_Q12_STALL  273   /**< Q12(1052 hblanks): the stall frame     */
+
 /** Resolve one VC_CAM_MV_TYPE name ("VC_MV_CHASE" ...) or -1. */
 int vc_cam_mv_type_from_name(const char *s);
 

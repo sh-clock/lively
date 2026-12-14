@@ -247,7 +247,28 @@ static int32_t vc_vector2_mag(int32_t x, int32_t z) {
 }
 
 /* ---- the engine globals the camera reads (game.h / screen/data.h) ----- */
-static int32_t g_vc_delta_time = 136;     /* g_DeltaTime at interval 2 (vCount 526 * 1063 >> 12, game_main.c:289) */
+/* W102 A5 (the remains #5c fix): g_DeltaTime is VARIABLE in the engine —
+ * recomputed every MainLoop frame from the v-blank counter
+ * (game_main.c:287 `vCount = MIN(GsGetVcount(), H_BLANKS_PER_FRAME_MIN)`
+ * (the 1052 hblank cap), then :291-292 `g_DeltaTime = Q12_MULT(vCount,
+ * H_BLANKS_Q12_TO_SEC_SCALE)` — 526*1063>>12 = 136 on a whole interval-2
+ * tick, 1052*1063>>12 = 273 on the V_BLANKS_MAX stall frame, 0 on the
+ * paused states, game_sys_states.c:118). The PoC's --vcam used the fixed
+ * 136 on EVERY tick — including the 2-tick stall frames the v43 (E-09-4)
+ * law already models for every particle family (snow_sync_live_stall's
+ * dt 273, sh1_rain.c:800-801; fire/smoke/acid/glass/drool the same) — so
+ * the camera integrated HALF the engine's dt while the playback and the
+ * particles advanced the full 2 tick-times. vcam_tick now takes the
+ * frame's dtQ12 (the "update delta time" step, game_main.c:291) and every
+ * integration below (the spring follow, the angle smoothing, the mv/ang
+ * speed derivation, the through-door timer) reads the global it sets:
+ * ONE vcExecCamera with dt 273 on a stall frame — exactly the engine's
+ * single stall update.                                          */
+/* (sh1_vcam.h exports the same two values as VCAM_DT_Q12_TICK/STALL for
+ * the callers; the internal names keep the section-A style) */
+#define VC_DT_Q12_TICK   VCAM_DT_Q12_TICK
+#define VC_DT_Q12_STALL  VCAM_DT_Q12_STALL
+static int32_t g_vc_delta_time = VC_DT_Q12_TICK;
 static int32_t g_vc_screen_width = 320;   /* g_GameWork.gsScreenWidth (SCREEN_WIDTH, data.h:11) */
 static int32_t g_vc_screen_height = 224;  /* g_GameWork.gsScreenHeight (FRAMEBUFFER_HEIGHT_PROGRESSIVE NTSC, draw.c:35) */
 #define VC_SCREEN_GEOM_DIST  g_vc_screen_height   /* SCREEN_GEOM_DIST (data.h:49, NTSC) */
@@ -1911,6 +1932,10 @@ struct Sh1Vcam {
      * railWalk m/s walks Harry straight on from the door pose            */
     int      doorRail;           /* the boot armed the rail                        */
     int      doorRailWalk;       /* --door-rail-walk V * 1000 (m/s)                */
+    int32_t  railWalkT;          /* W102 A5: the walk's accumulated g_DeltaTime
+                                 * (integer-exact — the sum of the per-tick dts;
+                                 * a stall tick adds its full 273, like the
+                                 * engine's own per-update player movement)   */
     v3       doorFwd;            /* the door facing (GLB), for the walk           */
     int32_t  farWatchRate;       /* the last vcRetFarWatchRate (Q12)              */
     int32_t  camMvNow;           /* the last vcRetCurCamMvType (THROUGH_DOOR live) */
@@ -2026,6 +2051,8 @@ void vcam_boot(Sh1Vcam *V, const VcRoadData *roads, const v3 *harryGlb, const v3
     g_vc_extra_view_ctrl = 0;
     g_vc_view_button_held = 0;
     vc_self_view_timer = 0;
+    g_vc_delta_time = VC_DT_Q12_TICK;   /* W102 A5: fresh-session re-arm (a
+     * prior session's stall frame must not leak its 273 into tick 0) */
     vc_init_system(roads);
     vc_start_camera_system();
     /* Harry in the decomp frame (ipd2gltf axis map (x, -y, -z))       */
@@ -2182,8 +2209,16 @@ CamPose vcam_tick_pose(Sh1Vcam *V, v3 feetGlb, v3 fwdGlb) {
 
 /* resolve this tick's Harry from the mode: the static --vcam-harry spot
  * or the camdat track pose (the walk path; facing = the track's look)   */
-CamPose vcam_tick(Sh1Vcam *V, const CamTrack *track, double t) {
+/* W102 A5: dtQ12 = this frame's g_DeltaTime (game_main.c:291 — the
+ * "update delta time" step runs before the game update): VC_DT_Q12_TICK
+ * on a whole interval-2 tick, VC_DT_Q12_STALL on the V_BLANKS_MAX stall
+ * frame (the single 2-tick catch-up update). Set BEFORE vcExecCamera
+ * runs; every integration in section C/D reads the global. The paused
+ * dt=0 frames are modeled by NOT ticking (the v20 lockstep held pose —
+ * the engine renders nothing between its game updates).                 */
+CamPose vcam_tick(Sh1Vcam *V, const CamTrack *track, double t, int32_t dtQ12) {
     v3 feet, fwd;
+    g_vc_delta_time = dtQ12;
     if (V->hasStatic) {
         feet = V->harryGlb;
         if (V->hasFace) {
@@ -2193,10 +2228,18 @@ CamPose vcam_tick(Sh1Vcam *V, const CamTrack *track, double t) {
             fwd = (v3){0.0f, 0.0f, -1.0f};
         }
         /* --door-rail-walk V: Harry walks straight on from the door pose at
-         * V m/s on the engine's own clock (ticks * g_DeltaTime), so the
-         * rail's distance / yaw fall-offs and its 2.3 m END run live      */
+         * V m/s on the engine's own clock (position += moveSpeed * g_DeltaTime
+         * per update, player_control.c:6887 — accumulated in railWalkT), so
+         * the rail's distance / yaw fall-offs and its 2.3 m END run live.
+         * W102 A5: the old `ticks * g_DeltaTime` form scaled the WHOLE walk
+         * by the CURRENT tick's dt — a single 273 stall frame doubled the
+         * walked distance of every tick before it. The integer accumulator
+         * is exact: identical to the old form on the uniform 136 lockstep
+         * (railWalkT == ticks*136 there), and each stall tick adds its own
+         * full 273 like the engine's own stall update.                    */
         if (V->doorRail && V->doorRailWalk > 0) {
-            float s = (float)(V->doorRailWalk / 1000.0) * (float)V->ticks * ((float)g_vc_delta_time / 4096.0f);
+            V->railWalkT += g_vc_delta_time;
+            float s = (float)(V->doorRailWalk / 1000.0) * ((float)V->railWalkT / 4096.0f);
             feet = v3_add(feet, v3_scale(V->doorFwd, s));
             fwd = V->doorFwd;
         }
@@ -2223,6 +2266,20 @@ CamPose vcam_tick(Sh1Vcam *V, const CamTrack *track, double t) {
 Sh1Vcam *vcam_global(void) { return &g_vcam; }
 
 int vcam_lens_flare(Sh1Vcam *V) { return V ? V->lensFlare : 0; }
+
+/* W102 A2 — the shLensFlareDraw chase-kill read (lens_flare.c:199-203):
+ * `if (vcRetCamMvSmoothF() == VC_MV_CHASE) { now = 0; center = false; }`
+ * — while the camera is IN MOTION this frame (vcRetSmoothCamMvF,
+ * vc_main.c:398-445: the per-tick position jump > Q12(0.0125) of the Q8
+ * length / a >20/30-deg rotation snap; e.g. the FIRST road-camera tick's
+ * ~1.4 m settle jump, zone-cut warps, door rails) the engine zeroes the
+ * eased rate AND the center visibility. Modeled in --vcam — the one mode
+ * that runs the engine's own road cameras; the authored-camera playback
+ * (the W94-E zone tier) has no engine road camera to read, so the kill
+ * stays N/A there exactly as the pre-W102 note documented. */
+int vcam_flare_chase_kill(void) {
+    return (g_vcam.on && g_vcam.smoothF == VC_MV_CHASE) ? 1 : 0;
+}
 
 /* ====================================================================
  * W94-E — THE ZONE-DRIVEN LENS FLARE READ for the DEFAULT playback

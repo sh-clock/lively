@@ -545,9 +545,79 @@ static int sh1x_load_neighbors(Scene *sc, const char *glbPath) {
     char *slash = strrchr(dir, '/');
     if (slash) *slash = 0;
     else snprintf(dir, sizeof(dir), ".");
+    /* the ACTIVE room's own stem ("<ROOM>.glb" minus the extension) —
+     * the self-reference guard compares against it (the ripper derives
+     * neighbors from the filename GRID, WorldMap_MakeGrid map.c:405-422,
+     * and skips dx==0&&dz==0 — ipd2gltf.py:_room_maplink — so a self
+     * entry is purely the hostile/hand-edited class) */
+    char selfName[24];
+    {
+        const char *base = glbPath;
+        const char *sl2 = strrchr(glbPath, '/');
+        if (sl2) base = sl2 + 1;
+        snprintf(selfName, sizeof(selfName), "%s", base);
+        /* strip a ".glb"/".GLB" extension (hand-rolled: strcasecmp is not
+         * strict-ANSI portable — the mingw twin byte-copies this TU) */
+        size_t sl = strlen(selfName);
+        if (sl > 4 && selfName[sl-4] == '.') {
+            char e0 = selfName[sl-3], e1 = selfName[sl-2], e2 = selfName[sl-1];
+            if (e0 >= 'A' && e0 <= 'Z') e0 += 32;
+            if (e1 >= 'A' && e1 <= 'Z') e1 += 32;
+            if (e2 >= 'A' && e2 <= 'Z') e2 += 32;
+            if (e0 == 'g' && e1 == 'l' && e2 == 'b') selfName[sl-4] = 0;
+        }
+    }
     int loaded = 0;
     for (int n = 0; n < sc->sh1x.mapLink.nNbs; n++) {
         const Sh1xMapLinkNb *nb = &sc->sh1x.mapLink.nbs[n];
+        /* W102 A7-F1 (the hostile-mapLink battery class — same family as
+         * W89-e/W65/V42 D-5): the mapLink block is JSON in the GLB, so
+         * neighbors[] is attacker-controlled even though the ripper only
+         * emits the filename-grid form. THREE hostile shapes each merged
+         * their room BEFORE this guard (verified: a list of [legit, dup,
+         * self] printed "3 neighbor room(s) merged"):
+         *  (a) SELF-REFERENCE (room == the active room): the whole room
+         *      merged ONTO ITSELF — every item duplicated (z-fighting on
+         *      the alpha prims, double the draw load);
+         *  (b) DUPLICATE entries: the same neighbor merged twice — same
+         *      duplication;
+         *  (c) PATH-TRAVERSAL room ("../x/y"): the probe escapes the
+         *      search dir (the engine's own form is tag + 4 hex digits,
+         *      ConvertHexToS8 map.c:415-416 — no separators ever).
+         * All three now skip SILENTLY (the mapLink contract: absent or
+         * invalid neighbor = no-op). */
+        int bad = 0;
+        if (!nb->room[0]) bad = 1;                       /* empty name  */
+        for (const char *c = nb->room; *c && !bad; c++)   /* separators  */
+            if (*c == '/' || *c == '\\') bad = 1;
+        if (!bad && nb->room[0] == '.' && nb->room[1] == '.') bad = 1;
+        if (!bad) {                                      /* self        */
+            int k, same = 1;
+            for (k = 0; nb->room[k] || selfName[k]; k++) {
+                char a = nb->room[k], b = selfName[k];
+                if (a >= 'a' && a <= 'z') a -= 32;      /* case-blind   */
+                if (b >= 'a' && b <= 'z') b -= 32;
+                if (a != b) { same = 0; break; }
+            }
+            if (same) bad = 1;
+        }
+        if (!bad) {                                      /* duplicates   */
+            /* W102 V5: case-blind like the self check — a case-variant
+             * duplicate ([SU0203, su0203]) still merged twice pre-fix,
+             * and on the case-insensitive Windows/mingw twin both probe
+             * the same file anyway. */
+            for (int p = 0; p < n; p++) {
+                int k, same = 1;
+                for (k = 0; sc->sh1x.mapLink.nbs[p].room[k] || nb->room[k]; k++) {
+                    char a = sc->sh1x.mapLink.nbs[p].room[k], b = nb->room[k];
+                    if (a >= 'a' && a <= 'z') a -= 32;  /* case-blind   */
+                    if (b >= 'a' && b <= 'z') b -= 32;
+                    if (a != b) { same = 0; break; }
+                }
+                if (same) { bad = 1; break; }
+            }
+        }
+        if (bad) continue;
         char p[1024];
         int found = 0;
         /* W90c: probe the GLB's own dir first (the unchanged default —
