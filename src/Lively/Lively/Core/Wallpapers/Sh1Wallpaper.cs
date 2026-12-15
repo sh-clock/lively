@@ -36,6 +36,8 @@ namespace Lively.Core.Wallpapers
         private static int globalCount;
         private readonly int uniqueId;
         private bool isInitialized;
+        private int currentVolume;   // W107: the last explicit volume (0..100)
+        private bool isMuted;       // W107: mute rides the same volume bus
 
         public event EventHandler Exited;
         public event EventHandler Loaded;
@@ -162,12 +164,25 @@ namespace Lively.Core.Wallpapers
 
         public void SetVolume(int volume)
         {
-            // silent engine — accepted for contract parity, no-op.
+            // W107: the HOST volume bus — the twin's cmd_volume stdin IPC
+            // (sh1_audio_master_volume, the PoC c9e59fb W107-b bus). The
+            // de-stacking fix: N multi-instance players each used to play
+            // at FULL gain (this was a documented no-op).
+            currentVolume = volume;
+
+            if (!isMuted)
+                SendMessage(new LivelyVolumeCmd() { Volume = volume });
         }
 
         public void SetMute(bool mute)
         {
-            // silent engine — no-op.
+            // W107: mute rides the same volume bus (0 on mute, the last
+            // explicit volume on unmute — the VLC player's own pattern).
+            isMuted = mute;
+            if (isMuted)
+                SendMessage(new LivelyVolumeCmd() { Volume = 0 });
+            else
+                SendMessage(new LivelyVolumeCmd() { Volume = currentVolume });
         }
 
         public async Task ShowAsync()

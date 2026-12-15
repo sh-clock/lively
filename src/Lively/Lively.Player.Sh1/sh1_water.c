@@ -3934,17 +3934,57 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                  * dropped every quad with ONE behind corner — the near-plane
                  * clip the PS1 never does. */
                 {
-                    float n1 = (VB->sx - VA->sx) * (VC->sy - VA->sy) -
-                               (VC->sx - VA->sx) * (VB->sy - VA->sy);
-                    if (n1 >= 0.0f) {
+                    /* W106-a (the survey's NCLIP-f32 refinement): the
+                     * engine's gte_nclip reads the i16 SXY FIFO — the
+                     * INTEGER lattice cross (gte.cpp:900-911: SX0*(SY1-
+                     * SY2)+SX1*(SY2-SY0)+SX2*(SY0-SY1) in ints). The
+                     * float cross on the scaled sx/sy can flip sign on a
+                     * near-degenerate quad (the border where the
+                     * hardware culls and the float path draws — mostly
+                     * at high res, where the scaled coords carry float
+                     * dust). Recover the packet ints with lrintf of the
+                     * snap's own sx/scale (the snap stored ex*scaleX
+                     * exactly, so lrintf(sx/scale) == ex up to float
+                     * dust < 0.5 — never a wrong lattice) and cross
+                     * THOSE: the verdict is bit-exact with the SXY
+                     * FIFO at every render resolution. Guard: an
+                     * invalid scale (the snap's own 1e-6 law) keeps
+                     * the float form. */
+                    int useInt = (R->enginePixScale > 1e-6f &&
+                                  R->enginePixScaleY > 1e-6f);
+                    long n1;
+                    if (useInt) {
+                        long ax = lrintf(VA->sx / R->enginePixScale);
+                        long ay = lrintf(VA->sy / R->enginePixScaleY);
+                        long bx = lrintf(VB->sx / R->enginePixScale);
+                        long by = lrintf(VB->sy / R->enginePixScaleY);
+                        long cx = lrintf(VC->sx / R->enginePixScale);
+                        long cy = lrintf(VC->sy / R->enginePixScaleY);
+                        n1 = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+                    } else {
+                        n1 = (long)((VB->sx - VA->sx) * (VC->sy - VA->sy) -
+                                    (VC->sx - VA->sx) * (VB->sy - VA->sy));
+                    }
+                    if (n1 >= 0) {
                         const RVert *VD = xv + it->vbase + vi[3];
                         /* engine: gte_ldsxy0(xy[v3]) then nclip ->
                          * NCLIP(v3,v1,v2) = cross(v1-v3, v2-v3), anchored
                          * at v3 (=D). With the v11 emission
                          * vi=(v0,v2,v1,v3): B=v2, C=v1, D=v3. */
-                        float n2 = (VC->sx - VD->sx) * (VB->sy - VD->sy) -
-                                   (VB->sx - VD->sx) * (VC->sy - VD->sy);
-                        if (n2 >= 0.0f) bad = 1;   /* engine: quad skipped */
+                        long n2;
+                        if (useInt) {
+                            long dx = lrintf(VD->sx / R->enginePixScale);
+                            long dy = lrintf(VD->sy / R->enginePixScaleY);
+                            long bx = lrintf(VB->sx / R->enginePixScale);
+                            long by = lrintf(VB->sy / R->enginePixScaleY);
+                            long cx = lrintf(VC->sx / R->enginePixScale);
+                            long cy = lrintf(VC->sy / R->enginePixScaleY);
+                            n2 = (cx - dx) * (by - dy) - (bx - dx) * (cy - dy);
+                        } else {
+                            n2 = (long)((VC->sx - VD->sx) * (VB->sy - VD->sy) -
+                                        (VB->sx - VD->sx) * (VC->sy - VD->sy));
+                        }
+                        if (n2 >= 0) bad = 1;   /* engine: quad skipped */
                     }
 
                 }

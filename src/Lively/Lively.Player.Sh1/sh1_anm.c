@@ -1456,12 +1456,18 @@ static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
  * at :151).
  *
  * Fills at most maxOut entries {posQ12 (engine frame, Q19.12), charaId}
- * and returns the live instance count. */
+ * and returns the live instance count. The PLAYER instance is EXCLUDED
+ * (v50 G-F1): the engine's scan walks ONLY g_SysWork.npcs
+ * (NPC_COUNT_MAX 6 — the player is not an NPC record; Harry is
+ * PLAYER_CHARA(), a different array) and gates charaId 2..24, so the
+ * engine can never watch the player as an "enemy"; staging Harry next
+ * to the camera must not put him in the scan either (the pre-fix form
+ * pulled the far-watch target to Harry himself: enemy=on dist=1.000). */
 int sh1_chara_inst_list(int maxOut, int32_t posQ12[][3], int *charaIds) {
     int n = 0;
     for (int i = 0; i < g_anmInstCount && n < maxOut; i++) {
         const AnmCharaInst *inst = &g_anmInsts[i];
-        if (!inst->c) continue;
+        if (!inst->c || inst->c->isPlayer) continue;
         for (int k = 0; k < 3; k++) posQ12[n][k] = inst->posQ12[k];
         charaIds[n] = inst->c->charaId;
         n++;

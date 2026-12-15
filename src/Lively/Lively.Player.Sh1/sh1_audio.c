@@ -66,6 +66,8 @@
 /* ---- the API (used before definition below) ---- */
 void sh1_audio_free(void);
 void sh1_audio_bed_stop(void);
+void sh1_audio_master_volume(int volume0100);   /* W107: the host bus */
+int  sh1_audio_master_volume_get(void);
 
 /* ------------------------------------------------------------------ */
 /* the decoded voice                                                   */
@@ -111,6 +113,12 @@ static int g_muted = 0;
 static int g_active = 0;        /* the bed is playing                     */
 static int g_disabled = 0;      /* FOGPOC_AUDIO=0 / parse absent          */
 static int g_rainNow = 0;       /* the weatherDependent gate state        */
+static double g_masterVol = 1.0; /* W107: the HOST volume surface (0..100
+                                  * -> 0..1 linear, the Lively IPC cmd_volume
+                                  * / the wallpaper's AudioTrack volume — the
+                                  * player-side bus gain, NOT an engine
+                                  * accuracy surface: the game's own master
+                                  * volume lives in the SPU output stage) */
 static char g_vabName[24];
 static int g_reverbDepth = -1;
 
@@ -343,6 +351,19 @@ void sh1_audio_bed_stop(void) {
 
 void sh1_audio_mute(int m) { g_muted = m ? 1 : 0; }
 int  sh1_audio_muted(void) { return g_muted; }
+
+/* W107: the HOST volume surface — the Lively cmd_volume IPC (0..100) and
+ * the wallpaper's AudioTrack volume path scale the MIXED OUTPUT linearly
+ * (a player-side bus gain, applied once per frame in mix_frame_at — the
+ * engine's own SPU master volume is an output-stage concern of the real
+ * hardware, not an accuracy surface here). A negative/absent value is a
+ * no-op (the callers' clamp contract: Lively sends 0..100 only).      */
+void sh1_audio_master_volume(int volume0100) {
+    if (volume0100 < 0) return;
+    if (volume0100 > 100) volume0100 = 100;
+    g_masterVol = (double)volume0100 / 100.0;
+}
+int  sh1_audio_master_volume_get(void) { return (int)(g_masterVol * 100.0 + 0.5); }
 int  sh1_audio_voice_count(void) { return g_voiceCount; }
 int  sh1_audio_bed_playing(void) { return g_active; }
 
@@ -581,6 +602,20 @@ static void mix_frame_at(short *out, int nOut) {
             if (g_beepLeft <= 0.0) {
                 g_beepLeft = -1.0;
                 g_beepPhase = 0.0;
+            }
+        }
+    }
+    /* W107: the HOST volume bus — the frame's final gain (the Lively
+     * cmd_volume / the wallpaper AudioTrack path). Applied AFTER the sum
+     * so the mute law (g_muted skips the walk above) and the volume are
+     * orthogonal; unity skips the pass entirely (the common case).     */
+    if (g_masterVol != 1.0) {
+        if (g_masterVol <= 0.0) {
+            memset(out, 0, (size_t)nOut * sizeof(short));
+        } else {
+            for (int f = 0; f < nOut; f++) {
+                int v = (int)((double)out[f] * g_masterVol);
+                out[f] = (short)(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
             }
         }
     }
@@ -825,8 +860,12 @@ int sh1_audio_dump(const char *path, float seconds) {
     /* W105: the DEVICE mix renders the bed AND the KDT BGM — most of
      * the corpus (bed rows are event-triggered, not bootPlay) is a
      * BGM-ONLY room, audible in every window backend but undumpable
-     * under the old g_active gate (the audit blind spot: THRFF03 bed
-     * rows=0 yet its song sounds). Render when EITHER source lives. */
+     * under the old g_active gate (the audit blind spot: DR0000 bed
+     * rows=0 voices=0 yet its F.KDT song sounds — dumps rms 475 /
+     * sustained max 2027 at 8 s, the 0-s key-on transient peaks 15.3k.
+     * THRFF03, the W105 note's own example, is actually DATA-ONLY in
+     * the shipped corpus: bed [] AND bgm.events 0 — the room is silent
+     * in every player; v50 C-F5). Render when EITHER source lives. */
     if (!g_active && !sh1_bgm_playing()) return 0;
     int nOut = (int)((double)g_audioRate * (double)seconds);
     if (nOut <= 0) nOut = g_audioRate * 5;
@@ -883,7 +922,9 @@ void sh1_audio_status(char *out, int cap) {
     else
         snprintf(out, (size_t)cap,
                  "audio: %s bed rows=%d voices=%d playable=%d (vab %s, "
-                 "reverb %d, backend %s)", g_active ? "PLAYING" : "idle",
+                 "reverb %d, backend %s, vol %d%%)",
+                 g_active ? "PLAYING" : "idle",
                  bed, g_voiceCount, playable,
-                 g_vabName[0] ? g_vabName : "-", g_reverbDepth, g_backend);
+                 g_vabName[0] ? g_vabName : "-", g_reverbDepth, g_backend,
+                 sh1_audio_master_volume_get());
 }

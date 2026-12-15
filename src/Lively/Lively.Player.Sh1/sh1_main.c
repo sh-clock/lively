@@ -463,26 +463,31 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
                        "(the overlay song + the driver SFX timeline)\n",
                        dmsPath);
             else {
-                /* W107 (the PoC's form): the arm refusal was SILENT — a
-                 * pre-W106 corpus GLB is indistinguishable from "the
-                 * player is broken". The W105 discipline: data failures
-                 * are loud. */
+                /* W107: the arm refusal was SILENT — a pre-W106 corpus GLB
+                 * (no SH1X.audio.cutscenes block) is indistinguishable at
+                 * the console from "the player is broken", exactly the
+                 * owner's bisection dilemma. The W105 discipline: data
+                 * failures are loud. */
                 fprintf(stderr, "[audio] NO cutscene program for %s — this "
                         "GLB carries no SH1X.audio.cutscenes block (a "
                         "pre-v33.216 corpus?); the cutscene plays with the "
                         "ROOM program only\n", dmsPath);
                 /* W108: the refusal MUST ALSO DELIVER the printed contract
-                 * — the old form left the PREVIOUS cutscene's program
-                 * sounding (the early return in sh1_audio_cutscene_arm
-                 * stops nothing), so browsing OPEN -> a block-less
-                 * cutscene kept the OPENING's bed loop + song running
-                 * through the next scene: the owner's "two related audio
-                 * tracks together, one used in the NEXT cutscene". The
-                 * engine's law at a driver switch with no new program is
-                 * the SysState_Gameplay return (the same restore the
-                 * disarm runs). */
+                 * — "the cutscene plays with the ROOM program only". The
+                 * old form left the PREVIOUS cutscene's program sounding
+                 * (the early return in sh1_audio_cutscene_arm stops
+                 * nothing), so browsing OPEN -> a block-less cutscene kept
+                 * the OPENING's bed loop + Track3 running through the next
+                 * scene: the owner's "two related audio tracks together,
+                 * one used in the NEXT cutscene". The engine's law at a
+                 * driver switch with no new program is the SysState
+                 * Gameplay return (the same restore the disarm runs). */
                 cutscene_audio_room_restore();
             }
+        } else {
+            fprintf(stderr, "[audio] the cutscene arm re-read of %s failed "
+                    "(glb_open) — the room program stands\n",
+                    g_audioRoomGlb);
         }
     }
     printf("cutscene: camera track active, rate %.6g playback frames / s "
@@ -1626,8 +1631,8 @@ static int run_window_win32(LiveApp *A, int winW, int winH) {
         printf("realtime: ambient bed audio ON (X mutes) — %s\n", ast);
     }
     else
-        fprintf(stderr, "realtime: audio unavailable (no SDL2, no "
-                "waveOut device) — silent\n");
+        fprintf(stderr, "realtime: audio unavailable (no SDL2, no waveOut "
+                "device) — silent\n");
 
     MSG msg;
     double prev = now_sec(), statT = 0;
@@ -2807,7 +2812,31 @@ static DWORD WINAPI lp_stdin_thread(LPVOID arg) {
             case 7: g_lp_suspend = 1; break;             /* cmd_suspend  */
             case 8: g_lp_suspend = 0; break;             /* cmd_resume   */
             case 5: g_lp_quit = 1; break;                /* cmd_close    */
-            case 9: /* volume: silent engine — accepted, ignored */ break;
+            case 9: { /* cmd_volume — W107: the HOST volume bus. The C#
+                        * LivelyVolumeCmd carries 0..100 in "Volume" (the
+                        * SetVolume/SetMute AudioTrack path). The bus is
+                        * the DE-STACKING fix: N multi-instance players
+                        * (duplicate arrangement / multi-display / the
+                        * preview) used to each play at FULL gain; this
+                        * scales the mixed output linearly in the audio
+                        * device thread (sh1_audio_master_volume), and is
+                        * orthogonal to the K_X mute. A negative/absent
+                        * value is a no-op (the callers' clamp contract:
+                        * Lively sends 0..100 only — the w62-E m2 report,
+                        * don't drop silently, discipline for the rest). */
+                int vol = lp_json_int(line, "Volume");
+                if (vol >= 0) {
+                    if (vol > 100) vol = 100;   /* the clamp contract */
+                    sh1_audio_master_volume(vol);
+                    char ack[64];
+                    snprintf(ack, sizeof(ack), "volume set to %d%%", vol);
+                    lp_send_console(0, ack);
+                } else {
+                    lp_send_console(1, "volume command carried no \"Volume\" "
+                                      "int (0..100)");
+                }
+                break;
+            }
             case 12: { /* lp_slider — LivelySlider.Value is a DOUBLE;
                         * only "fps" (the present cap) is a live concern. */
                 char name[64] = {0};
@@ -4094,7 +4123,9 @@ int main(int argc, char **argv) {
     double audioDumpSec = 5.0;            /* W95: --audio-dump seconds   */
     int audioStatus = 0;                  /* W95: --audio-status         */
     int audioTest = 0;                    /* W105: --audio-test — the
-                                          * silence bisection beep */
+                                          * 2 s 440 Hz beep through the
+                                          * same device path (the silence
+                                          * bisection tool) */
     int audioMute = 0;                    /* W95: --mute                 */
     int benchmark = 0, benchFrames = 600;
     unsigned snowSeed = SNOW_SEED_DEFAULT;
@@ -7606,11 +7637,23 @@ int main(int argc, char **argv) {
         sh1_audio_status(astat, (int)sizeof(astat));
         printf("[audio] %s\n", astat);
         /* W105: --audio-test arms the bisection beep — it rides the SAME
-         * device mix as the bed/BGM (beep audible + no room audio = the
-         * GLB data path; beep inaudible = the device path). */
+         * device mix as the bed/BGM, so: beep audible + no room audio =
+         * the GLB data path (old corpus / empty song); beep inaudible =
+         * the device path (driver, volume, FOGPOC_AUDIO=0).            */
         if (audioTest) {
             sh1_audio_beep_start(2.0);
-            printf("[audio] test beep armed: 440 Hz, 2 s, 0.25 FS\n");
+            /* W107: the beep rides the ARMED program — the cutscene's when
+             * a --cutscene/--cutscene-mode boot armed one (the arm REPLACED
+             * the room program at the same mix), the ROOM's otherwise (a
+             * bare --audio-test run boots the default THRF9FD street demo
+             * — the owner read that as "the street" instead of the tested
+             * program; say which program is actually under test). */
+            printf("[audio] test beep armed: 440 Hz, 2 s, 0.25 FS — riding "
+                   "the %s program (%d bed voices%s%s)\n",
+                   sh1_audio_cutscene_active() ? "CUTSCENE" : "ROOM",
+                   sh1_audio_voice_count(),
+                   sh1_bgm_playing() ? " + the BGM song" : "",
+                   sh1_audio_cutscene_active() ? ", swapped at the arm" : "");
         }
     }
     /* W95: --audio-dump FILE — the DETERMINISTIC bed render (the same

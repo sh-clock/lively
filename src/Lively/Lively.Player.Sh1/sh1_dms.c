@@ -805,11 +805,18 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
          *          engine RETURNS without advancing that tick)
          *   advance: timer += dt * rate
          *   cap: timer > cap -> timer = cap, the autoAdvance to the
-         *        next row — the timer RESETS to its from (the table's
-         *        from is "derived from the preceding reset/hold
-         *        value": a forward gap skips frames — CAFE 194->207;
-         *        a backward gap REPLAYS a segment — CHRC 253->24 — the
-         *        engine's own multi-pass camera-cut editing)
+         *        next row — the timer is NEVER rewound on the step
+         *        advance (Event_CutsceneTimerAdvance.h: the step
+         *        handler only increments; the NEXT row's first call
+         *        does its own floor clamp — a forward gap skips
+         *        frames (CAFE 194->207, and an explicit engine
+         *        `g_Cutscene_Timer = Q12(x)` assignment lands as the
+         *        next row's from, the clamp-up reproduces it); a
+         *        backward/equal gap is a NO-OP — the engine CONTINUES
+         *        FROM THE CAP (V50 D-F1: the old unconditional
+         *        rewind-to-from replayed segments the engine never
+         *        replays — HSPTL6's three (1,2.5,44/62/65) rows ran
+         *        the opening three times, 2x the engine's duration)
          * The LAST row's cap is the driver's own exit point (CAFE 308
          * = totalFrames-1, the A1-F1 law). */
         const Sh1DmsTabFile *tf = &k_dmsTabFiles[p->tabIdx];
@@ -825,7 +832,13 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
                 p->timerQ12 = r->capQ12;
                 if (p->tabRow + 1 < tf->count) {
                     p->tabRow++;
-                    p->timerQ12 = rows[p->tabRow].fromQ12; /* the reset */
+                    /* the engine NEVER rewinds on the step advance —
+                     * the next row's own floor clamp-up (the tick
+                     * AFTER this one) is the only jump; a next row
+                     * whose cap < the held timer clamps on its first
+                     * advance tick (the engine's instant camera CUT) */
+                    if (rows[p->tabRow].fromQ12 > p->timerQ12)
+                        p->timerQ12 = rows[p->tabRow].fromQ12;
                 } else {
                     p->tabRow = tf->count - 1;  /* the latch holds */
                 }
