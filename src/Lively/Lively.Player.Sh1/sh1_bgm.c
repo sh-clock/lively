@@ -62,13 +62,15 @@
  * JValue parser + accessors) and sh1_scene.c (sh_b64_decode) BEFORE this
  * file, so the helpers are same-TU statics. The re-typedef of JValue
  * below is the identical-typedef form (C11 6.7.3p3; cc/gcc/clang accept
- * it in c99 mode too): COMPLETE in the unity, INCOMPLETE standalone —
- * this file never dereferences a JValue (every field access rides the
- * sh1_json.c accessors, all of which are NULL/type-safe). The extern
- * declarations take the helpers' internal linkage in the unity (C99
- * 6.2.2p4: an extern declaration after the static definition keeps it)
- * and are simply unresolved symbols in the standalone .o (never linked
- * — the compile check only assembles the TU).                          */
+ * it in c99 mode too): COMPLETE in the unity, INCOMPLETE standalone.
+ * W109: the layer-law parse reads ARRAY ELEMENT VALUE NODES directly
+ * (el->type / el->num — the int-array rows have no keys for the
+ * object-keyed accessors), the sh1_camdat.c:429-439 value-node precedent
+ * — which REQUIRES the sh1_json.c-before-sh1_bgm.c include order the
+ * unity already guarantees (fog_poc.c:18 before :31). A standalone .o
+ * compile of this TU without that order breaks on the incomplete type
+ * (documented; the Makefile builds the unity only — no per-TU check
+ * exists, same as sh1_camdat.c).                                      */
 typedef struct JValue JValue;
 extern const JValue *jget(const JValue *obj, const char *key);
 extern const JValue *jarr(const JValue *obj, const char *key);
@@ -210,6 +212,73 @@ static int g_bgmDivision, g_bgmTracks;
 static int g_bgmLoopStartTick = -1, g_bgmLoopEndTick = -1;
 static char g_bgmLoopCount[80];
 static char g_bgmFirst[3][112];      /* the dump's first 3 events        */
+
+/* ==================================================================== */
+/* W109: the BGM LAYER LAW (bgm_update.c:120-262 + sd_call.c:795-820   */
+/* + sd_dat.c:39-81 + smf_io.c:1549).                                  */
+/*                                                                      */
+/* The game NEVER plays a KDT's full channel arrangement at once: the  */
+/* per-frame Bgm_Update(false) -> .bgmEvent (Map_RoomBgmInit) ->       */
+/* Bgm_LayersUpdate(fadeSpeed, layerLimits) drives 8 layer volumes     */
+/* (layerVols[0..7], Q12) toward target 1.0/0.0 by the flag bits, and  */
+/* the layer SLOT volume lands on the SEQ channels through            */
+/* Sd_MidiChannelsVolumeSet(i, bgmChannelVols[i]): for i==0 the        */
+/* whole-BGM master (gSDVolConfig.volumeBgm = (v*40)/127 — the seq    */
+/* mvol, Sd_BgmVolumeSet -> SdSeqSetVol), for i 1..7 a MIDI CC7 per   */
+/* channel: every SEQ channel c whose g_Sd_SongLayerChannels[row][c] */
+/* == i gets CC7 = bgmChannelVols[i] & 0x7F (0 = silent, 127 = full)  */
+/* — smf_io.c:1549 control_change(midi_ch, 7, ...) into volume_calc's  */
+/* mvol_3 chain (smf_io.c:310). A table slot of 0 = UNMANAGED — the   */
+/* channel keeps its default CC7 = 127 (smf_io.c:700 m->mvol_3=127)   */
+/* and only the master scales it.                                      */
+/*                                                                      */
+/* The FRESH-BOOT form this player arms (the cutscene arm and the room */
+/* restore are both fresh sessions): the map's Map_RoomBgmInit boot    */
+/* law with no event flags — e.g. MAP0_S00 passes BgmFlag_KeepAlive     */
+/* only, so Bgm_LayersUpdate's XOR (bgm_update.c:174-181) sets Layer1  */
+/* and the boot layer set = {Layer1}: slot 0 (the master) fades in at   */
+/* Q12(0.1)/s (bgm_THR.c:21), slots 1..7 stay 0 (CC7 = 0 — MUTED).    */
+/* The owner's "two overlapped tracks" report was exactly this: the   */
+/* OPEN cutscene's B.KDT (Track3 -> g_Sd_SongLayerChannels[2]) rides   */
+/* EVERY noteOn channel on managed slots 1..6 (ch1-3 -> 2, ch5 -> 4,  */
+/* ch6 -> 3, ch7/8/10 -> 6, ch9 -> 5, ch11-13 -> 1) — ALL muted at     */
+/* fresh boot; the game's intro cutscene carries NO music, only the    */
+/* Sfx_Unk1361 wind loop. The old player fired ALL 2982 noteOns at     */
+/* full gain — the fuller arrangement the game only plays once its     */
+/* event flags arm layers 2+ (the later "next cutscene" music the       */
+/* owner recognized).                                                  */
+/* ==================================================================== */
+#define BGM_LAYER_SLOTS 8        /* layerVols[0..7] — the Q12 flags     */
+static double g_bgmLayerVol[BGM_LAYER_SLOTS];   /* Q12-in-1.0 domain:     */
+static double g_bgmLayerTarget[BGM_LAYER_SLOTS];/* 0..1, the fade state  */
+static double g_bgmFadeSpeed = 0.1;  /* Q12(0.1)/s — bgm_THR.c:21 (the     */
+                                     /* MAP0_S00 healthy-player fade)     */
+static int    g_bgmLayerCh[16];      /* the song row: SEQ ch -> slot     */
+static int    g_bgmHaveLayerLaw = 0; /* an emitted layerChannels row     */
+
+/* the layer lookup at mix time: slot 0/unmanaged -> 1.0; slot s>=1 ->  */
+/* layerVol[s] (the linear CC7 law — bgmChannelVols[s] within the       */
+/* 0.0312/limits clamps is linear in layerVols[s]; full = 127 = 1.0)    */
+static double bgm_layer_factor(int channel) {
+    if (!g_bgmHaveLayerLaw) return 1.0;        /* legacy block: no law    */
+    int slot = g_bgmLayerCh[channel & 15];
+    if (slot <= 0) return 1.0;                 /* unmanaged: CC7 default  */
+    if (slot >= BGM_LAYER_SLOTS) return 1.0;   /* hostile row: unmanaged  */
+    return g_bgmLayerVol[slot];                 /* the CC7 slot volume     */
+}
+/* the whole-BGM master: slot 0's volume (volumeBgm = (v*40)/127 —      */
+/* sd_call.c:804; the seq mvol multiplies EVERY note, smf_io.c:351)     */
+static double bgm_master_factor(void) {
+    return g_bgmHaveLayerLaw ? g_bgmLayerVol[0] : 1.0;
+}
+/* the defined double->int element read (the sh1_json.c jd2i law — the  */
+/* unity carries the static; a local re-implementation keeps this file  */
+/* accessor-clean): a hostile 1e999 -> INT_MIN -> rejected by the range  */
+/* gates at every caller (layerFlags' 0..7 test; layerCh's slot tests). */
+static int bgm_jd2i(double d) {
+    if (!(d > -2147483649.0 && d < 2147483648.0)) return INT_MIN;
+    return (int)d;
+}
 
 /* the FOGPOC_BGMDUMP walk statistics */
 static int g_bgmStatFired, g_bgmStatNoteOns, g_bgmStatKeyoffs,
@@ -413,6 +482,32 @@ void sh1_bgm_tick(double dt) {
         sh1_bgm_stop();
         return;
     }
+    /* W109: the LAYER FADE — the per-frame Bgm_LayersUpdate walk
+     * (bgm_update.c:195-215). The engine's two directions are NOT the
+     * same speed: turn-ON advances at FP_MULTIPLY(g_DeltaTimeRaw,
+     * fadeSpeed, Q12_SHIFT - 1) = (dt*fade)>>11 — TWICE the plain
+     * product (the decomp's own "@hack Should be multiplied by 2"
+     * note at bgm_update.c:211 — the doubling is the shipped law);
+     * turn-OFF at Q12_MULT = (dt*fade)>>12 (bgm_update.c:217). With
+     * Q12(0.1) the game's fade-in completes in ~5 s, not 10. Layer 1
+     * (slot 0) = the master — the whole-BGM fade-in at boot. The
+     * target-snap clamp mirrors bgm_update.c:222-237. */
+    if (g_bgmHaveLayerLaw && dt > 0.0) {
+        double adv = dt * g_bgmFadeSpeed;
+        if (adv > 1.0) adv = 1.0;              /* a huge dt clamps      */
+        for (int s = 0; s < BGM_LAYER_SLOTS; s++) {
+            double t = g_bgmLayerTarget[s];
+            double v = g_bgmLayerVol[s];
+            if (v < t) {
+                v += 2.0 * adv;                /* the ON rate: (dt*fade)>>11 */
+                if (v > t) v = t;
+            } else if (v > t) {
+                v -= adv;                      /* the OFF rate: (dt*fade)>>12 */
+                if (v < t) v = t;
+            }
+            g_bgmLayerVol[s] = v;
+        }
+    }
     /* one monotone pass: fire every event whose time <= clock */
     while (g_bgmCursor < g_bgmEventCount &&
            g_bgmEvents[g_bgmCursor].time <= g_bgmClock) {
@@ -460,6 +555,12 @@ void sh1_bgm_start(void) {
     g_bgmCursor = 0;           /* the head; t=0 events fire on tick #1   */
     g_bgmSession = 0.0;
     g_bgmLoops = 0;
+    /* W109: the fresh-boot layer state — Bgm_LayerGlobalVariablesMute
+     * (bgm_update.c:74-82; the song-change case Sd_BgmControl:62-66)
+     * zeroes every layer volume before the fade-in; the targets are
+     * the parsed fresh-boot layer flags. Each sh1_bgm_start is a fresh
+     * session (the arm / the room restore) — the fade runs from 0.   */
+    for (int s = 0; s < BGM_LAYER_SLOTS; s++) g_bgmLayerVol[s] = 0.0;
     g_bgmPlaying = 1;
 }
 
@@ -479,9 +580,23 @@ int sh1_bgm_playing(void) { return g_bgmPlaying; }
 /* ==================================================================== */
 void sh1_bgm_mix(short *out, int nOut) {
     if (!g_bgmPlaying || g_bgmDisabled || nOut <= 0) return;
+    /* W109: the whole-BGM master — the layer-1 slot volume (the
+     * volumeBgm law, sd_call.c:804) multiplies EVERY live voice, and
+     * the per-channel CC7 factor rides the voice's own channel (the
+     * Sd_MidiChannelsVolumeSet route, sd_call.c:795-820). Both are
+     * evaluated per mix call so the fade tracks the clock live (the
+     * engine re-runs Bgm_LayersUpdate per frame and the SEQ's CC7
+     * updates apply to the sounding voices). */
+    double master = bgm_master_factor();
     for (int i = 0; i < BGM_MAX_VOICES; i++) {
         BgmLiveVoice *v = &g_bgmVoice[i];
         if (!v->inUse || !v->playing || !v->pcm || !v->pcm->pcm) continue;
+        double vgain = v->gain * master * bgm_layer_factor(v->channel);
+        /* A CC7-muted voice keeps RUNNING in the engine (smf_vol_set
+         * drives the SPU voice at volume 0 — the cursor advances; the
+         * mid-note unmute resumes in place), so the walk below ALWAYS
+         * advances the cursor; the write is guarded (a silent write of
+         * zeros is a no-op — skip the cost). */
         const BgmPcm *p = v->pcm;
         double step = v->rate / (double)g_bgmMixRate;
         for (int f = 0; f < nOut; f++) {
@@ -505,8 +620,11 @@ void sh1_bgm_mix(short *out, int nOut) {
             /* the bed's accumulation law verbatim (sh1_audio.c:322) —
              * the inner cast is gain-bounded (gain <= 1/32 * vel/127 *
              * toneVol/127 <= 1/8), the outer sum is the bed's own wrap
-             * class (the integrator owns the bed+BGM headroom)          */
-            out[f] = (short)(out[f] + (short)(s * v->gain));
+             * class (the integrator owns the bed+BGM headroom). A
+             * layer-muted voice (vgain == 0) writes nothing but still
+             * advances (the muted-running law above). */
+            if (vgain > 0.0)
+                out[f] = (short)(out[f] + (short)(s * vgain));
             v->cursor += step;
         }
     }
@@ -517,6 +635,15 @@ void sh1_bgm_mix(short *out, int nOut) {
 /* ==================================================================== */
 int sh1_bgm_parse(const JValue *aud) {
     sh1_bgm_free();
+    /* the layer law is per-song state — cleared with the parse (the
+     * W109-F audit finding: a hostile/degraded block with events but no
+     * src must not inherit the PREVIOUS song's row/flags) */
+    g_bgmHaveLayerLaw = 0;
+    for (int c = 0; c < 16; c++) g_bgmLayerCh[c] = 0;
+    for (int s = 0; s < BGM_LAYER_SLOTS; s++) {
+        g_bgmLayerVol[s] = 0.0;
+        g_bgmLayerTarget[s] = 0.0;
+    }
     { const char *e = getenv("FOGPOC_AUDIO");   /* the sh1_audio.c:169-170
                                                  * contract: FOGPOC_AUDIO=0
                                                  * disables audio entirely */
@@ -533,6 +660,41 @@ int sh1_bgm_parse(const JValue *aud) {
         g_bgmTask = jint(src, "task", 0);   /* the SD task number       */
         g_bgmDivision = jint(src, "division", 0);
         g_bgmTracks = jint(src, "tracks", 0);
+        /* W109: the LAYER LAW inputs — the emitted song row (the verbatim
+         * g_Sd_SongLayerChannels[41][16] row for this song's channel-set
+         * task, sd_dat.c:39-81) + the fresh-boot layer flags + the fade
+         * speed. The law arms ONLY when BOTH the row and the flags are
+         * present: the per-room data-table overlays (the W109-A null
+         * rows — the fresh flag value lives in the unmigrated .data)
+         * emit the row WITHOUT flags, and the player keeps the legacy
+         * all-audible form (never under-muting what the game plays).
+         * The element reads are the sh1_camdat.c:436-439 value-node rule
+         * (the unity compiles this TU after sh1_json.c — the struct is
+         * complete). */
+        g_bgmHaveLayerLaw = 0;
+        const JValue *lc = jarr(src, "layerChannels");
+        const JValue *lf = jarr(src, "layerFlags");
+        int nlc = jcount(lc), nlf = jcount(lf);
+        if (nlc > 0 && lf) {
+            for (int c = 0; c < 16; c++) {
+                const JValue *el = c < nlc ? jat(lc, c) : NULL;
+                g_bgmLayerCh[c] = (el && el->type == JV_NUM) ?
+                    bgm_jd2i(el->num) : 0;
+            }
+            for (int s = 0; s < BGM_LAYER_SLOTS; s++)
+                g_bgmLayerTarget[s] = 0.0;
+            /* an EMPTY flags array is a KNOWN hard-mute (e.g. MAP0_S01's
+             * L1|MuteAll instant form) — the law arms with all targets 0 */
+            for (int k = 0; k < nlf; k++) {
+                const JValue *el = jat(lf, k);
+                int bit = (el && el->type == JV_NUM) ? bgm_jd2i(el->num) : -1;
+                if (bit >= 0 && bit < BGM_LAYER_SLOTS)
+                    g_bgmLayerTarget[bit] = 1.0;
+            }
+            g_bgmHaveLayerLaw = 1;
+        }
+        g_bgmFadeSpeed = jnum(src, "fadeSpeed", 0.1);
+        if (!(g_bgmFadeSpeed > 0.0)) g_bgmFadeSpeed = 0.1;
         const JValue *lp = jget(src, "loop");
         if (lp) {
             g_bgmLoopStartTick = jint(lp, "startTick", -1);
