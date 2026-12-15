@@ -3610,6 +3610,36 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                          * K_R parity (fog_poc.c:16906-16907).               */
                         A->snow.prevViewX = 0;
                         A->snow.prevViewZ = 0;
+                        /* v50 (C-F1): the audio re-arm. scene_load_glb is
+                         * NON-quiet, so the load already ran sh1_audio_parse
+                         * -> sh1_audio_free (the OLD room's bed voices
+                         * freed, g_active=0) + sh1_bgm_free (the BGM
+                         * stopped); the NEW room's audio was parsed but
+                         * NEVER started — after one switch the seam mixed
+                         * silence forever (the boot at main() and the K_R
+                         * restart were the only re-arms; no key or IPC
+                         * could recover it). Mirror the boot start with
+                         * the NEW room's weather class — A->snow.weatherBits
+                         * IS the new recipe here (the case-0 re-sync above
+                         * landed it; g_bootWeatherBits is the stale
+                         * BOOT-room stash); the global mute state survives
+                         * sh1_audio_free (g_muted is untouched), so no
+                         * re-mute is needed. Re-print the status so the
+                         * switch is observable in the console.            */
+                        {
+                            int bclass = (int)((A->snow.weatherBits >> 14) & 3u);
+                            sh1_audio_bed_start(bclass & 2 ? 1 : 0);
+                            sh1_bgm_start();
+                            /* the wire carries ONLY JSON (the PR-#40
+                             * printf silencer) — the boot's own audio
+                             * status goes out as lp_send_console, the
+                             * re-arm reports the same way            */
+                            char astat[128], sm[192];
+                            sh1_audio_status(astat, (int)sizeof(astat));
+                            snprintf(sm, sizeof(sm),
+                                     "audio re-armed: %s", astat);
+                            lp_send_console(0, sm);
+                        }
                     }
                     {   /* audit R3-D1: carry the ROOM so a wrong-index
                          * regression cannot pass as a bare success;
