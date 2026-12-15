@@ -192,6 +192,13 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
          * warp on the first tick only — see sh1_vcam.c's W90b block).   */
         if (ovr->cut) {
             if (!P->paused && dt > 0) sh1_dms_player_step(ovr->cut, dt);
+            /* W106: the cutscene-audio program rides the SAME timeline
+             * (the driver SFX rows' `at`/`stopAt` seconds = the
+             * g_Cutscene_Timer Q12 frames / 4096 — the map event state
+             * machine's own gates, e.g. HSPTL6's door Sfx_DoorOpen0 at
+             * timer Q12(81.0f), map7_s00_2.c:255). Paused ticks pass
+             * the SAME timer (idempotent — the fired latch holds). */
+            sh1_audio_cutscene_tick((double)ovr->cut->timerQ12 / 4096.0);
             /* W96: the ported driver's anim-state script (the SetState
              * rows, sh1_dms.c's Sh1DmsDriver) — edge-triggered like the
              * event steps themselves: the LAST row whose atQ12 <= timer

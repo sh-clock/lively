@@ -213,6 +213,13 @@ static int sh1_cut_cicmp(const char *a, const char *b) {
 
 /* the dir part of a GLB path ("." when bare — the CWD candidates are     */
 /* relative anyway)                                                        */
+/* W106: the booted room's GLB path — the cutscene-audio arm/disarm
+ * re-reads the SH1X.audio block from the file (the GLB's JSON is freed
+ * after the scene load; the cutscene program REPLACES the parsed room
+ * state, so the disarm re-parses the room's own audio from the source,
+ * exactly like a fresh scene load). */
+static char g_audioRoomGlb[600];
+
 static void sh1_cutscene_dir_of(char *out, size_t cap, const char *glbPath) {
     snprintf(out, cap, "%s", glbPath && glbPath[0] ? glbPath : ".");
     char *slash = strrchr(out, '/');
@@ -299,7 +306,7 @@ static int sh1_cutscene_name_resolve(char *out, size_t cap,
 /* construction: the player init at the session's rate, the letterbox +   */
 /* fade-in (the map driver's case-0 sequence), the camera override).     */
 static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
-                                int dynamics) {
+                                int dynamics, const char *dmsPath) {
     /* the disarm restore is captured on the FIRST arm only (a browser    */
     /* re-arm mid-cutscene keeps the original pre-arm camera)             */
     if (!ovr->cut) {
@@ -374,6 +381,25 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
     ovr->cutDynamics = dynamics;
     ovr->useFixed = 1;
     ovr->cut = &g_cutPlayer;
+    /* W106: the cutscene's OWN audio program (extras.SH1X.audio.
+     * cutscenes[NAME]) — the ACTIVE overlay's song + the driver's SFX
+     * timeline, swapped in at the arm (the map0_s00 case-0 form: the
+     * Sd_SfxPlay(Sfx_Unk1361...) rides the FIRST cutscene frame, the
+     * song under it is the boot map's own). The audio node is re-read
+     * from the booted GLB (the JSON is freed after the scene load); a
+     * GLB without the block stays silent (the graceful no-op). */
+    if (dmsPath && dmsPath[0] && g_audioRoomGlb[0]) {
+        Glb g;
+        if (glb_open(&g, g_audioRoomGlb)) {
+            const JValue *aud = sh1_audio_node(g.json);
+            int armed = sh1_audio_cutscene_arm(aud, dmsPath);
+            glb_close(&g);
+            if (armed)
+                printf("[audio] cutscene program armed: %s "
+                       "(the overlay song + the driver SFX timeline)\n",
+                       dmsPath);
+        }
+    }
     printf("cutscene: camera track active, rate %.6g playback frames / s "
             "(total %.2f s wall)%s%s\n", rate,
             sh1_dms_player_wall_total(&g_cutPlayer),
@@ -411,7 +437,7 @@ static int live_cutscene_arm(LiveApp *A, const char *path, const char *name) {
         sh1_chara_bind_dms(&g_cutPlayer.dms);
     double rate = g_cutPlayer.rateQ12 > 0
         ? (double)g_cutPlayer.rateQ12 / 4096.0 : 1.0;
-    cutscene_arm_loaded(&A->ovr, rate, A->ovr.cutDynamics);
+    cutscene_arm_loaded(&A->ovr, rate, A->ovr.cutDynamics, path);
     return 1;
 }
 
@@ -443,6 +469,27 @@ static void live_cutscene_disarm(LiveApp *A) {
      * loads its own; the player init resets the timer state) */
     if (g_cutPlayer.dms.buf)
         sh1_dms_free(&g_cutPlayer.dms);
+    /* W106: the ROOM's own audio program returns — the engine's
+     * SysState_Gameplay form (Sd_SfxStop of the cutscene loops + the
+     * map's own song + the ambient bed re-armed at the BOOT weather:
+     * the fresh-session contract of the disarm, the K_R restart's own
+     * sh1_audio_bed_start/sh1_bgm_start pair). The audio block is
+     * re-read from the booted GLB (the cutscene program REPLACED the
+     * parsed room state at the arm). */
+    if (sh1_audio_cutscene_active()) {
+        sh1_audio_cutscene_disarm();
+        if (g_audioRoomGlb[0]) {
+            Glb g;
+            if (glb_open(&g, g_audioRoomGlb)) {
+                sh1_audio_parse(g.json);
+                glb_close(&g);
+                int bclass = (int)((g_bootWeatherBits >> 14) & 3u);
+                sh1_audio_bed_start(bclass & 2 ? 1 : 0);
+                sh1_bgm_start();
+            }
+        }
+        printf("[audio] the room's own program restored\n");
+    }
     printf("[cutscene] disarmed — camera back to %s\n",
            A->ovr.useFixed ? "the fixed --cam/--fixcam override" :
                              "the camdat track");
@@ -6109,6 +6156,9 @@ int main(int argc, char **argv) {
     /* ---- load the scene DIRECTLY from the GLB ---- */
     Scene sc;
     if (!scene_load_glb(&sc, glbPath)) { free(glbPathOwned); return 1; }
+    /* W106: the room-audio source (the cutscene arm/disarm re-reads the
+     * SH1X.audio block from this file — see g_audioRoomGlb) */
+    snprintf(g_audioRoomGlb, sizeof g_audioRoomGlb, "%s", glbPath);
     /* W80 (MapDataRun): the --map-data-debug plane anchor — the MAIN
      * room's own floor, captured BEFORE the mapLink neighbor merge
      * extends sc.bounds (a merged neighbor at another level would sink
@@ -6303,7 +6353,7 @@ int main(int argc, char **argv) {
          * fade-in of the map driver's case-0 form, the camera override).
          * The byte-identity vs --cutscene is the standing gate
          * tools/tests/cutscene_mode_test.py. */
-        cutscene_arm_loaded(&ovr, cutRate, cutDynamics);
+        cutscene_arm_loaded(&ovr, cutRate, cutDynamics, cutPath);
     }
     /* W97: the cutscene's own ACTOR auto-load — a PoC-side HEURISTIC,
      * not the engine's own law (V46-V, per A2 M-3): the drivers'

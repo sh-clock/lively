@@ -205,31 +205,26 @@ static const JValue *sh1_audio_node(const JValue *json) {
  * clock; --audio-test arms the beep through the same mix).        */
 int  sh1_bgm_parse(const JValue *aud);
 void sh1_bgm_free(void);
+void sh1_bgm_start(void);
+void sh1_bgm_stop(void);
 void sh1_bgm_mix(short *out, int nOut);
 void sh1_bgm_tick(double dt);
 int  sh1_bgm_playing(void);
 void sh1_audio_beep_start(double seconds);
 
 /* ------------------------------------------------------------------ */
-int sh1_audio_parse(const JValue *json) {
-    sh1_audio_free();
-    { const char *e = getenv("FOGPOC_AUDIO");
-      if (e && e[0] == '0') { g_disabled = 1; return 0; } }
-    const JValue *aud = json ? sh1_audio_node(json) : NULL;
-    if (!aud || aud->type != JV_OBJ) { g_disabled = 1; return 0; }
-    const JValue *src = jget(aud, "src");
-    if (src) {
-        const char *vn = jstr(src, "vab", "");
-        snprintf(g_vabName, sizeof(g_vabName), "%s", vn);
-        g_reverbDepth = jint(src, "reverbDepth", -1);
-    }
-    const JValue *bed = jarr(aud, "bed");
+/* ==================================================================== */
+/* W106: the shared bed-row parse — the ROOM bed and the CUTSCENE bed   */
+/* ride the SAME law (the WAV decode + the voice pool + the row book-   */
+/* keeping). W104-F's pool bound + the row volume multiplier (the      */
+/* cutscene rows carry a numeric `volume` — the Sd_SfxPlay call's Q8   */
+/* vol arg as a fraction; the W95 room rows carry a descriptive       */
+/* string, which jnum turns into the 1.0 default — both consumers      */
+/* correct).                                                            */
+/* ==================================================================== */
+static int bed_rows_parse(const JValue *bed) {
     int nBed = jcount(bed);
     if (nBed > SH1_AUDIO_MAX_BED) nBed = SH1_AUDIO_MAX_BED;
-    /* W99-G: the KDT BGM rides the SAME parse (the w99-bgm-1 block of
-     * the same audio dict — the event stream + the VAG payload table);
-     * a room with no bed still carries its BGM song) */
-    sh1_bgm_parse(aud);
     for (int i = 0; i < nBed; i++) {
         const JValue *row = jat(bed, i);
         if (!row || row->type != JV_OBJ) continue;
@@ -265,6 +260,10 @@ int sh1_audio_parse(const JValue *json) {
             memset(v, 0, sizeof(*v));
             v->gain = (float)jnum(vj, "gain", 1.0);
             if (nb > 0 && wav_parse(raw, nb, v)) {
+                /* W106: the row's own volume multiplier (Sd_SfxPlay's Q8
+                 * vol arg — sd_call.c:427-431: targetVol -=
+                 * (targetVol*vol)/255; a fraction on our linear gain) */
+                v->gain *= (float)jnum(row, "volume", 1.0);
                 r->voiceIdx[r->voiceCount++] = g_voiceCount;
                 g_voiceCount++;
             } else {
@@ -275,6 +274,27 @@ int sh1_audio_parse(const JValue *json) {
         }
         g_bedCount++;
     }
+    return g_voiceCount;
+}
+
+int sh1_audio_parse(const JValue *json) {
+    sh1_audio_free();
+    { const char *e = getenv("FOGPOC_AUDIO");
+      if (e && e[0] == '0') { g_disabled = 1; return 0; } }
+    const JValue *aud = json ? sh1_audio_node(json) : NULL;
+    if (!aud || aud->type != JV_OBJ) { g_disabled = 1; return 0; }
+    const JValue *src = jget(aud, "src");
+    if (src) {
+        const char *vn = jstr(src, "vab", "");
+        snprintf(g_vabName, sizeof(g_vabName), "%s", vn);
+        g_reverbDepth = jint(src, "reverbDepth", -1);
+    }
+    const JValue *bed = jarr(aud, "bed");
+    /* W99-G: the KDT BGM rides the SAME parse (the w99-bgm-1 block of
+     * the same audio dict — the event stream + the VAG payload table);
+     * a room with no bed still carries its BGM song) */
+    sh1_bgm_parse(aud);
+    bed_rows_parse(bed);
     return g_voiceCount;
 }
 
@@ -367,6 +387,143 @@ void sh1_audio_beep_start(double seconds) {
     if (seconds <= 0.0) return;
     g_beepLeft = seconds;
     g_beepPhase = 0.0;
+}
+
+/* ==================================================================== */
+/* W106: the CUTSCENE-AUDIO program (extras.SH1X.audio.cutscenes).      */
+/*                                                                      */
+/* The decomp truth: a DMS cutscene plays under ONE map overlay's event */
+/* state machine — the audio during it is the ACTIVE overlay's song    */
+/* (.bgmCmd) + .ambienceIdx VAB + the driver's own Sd_SfxPlay/Sd_Sfx-  */
+/* Stop/Bgm_* timeline (traced verbatim: download/w106evidence/         */
+/* cutscene_audio_rows.json). The ripper emits per-DMS blocks         */
+/* (audio.cutscenes[NAME].bed/bgm/src) for the AUTHORED room; the      */
+/* players arm them at the cutscene arm and restore the room program    */
+/* on disarm (the engine's SysState_Gameplay return: Sd_SfxStop of the */
+/* cutscene loops + the map's own song). Rows carry `at`/`stopAt` on   */
+/* the DMS playback timeline (g_Cutscene_Timer, Q12 4096 = 1.0 s).     */
+/* ==================================================================== */
+static double g_csAt[SH1_AUDIO_MAX_BED];      /* fire time, s (<=0 = armed)  */
+static double g_csStop[SH1_AUDIO_MAX_BED];    /* stop time, s (<0 = never)   */
+static double g_csRepeat[SH1_AUDIO_MAX_BED];  /* re-fire period, s (0 = off) */
+static double g_csNext[SH1_AUDIO_MAX_BED];    /* the repeat cursor           */
+static int    g_csArmed = 0;
+static int    g_csBgm = 0;                    /* the cutscene carries a song */
+
+static void cs_pool_reset(void) {
+    for (int i = 0; i < g_voiceCount; i++) {
+        free(g_voices[i].pcm);
+        g_voices[i].pcm = NULL;
+        g_voices[i].playing = 0;
+    }
+    g_voiceCount = 0;
+    g_bedCount = 0;
+    g_active = 0;
+}
+
+static void cs_fire_row(int i) {
+    Sh1AudioBedRow *r = &g_bed[i];
+    for (int k = 0; k < r->voiceCount; k++) {
+        Sh1AudioVoice *v = &g_voices[r->voiceIdx[k]];
+        v->cursor = 0.0;
+        v->playing = 1;
+    }
+    g_active = 1;
+}
+
+int sh1_audio_cutscene_arm(const JValue *aud, const char *csName) {
+    if (g_disabled || !aud || aud->type != JV_OBJ) return 0;
+    const JValue *cs = jget(aud, "cutscenes");
+    if (!cs || cs->type != JV_OBJ) return 0;
+    /* the name normalization: a path/OPEN.DMS/OPEN all key "OPEN" */
+    char want[48] = {0};
+    if (csName) {
+        const char *base = strrchr(csName, '/');
+        const char *bs = strrchr(csName, '\\');
+        if (bs && (!base || bs > base)) base = bs;
+        snprintf(want, sizeof want, "%s", base ? base + 1 : csName);
+        char *dot = strrchr(want, '.');
+        if (dot) *dot = 0;
+        for (char *c = want; *c; c++)
+            if (*c >= 'a' && *c <= 'z') *c -= 'a' - 'A';
+    }
+    const JValue *node = jget(cs, want);
+    if (!node || node->type != JV_OBJ) return 0;
+    /* the cutscene's own VAB identity (the ACTIVE overlay's bank —
+     * e.g. OPEN under map0_s00 rides MEP000.VAB, not the authored
+     * room's own overlay bank) */
+    { const JValue *src = jget(node, "src");
+      if (src) {
+          const char *vn = jstr(src, "vab", "");
+          if (vn[0]) snprintf(g_vabName, sizeof(g_vabName), "%s", vn);
+          g_reverbDepth = jint(src, "reverbDepth", g_reverbDepth);
+      } }
+    /* stop the ROOM program (bed + song) — the cutscene's own starts */
+    sh1_audio_bed_stop();
+    sh1_bgm_stop();
+    cs_pool_reset();
+    /* the cutscene's bed rows ride the SAME voice-pool law */
+    const JValue *bed = jarr(node, "bed");
+    bed_rows_parse(bed);
+    g_csArmed = 1;
+    for (int i = 0; i < g_bedCount && i < SH1_AUDIO_MAX_BED; i++) {
+        const JValue *row = jat(bed, i);
+        g_csAt[i]     = jnum(row, "at", 0.0);
+        g_csStop[i]   = jnum(row, "stopAt", -1.0);
+        g_csRepeat[i] = 0.0;
+        g_csNext[i]   = 0.0;
+        const JValue *rep = jget(row, "repeat");
+        if (rep) g_csRepeat[i] = jnum(rep, "every", 0.0);
+        if (g_csAt[i] <= 0.0) {
+            cs_fire_row(i);
+            if (g_csRepeat[i] > 0.0)
+                g_csNext[i] = g_csAt[i] + g_csRepeat[i];
+        }
+    }
+    /* the cutscene's song: the SAME w99-bgm-1 schema (node->bgm) */
+    sh1_bgm_parse(node);
+    sh1_bgm_start();
+    g_csBgm = sh1_bgm_playing() != 0;
+    return 1;
+}
+
+void sh1_audio_cutscene_disarm(void) {
+    if (!g_csArmed) return;
+    sh1_audio_bed_stop();     /* the engine's exit law: Sd_SfxStop of the */
+    sh1_bgm_stop();           /* cutscene loops + the song               */
+    g_csArmed = 0;
+    g_csBgm = 0;
+}
+
+int sh1_audio_cutscene_active(void) { return g_csArmed; }
+int sh1_audio_cutscene_song(void)   { return g_csBgm; }
+
+void sh1_audio_cutscene_tick(double t) {
+    if (!g_csArmed) return;
+    for (int i = 0; i < g_bedCount && i < SH1_AUDIO_MAX_BED; i++) {
+        if (g_csStop[i] >= 0.0 && t >= g_csStop[i]) {
+            Sh1AudioBedRow *r = &g_bed[i];
+            for (int k = 0; k < r->voiceCount; k++)
+                g_voices[r->voiceIdx[k]].playing = 0;
+            continue;
+        }
+        if (t >= g_csAt[i] && (g_csAt[i] > 0.0 || g_csRepeat[i] > 0.0)) {
+            /* a one-shot fires ONCE when the timer crosses its `at`
+             * (the driver's own timer-gated Sd_SfxPlay); a repeat row
+             * re-fires every `every` seconds (DRIVR's periodic scrape,
+             * map7_s01_2.c:1691-1704's 1.2 s countdown). */
+            if (g_csRepeat[i] <= 0.0) {
+                if (t >= g_csAt[i] && g_csNext[i] <= g_csAt[i]) {
+                    cs_fire_row(i);
+                    g_csNext[i] = 1e30;     /* one-shot latch */
+                }
+            } else if (t >= g_csNext[i]) {
+                while (g_csNext[i] <= t)
+                    g_csNext[i] += g_csRepeat[i];
+                cs_fire_row(i);
+            }
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ */

@@ -539,6 +539,21 @@ static int scene_merge(Scene *dst, Scene *src) {
         dst->mat[matOff + i] = src->mat[i];
         if (dst->mat[matOff + i].texIdx >= 0)
             dst->mat[matOff + i].texIdx += texOff;
+        /* W104-b3 (the batch3 corpus's first mapLink merge with rawTex):
+         * the W103 rawTex sheets/rows are OWNED pointers — the shallow
+         * struct copy above made dst and src SHARE them, and the
+         * scene_free(src) at the end of the merge freed them while dst
+         * still held the aliases, so the destination's own scene_free
+         * DOUBLE-FREED them ("double free or corruption (out)" at exit;
+         * reproduced 5/5 loading any batch3 room next to a batch3
+         * neighbor — the pre-W103 corpus never hit this: hasRawTex was
+         * always 0). Ownership TRANSFER: dst owns them from here, src
+         * forgets them before scene_free(src) runs. */
+        if (src->mat[i].hasRawTex) {
+            src->mat[i].hasRawTex = 0;
+            src->mat[i].rawTex.sheet = NULL;
+            src->mat[i].rawTex.clut = NULL;
+        }
     }
     dst->verts = (float *)realloc(dst->verts,
         (size_t)(dst->vertCount + src->vertCount) * 8 * sizeof(float));
