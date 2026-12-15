@@ -100,8 +100,13 @@ static void bgm_selfcheck(void);
                                  * voice count the sequencer allocates;
                                  * the DECODE cache below is a separate
                                  * memory cap — NOT the live voice law) */
-#define BGM_CACHE_MAX    64     /* the vagBytes decode cache cap (LRU-free:
-                                 * full = no new entries, never evicted) */
+#define BGM_CACHE_MAX    128    /* the vagBytes decode cache cap (LRU-free:
+                                 * full = no new entries, never evicted).
+                                 * W107: the measured corpus worst case is
+                                 * 66 distinct (vag,pitch) pairs in ONE song
+                                 * (OPEN.DMS Track3 — 6709 events); the old
+                                 * 64 cap silently dropped its last 2 payloads
+                                 * (payload-less voices on every platform). */
 #define BGM_SESSION_CAP  600.0   /* the 10-minute wall-clock viewer cap: the
                                  * KDT loop is infinite (loop_count 127,
                                  * smf_mid.c:939-953) — the session ends */
