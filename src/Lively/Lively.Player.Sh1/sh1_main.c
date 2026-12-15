@@ -2097,12 +2097,12 @@ static int run_window_x11(LiveApp *A) {
     printf("realtime: X11 window %dx%d (engine fog+snow, camtrack camera%s)\n",
            pw, ph, pres ? ", the 4:3 presentation of the 320x224 raster" : "");
     /* v50 (C-F3): the X11 fallback NEVER opened an audio device — the
-     * W105 sh1_audio_tick() below was dead code on this path (the only
-     * opens are the win32/SDL/seam loops; the SDL path reaches its open
-     * only after the window succeeds, and every failure return funnels
-     * here with g_audiodev==0). No SDL2 VIDEO on the box does not mean
-     * no AUDIO (SDL_INIT_AUDIO needs no window; winmm exists on Windows).
-     * The same contract as the PoC twin's X11 loop (the v50 C-F3 PR). */
+     * W105 sh1_audio_tick() below was dead code (no SDL2 VIDEO on this
+     * path does not mean no AUDIO: the SDL path only reaches its open
+     * after the window succeeds, and every SDL failure return funnels
+     * here with g_audiodev==0 — the fallback was a silent-audio path).
+     * The same silent-no-op contract as the win32/SDL loops: try the
+     * device, print the status, re-print on failure. */
     if (sh1_audio_device_open(44100)) {
         char ast[128];
         sh1_audio_status(ast, (int)sizeof(ast));
