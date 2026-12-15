@@ -326,7 +326,15 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
                         rt->bpp = bpp;
                         rt->clut = clut;
                         rt->clutN = clN;
-                        rt->stp = jint(rtx, "stp", 0);
+                        /* v50 (B1-F1): the ripper emits stp as a JSON
+                         * bool (ipd2gltf.py "stp": bool(stp)) — jint's
+                         * strict JV_NUM test silently took the default
+                         * 0 for every block, leaving the STP-alpha law
+                         * (sh1_raster.c: ta=127 for bit15-set texels of
+                         * semi-trans prims, swanstation gpu_sw_backend
+                         * .cpp:156) dead on the raw path; jintb accepts
+                         * the bool (the v27 waterLive/waterAdd class) */
+                        rt->stp = jintb(rtx, "stp", 0);
                         /* the GPU texture-window mask: the extras carry
                          * the engine's own register state (the power-on
                          * default identity 255/0); absent fields keep
@@ -643,6 +651,21 @@ static int sh1x_load_neighbors(Scene *sc, const char *glbPath) {
     char dir[512];
     snprintf(dir, sizeof(dir), "%s", glbPath);
     char *slash = strrchr(dir, '/');
+#ifdef _WIN32
+    /* W108: the RUN_THR.bat defect — the one-click .bat passes
+     * "--glb input\\THRF9FD.glb" (backslash separators), and the dir
+     * computation below saw NO '/' — strrchr(dir,'/') = NULL — so the
+     * probe dir fell back to "." (the zip root, where no neighbour
+     * GLB ever sits) and EVERY neighbour probed missed: Windows boots
+     * merged NOTHING and the street showed the map-edge cliff, while
+     * the same build on POSIX (forward slashes) merged the full ring.
+     * The codebase's own Windows idiom (sh1_main.c:225-229,
+     * sh1_platform.c:244-247, sh1_camdat.c:584-588) takes the LAST
+     * separator of EITHER kind; this TU was simply missed. The mingw
+     * twin byte-copies this TU, so the fix carries bytewise. */
+    { char *bs = strrchr(dir, '\\');
+      if (bs && (!slash || bs > slash)) slash = bs; }
+#endif
     if (slash) *slash = 0;
     else snprintf(dir, sizeof(dir), ".");
     /* the ACTIVE room's own stem ("<ROOM>.glb" minus the extension) —
@@ -654,6 +677,10 @@ static int sh1x_load_neighbors(Scene *sc, const char *glbPath) {
     {
         const char *base = glbPath;
         const char *sl2 = strrchr(glbPath, '/');
+#ifdef _WIN32
+        { const char *bs2 = strrchr(glbPath, '\\');
+          if (bs2 && (!sl2 || bs2 > sl2)) sl2 = bs2; }   /* W108: same idiom */
+#endif
         if (sl2) base = sl2 + 1;
         snprintf(selfName, sizeof(selfName), "%s", base);
         /* strip a ".glb"/".GLB" extension (hand-rolled: strcasecmp is not

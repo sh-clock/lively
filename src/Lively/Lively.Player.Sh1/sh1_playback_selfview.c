@@ -36,6 +36,16 @@ int  vcam_cutscene_booted(void);
 int  vcam_cutscene_tick(const int32_t camTgtQ12[3], const int32_t watchTgtQ12[3],
                         double dtSec, int warp, CamPose *outPose);
 
+/* W108: the cutscene-AUDIO lifecycle (sh1_main.c — a LATER unity TU,
+ * the same forward-declaration discipline as the vcam set above):
+ * the END edge restores the room's own program (the driver's exit law:
+ * Sd_SfxStop of the cutscene loops + SysState_Gameplay's map song —
+ * map0_s00_2.c:1176/:1249 stop Sfx_Unk1361 "past the cutscene"), and
+ * a rewound timer (a backward scrub) re-arms the program through the
+ * same EventState_Initialize form the fresh boot runs. */
+void sh1_cutscene_audio_end(void);
+void sh1_cutscene_audio_rearm(const char *dmsPath);
+
 /* the --cutscene-dynamics warp: armed at the boot (the map-load warp form
  * of vcSetFirstCamWork + the drivers' first vcUserCamTarget(true) tick),
  * spent on the FIRST dynamics tick — no spring-up from a stale position */
@@ -46,12 +56,17 @@ static int s_cutDynWarp = 1;
  * load latch. Reset by every arm (cutscene_arm_loaded -> the reset call). */
 static int s_cutAnimState = -1;
 static int s_cutMapAnmLoaded = 0;
+/* W108: the ended-edge latch for the audio lifecycle above — the tick
+ * fires the END restore ONCE (the border FadeOut's own state-stabilized
+ * guard pattern) and clears it when the timer rewinds (the re-arm). */
+static int s_csAudioEnded = 0;
 
 /* the arm's script reset: the fresh-session contract (a booted/re-armed
  * cutscene replays its SetState rows from the timer's own start) */
 void sh1_cutscene_anim_script_reset(void) {
     s_cutAnimState = -1;
     s_cutMapAnmLoaded = 0;
+    s_csAudioEnded = 0;   /* W108: a fresh arm replays its own audio */
     /* B3-F4: re-arm the --cutscene-dynamics warp too — the one-tick
      * warp spent on the FIRST dynamics tick; a re-arm without this
      * springed the new cutscene's camera up from the PREVIOUS session's
@@ -277,14 +292,31 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
              * / map0_s00_2.c:217's ScreenBorders form) once the timer clamps
              * at the last segment end. The state-stabilized guard fires it
              * ONCE (a re-trigger would re-arm FadeOutStart and pin the
-             * shade at full every tick). */
+             * shade at full every tick).
+             * W108: the AUDIO side rides the SAME ended edge — the engine's
+             * cutscene-exit law stops the driver's own SFX loops (the
+             * 1361 loop "stopped past the cutscene", map0_s00_2.c:1176
+             * func_800DBE00 / :1249 WorldObjectsUpdate) + returns the map's
+             * own song (SysState_Gameplay). The old form left Track3 + the
+             * 1361 sounding FOREVER at the last frame — the owner's
+             * "two related audio tracks together / many audio tracks
+             * playing at once" family. A backward scrub (the ended flag
+             * clears, sh1_dms_scrub's own re-derive) re-arms the program
+             * through the replay's EventState_Initialize form. */
             if (ovr->cut->ended) {
+                if (!s_csAudioEnded) {
+                    s_csAudioEnded = 1;
+                    sh1_cutscene_audio_end();
+                }
                 int bs = sh1_cutscene_border_state();
                 if (bs == CutsceneBorderState_FadeInStart  ||
                     bs == CutsceneBorderState_FadingIn     ||
                     bs == CutsceneBorderState_ForceShow    ||
                     bs == CutsceneBorderState_Shown)
                     sh1_cutscene_event_fade_cmd(1, 0, 2 /*ScreenBorders*/, 0);
+            } else if (s_csAudioEnded) {
+                s_csAudioEnded = 0;
+                sh1_cutscene_audio_rearm(ovr->cut->dms.path);
             }
             sh1_cutscene_light_tick(ovr->cut);
             if (ovr->cutDynamics) {

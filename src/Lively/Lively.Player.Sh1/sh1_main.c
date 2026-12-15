@@ -220,6 +220,70 @@ static int sh1_cut_cicmp(const char *a, const char *b) {
  * exactly like a fresh scene load). */
 static char g_audioRoomGlb[600];
 
+/* W108: the cutscene-audio ROOM RESTORE — the engine's SysState_Gameplay
+ * return law (the map driver's cutscene-exit form: Sd_SfxStop of the
+ * cutscene's own loops — map0_s00_2.c:1176 func_800DBE00 / :1249 the
+ * WorldObjectsUpdate stop of Sfx_Unk1361 "past the cutscene" — then the
+ * map's own song + the ambient bed re-armed at the BOOT weather). The
+ * SAME law serves every exit surface: the Z-key disarm, the ARM REFUSAL
+ * (the browser armed a cutscene whose authored room's GLB carries no
+ * audio.cutscenes[NAME] block — the old program used to keep sounding
+ * through the new cutscene, the owner's "two related audio tracks
+ * together / one is used in the NEXT cutscene"), and the cutscene END
+ * (the driver's terminal state below). No-ops when nothing is armed. */
+static void cutscene_audio_room_restore(void) {
+    if (!sh1_audio_cutscene_active()) return;
+    sh1_audio_cutscene_disarm();
+    if (g_audioRoomGlb[0]) {
+        Glb g;
+        if (glb_open(&g, g_audioRoomGlb)) {
+            sh1_audio_parse(g.json);
+            glb_close(&g);
+            int bclass = (int)((g_bootWeatherBits >> 14) & 3u);
+            sh1_audio_bed_start(bclass & 2 ? 1 : 0);
+            sh1_bgm_start();
+        }
+    }
+    printf("[audio] the room's own program restored\n");
+}
+
+/* W108: the cutscene END — the driver's own exit (the map event machine's
+ * terminal state: the border FadeOut at map3_s02_2.c:365 / map0_s00_2.c
+ * :217 already rides the ended flag in the selfview tick; the AUDIO side
+ * is the same law's Sd_SfxStop + SysState_Gameplay song return). Called
+ * from sh1_playback_selfview.c on the ended EDGE (a scrub back re-arms
+ * through sh1_cutscene_audio_rearm — the driver re-running its states
+ * from the rewound timer). */
+void sh1_cutscene_audio_end(void) {
+    cutscene_audio_room_restore();
+}
+
+/* W108: the scrub-back re-arm — the rewound cutscene re-runs its driver
+ * from timer 0 (the fresh-session arm form: the map driver's re-run of
+ * EventState_Initialize, the Sd_SfxPlay(Sfx_Unk1361) at map0_s00_2.c:116
+ * fires AGAIN on the replay). Re-reads the room GLB's block + arms the
+ * named program; a refusal (no block / no GLB) restores the room program
+ * (the arm-failure contract). */
+void sh1_cutscene_audio_rearm(const char *dmsPath) {
+    if (!dmsPath || !dmsPath[0] || !g_audioRoomGlb[0]) {
+        cutscene_audio_room_restore();
+        return;
+    }
+    Glb g;
+    if (!glb_open(&g, g_audioRoomGlb)) {
+        cutscene_audio_room_restore();
+        return;
+    }
+    const JValue *aud = sh1_audio_node(g.json);
+    int armed = sh1_audio_cutscene_arm(aud, dmsPath);
+    glb_close(&g);
+    if (armed)
+        printf("[audio] cutscene program re-armed: %s (the replay's own "
+               "EventState_Initialize law)\n", dmsPath);
+    else
+        cutscene_audio_room_restore();
+}
+
 static void sh1_cutscene_dir_of(char *out, size_t cap, const char *glbPath) {
     snprintf(out, cap, "%s", glbPath && glbPath[0] ? glbPath : ".");
     char *slash = strrchr(out, '/');
@@ -398,6 +462,27 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
                 printf("[audio] cutscene program armed: %s "
                        "(the overlay song + the driver SFX timeline)\n",
                        dmsPath);
+            else {
+                /* W107 (the PoC's form): the arm refusal was SILENT — a
+                 * pre-W106 corpus GLB is indistinguishable from "the
+                 * player is broken". The W105 discipline: data failures
+                 * are loud. */
+                fprintf(stderr, "[audio] NO cutscene program for %s — this "
+                        "GLB carries no SH1X.audio.cutscenes block (a "
+                        "pre-v33.216 corpus?); the cutscene plays with the "
+                        "ROOM program only\n", dmsPath);
+                /* W108: the refusal MUST ALSO DELIVER the printed contract
+                 * — the old form left the PREVIOUS cutscene's program
+                 * sounding (the early return in sh1_audio_cutscene_arm
+                 * stops nothing), so browsing OPEN -> a block-less
+                 * cutscene kept the OPENING's bed loop + song running
+                 * through the next scene: the owner's "two related audio
+                 * tracks together, one used in the NEXT cutscene". The
+                 * engine's law at a driver switch with no new program is
+                 * the SysState_Gameplay return (the same restore the
+                 * disarm runs). */
+                cutscene_audio_room_restore();
+            }
         }
     }
     printf("cutscene: camera track active, rate %.6g playback frames / s "
@@ -475,21 +560,10 @@ static void live_cutscene_disarm(LiveApp *A) {
      * the fresh-session contract of the disarm, the K_R restart's own
      * sh1_audio_bed_start/sh1_bgm_start pair). The audio block is
      * re-read from the booted GLB (the cutscene program REPLACED the
-     * parsed room state at the arm). */
-    if (sh1_audio_cutscene_active()) {
-        sh1_audio_cutscene_disarm();
-        if (g_audioRoomGlb[0]) {
-            Glb g;
-            if (glb_open(&g, g_audioRoomGlb)) {
-                sh1_audio_parse(g.json);
-                glb_close(&g);
-                int bclass = (int)((g_bootWeatherBits >> 14) & 3u);
-                sh1_audio_bed_start(bclass & 2 ? 1 : 0);
-                sh1_bgm_start();
-            }
-        }
-        printf("[audio] the room's own program restored\n");
-    }
+     * parsed room state at the arm).
+     * W108: factored into cutscene_audio_room_restore (the SAME law
+     * serves the arm refusal + the cutscene END). */
+    cutscene_audio_room_restore();
     printf("[cutscene] disarmed — camera back to %s\n",
            A->ovr.useFixed ? "the fixed --cam/--fixcam override" :
                              "the camdat track");
@@ -743,6 +817,14 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
             g_cutPlayer.tabRow = 0;   /* W101: the table cursor re-arms */
             sh1_cutscene_ui_reset();
             sh1_cutscene_anim_script_reset();
+            /* W108: the audio program rides the SAME restart contract —
+             * the replay re-runs the driver from EventState_Initialize
+             * (the map0_s00 case-0 form: the Sd_SfxPlay(Sfx_Unk1361) at
+             * map0_s00_2.c:116 fires AGAIN at the replay's frame 0), so
+             * the one-shot rows' consumed latches (g_csNext = 1e30) must
+             * be rebuilt by a fresh ARM, not left behind mid-cutscene;
+             * a refusal restores the room program (the arm contract). */
+            sh1_cutscene_audio_rearm(A->ovr.cut->dms.path);
             sh1_cutscene_light_restore();   /* the LIGH boot snapshot */
             sh1_cutscene_border_force_show();
             sh1_screen_fade_timestep_reset();
