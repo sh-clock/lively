@@ -1494,7 +1494,7 @@ static int run_window_win32(LiveApp *A, int winW, int winH) {
     if (sh1_audio_device_open(44100)) {
         char ast[128];
         sh1_audio_status(ast, (int)sizeof(ast));
-        printf("realtime: ambient bed audio ON (M mutes) — %s\n", ast);
+        printf("realtime: ambient bed audio ON (X mutes) — %s\n", ast);
     }
     else
         fprintf(stderr, "realtime: audio unavailable (no SDL2, no "
@@ -1654,7 +1654,7 @@ static int run_window_sdl(LiveApp *A, int winW, int winH) {
     if (sh1_audio_device_open(44100)) {
         char ast[128];
         sh1_audio_status(ast, (int)sizeof(ast));
-        printf("realtime: ambient bed audio ON (M mutes) — %s\n", ast);
+        printf("realtime: ambient bed audio ON (X mutes) — %s\n", ast);
     }
     else
         fprintf(stderr, "realtime: audio unavailable (no SDL2 audio "
