@@ -55,6 +55,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>      /* W105: sin() — the --audio-test beep synth */
 
 /* This TU is compiled as part of the unity build (fog_poc.c includes
  * sh1_json.c + sh1_scene.c BEFORE this file): the JValue API
@@ -199,10 +200,15 @@ static const JValue *sh1_audio_node(const JValue *json) {
 /* ------------------------------------------------------------------
  * W99-G (the KDT BGM): the sequencer lives in sh1_bgm.c (included
  * AFTER this file in the unity TU) — these forward declarations let
- * the parse + the mix ride THIS file's call sites. */
+ * the parse + the mix ride THIS file's call sites.
+ * W105: tick/playing/beep joined the set (the dump drives the BGM
+ * clock; --audio-test arms the beep through the same mix).        */
 int  sh1_bgm_parse(const JValue *aud);
 void sh1_bgm_free(void);
 void sh1_bgm_mix(short *out, int nOut);
+void sh1_bgm_tick(double dt);
+int  sh1_bgm_playing(void);
+void sh1_audio_beep_start(double seconds);
 
 /* ------------------------------------------------------------------ */
 int sh1_audio_parse(const JValue *json) {
@@ -347,6 +353,23 @@ int sh1_audio_bed_row(int i, const char **sfx, int *bootPlay,
 }
 
 /* ------------------------------------------------------------------ */
+/* W105: --audio-test — the synthetic bisection beep. A 440 Hz sine   */
+/* at 0.25 FS for ~2 s mixed through the SAME device path (the very */
+/* mix_frame_at every backend consumes). The user-side bisection:   */
+/* beep audible + no room audio = the GLB data path (old corpus /   */
+/* muted / quiet level); beep inaudible = the device path (driver,  */
+/* volume, FOGPOC_AUDIO=0) — one observation localizes the fault.   */
+/* ------------------------------------------------------------------ */
+static double g_beepLeft = -1.0;    /* remaining seconds; <0 = off */
+static double g_beepPhase = 0.0;    /* the sine phase, radians      */
+
+void sh1_audio_beep_start(double seconds) {
+    if (seconds <= 0.0) return;
+    g_beepLeft = seconds;
+    g_beepPhase = 0.0;
+}
+
+/* ------------------------------------------------------------------ */
 /* the mixer: nOut frames at g_audioRate, S16 mono                    */
 /* ------------------------------------------------------------------ */
 static void mix_frame_at(short *out, int nOut) {
@@ -384,6 +407,25 @@ static void mix_frame_at(short *out, int nOut) {
         /* W99-G: the KDT BGM rides the SAME frames (additive; its own
          * gate — a room with no bed still plays its BGM song)         */
         sh1_bgm_mix(out, nOut);
+        /* W105: the bisection beep (only while armed) */
+        if (g_beepLeft > 0.0) {
+            double step = 6.283185307179586 * 440.0 / (double)g_audioRate;
+            double left = g_beepLeft;
+            for (int f = 0; f < nOut && left > 0.0; f++, left -= 1.0 /
+                 (double)g_audioRate) {
+                double s = 0.25 * 32767.0 * sin(g_beepPhase);
+                g_beepPhase += step;
+                if (g_beepPhase >= 6.283185307179586)
+                    g_beepPhase -= 6.283185307179586;
+                int v = out[f] + (int)s;
+                out[f] = (short)(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
+            }
+            g_beepLeft -= (double)nOut / (double)g_audioRate;
+            if (g_beepLeft <= 0.0) {
+                g_beepLeft = -1.0;
+                g_beepPhase = 0.0;
+            }
+        }
     }
 }
 
@@ -561,18 +603,27 @@ static int sdl_device_open(int rate) {
 /* the public device open: SDL2 preferred, the Windows-native winmm    */
 /* waveOut as the fallback (W104-A — the "no audio on Windows" root  */
 /* cause was the absent SDL2.dll; waveOut needs nothing shipped).      */
+/* W105: a failure is LOUD (stderr + the status line's backend field) */
+/* — the W104 audit found the silent return 0 unverifiable by the    */
+/* user (stdout may be redirected; stderr survives).                 */
 /* ------------------------------------------------------------------ */
 int sh1_audio_device_open(int rate) {
     if (g_audiodev) return 1;
 #if defined(_WIN32)
     if (g_waveout) return 1;
 #endif
-    if (g_disabled) return 0;
+    if (g_disabled) {
+        fprintf(stderr, "audio: disabled (FOGPOC_AUDIO=0) — no device "
+                "will open\n");
+        return 0;
+    }
     g_audioRate = rate > 0 ? rate : 44100;
     if (sdl_device_open(rate)) { g_backend = "sdl2"; return 1; }
 #if defined(_WIN32)
     if (wo_open()) { g_backend = "waveOut"; return 1; }
 #endif
+    fprintf(stderr, "audio: no device (SDL2 and waveOut both failed) — "
+            "silent session\n");
     return 0;
 }
 
@@ -612,9 +663,14 @@ void sh1_audio_device_close(void) {
 /* platform; the md5 gate material).                                   */
 /* ------------------------------------------------------------------ */
 int sh1_audio_dump(const char *path, float seconds) {
-    if (g_disabled || !g_voiceCount) return 0;
+    if (g_disabled) return 0;
     sh1_audio_bed_start(g_rainNow);
-    if (!g_active) return 0;
+    /* W105: the DEVICE mix renders the bed AND the KDT BGM — most of
+     * the corpus (bed rows are event-triggered, not bootPlay) is a
+     * BGM-ONLY room, audible in every window backend but undumpable
+     * under the old g_active gate (the audit blind spot: THRFF03 bed
+     * rows=0 yet its song sounds). Render when EITHER source lives. */
+    if (!g_active && !sh1_bgm_playing()) return 0;
     int nOut = (int)((double)g_audioRate * (double)seconds);
     if (nOut <= 0) nOut = g_audioRate * 5;
     FILE *f = fopen(path, "wb");
@@ -645,6 +701,10 @@ int sh1_audio_dump(const char *path, float seconds) {
     int done = 0;
     while (done < nOut) {
         int n = nOut - done > 1024 ? 1024 : nOut - done;
+        /* W105: the BGM event clock advances at the DEVICE cadence
+         * (the loops' law: sh1_bgm_tick(dt) per frame then the frames
+         * mix — the bgm self-check's 60 Hz walk, sh1_bgm.c:743+).    */
+        sh1_bgm_tick((double)n / (double)g_audioRate);
         mix_frame_at(chunk, n);
         fwrite(chunk, sizeof(short), (size_t)n, f);
         done += n;
