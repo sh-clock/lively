@@ -3713,6 +3713,13 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
     if (IsWindow(hwnd)) DestroyWindow(hwnd);
     g_lp_hwnd = NULL;
     g_lp_app = NULL;
+    /* v50 (C-F2): the seam opened the device (W105) but never CLOSED it
+     * — the win32/SDL loops in this same file close at exit (:1548/:1936);
+     * on the waveOut backend up to 6 prepared/queued WAVEHDRs and the open
+     * HWAVEOUT rode to process death (Windows reclaims them, but the
+     * opens/ticks/CLOSES contract is the W104-A wave's own law, and the
+     * leak would matter on any path that ever reuses the loop). */
+    sh1_audio_device_close();
     if (tep) tep(1u);
     return 1;
 }
