@@ -2143,6 +2143,21 @@ static int run_window_x11(LiveApp *A) {
     pFlush(d);
     printf("realtime: X11 window %dx%d (engine fog+snow, camtrack camera%s)\n",
            pw, ph, pres ? ", the 4:3 presentation of the 320x224 raster" : "");
+    /* v50 (C-F3): the X11 fallback NEVER opened an audio device — the
+     * W105 sh1_audio_tick() below was dead code (no SDL2 VIDEO on this
+     * path does not mean no AUDIO: the SDL path only reaches its open
+     * after the window succeeds, and every SDL failure return funnels
+     * here with g_audiodev==0 — the fallback was a silent-audio path).
+     * The same silent-no-op contract as the win32/SDL loops: try the
+     * device, print the status, re-print on failure. */
+    if (sh1_audio_device_open(44100)) {
+        char ast[128];
+        sh1_audio_status(ast, (int)sizeof(ast));
+        printf("realtime: ambient bed audio ON (X mutes) — %s\n", ast);
+    }
+    else
+        fprintf(stderr, "realtime: audio unavailable (no SDL2, no waveOut "
+                "device) — silent\n");
 
     unsigned char ev[256];
     double prev = now_sec(), statT = 0;
@@ -2193,6 +2208,7 @@ static int run_window_x11(LiveApp *A) {
             pStoreName(d, win, A->title);
         }
     }
+    sh1_audio_device_close();  /* v50 C-F3: the X11 path closes too */
     pClose(d);
     live_save_final(A);
     free(pres);
