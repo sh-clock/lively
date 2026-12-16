@@ -3614,6 +3614,18 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                         g_sh1xBeltScroll = 0;
                         g_tvpaint_pad = 0;
                         g_flaresys.nowEffRate = 0;
+                        /* V46 (A3 par.6.2) law — the switch == fresh-boot
+                         * contract: g_fxEasePending is armed by EVERY
+                         * fired tick (live_advance) and consumed only
+                         * when the flare actually paints (fx_pass sits
+                         * behind the syncDrawExecF/flareInhibit
+                         * early-outs). Room A with the gate off carried a
+                         * stale armed 1 ACROSS the switch; room B's first
+                         * qualifying paint consumed it — nowEffRate one
+                         * halving-step ahead of the fresh boot of B this
+                         * switch must equal. K_R resets it (the same
+                         * rationale); the switch's reset list missed it. */
+                        g_fxEasePending = 0;
                         sh1x_water_ripple_spawn((Sh1x *)&ns->sh1x);
                         /* W89-j (mapdata parity): the chara spawn exec —
                          * the boot site runs Game_NpcRoomInitSpawn's slot
