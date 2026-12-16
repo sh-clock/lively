@@ -189,3 +189,30 @@ jobs:
           tag_name: ${{ github.ref_name }}
           generate_release_notes: true
           files: lively-sh1-*.zip
+
+  # ---- release hygiene (W111): keep the newest 3 releases only (the W111
+  # sweep of the 7-release pile; tags remain in git).
+  release-hygiene:
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Prune old releases (keep newest 3)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          KEEP=3
+          gh api --paginate "/repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | [.id, .tag_name] | @tsv' | sort -n > /tmp/rel.tsv
+          mapfile -t rows < /tmp/rel.tsv
+          total=${#rows[@]}
+          echo "releases: $total (keep newest $KEEP)"
+          if [ "$total" -le "$KEEP" ]; then echo "nothing to prune"; exit 0; fi
+          for r in "${rows[@]:0:$((total-KEEP))}"; do
+            id=$(cut -f1 <<<"$r"); tag=$(cut -f2 <<<"$r")
+            echo "pruning $tag (id $id)"
+            gh api -X DELETE "/repos/${GITHUB_REPOSITORY}/releases/$id"
+          done
+          echo "kept newest $KEEP of $total"
