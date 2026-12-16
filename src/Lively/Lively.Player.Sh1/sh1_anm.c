@@ -130,18 +130,20 @@ typedef struct {
     char path[512];
 } Sh1Anm;
 
-static int sh1_anm_load(Sh1Anm *a, const char *path) {
+static int sh1_anm_load_buf(Sh1Anm *a, uint8_t *buf, size_t len,
+                            const char *label) {
+    /* the parse core — the FILE loader and the GLB's embedded anmRaw both
+     * land here (W110: a player needs ONLY the GLB; the extras' anmRaw IS
+     * the byte-exact ANIM/<animFile> file) */
     memset(a, 0, sizeof(*a));
-    snprintf(a->path, sizeof(a->path), "%s", path);
-    long len = 0;
-    uint8_t *buf = (uint8_t *)read_whole_file(path, &len);
-    if (!buf || (size_t)len < 26) {
-        fprintf(stderr, "anm: cannot open %s (not an ANM file?)\n", path);
+    snprintf(a->path, sizeof(a->path), "%s", label);
+    if (len < 26) {
+        fprintf(stderr, "anm: %s: %zu B is not an ANM file\n", label, len);
         free(buf);
         return 0;
     }
     a->buf = buf;
-    a->size = (size_t)len;
+    a->size = len;
     const uint8_t *b = buf;
     a->dataOffset           = b[0] | (b[1] << 8);
     a->rotationBoneCount    = b[2];
@@ -156,7 +158,7 @@ static int sh1_anm_load(Sh1Anm *a, const char *path) {
     a->scaleLog2            = b[18];
     a->rootYOffset          = b[19];
     if (a->boneCount < 2 || a->boneCount > ANM_MAX_BONES) {
-        fprintf(stderr, "anm: %s: boneCount %d out of range\n", path, a->boneCount);
+        fprintf(stderr, "anm: %s: boneCount %d out of range\n", label, a->boneCount);
         free(buf); a->buf = NULL;
         return 0;
     }
@@ -164,7 +166,7 @@ static int sh1_anm_load(Sh1Anm *a, const char *path) {
         a->keyframeDataSize !=
             a->rotationBoneCount * 9 + a->translationBoneCount * 3) {
         fprintf(stderr, "anm: %s: header inconsistent (keyframeDataSize %d "
-                "!= %d*9+%d*3)\n", path, a->keyframeDataSize,
+                "!= %d*9+%d*3)\n", label, a->keyframeDataSize,
                 a->rotationBoneCount, a->translationBoneCount);
         free(buf); a->buf = NULL;
         return 0;
@@ -172,8 +174,8 @@ static int sh1_anm_load(Sh1Anm *a, const char *path) {
     if ((size_t)(20 + a->boneCount * 6) > a->size ||
         (size_t)a->dataOffset +
             (size_t)a->keyframeDataSize * (size_t)a->keyframeCount > a->size) {
-        fprintf(stderr, "anm: %s: data overruns the %zu B file "
-                "(header fileSize %d)\n", path, a->size, a->fileSize);
+        fprintf(stderr, "anm: %s: data overruns the %zu B buffer "
+                "(header fileSize %d)\n", label, a->size, a->fileSize);
         free(buf); a->buf = NULL;
         return 0;
     }
@@ -194,7 +196,7 @@ static int sh1_anm_load(Sh1Anm *a, const char *path) {
             a->traIdx[i] >= a->translationBoneCount) {
             fprintf(stderr, "anm: %s: bone %d's bind index out of range "
                     "(parent %d / rot %d / tra %d vs %d bones, %d rot, "
-                    "%d tra channels)\n", path, i, a->parent[i],
+                    "%d tra channels)\n", label, i, a->parent[i],
                     a->rotIdx[i], a->traIdx[i], a->boneCount,
                     a->rotationBoneCount, a->translationBoneCount);
             free(buf); a->buf = NULL;
@@ -207,6 +209,16 @@ static int sh1_anm_load(Sh1Anm *a, const char *path) {
            a->translationBoneCount, a->keyframeCount, a->keyframeDataSize,
            a->scaleLog2, a->rootYOffset, a->activeBoneFlags);
     return 1;
+}
+
+static int sh1_anm_load(Sh1Anm *a, const char *path) {
+    long len = 0;
+    uint8_t *buf = (uint8_t *)read_whole_file(path, &len);
+    if (!buf) {
+        fprintf(stderr, "anm: cannot open %s (not an ANM file?)\n", path);
+        return 0;
+    }
+    return sh1_anm_load_buf(a, buf, (size_t)len, path);
 }
 
 static void sh1_anm_free(Sh1Anm *a) {
@@ -762,6 +774,10 @@ typedef struct {
     int      kfStart, kfEnd, kfRate;     /* the synthetic NPC range */
     AnmInfo  kfInfo;            /* the synthetic NPC entry */
     char     anmFile[64];       /* the GLB's own CHARA_FILE_INFOS animFile */
+    /* W110: the GLB's OWN embedded ANM bytes (extras.chara.anm.anmRaw,
+     * base64-decoded at the skin parse — a player needs ONLY the GLB) */
+    uint8_t *anmRaw;
+    size_t   anmRawSize;
     /* the dump row name */
     char     dumpName[32];
 } AnmChara;
@@ -810,20 +826,44 @@ static const struct { const char *dms; const char *chara; } ANM_DMS_NAMES[] = {
     { "CYBL", "Cybil" }, { "ALES", "Alessa" }, { "AR",   "Alessa" },
     { "ARSI", "Alessa" }, { "ARIS", "Alessa" },
     { "LISA", "Lisa" },
+    { "BLS",  "BloodyLisa" },   /* W110: NURSE2.DMS's own roster name —
+                                   * the Lisa DEATH cutscene (map7_s01_2.c:555
+                                   * Dms_CharacterTransformGet(..., "BLS",
+                                   * ...) — the only cutscene the BLISA
+                                   * model is used in) */
     { NULL, NULL }
 };
+/* e_CharaId (chara.h:69-125) — the full roster (W110: the corpus is now
+ * every chara whose trio is staged; the ids feed the vcam enemy scan
+ * (v50 G-F1's 2..24 gate), the DMS TRS pair law and the dump censuses) */
 static const struct { const char *name; int id; } ANM_CHARA_IDS[] = {
-    /* e_CharaId (chara.h:73-112) — the fetched-GLB subset */
-    { "Harry", 1 }, { "Creeper", 11 }, { "Cheryl", 28 }, { "Alessa", 34 },
+    { "Harry", 1 }, { "AirScreamer", 2 }, { "NightFlutter", 3 },
+    { "Groaner", 4 }, { "Wormhead", 5 }, { "LarvalStalker", 6 },
+    { "Stalker", 7 }, { "GreyChild", 8 }, { "Mumbler", 9 },
+    { "HangedScratcher", 10 }, { "Creeper", 11 }, { "Romper", 12 },
+    { "Chicken", 13 }, { "SplitHead", 14 }, { "Floatstinger", 15 },
+    { "PuppetNurse", 16 }, { "DummyNurse", 17 }, { "PuppetDoctor", 18 },
+    { "DummyDoctor", 19 }, { "Twinfeeler", 20 },
+    { "Bloodsucker", 21 }, { "Incubus", 22 }, { "MonsterIncubator", 23 },
+    { "MonsterCybil", 24 }, { "LockerDeadBody", 25 }, { "Cybil", 26 },
+    { "EndingCybil", 27 }, { "Cheryl", 28 }, { "Cat", 29 },
+    { "Dahlia", 30 }, { "EndingDahlia", 31 }, { "Lisa", 32 },
+    { "BloodyLisa", 33 }, { "Alessa", 34 }, { "GhostChildAlessa", 35 },
+    { "Incubator", 36 }, { "BloodyIncubator", 37 }, { "Kaufmann", 38 },
+    { "EndingKaufmann", 39 }, { "Flauros", 40 }, { "LittleIncubus", 41 },
+    { "GhostDoctor", 42 }, { "Parasite", 43 },
     { NULL, 0 }
 };
 /* the staged chara-GLB ILM STEMS (chara_file_infos.c:9 Harry
  * FILE_CHARA_HERO_ILM, :19 Creeper FILE_CHARA_COC_ILM, :34 Cheryl
- * FILE_CHARA_SRL_ILM, :42 Alessa FILE_CHARA_AR_ILM) — the fetched-GLB
- * subset's glbs_chara/<STEM>.glb file names */
+ * FILE_CHARA_SRL_ILM, :42 Alessa FILE_CHARA_AR_ILM, :41 BloodyLisa
+ * FILE_CHARA_BLISA_ILM, :40 Lisa FILE_CHARA_LISA_ILM) — the corpus'
+ * glbs_chara/<STEM>.glb file names (the stem-named emission law:
+ * the e_CharaId-FIRST row claims the shared stems) */
 static const struct { const char *chara; const char *stem; } ANM_CHARA_STEMS[] = {
     { "Harry", "HERO" }, { "Creeper", "COC" }, { "Cheryl", "SRL" },
-    { "Alessa", "AR" }, { NULL, NULL }
+    { "Alessa", "AR" }, { "Lisa", "LISA" }, { "BloodyLisa", "BLISA" },
+    { NULL, NULL }
 };
 
 /* V46-V (A2 M-3 / A1 F4): the DMS-roster auto-actor's name resolution —
@@ -896,6 +936,27 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
     const char *anmFile =
         jstr(jget(chInfo, "charaFileInfo"), "animFile", "");
     snprintf(c->anmFile, sizeof(c->anmFile), "%s", anmFile);
+    /* W110: the GLB's OWN embedded ANM (extras.chara.anm.anmRaw, base64 —
+     * the byte-exact ANIM/<animFile> file; the engine's own payload of
+     * CHARA_FILE_INFOS' animFileIdx): decoded HERE while the GLB is open,
+     * so the chara add can play the animations with ONLY the GLB staged
+     * (the disk ANM stays a fallback, never a requirement) */
+    {
+        const char *rawB64 = jstr(jget(chInfo, "anm"), "anmRaw", NULL);
+        if (rawB64 && rawB64[0]) {
+            int need = (int)(strlen(rawB64) * 3 / 4) + 4;
+            uint8_t *raw = (uint8_t *)malloc((size_t)need);
+            if (raw) {
+                int nb = sh_b64_decode(rawB64, raw, need);
+                if (nb > 0) {
+                    c->anmRaw = raw;
+                    c->anmRawSize = (size_t)nb;
+                } else {
+                    free(raw);
+                }
+            }
+        }
+    }
 
     /* the skin: joints (node idx) -> bone idx via extras.sh1xAnmBone */
     const JValue *skin = jat(jarr(g->json, "skins"), skinIdx);
@@ -1386,9 +1447,24 @@ static void sh1_anm_vert_dump_rows(const AnmChara *c, int instIdx,
 
 static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
     if (g_anmInstCount == 0) return;
-    int32_t dtQ12 = dt > 0.0 ? (int32_t)(dt * 4096.0) : 0;
-    /* B2-F14: the old `> 0 && < 1` guard on an int32 could never fire
+    /* V54: the engine's own dt law (game_main.c:287-292) — vCount =
+     * MIN(GsGetVcount(), H_BLANKS_PER_FRAME_MIN 1052), then
+     * g_DeltaTime = Q12_MULT(vCount, H_BLANKS_Q12_TO_SEC_SCALE 1063).
+     * The SAME chain the W103-C vcam path runs (vcam_set_step_dt,
+     * sh1_vcam.c:287-291 — the engine has ONE g_DeltaTime for both the
+     * camera and Anim_TimestepGet, anim.c:25). The old direct
+     * (int32_t)(dt*4096.0) form matched this only ON the deterministic
+     * tick grid (1/30 -> vCount 526 -> 136 both; 1/60 -> 68); a live
+     * variable step above 1/15 s read UNCAPPED (dt 0.1 -> 409 vs the
+     * engine's hard 273 ceiling) and off-grid steps drifted a Q12 LSB.
+     * B2-F14: the old `> 0 && < 1` guard on an int32 could never fire
      * (dt*4096 is 0 or >= 1 whenever dt > 0); removed */
+    int32_t dtQ12 = 0;
+    if (dt > 0.0) {
+        int32_t vCount = (int32_t)(dt * 15780.0 + 0.5);   /* H_BLANKS_PER_SECOND */
+        if (vCount > 1052) vCount = 1052;                 /* H_BLANKS_PER_FRAME_MIN */
+        dtQ12 = (int32_t)((uint32_t)vCount * 1063u) >> 12; /* Q12_MULT(_, 1063) */
+    }
     for (int i = 0; i < g_anmInstCount; i++) {
         AnmCharaInst *inst = &g_anmInsts[i];
         AnmChara *c = inst->c;
@@ -1538,18 +1614,34 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
         return -1;
     }
     glb_close(&g);
-    /* the ANM resolution: the explicit path ("" = the bind pose through
-     * the GLB's own skeleton), else the chara's own file from the GLB
-     * extras (CHARA_FILE_INFOS' animFile: HB_BASE.ANM for Harry, COC.ANM
-     * for the Creeper - chara_file_infos.c) probed against input/ then
-     * the GLB's own directory; absent = the bind pose (a note, not an
-     * error - the chara still renders through its GLB skeleton). */
+    /* the ANM resolution, the W110 precedence: (1) the explicit path
+     * ("" = the bind pose through the GLB's own skeleton), (2) THE GLB'S
+     * OWN EMBEDDED anmRaw (extras.chara.anm.anmRaw — the byte-exact
+     * ANIM/<animFile> payload, decoded at the skin parse; the owner's
+     * embed law: "add ALL animations to the character GLBs so that they
+     * can be easily read on the spot with only the glb necessary" — the
+     * GLB's own embed IS the chara's animation source when present, the
+     * engine's own Fs_QueueStartReadAnm payload), (3) the chara's own
+     * file from the GLB extras (CHARA_FILE_INFOS' animFile: HB_BASE.ANM
+     * for Harry, BLS.ANM for the BloodyLisa - chara_file_infos.c:9/:41)
+     * probed against input/ then the GLB's own directory (the legacy
+     * fallback for a GLB without the embed).  Absent everywhere = the
+     * bind pose (a note, not an error - the chara still renders through
+     * its GLB skeleton). */
     char anmPathBuf[1024];
     const char *anmUse = anmPath;
+    int usedEmbedded = 0;
     if (!anmUse) {
         anmUse = anmPathBuf;
         anmPathBuf[0] = 0;
-        if (c->anmFile[0]) {
+        if (c->anmRaw && c->anmRawSize >= 26) {
+            /* the GLB-alone law: the embedded raw owns the chara here */
+            usedEmbedded = 1;
+            snprintf(anmPathBuf, sizeof(anmPathBuf),
+                     "%s (the GLB's own anmRaw extras, %zu B)",
+                     c->anmFile[0] ? c->anmFile : "ANM", c->anmRawSize);
+        }
+        if (!usedEmbedded && c->anmFile[0]) {
             char dir[512];
             snprintf(dir, sizeof(dir), "%s", glbPath);
             char *slash = strrchr(dir, '/');
@@ -1568,13 +1660,27 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
                 else anmPathBuf[0] = 0;
             }
         }
-        if (!anmPathBuf[0])
-            printf("[anm-chara] %s: no %s found (input/, the GLB dir) - "
-                   "rendering the GLB bind pose\n", glbPath,
-                   c->anmFile[0] ? c->anmFile : "ANM file");
+        if (!anmPathBuf[0] && !usedEmbedded)
+            printf("[anm-chara] %s: no %s found (the GLB's anmRaw extras, "
+                   "input/, the GLB dir) - rendering the GLB bind pose\n",
+                   glbPath, c->anmFile[0] ? c->anmFile : "ANM file");
     }
-    if (*anmUse) {
-        if (!sh1_anm_load(&c->anm, anmUse)) {
+    if (anmUse && *anmUse) {
+        if (usedEmbedded) {
+            /* hand the embedded bytes to the SAME parse core (the buffer
+             * is owned by AnmChara; the Sh1Anm takes it, the chara's own
+             * free path reclaims it once) */
+            uint8_t *buf = c->anmRaw;
+            c->anmRaw = NULL;
+            if (!sh1_anm_load_buf(&c->anm, buf, c->anmRawSize, anmUse)) {
+                c->anmRaw = buf;   /* restore for the shutdown free */
+                return -1;
+            }
+            c->anmRawSize = 0;
+            printf("[anm-chara] %s: ANM from the GLB's own anmRaw extras "
+                   "(the GLB-alone law — only the GLB is necessary)\n",
+                   glbPath);
+        } else if (!sh1_anm_load(&c->anm, anmUse)) {
             return -1;
         }
         c->hasAnm = 1;
@@ -2092,6 +2198,12 @@ static void sh1_chara_shutdown(void) {
     for (int i = 0; i < g_anmCharaCount; i++) {
         AnmChara *c = &g_anmCharas[i];
         if (c->hasAnm) sh1_anm_free(&c->anm);
+        /* W110: the embedded anmRaw is freed HERE only when the ANM never
+         * took it (the bind-pose fallback); once loaded the Sh1Anm owns
+         * the buffer and c->anmRaw was nulled at the handoff */
+        free(c->anmRaw);
+        c->anmRaw = NULL;
+        c->anmRawSize = 0;
         free(c->ibm);
         free(c->bindPos);
         free(c->bindNrm);

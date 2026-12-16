@@ -303,6 +303,26 @@ static int bed_rows_parse(const JValue *bed) {
                 if (pitch < 0) pitch = 0;
                 if (pitch > 0x3FFF) pitch = 0x3FFF;
                 v->pitch = (unsigned)pitch;
+                /* W110-B: the ONE-SHOT law — the row's own verdict (the
+                 * table's loop:false + the CUTSCENE-ONE-SHOT class, the
+                 * W106 decomp-derived stop evidence) OVERRIDES the VAG's
+                 * smpl sustain tail. The engine's own SFX VAGs carry the
+                 * standard 28-frame tail loop; on the real SPU the tone's
+                 * ADSR envelope (the VAB ADSR1/2, e.g. the door tones'
+                 * [33023,57323]) decays the looping tail to silence —
+                 * the driver never sends a key-off for these one-shots.
+                 * The player had NO envelope: the tail looped at CONSTANT
+                 * gain FOREVER (a 2.5 ms buzz wall at ~84% FS measured on
+                 * NURSE2's door rows — sustained rms 27456 for 100+ s,
+                 * drowning the whole cutscene). The full ADSR envelope is
+                 * a REMAIN; the one-shot verdict is the corpus' own
+                 * decomp-derived classification.                              */
+                {
+                    const char *cls = jstr(row, "classification", "");
+                    int rowLoop = jint(row, "loop", -1);
+                    if (rowLoop == 0 || strstr(cls, "ONE-SHOT"))
+                        v->looping = 0;
+                }
                 r->voiceIdx[r->voiceCount++] = g_voiceCount;
                 g_voiceCount++;
             } else {
@@ -484,6 +504,199 @@ static void cs_fire_row(int i) {
     g_active = 1;
 }
 
+/* ==================================================================== */
+/* W110: the CHARA XA VOICELINES — the chara GLBs' embedded payloads      */
+/* played through the cutscene events timeline.                          */
+/*                                                                       */
+/* THE LAW (silent-hill-decomp, the decomp is ground truth):              */
+/*   SD_Call(task), task in [4096,5887] -> Sd_XaAudioPlayTaskAdd        */
+/*   (sd_call.c:828-844): xaAudioIdx = task & 0xFFF indexes             */
+/*   gSDXATable (sd_dat.c:83+); the row's xaFileIdx -> g_FileXaLoc       */
+/*   (file_info.c:63-74) -> the disc XA file; the drive filter           */
+/*   cdlFilter.file = field_8_24 / chan = field_4_24 (sd_call.c:919-     */
+/*   922); the XA-ADPCM decode (SwanStation cd_xa.cpp:10-106, ported     */
+/*   verbatim in tools/xa_adpcm.py) + the 37800->44100 zigzag resample   */
+/*   (cdrom.cpp:2192-2237) produce the byte stream the drive hands the    */
+/*   SPU serial input; the volume = Sd_XaAudioPlay's default            */
+/*   volumeXaToSet 84 (sd_call.c:896) -> Sd_XaVolumeSet(84,84) (:900-    */
+/*   901) -> SdSetSerialVol (Q7: 84/128 = 0.65625 linear — :1170-1173). */
+/* The chara GLB extras carry the dual raw+decoded payloads              */
+/* (payload.wav = the 37800 Hz stereo native decode; payload.wav44 = the  */
+/* 44100 Hz zigzag output-stage form the PLAYER consumes; payload.       */
+/* xaBytes = the raw sound-group bytes — the vagBytes twin law).         */
+/* The PoC's mono output bus: the XA voice rides the SAME wide-          */
+/* accumulator + Clamp16 DAC law as every bed voice, at the (L+R)/2     */
+/* mono downmix of the stereo stream (the player-side mono collapse of  */
+/* the SPU's own left/right output sums).                                */
+/* ==================================================================== */
+#define SH1_AUDIO_MAX_XA 16
+
+typedef struct {
+    int    sfxId;          /* the SD_Call task id (row & 0xFFF) */
+    short *pcm;           /* PCM16 MONO frames ((L+R)/2) — owned here */
+    int    frames;
+    int    rate;           /* the WAV rate (44100 = the zigzag form) */
+    char   speaker[24];    /* the voice table's speaker (diagnostics) */
+} Sh1AudioXaVoice;
+
+static Sh1AudioXaVoice g_xa[SH1_AUDIO_MAX_XA];
+static int g_xaCount = 0;
+
+typedef struct {
+    double at;             /* the DMS timeline fire time (the events row) */
+    int    sfxId;
+    int    voiceIdx;       /* the pool slot, -1 = data-only (no payload) */
+    int    fired;
+} Sh1CsXaRow;
+static Sh1CsXaRow g_csXa[SH1_AUDIO_MAX_XA];
+static int g_csXaCount = 0;
+
+/* the XA WAV payload parse: RIFF PCM16 stereo OR mono (the bed's wav_parse
+ * is mono-only; the XA payload is the stereo decode) -> the mono (L+R)/2
+ * downmix. C division truncates toward zero, matching the int16 domain. */
+static int xa_wav_parse(const unsigned char *d, int n,
+                        short **pcmOut, int *framesOut, int *rateOut) {
+    if (n < 44 || d[0] != 'R' || d[1] != 'I' || d[2] != 'F' || d[3] != 'F')
+        return 0;
+    int fmtRate = 0, bits = 0, ch = 0;
+    const unsigned char *data = NULL;
+    int dataLen = 0;
+    int off = 12;
+    while (off + 8 <= n) {
+        unsigned cid = d[off] | (d[off + 1] << 8) | (d[off + 2] << 16) |
+                      ((unsigned)d[off + 3] << 24);
+        int sz = (int)(d[off + 4] | (d[off + 5] << 8) |
+                       (d[off + 6] << 16) | ((unsigned)d[off + 7] << 24));
+        const unsigned char *body = d + off + 8;
+        if (cid == 0x20746D66 && sz >= 16) {           /* "fmt " */
+            ch = body[2] | (body[3] << 8);
+            fmtRate = (int)(body[4] | (body[5] << 8) | (body[6] << 16) |
+                            ((unsigned)body[7] << 24));
+            bits = body[14] | (body[15] << 8);
+        } else if (cid == 0x61746164) {                 /* "data" */
+            data = body;
+            dataLen = sz;
+        }
+        off += 8 + sz + (sz & 1);
+    }
+    if (!data || !fmtRate || bits != 16 || (ch != 1 && ch != 2) || dataLen <= 0)
+        return 0;
+    int frames = dataLen / 2 / ch;
+    if (frames <= 0) return 0;
+    short *pcm = (short *)malloc((size_t)frames * sizeof(short));
+    if (!pcm) return 0;
+    if (ch == 2) {
+        const short *st = (const short *)data;
+        for (int i = 0; i < frames; i++)
+            pcm[i] = (short)((st[i * 2] + st[i * 2 + 1]) / 2);
+    } else {
+        memcpy(pcm, data, (size_t)frames * 2);
+    }
+    *pcmOut = pcm;
+    *framesOut = frames;
+    *rateOut = fmtRate;
+    return 1;
+}
+
+/* register one chara-GLB voiceline payload (the b64 WAV string from the
+ * GLB extras; wav44 preferred — the exact CD-ROM output-stage stream —
+ * the native wav form rides the SPU-voice resample as the fallback). */
+int sh1_audio_xa_register(int sfxId, const char *wavB64) {
+    if (g_disabled || !wavB64 || !wavB64[0]) return 0;
+    for (int i = 0; i < g_xaCount; i++)
+        if (g_xa[i].sfxId == sfxId) return 1;    /* idempotent */
+    if (g_xaCount >= SH1_AUDIO_MAX_XA) {
+        fprintf(stderr, "sh1_audio: XA registry full (%d) — line %d "
+                "dropped\n", SH1_AUDIO_MAX_XA, sfxId);
+        return 0;
+    }
+    int need = (int)(strlen(wavB64) * 3 / 4) + 4;
+    unsigned char *raw = (unsigned char *)malloc((size_t)need);
+    if (!raw) return 0;
+    int nb = sh_b64_decode(wavB64, raw, need);
+    short *pcm = NULL;
+    int frames = 0, rate = 0;
+    int ok = nb > 0 && xa_wav_parse(raw, nb, &pcm, &frames, &rate);
+    free(raw);
+    if (!ok) {
+        fprintf(stderr, "sh1_audio: XA sfxId %d: WAV payload unparseable\n",
+                sfxId);
+        return 0;
+    }
+    Sh1AudioXaVoice *x = &g_xa[g_xaCount++];
+    x->sfxId = sfxId;
+    x->pcm = pcm;
+    x->frames = frames;
+    x->rate = rate;
+    x->speaker[0] = 0;
+    return 1;
+}
+
+/* the registry census (the caller's diagnostics + the test surface) */
+int sh1_audio_xa_count(void) { return g_xaCount; }
+int sh1_audio_xa_info(int i, int *sfxId, int *frames, int *rate) {
+    if (i < 0 || i >= g_xaCount) return 0;
+    if (sfxId) *sfxId = g_xa[i].sfxId;
+    if (frames) *frames = g_xa[i].frames;
+    if (rate) *rate = g_xa[i].rate;
+    return 1;
+}
+
+/* bind the pending cutscene events rows to the registered payloads (the
+ * pool voice is created per arm — the registry survives arms; rows with
+ * no payload stay data-only exactly like the ripper's contract) */
+static void cs_xa_resolve(void) {
+    for (int i = 0; i < g_csXaCount; i++) {
+        if (g_csXa[i].voiceIdx >= 0) continue;
+        int x = -1;
+        for (int k = 0; k < g_xaCount; k++)
+            if (g_xa[k].sfxId == g_csXa[i].sfxId) { x = k; break; }
+        if (x < 0) continue;
+        if (g_voiceCount >= SH1_AUDIO_VOICE_POOL) {
+            fprintf(stderr, "sh1_audio: voice pool full — cutscene XA row "
+                    "sfxId %d dropped\n", g_csXa[i].sfxId);
+            return;
+        }
+        Sh1AudioVoice *v = &g_voices[g_voiceCount];
+        memset(v, 0, sizeof(*v));
+        v->pcm = (short *)malloc((size_t)g_xa[x].frames * sizeof(short));
+        if (!v->pcm) continue;
+        memcpy(v->pcm, g_xa[x].pcm, (size_t)g_xa[x].frames * sizeof(short));
+        v->frames = g_xa[x].frames;
+        v->rate = g_xa[x].rate;
+        /* the engine's own XA volume law: volumeXaToSet 84 in Q7
+         * (sd_call.c:896 -> Sd_XaVolumeSet(84,84) :900-901 -> the SPU
+         * serial-input volume, SdSetSerialVol :1170-1173) */
+        v->gain = 84.0f / 128.0f;
+        /* the pitch register: 44100 (the wav44 zigzag form) -> 0x1000 =
+         * the identity — the XA stream never passes an SPU voice's
+         * interpolator; the native-rate fallback resamples through the
+         * SPU's own Gaussian (the bed's universal law) */
+        int pitch = (int)(((long long)v->rate * 0x1000LL + 22050)
+                           / 44100);
+        if (pitch < 0) pitch = 0;
+        if (pitch > 0x3FFF) pitch = 0x3FFF;
+        v->pitch = (unsigned)pitch;
+        g_csXa[i].voiceIdx = g_voiceCount++;
+        printf("[audio] cutscene XA sfxId %d bound (row %d): %d frames "
+               "@ %d Hz, pitch 0x%X, gain 84/128\n",
+               g_csXa[i].sfxId, i, v->frames, v->rate, v->pitch);
+    }
+}
+
+/* the player's registration completed (after the chara GLBs loaded):
+ * resolve the pending rows */
+void sh1_audio_cutscene_xa_resolve(void) {
+    if (!g_csArmed) return;
+    cs_xa_resolve();
+    for (int i = 0; i < g_csXaCount; i++)
+        if (g_csXa[i].voiceIdx < 0)
+            printf("[audio] cutscene XA sfxId %d at t=%.1f: no chara-GLB "
+                   "voice payload staged — data-only (the ripper's "
+                   "data-only row contract)\n",
+                   g_csXa[i].sfxId, g_csXa[i].at);
+}
+
 int sh1_audio_cutscene_arm(const JValue *aud, const char *csName) {
     if (g_disabled || !aud || aud->type != JV_OBJ) return 0;
     const JValue *cs = jget(aud, "cutscenes");
@@ -501,6 +714,31 @@ int sh1_audio_cutscene_arm(const JValue *aud, const char *csName) {
             if (*c >= 'a' && *c <= 'z') *c -= 'a' - 'A';
     }
     const JValue *node = jget(cs, want);
+    if (!node || node->type != JV_OBJ) {
+        /* W110: the @-SUFFIXED twin rows — the ripper keys the block by
+         * the cutscene table's own name, and the Nowhere twins carry the
+         * overlay in theirs (NURSE2@MAP7_S01 / NURSE2@MAP7_S02: the SAME
+         * DMS under two map overlays, map7_s01_2.c:412 func_800D7A60 /
+         * map7_s02_2.c:585 func_800DAA4C — the drivers' audio rows are
+         * the same law; the ripper emits BOTH blocks into the authored
+         * room's GLB).  A --cutscene NURSE2 boot normalizes to "NURSE2"
+         * and misses the exact key — fall back to the first <NAME>@*
+         * block (the emitted member order: the table's own row order) */
+        if (want[0] && cs->type == JV_OBJ) {
+            for (int k = 0; k < cs->count; k++) {
+                const JValue *kv = cs->items[k];
+                if (kv && kv->type == JV_OBJ && kv->key && kv->key[0] &&
+                    !strncmp(kv->key, want, strlen(want)) &&
+                    kv->key[strlen(want)] == '@') {
+                    node = kv;
+                    printf("[audio] cutscene program %s: the @-suffixed "
+                           "twin row (the same DMS under another overlay)\n",
+                           kv->key);
+                    break;
+                }
+            }
+        }
+    }
     if (!node || node->type != JV_OBJ) return 0;
     /* the cutscene's own VAB identity (the ACTIVE overlay's bank —
      * e.g. OPEN under map0_s00 rides MEP000.VAB, not the authored
@@ -515,6 +753,9 @@ int sh1_audio_cutscene_arm(const JValue *aud, const char *csName) {
     sh1_audio_bed_stop();
     sh1_bgm_stop();
     cs_pool_reset();
+    /* W110: the XA voiceline rows reset per arm (the events[] data-only
+     * rows re-parse; the payload registry is session-scoped) */
+    g_csXaCount = 0;
     /* the cutscene's bed rows ride the SAME voice-pool law */
     const JValue *bed = jarr(node, "bed");
     bed_rows_parse(bed);
@@ -531,12 +772,47 @@ int sh1_audio_cutscene_arm(const JValue *aud, const char *csName) {
             cs_fire_row(i);
             if (g_csRepeat[i] > 0.0)
                 g_csNext[i] = g_csAt[i] + g_csRepeat[i];
+        } else if (g_csRepeat[i] > 0.0) {
+            /* V54: anchor the repeat schedule at the row's own `at`. The
+             * engine's countdown starts at Q12(at) and re-arms Q12(every)
+             * on each expiry (map7_s01_2.c:1682-1704: D_800E1690.field_2
+             * = Q12(0.3) at state 0; case 1 fires Sfx_WithFlagsPlay and
+             * resets to Q12(1.2)) — the fires land at at, at+every,
+             * at+2*every... The old 0.0 anchor advanced from zero, so the
+             * repeats fired at every, 2*every... (the DRIVR rows
+             * at=0.3/every=1.2: 1.2, 2.4, 3.6 instead of 1.5, 2.7, 3.9 —
+             * every repeat after the first 0.3 s early, the periodic
+             * car-pass cadence wrong for the whole cutscene). */
+            g_csNext[i] = g_csAt[i];
         }
     }
     /* the cutscene's song: the SAME w99-bgm-1 schema (node->bgm) */
     sh1_bgm_parse(node);
     sh1_bgm_start();
     g_csBgm = sh1_bgm_playing() != 0;
+    /* W110: the XA VOICELINE events (the ripper's data-only rows — the
+     * driver's own SD_Call(Sfx_XaAudio*) sites with their DMS-timeline
+     * `at` times): {kind:"xa", at, sfxId}.  The payload rides in the
+     * CHARA GLBs' extras (the owner's embed law) and is registered by
+     * the player's chara boot — bound at the resolve call right after
+     * (a later registration re-resolves; rows without payloads stay
+     * data-only, exactly the ripper's contract) */
+    {
+        const JValue *evs = jarr(node, "events");
+        int nEv = jcount(evs);
+        for (int i = 0; i < nEv && g_csXaCount < SH1_AUDIO_MAX_XA; i++) {
+            const JValue *ev = jat(evs, i);
+            if (!ev || ev->type != JV_OBJ) continue;
+            const char *kind = jstr(ev, "kind", "");
+            if (!kind || strcmp(kind, "xa")) continue;
+            Sh1CsXaRow *r = &g_csXa[g_csXaCount++];
+            r->at = jnum(ev, "at", 0.0);
+            r->sfxId = jint(ev, "sfxId", 0);
+            r->voiceIdx = -1;
+            r->fired = 0;
+        }
+    }
+    cs_xa_resolve();
     return 1;
 }
 
@@ -577,7 +853,30 @@ void sh1_audio_cutscene_tick(double t) {
             }
         }
     }
+    /* W110: the XA VOICELINE rows ride the SAME DMS timeline (the driver's
+     * own SD_Call(Sfx_XaAudio*) sites — the room GLB's audio.cutscenes
+     * [NAME].events[] data-only rows {kind:"xa", at, sfxId}, emitted by
+     * the ripper from the decomp call sites; the PAYLOAD lives in the
+     * chara GLBs' extras — the owner's "embed them in the EXTRAs field of
+     * the character's GLB" law — registered here by the player's chara
+     * boot and fired at exactly the engine's own cutscene time) */
+    for (int i = 0; i < g_csXaCount; i++) {
+        if (g_csXa[i].voiceIdx < 0 || g_csXa[i].fired) continue;
+        if (t >= g_csXa[i].at) {
+            Sh1AudioVoice *v = &g_voices[g_csXa[i].voiceIdx];
+            v->counter = 0;      /* the SPU key-on reset (spu.cpp:975) */
+            v->playing = 1;
+            g_csXa[i].fired = 1;
+            g_active = 1;
+            printf("[audio] cutscene XA sfxId %d fires at t=%.1f "
+                   "(%.2f s line, gain %.3f)\n",
+                   g_csXa[i].sfxId, g_csXa[i].at,
+                   (double)v->frames / (double)v->rate,
+                   (double)v->gain);
+        }
+    }
 }
+
 
 /* ==================================================================== */
 /* W110: the SPU output stage — the verbatim SwanStation port              */
@@ -1053,6 +1352,19 @@ void sh1_audio_device_close(void) {
 /* to a RIFF file — the headless audit hook (identical bytes on every */
 /* platform; the md5 gate material).                                   */
 /* ------------------------------------------------------------------ */
+/* W110: the DUMP TIMELINE HOOK — a --cutscene boot's audio program is  */
+/* TIMELINE-DRIVEN (the driver's Sd_SfxPlay/SD_Call sites ride the     */
+/* DMS timer, not the wall clock), so the dump walks the cutscene's own */
+/* clock: the host sets a per-chunk tick callback (sh1_main drives    */
+/* the Sh1DmsPlayer + sh1_audio_cutscene_tick through it at the device */
+/* cadence — the same law the live playback's playback_step runs).    */
+static void (*g_dumpTick)(double dtAudio, void *ctx);
+static void *g_dumpTickCtx;
+void sh1_audio_dump_tick_set(void (*fn)(double, void *), void *ctx) {
+    g_dumpTick = fn;
+    g_dumpTickCtx = ctx;
+}
+
 int sh1_audio_dump(const char *path, float seconds) {
     if (g_disabled) return 0;
     sh1_audio_bed_start(g_rainNow);
@@ -1065,7 +1377,10 @@ int sh1_audio_dump(const char *path, float seconds) {
      * THRFF03, the W105 note's own example, is actually DATA-ONLY in
      * the shipped corpus: bed [] AND bgm.events 0 — the room is silent
      * in every player; v50 C-F5). Render when EITHER source lives. */
-    if (!g_active && !sh1_bgm_playing()) return 0;
+    /* W110: the CUTSCENE program is timeline-driven — its bed `at` rows
+     * and XA voiceline rows fire on the DMS timer; a cutscene boot has
+     * something to dump whenever the program is armed */
+    if (!g_active && !sh1_bgm_playing() && !g_csArmed) return 0;
     int nOut = (int)((double)g_audioRate * (double)seconds);
     if (nOut <= 0) nOut = g_audioRate * 5;
     FILE *f = fopen(path, "wb");
@@ -1098,7 +1413,12 @@ int sh1_audio_dump(const char *path, float seconds) {
         int n = nOut - done > 1024 ? 1024 : nOut - done;
         /* W105: the BGM event clock advances at the DEVICE cadence
          * (the loops' law: sh1_bgm_tick(dt) per frame then the frames
-         * mix — the bgm self-check's 60 Hz walk, sh1_bgm.c:743+).    */
+         * mix — the bgm self-check's 60 Hz walk, sh1_bgm.c:743+).
+         * W110: the CUTSCENE clock too — the host's hook advances the
+         * DMS player + fires the timeline rows (bed `at` + XA) at this
+         * same cadence, before the frames mix. */
+        if (g_dumpTick)
+            g_dumpTick((double)n / (double)g_audioRate, g_dumpTickCtx);
         sh1_bgm_tick((double)n / (double)g_audioRate);
         mix_frame_at(chunk, n);
         fwrite(chunk, sizeof(short), (size_t)n, f);

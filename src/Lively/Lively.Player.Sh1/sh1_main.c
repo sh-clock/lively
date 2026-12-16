@@ -294,6 +294,53 @@ static void sh1_cutscene_dir_of(char *out, size_t cap, const char *glbPath) {
     else snprintf(out, cap, ".");
 }
 
+/* W110 (the owner's embed law): the chara GLBs' XA VOICELINE registration —
+ * walk one chara GLB's extras (scenes[0].extras.chara.voices[]) and hand
+ * every line's WAV payload to the audio program (sh1_audio_xa_register).
+ * The payload's wav44 (the SwanStation ResampleXAADPCM output-stage form —
+ * the byte stream the drive hands the SPU serial input) is preferred; the
+ * native 37800 Hz wav rides as the fallback.  The cutscene's events rows
+ * (the room GLB's audio.cutscenes[NAME].events[] — the decomp-traced
+ * SD_Call sites with their DMS-timeline `at` seconds) match the sfxId at
+ * the resolve and fire the line at the engine's own cutscene time. */
+static void cutscene_xa_voices_register(const char *glbPath) {
+    Glb g;
+    if (!glb_open(&g, glbPath)) return;
+    const JValue *scenes = jarr(g.json, "scenes");
+    const JValue *sceneDef = jat(scenes, jint(g.json, "scene", 0));
+    const JValue *chInfo = jget(jget(sceneDef, "extras"), "chara");
+    const JValue *voices = jarr(chInfo, "voices");
+    int n = jcount(voices);
+    for (int i = 0; i < n; i++) {
+        const JValue *v = jat(voices, i);
+        if (!v || v->type != JV_OBJ) continue;
+        const JValue *p = jget(v, "payload");
+        if (!p || p->type != JV_OBJ) continue;    /* the data-only line */
+        const char *b64 = jstr(p, "wav44", NULL);
+        if (!b64) b64 = jstr(p, "wav", NULL);
+        if (!b64 || !b64[0]) continue;
+        int sfxId = jint(v, "sfxId", 0);
+        if (sh1_audio_xa_register(sfxId, b64))
+            printf("[audio] chara voiceline registered from %s: sfxId %d "
+                   "(%s, %s, %.1f s)\n", glbPath, sfxId,
+                   jstr(v, "sfxEnum", "?"), jstr(v, "speaker", "?"),
+                   jnum(v, "durationSec", 0.0));
+    }
+    glb_close(&g);
+}
+
+/* W110: the --audio-dump cutscene clock — the DMS player advances at the
+ * dump's device cadence (the same sh1_dms_player_step law the live
+ * playback's playback_step runs, sh1_playback_selfview.c:209) and the
+ * cutscene audio rows (the bed `at` rows + the XA voicelines) fire on ITS
+ * timeline (sh1_audio_cutscene_tick — the timerQ12/4096 DMS seconds). */
+static void dump_cs_tick(double dt, void *ctx) {
+    (void)ctx;
+    if (!g_cutPlayer.dms.buf) return;
+    sh1_dms_player_step(&g_cutPlayer, dt);
+    sh1_audio_cutscene_tick((double)g_cutPlayer.timerQ12 / 4096.0);
+}
+
 /* W95-P4b: the DMS NAME resolution — the --cutscene file search paths,
  * the ANM sibling's own candidate set (sh1_anm.c: the {input/anim, input,
  * the GLB's dir} probes): the raw arg first (a direct open — every        */
@@ -6712,6 +6759,18 @@ int main(int argc, char **argv) {
             sh1_anm_dump_open(anmDumpPath);
         if (charaVertDumpPath)
             sh1_anm_vert_dump_open(charaVertDumpPath);
+        /* W110 (the owner's embed law): every staged chara GLB's XA
+         * VOICELINES register with the audio program — the WAV payload
+         * rides in the chara's own GLB extras (the owner: "embed them
+         * in the EXTRAs field of the character's GLB"), and the cutscene
+         * events rows (the room GLB's audio.cutscenes[NAME].events[] —
+         * the decomp-traced SD_Call sites) fire them at the engine's own
+         * cutscene time.  The registration is payload-only here: the
+         * timeline matching happens at the resolve (sfxId == sfxId). */
+        for (int k = 0; k < anmCharaCount; k++)
+            cutscene_xa_voices_register(anmCharaGlbs[k]);
+        if (sh1_audio_cutscene_active())
+            sh1_audio_cutscene_xa_resolve();
     }
     printf("GLB %s: %d draw items, %d verts, %d indices, %d textures, bounds "
            "(%.1f..%.1f, %.1f..%.1f, %.1f..%.1f) diag %.2f m\n",
@@ -7731,13 +7790,25 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (audioDumpPath) {
+        /* W110: a --cutscene boot's program is TIMELINE-DRIVEN — arm the
+         * dump's cutscene clock (the DMS player advances + the timeline
+         * rows fire at the dump's own device cadence) so the dump
+         * carries exactly what the engine plays at each cutscene time
+         * (the bed SFX + the XA voicelines at their `at` seconds). */
+        int armed = sh1_audio_cutscene_active();
+        if (armed)
+            sh1_audio_dump_tick_set(dump_cs_tick, NULL);
         int n = sh1_audio_dump(audioDumpPath, (float)audioDumpSec);
+        if (armed)
+            sh1_audio_dump_tick_set(NULL, NULL);
         if (n > 0)
-            printf("[audio] dumped %d frames (%.2f s) to %s\n", n,
-                   (float)n / 44100.0f, audioDumpPath);
+            printf("[audio] dumped %d frames (%.2f s) to %s%s\n", n,
+                   (float)n / 44100.0f, audioDumpPath,
+                   armed ? " (the cutscene timeline drove the rows)"
+                         : "");
         else
             printf("[audio] nothing to dump (no playable bed AND no BGM "
-                   "song)\n");
+                   "song AND no cutscene program)\n");
         return 0;
     }
     /* ---- W77: the FIRE particle family (src/maps/common/particles/fire.c,

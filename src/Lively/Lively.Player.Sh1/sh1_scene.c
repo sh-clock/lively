@@ -1981,7 +1981,14 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             int nr = jcount(rpi);
             for (int q = 0; q < nr && q < 16; q++) {
                 const JValue *rp = jat(rpi, q);
-                if (rp && rp->count >= 3) {
+                /* V54: the JV_ARR type gate — a JSON OBJECT with >=3 members
+                 * passes the bare count test (JV_OBJ's count = its member
+                 * count) and jat(rp, 0) then returns NULL for the non-array,
+                 * so jat(rp,0)->num dereferenced NULL (ASan SEGV, the same
+                 * class the V45 subcellTable fix closed at :986). A hostile
+                 * or hand-edited GLB with rot0PerInst/posPerInst elements
+                 * as objects crashed the loader before the guard. */
+                if (rp && rp->type == JV_ARR && rp->count >= 3) {
                     a->rot0PerInst[q][0] = (float)jat(rp, 0)->num;
                     a->rot0PerInst[q][1] = (float)jat(rp, 1)->num;
                     a->rot0PerInst[q][2] = (float)jat(rp, 2)->num;
@@ -2003,7 +2010,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             int n = jcount(ppi);
             for (int q = 0; q < n && q < 16; q++) {
                 const JValue *pp = jat(ppi, q);
-                if (pp && pp->count >= 3) {
+                if (pp && pp->type == JV_ARR && pp->count >= 3) {
                     a->posPerInst[q][0] = (float)jat(pp, 0)->num;
                     a->posPerInst[q][1] = (float)jat(pp, 1)->num;
                     a->posPerInst[q][2] = (float)jat(pp, 2)->num;

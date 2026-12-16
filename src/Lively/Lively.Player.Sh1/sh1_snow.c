@@ -80,9 +80,16 @@ typedef struct {
      * g_Particle_SpeedX/Z  wind speeds (ramp machinery verbatim)          */
     int       weatherClass;    /* 800E0CA8 */
     int       windFlag;        /* 800E0CAC */
-    uint32_t  weatherBits;     /* 800E0CB0 */
-    uint32_t  weatherTarget;   /* 800E0CB4 */
-    uint32_t  weatherCurrent;  /* 800E0CB6 */
+    uint32_t  weatherBits;     /* 800E0CB0 (u32 — the draw-case merge
+                               * bits live in 16.. per sharedFunc_
+                               * 800D0A60, particle.c:3877) */
+    uint16_t  weatherTarget;   /* 800E0CB4 — u16 in the engine (particle
+                               * .h:122): every E0CB6=E0CB4=E0CB0 assign
+                               * TRUNCATES the merge bits away; the V54
+                               * fix restores the u16 store type */
+    uint16_t  weatherCurrent;  /* 800E0CB6 — u16 (particle.h:123): the
+                               * class reads (>>14) must see 0..3, not
+                               * the merge bits (>>14 of bit16 = 64) */
     uint16_t  weatherSettings; /* 800E0CB8 */
     int       drawCase;        /* D_800C39A0 (map0_s00 field_16 = 1)     */
     int32_t   rainIntensity;   /* 800E32D0 (0..135000)                  */

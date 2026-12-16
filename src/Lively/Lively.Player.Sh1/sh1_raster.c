@@ -1711,7 +1711,16 @@ static void cut_border_row(Frame *fb, int y, int y0, int y1,
     int t = ((y - y0) * 256) / span;
     if (t < 0) t = 0;
     if (t > 256) t = 256;
-    int c = (c0 * (256 - t) + c1 * t) / 256;
+    /* V54: the +0.5 round-half-up bias — the GPU evaluates a gouraud
+     * color as floor(plane + 0.5) (the +2048 Q12 accumulator init,
+     * gpu_sw_backend.cpp:495-497, read out >>24 at :389-391); every
+     * other gouraud path in this project carries the bias
+     * (fx_blit_gouraud_tri :409's +-0.5, fx_blit_wsheet_q4 :476-484,
+     * raster_tri :763-768). The old plain truncation here read floor
+     * (plane), one 8-bit level low on every row whose interpolation
+     * fraction >= 0.5 (e.g. 16->8's first row: GPU 16, this 15)
+     * before the quantize8/ABR-2 subtract. */
+    int c = (c0 * (256 - t) + c1 * t + 128) / 256;
     for (int x = 0; x < fb->w; x++) {
         uint8_t *p = fb->rgb + ((size_t)y * fb->w + x) * 3;
         int f5r = quantize8(c, dither, x, y) >> 3;

@@ -155,7 +155,7 @@
 /*              vCount = 526 (2 × H_BLANKS_PER_TICK 263) → dt 136 —      */
 /*              the PoC's own TS30 exactly — gravity 1337; the           */
 /*              V_BLANKS_MAX stall's vCount = 1052 (4 × 263, H_BLANKS_   */
-/*              PER_FRAME_MIN) → dt 273 = TS30_STALL, gravity 2676. The   */
+/*              PER_FRAME_MIN) → dt 273 = TS30_STALL, gravity 2675. The   */
 /*              drool applies DIV_FAST(gravity, 2) = gravity >> 1 per tick */
 /*              (NOT dt-scaled) — the effective 4.9 m/s² viscous fall.    */
 /*   RNG        the GLOBAL kernel RNG (main/rng.c LCG) — the same fixed  */
@@ -246,7 +246,10 @@
 #define DROOL_OT_SIZE        2048  /* ORDERING_TABLE_SIZE (data.h:56)         */
 #define DROOL_GRAVITY        1337  /* g_GravitySpeed @ vCount 526 (the 30 Hz
                                       frame; game_main.c:292-294 + :130-135)*/
-#define DROOL_GRAVITY_STALL  2676  /* g_GravitySpeed @ vCount 1052 (the stall) */
+#define DROOL_GRAVITY_STALL  2675  /* g_GravitySpeed @ vCount 1052 (the stall;
+                                      (1052*10419)>>12 = 2675 — the V54 fix;
+                                      the glass twin GLASS_GRAVITY_STALL is
+                                      already 2675, sh1_glass.c:131)        */
 #define DROOL_TYPE_0           5   /* ParticleType_Drool0 (env_effects.h:27) */
 #define DROOL_TYPE_1           6   /* ParticleType_Drool1 (env_effects.h:28) */
 #define DROOL_TYPE_2           7   /* ParticleType_Drool2 (env_effects.h:29) */

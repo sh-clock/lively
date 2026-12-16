@@ -115,6 +115,17 @@ typedef struct Sh1MapMsg {
     int         rolloutDone;  /* the prior tick's walk completed        */
     int         active;       /* isMsgStringSet                          */
     int         finished;     /* the FINISH latch                        */
+    int         endForm;      /* V54: how the LAST walk ended — 0 = ~E
+                               * (END, text_draw.c:878-880) or the 9-line
+                               * cap; 1 = '\0' (Terminate, text_draw.c:
+                               * 887-889 — map_msg.c:229-283 CHAINS these
+                               * to the next overlay message on timer
+                               * expiry instead of finishing)             */
+    const char *chain[8];    /* V54: the engine's g_MapMsg_CurrentIdx+1
+                               * successors (the overlay table's next
+                               * rows) — consumed one per Terminate     */
+    int         chainN;      /* the chain length                        */
+    int         chainIdx;    /* the next chain slot                     */
 } Sh1MapMsg;
 
 /* the module's current message (one at a time — the engine's own
@@ -149,6 +160,7 @@ static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
     linebuf[0][0] = 0;
 
     const char *s = m->text;
+    m->endForm = 0;           /* V54: set to 1 if the walk ends at '\0'    */
     while (*s) {
         unsigned char c = (unsigned char)*s;
         if (c == '\t' || c == ' ' || c == '\n') {
@@ -264,6 +276,12 @@ static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
     }
 done:
     *out = 0;
+    /* V54: the walk ended at the string's '\0' (the while condition
+     * failed) = the Terminate form (text_draw.c:887-889 returns
+     * MapMsgReturnCode_Terminate = 1 -> map_msg.c's CHAIN branch);
+     * reaching here via ~E (:213, goto done) or the 9-line cap leaves
+     * endForm 0 (the ~E/END form, text_draw.c:878-880).              */
+    if (!*s) m->endForm = 1;
     if (glyphCountOut) *glyphCountOut = glyphs;
     if (colorIdOut)    *colorIdOut = color;
     if (posIdxOut)     *posIdxOut = posIdx;
@@ -289,7 +307,25 @@ void sh1_mapmsg_start(Sh1MapMsg *m, const char *text)
     m->rolloutDone = 0;
     m->active = 1;
     m->finished = 0;
+    m->endForm = 0;
+    m->chainN = 0;
+    m->chainIdx = 0;
     g_mapMsg = m;
+}
+
+/* V54: the '\0' (Terminate) chain — the engine's map_msg.c:229-283 law:
+ * a Terminate-form message (no ~E) ADVANCES to the next overlay-table
+ * message on timer expiry (g_MapMsg_CurrentIdx++, mapMsgTimer = NO_VALUE,
+ * displayLength = 0, rolloutState = 0, return MapMsgState_Finish = -1 —
+ * NO driver state advance; the next message displays with its own ~J
+ * timer). The driver authors the successor strings (the overlay table's
+ * following rows). Call AFTER sh1_mapmsg_start. */
+void sh1_mapmsg_set_chain(Sh1MapMsg *m, const char *const *succ, int n)
+{
+    if (n > 8) n = 8;
+    for (int i = 0; i < n; i++) m->chain[i] = succ[i];
+    m->chainN = n;
+    m->chainIdx = 0;
 }
 
 /** One game tick of the true case (map_msg.c:140-268). Returns 1 on
@@ -338,6 +374,31 @@ int sh1_mapmsg_tick(Sh1MapMsg *m, double dt)
      * the PREVIOUS tick — the latch above), maxIdx == NO_VALUE == the
      * selection, and the ~J timer counted down to zero                */
     if (m->rolloutDone && m->audioType != 0 && m->timerQ12 <= 0) {
+        /* V54: the '\0' (Terminate) CHAIN — map_msg.c:229-283. The walk's
+         * end form discriminates: the ~E form (menuSelection NO_VALUE)
+         * takes the curMenuSelection == curRolloutState branch (:174)
+         * and FINISHES (return selectedEntryIdx+1 = 1 — the driver
+         * advances); the '\0' form (Terminate = 1) takes the else-if
+         * (:229-230: audioType != None && timer == 0) and CHAINS:
+         * CurrentIdx++ (:242), mapMsgTimer = maxIdx = NO_VALUE (:243),
+         * displayLength = 0 (:268), rolloutState = 0 (:269), return
+         * MapMsgState_Finish = -1 — NO driver advance, the next overlay
+         * message displays with its own ~J. isMsgStringSet stays TRUE
+         * (no re-init — the two-tick lead does NOT re-apply); the
+         * audioType is NOT reset (the engine doesn't — the next ~J
+         * re-arms the timer and re-sets audioType = arg+1). The old
+         * code finished BOTH forms: a '\0'-chained message ended the
+         * driver state early and the successors never displayed (the
+         * OPEN cutscene showed only msg 16 "It's strange..." for 1.5 s
+         * and advanced ~5 s early; the engine chains 16 -> 17 -> 18
+         * (~E) for ~6.5 s of dialog). */
+        if (m->endForm == 1 && m->chainIdx < m->chainN) {
+            m->text = m->chain[m->chainIdx++];
+            m->timerQ12  = MAPMSG_NO_VALUE;
+            m->displayLength = 0;
+            m->rolloutDone   = 0;
+            return 0;              /* MapMsgState_Finish (-1): no advance */
+        }
         m->finished = 1;                       /* FINISH_MAP_MSG          */
         m->active = 0;                         /* isMsgStringSet = false  */
         m->displayLength = 0;

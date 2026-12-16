@@ -570,6 +570,15 @@ typedef struct Sh1DmsDriver {
     const char            *msgState7;   /* MAP0_S00 msg 15 */
     double                 waitState8;  /* Event_WaitTimer Q12(0.8) */
     const char            *msgState9;   /* msg 16 */
+    /* V54: msg 16 is '\0' (Terminate)-formed — the engine CHAINS it to
+     * msgs 17 and 18 on each ~J timer expiry (map_msg.c:229-283;
+     * Gfx_MapMsg_Draw advances g_MapMsg_CurrentIdx itself, the driver
+     * state does NOT advance until the ~E-formed msg 18 finishes —
+     * map0_s00_2.c's state 9 waits ~6.5 s of chained dialog, not msg
+     * 16's own 1.5 s). The successors: MAP0_S00 map_msgs.inc rows
+     * 17/18, VERBATIM. */
+    const char            *msgState9Chain[4];  /* msgs 17, 18 (NULL-term ok) */
+    int                    msgState9ChainN;
     const char            *msgState12;  /* msg 19 (the terminal) */
     double                 waitState11; /* Q12(1.5) */
     double                 waitState13; /* Q12(1.0) */
@@ -608,10 +617,17 @@ static const Sh1DmsDriverAnim s_openAnims[] = {
  * code arms the display timer; '_' is the message space. */
 static const char s_openMsg15[] = "~J0(2.5)\tCheryl.__Where_could_you_be? ~E ";
 static const char s_openMsg16[] = "~J0(1.5)\tIt's_strange... ";
+/* V54: the '\0'-chain successors — map_msgs.inc rows 17/18 VERBATIM
+ * (msg 16 Terminate-forms into 17; 17 Terminate-forms into 18; 18's
+ * ~E finishes -> the driver state advances). */
+static const char s_openMsg17[] = "~J0(2.0)\tIt's_quiet.__Too_quiet. ";
+static const char s_openMsg18[] = "~J0(3.0)\tThis_place_is ~N\n\t\t\tlike_a_ghost_town. ~E ";
 static const char s_openMsg19[] = "~J0(3.0)\tCheryl. ~E ";
 static const Sh1DmsDriver s_openDriver = {
     "OPEN.DMS", s_openRates, 3, s_openAnims, 2, "HB_M0S00.ANM", 676,
-    s_openMsg15, 0.8, s_openMsg16, s_openMsg19, 1.5, 1.0,
+    s_openMsg15, 0.8, s_openMsg16,
+    { s_openMsg17, s_openMsg18 }, 2,
+    s_openMsg19, 1.5, 1.0,
 };
 
 /* the driver-table attach: keyed by the file's upper-cased base name
@@ -918,6 +934,12 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
             if (p->phaseWait > dr->waitState8) {
                 p->drvPhase = 9;      /* state 9: DisplayMapMsg(16) */
                 sh1_mapmsg_start(&p->msg, dr->msgState9);
+                /* V54: msg 16's '\0'-chain — the engine's Gfx_MapMsg_Draw
+                 * advances to msgs 17/18 itself (map_msg.c:229-283); the
+                 * driver state stays in 9 until 18's ~E finishes */
+                if (dr->msgState9ChainN > 0)
+                    sh1_mapmsg_set_chain(&p->msg, dr->msgState9Chain,
+                                         dr->msgState9ChainN);
             }
             break;
         case 9:
