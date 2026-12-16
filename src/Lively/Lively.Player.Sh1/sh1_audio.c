@@ -1071,10 +1071,33 @@ static void cs_xa_resolve(void) {
         memcpy(v->pcm, g_xa[x].pcm, (size_t)g_xa[x].frames * sizeof(short));
         v->frames = g_xa[x].frames;
         v->rate = g_xa[x].rate;
-        /* the engine's own XA volume law: volumeXaToSet 84 in Q7
-         * (sd_call.c:896 -> Sd_XaVolumeSet(84,84) :900-901 -> the SPU
-         * serial-input volume, SdSetSerialVol :1170-1173) */
-        v->gain = 84.0f / 128.0f;
+        /* the engine's own XA volume law — the FULL sfx-index switch
+         * (Sd_XaAudioPlayTaskAdd's XaLoadState_Initialize step,
+         * sd_call.c:867-898): the switch runs on xaAudioIdxCheck =
+         * sfx & 0xFFF — the TABLE INDEX (sd_call.c:830; SD_Call(4664)
+         * -> 568) — NOT the raw enum: 723/725 -> 50, 724 -> 40, the
+         * 53/56/596..606 family -> Sd_SeVolumeGet(84) = Q7_MULT(84,
+         * globalVolumeSe) with the boot default globalVolumeSe =
+         * Q7(1.0)-1 = 127 (sd_call.c:315) -> 83, everything else ->
+         * 84. All Q7; Sd_XaVolumeSet(vol,vol) :900-901 -> the SPU
+         * serial-input volume (SdSetSerialVol :1170-1173). The 723/724/
+         * 725-class lines (enum 4819..4821) played 1.68x/2.1x too loud
+         * and clipped the summing bus (the owner's "voices distorted
+         * and clipping"). W112-H twin-carry from the PoC a4fa3f0. */
+        {
+            int xaIdx = g_csXa[i].sfxId & 0xFFF;   /* sd_call.c:830 */
+            int volXa = 84;                     /* the default branch     */
+            switch (xaIdx) {
+            case 723: case 725: volXa = 50; break;
+            case 724:           volXa = 40; break;
+            case 53: case 56: case 596: case 597: case 598: case 600:
+            case 602: case 612: case 614: case 620: case 657: case 606:
+                volXa = (84 * 127) / 128;       /* Sd_SeVolumeGet(84)     */
+                break;
+            default: break;
+            }
+            v->gain = (float)volXa / 128.0f;
+        }
         /* W111: the SERIAL-INPUT law — the 44100 wav44 payload IS the
          * CD-ROM output-stage stream (the ripper's zigzag form): it sums
          * per output frame straight into the mix (spu.cpp:1699-1707),
