@@ -3014,8 +3014,22 @@ static DWORD WINAPI lp_stdin_thread(LPVOID arg) {
                         * Re-read the (just-reverted) props file and stage
                         * every value into its live slot — the SAME slots
                         * the boot restore and the Type 12/14/18 handlers
-                        * write, so the revert uses one code path only.   */
-                lp_reload_props_live();
+                        * write, so the revert uses one code path only.
+                        * W2-A5: ONLY the restore button reverts. The IPC
+                        * contract (Form1.cs lp_button) restores the
+                        * defaults on IsDefault==true and otherwise
+                        * FORWARDS the button to the wallpaper
+                        * (livelyPropertyListener) — the UI sends user
+                        * buttons with IsDefault=false
+                        * (CustomiseWallpaperViewModel.cs:95). The native
+                        * player has no button listeners (the shipped
+                        * LivelyProperties.json declares none), so a user
+                        * button is a no-op here — NOT a pristine revert.
+                        * Absent field defaults to true (the shipped
+                        * restore button always sets it; older senders
+                        * keep the S19 behavior).                            */
+                if (lp_json_bool(line, "IsDefault", 1))
+                    lp_reload_props_live();
                 break;
             }
             default: break;   /* unknown/unsupported: ignore, keep running */
@@ -3080,6 +3094,11 @@ static LRESULT CALLBACK lp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 'A': k = K_LYAWL;  break;
         case 'E': k = K_LYAWR;  break;
         case 'Z': k = K_Z;      break;  /* W95-P4b: cutscene toggle   */
+        case 'X': k = K_X;      break;  /* W2-A6: the audio mute the  */
+                                    /* boot status line advertises */
+                                    /* (K_X mutes — the plain loops */
+                                    /* route it, sh1_main.c:1587;  */
+                                    /* the seamwndproc forgot it)  */
         case VK_TAB: k = K_TAB; break;  /* v9: the mode browser       */
         default: break;
         }
@@ -3112,7 +3131,11 @@ static int lp_vcam_reinit(LiveApp *A) {
         fwd = v3_len(d) > 1e-9f ? v3_norm(d) : (v3){0.0f, 0.0f, -1.0f};
     } else {
         double yaw = ev.yaw * CAM_DEG;
-        fwd = (v3){(float)sin(yaw), 0.0f, (float)-cos(yaw)};
+        /* V45 F1 twin: camdat yawDeg forward = (-sin, 0, -cos)
+         * (three.js YXZ) — the +sin form was X-mirrored. The boot site
+         * (main()'s --vcam block) and the sh1_vcam.c runtime were fixed
+         * at V45 F1; this seam site was missed. */
+        fwd = (v3){(float)-sin(yaw), 0.0f, (float)-cos(yaw)};
     }
     Sh1Vcam *V = vcam_global();
     if (ns->sh1x.mapData.hasMapData)
@@ -3265,7 +3288,7 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
     if (sh1_audio_device_open(44100)) {
         char ast[128];
         sh1_audio_status(ast, (int)sizeof(ast));
-        lp_send_console(1, "audio: ON (K_X mutes)");
+        lp_send_console(0, "audio: ON (K_X mutes)");
         printf("realtime: ambient bed audio ON (K_X mutes) — %s\n", ast);
     }
     else
@@ -3315,6 +3338,21 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                     camdat_free((Camdat *)A->cd);
                     memcpy((Scene *)A->R.sc, &nsc, sizeof(nsc));
                     memcpy((Camdat *)A->cd, &ncd, sizeof(ncd));
+                    /* W2-A3: disarm a Z-armed cutscene at the swap. The
+                     * switch claims "full reload like the app restart
+                     * path" and the host never passes --cutscene, so a
+                     * fresh boot of the NEW room has NO cutscene armed —
+                     * but the switch block had no ovr.cut handling at
+                     * all: the old room's DMS kept driving (the new room
+                     * rendered through the OLD room's cutscene camera,
+                     * coordinates outside the new geometry) and the tail
+                     * audio re-arm contradicted the still-armed cutscene
+                     * program. Disarm releases UI/anim/camera/light, and
+                     * its audio restore re-arms the OLD room's program
+                     * which the tail's unconditional re-arm then replaces
+                     * with the NEW room's — the fresh-boot end state.    */
+                    if (A->ovr.cut)
+                        live_cutscene_disarm(A);
                     /* W89-j (mapdata parity): the --map-data-debug plane
                      * anchor — the boot site captures the MAIN room's own
                      * bmin.y BEFORE the neighbor merge (sh1_main.c boot,
@@ -3614,6 +3652,18 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                         g_sh1xBeltScroll = 0;
                         g_tvpaint_pad = 0;
                         g_flaresys.nowEffRate = 0;
+                        /* V46 (A3 par.6.2) law — the switch == fresh-boot
+                         * contract: g_fxEasePending is armed by EVERY
+                         * fired tick (live_advance) and consumed only
+                         * when the flare actually paints (fx_pass sits
+                         * behind the syncDrawExecF/flareInhibit
+                         * early-outs). Room A with the gate off carried a
+                         * stale armed 1 ACROSS the switch; room B's first
+                         * qualifying paint consumed it — nowEffRate one
+                         * halving-step ahead of the fresh boot of B this
+                         * switch must equal. K_R resets it (the same
+                         * rationale); the switch's reset list missed it. */
+                        g_fxEasePending = 0;
                         sh1x_water_ripple_spawn((Sh1x *)&ns->sh1x);
                         /* W89-j (mapdata parity): the chara spawn exec —
                          * the boot site runs Game_NpcRoomInitSpawn's slot
@@ -3843,6 +3893,21 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
             A->R.snow = A->snow.enabled ? &A->snow : NULL;   /* audit A-D8 */
             sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
             sh_env_sync_live(&A->env, A->play.t, cp.pos, cp.q, 0);
+            /* W2-A4: the boot prime, held-frame form. The scene switch
+             * sets A->animsPrimed = 0 and relies on live_advance's prime
+             * (sh1_preview.c:364-367 — "event-gated drivers are already
+             * hidden on frame 1"), but the suspend branch renders
+             * WITHOUT live_advance: a switch executed while suspended
+             * (auto-pause on fullscreen + a panel change) held-frame
+             * repainted the parse-fresh gate state — drivers the prime
+             * contract hides on frame 1 stayed visible for the whole
+             * suspension. Same call, same args, same state as the
+             * live_advance prime: byte-identical behavior by parity.   */
+            if (!A->animsPrimed) {
+                A->animsPrimed = 1;
+                sh1x_anims_sync((Sh1x *)&A->R.sc->sh1x,
+                                A->play.sessionT, &cp.pos);
+            }
             render_frame(&A->fb, &A->R, &cp);
             fb_to_argb(&A->fb, A->argb);
             win32_present(hwnd, A);
