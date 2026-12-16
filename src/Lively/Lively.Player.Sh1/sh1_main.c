@@ -3014,8 +3014,22 @@ static DWORD WINAPI lp_stdin_thread(LPVOID arg) {
                         * Re-read the (just-reverted) props file and stage
                         * every value into its live slot — the SAME slots
                         * the boot restore and the Type 12/14/18 handlers
-                        * write, so the revert uses one code path only.   */
-                lp_reload_props_live();
+                        * write, so the revert uses one code path only.
+                        * W2-A5: ONLY the restore button reverts. The IPC
+                        * contract (Form1.cs lp_button) restores the
+                        * defaults on IsDefault==true and otherwise
+                        * FORWARDS the button to the wallpaper
+                        * (livelyPropertyListener) — the UI sends user
+                        * buttons with IsDefault=false
+                        * (CustomiseWallpaperViewModel.cs:95). The native
+                        * player has no button listeners (the shipped
+                        * LivelyProperties.json declares none), so a user
+                        * button is a no-op here — NOT a pristine revert.
+                        * Absent field defaults to true (the shipped
+                        * restore button always sets it; older senders
+                        * keep the S19 behavior).                            */
+                if (lp_json_bool(line, "IsDefault", 1))
+                    lp_reload_props_live();
                 break;
             }
             default: break;   /* unknown/unsupported: ignore, keep running */
