@@ -3874,6 +3874,21 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
             A->R.snow = A->snow.enabled ? &A->snow : NULL;   /* audit A-D8 */
             sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
             sh_env_sync_live(&A->env, A->play.t, cp.pos, cp.q, 0);
+            /* W2-A4: the boot prime, held-frame form. The scene switch
+             * sets A->animsPrimed = 0 and relies on live_advance's prime
+             * (sh1_preview.c:364-367 — "event-gated drivers are already
+             * hidden on frame 1"), but the suspend branch renders
+             * WITHOUT live_advance: a switch executed while suspended
+             * (auto-pause on fullscreen + a panel change) held-frame
+             * repainted the parse-fresh gate state — drivers the prime
+             * contract hides on frame 1 stayed visible for the whole
+             * suspension. Same call, same args, same state as the
+             * live_advance prime: byte-identical behavior by parity.   */
+            if (!A->animsPrimed) {
+                A->animsPrimed = 1;
+                sh1x_anims_sync((Sh1x *)&A->R.sc->sh1x,
+                                A->play.sessionT, &cp.pos);
+            }
             render_frame(&A->fb, &A->R, &cp);
             fb_to_argb(&A->fb, A->argb);
             win32_present(hwnd, A);
