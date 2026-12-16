@@ -150,6 +150,7 @@ typedef struct {
     int pitch;          /* Note2Pitch units (smf_io.c:27-57)             */
     double rate;        /* the SPU playback rate (sampleRate field)      */
     double gain;        /* (vel/127)*(toneVol/127)*(1/32)                */
+    int adsr1, adsr2;   /* W111: the tone's VagAtr pair (0,0 = flat)     */
 } BgmEventVoice;
 
 typedef struct {
@@ -176,6 +177,8 @@ typedef struct {
     unsigned pitch;     /* W110: the SPU pitch register (capped 0x3FFF —
                          * the counter advance, spu.cpp:1400)           */
     double gain;
+    Sh1Adsr adsr;        /* W111: the live envelope (sh1_audio.c's port —
+                         * the unity includes it before this file)      */
     unsigned long long counter; /* W110: the SPU pitch counter (12-bit
                          * fraction — the walk law, spu.cpp:1400-1410)  */
     int looping;        /* the sustain loop while unreleased            */
@@ -438,7 +441,20 @@ static void bgm_release(int channel, int note) {
     for (int i = 0; i < BGM_MAX_VOICES; i++) {
         BgmLiveVoice *v = &g_bgmVoice[i];
         if (!v->inUse || v->channel != channel || v->note != note) continue;
-        if (v->looping) v->looping = 0;   /* the sustain loop releases */
+        if (v->adsr.on) {
+            /* W111: the engine's key-off law — key_off (smf_io.c:1221-
+             * 1263: adsr_set (the tone's own pair) + SpuSetKey(SPU_OFF))
+             * -> the SPU KeyOff (spu.cpp:990-997) = the Release phase.
+             * The sustain loop KEEPS LOOPING through the release (the
+             * key-off never touches the loop flags — spu.cpp:1421-1428);
+             * the voice dies when the envelope level reaches 0.        */
+            sh1_adsr_key_off(&v->adsr);
+        } else {
+            /* the flat law: the sustain loop releases and the voice
+             * plays its tail to the VAG's natural end (the documented
+             * W99 simplification — the exact current behavior)        */
+            if (v->looping) v->looping = 0;
+        }
         g_bgmStatKeyoffs++;
     }
 }
@@ -471,6 +487,13 @@ static void bgm_fire(const BgmEvent *ev) {
                           : (evv->pitch < 0 ? 0u : (unsigned)evv->pitch);
             v->gain = evv->gain;
             v->counter = 0;
+            /* W111: the key-on writes the tone's own ADSR pair (the
+             * key_on law, smf_io.c:1064-1073) — the envelope starts its
+             * Attack from level 0 (Voice::KeyOn, spu.cpp:972-988). A
+             * pair-less voice keeps the flat W110 law exactly.        */
+            sh1_adsr_set_regs(&v->adsr, (unsigned)evv->adsr1,
+                              (unsigned)evv->adsr2);
+            sh1_adsr_key_on(&v->adsr);
             /* the sustain loop while it carries one (the SPU 0x04/0x01/0x02
              * block flags — the decode records them); key-off releases it */
             v->looping = (pcm->sustain && pcm->loopStart >= 0 &&
@@ -619,7 +642,11 @@ void sh1_bgm_mix(int *acc, int nOut) {
             int idx = sh1_spu_walk_pos(ctr, p->loopStart, p->loopEnd,
                                        v->looping, p->frames, &wrapped);
             if (idx < 0) {
-                /* the natural end: the voice dies here */
+                /* the natural end: the voice dies here — the hardware's
+                 * own stop is loop_end without loop_repeat -> ForceOff
+                 * (spu.cpp:1421-1428 / :999-1006): the envelope goes
+                 * Off too                                                   */
+                sh1_adsr_force_off(&v->adsr);
                 v->playing = 0;
                 v->inUse = 0;
                 g_bgmStatStops++;
@@ -629,11 +656,27 @@ void sh1_bgm_mix(int *acc, int nOut) {
             int smp = sh1_spu_gauss_sample(p->pcm, p->frames,
                                            p->loopStart, p->loopEnd,
                                            v->looping, wrapped, idx, ii);
+            /* W111: the envelope product — ApplyVolume(sample,
+             * adsr_volume), the truncating (sample*level)>>15
+             * (spu.cpp:1377-1391 / spu.h:309), BEFORE the layer/gain
+             * volume; TickADSR runs after the frame's sample
+             * (spu.cpp:1395-1396) and the voice dies at envelope zero
+             * (Release -> Off, spu.cpp:1025-1030)                      */
+            if (v->adsr.on)
+                smp = (smp * v->adsr.level) >> 15;
             /* the SPU keeps the per-voice product in the wide bus
              * (ApplyVolume's int32 domain, spu.h:309) — no per-voice
              * cast; the integrator saturates once at the DAC.        */
             if (vgain > 0.0)
                 acc[f] += (int)((double)smp * vgain);
+            if (v->adsr.on && v->adsr.phase != SH1_ADSR_OFF)
+                sh1_adsr_frame(&v->adsr);
+            if (v->adsr.on && v->adsr.phase == SH1_ADSR_OFF) {
+                v->playing = 0;        /* the envelope's own end: Off */
+                v->inUse = 0;
+                g_bgmStatStops++;
+                break;
+            }
             ctr += pitch;
         }
         v->counter = ctr;
@@ -846,6 +889,27 @@ int sh1_bgm_parse(const JValue *aud) {
                 dv->cacheIdx = (b64 && b64[0]) ?
                     bgm_pcm_cache(dv->vag, dv->pitch, b64) : -1;
                 if (dv->cacheIdx < 0) g_bgmSilentVoices++;
+                /* W111: the tone's ADSR pair — the event voice's "adsr":
+                 * [adsr1, adsr2] (the kdt_bgm.py:1056 emission — the same
+                 * VagAtr law the bed voices ride, ipd2gltf.py:3394). The
+                 * element reads are the array value-node law (this file's
+                 * layerChannels precedent, :689-704); a hostile element
+                 * or an absent field keeps the flat law (0,0).         */
+                {
+                    const JValue *aj = jarr(vj, "adsr");
+                    if (jcount(aj) >= 2) {
+                        const JValue *e0 = jat(aj, 0);
+                        const JValue *e1 = jat(aj, 1);
+                        int okA = e0 && e0->type == JV_NUM;
+                        int okB = e1 && e1->type == JV_NUM;
+                        if (okA && !(e0->num > -65536.0 &&
+                                     e0->num < 65536.0)) okA = 0;
+                        if (okB && !(e1->num > -65536.0 &&
+                                     e1->num < 65536.0)) okB = 0;
+                        if (okA) dv->adsr1 = (int)e0->num;
+                        if (okB) dv->adsr2 = (int)e1->num;
+                    }
+                }
                 d->nVoices++;
             }
         } else if (!strcmp(ty, "noteOff")) d->type = BGMEV_NOTEOFF;
@@ -982,7 +1046,7 @@ static void bgm_selfcheck(void) {
            (double)steps * dt, g_bgmStatFired, g_bgmStatNoteOns,
            g_bgmStatKeyoffs, g_bgmLoops, g_bgmSession);
     printf("[bgm] walk: voice starts %d (rekeys %d, steals %d), stops %d "
-           "(natural), dropped %d, live at end %d\n",
+           "(natural+envelope), dropped %d, live at end %d\n",
            g_bgmStatStarts, g_bgmStatRekeys, g_bgmStatSteals,
            g_bgmStatStops, g_bgmStatDrops, live);
     printf("[bgm] walk: mix peak %d/32767 playing=%d\n",

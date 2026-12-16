@@ -85,6 +85,258 @@ int  sh1_audio_master_volume_get(void);
 /* ------------------------------------------------------------------ */
 /* the decoded voice                                                   */
 /* ------------------------------------------------------------------ */
+/* ==================================================================== */
+/* W111: the SPU ADSR ENVELOPE — the verbatim SwanStation port.          */
+/*                                                                      */
+/* THE LAW (swanstation src/core/spu.cpp + spu.h — the hardware        */
+/* reference; every constant cited at its use site):                   */
+/*   - the register pair is the VAB's own VagAtr.adsr1/adsr2 (u16 each,*/
+/*     include/psyq/libsnd.h:131-132; the game writes them VERBATIM    */
+/*     per voice: adsr_set, smf_io.c:798-806 — the key-on attr mask     */
+/*     0x6019F carries SPU_VOICE_ADSR_ADSR1|ADSR2 (smf_io.c:1064-      */
+/*     1073)) into the SPU voice registers 0x08/0x0A (the ADSR1/2      */
+/*     write law, swanstation WriteVoiceRegister spu.cpp:642-656:      */
+/*     bits_low/bits_high of the 32-bit ADSRRegister union).           */
+/*   - the field decode (spu.h:106-125): ADSR1 — sustain_level bits     */
+/*     0-3, decay_rate_shr2 4-7, attack_rate 8-14, attack_exponential   */
+/*     15; ADSR2 — release_rate_shr2 16-20, release_exponential 21,     */
+/*     sustain_rate 22-28, sustain_direction_decrease 30,               */
+/*     sustain_exponential 31.                                          */
+/*   - the rate table (ComputeADSRTableEntries, spu.cpp:1033-1072):     */
+/*     rate < 48 -> ticks = 1, step = (decreasing ? (-8+(rate&3))       */
+/*     : (7-(rate&3))) << (11-(rate>>2)); rate >= 48 -> ticks =         */
+/*     1<<((rate>>2)-11), step = -8+(rate&3) / 7-(rate&3).              */
+/*   - the envelope tick (VolumeEnvelope::Tick, spu.cpp:1102-1135):     */
+/*     counter--; a counter still > 0 holds the level; the expiry       */
+/*     reloads counter and applies the step. The EXPONENTIAL mode:      */
+/*     decreasing -> step = (step*level)>>15 (the exponential decay      */
+/*     divide); increasing -> once the level is past 0x6000 the rise     */
+/*     slows (rate<40: step>>=2; rate>=44: counter>>=2; else both       */
+/*     >>=1). The level clamps to [0, 0x7FFF] (ENVELOPE_MIN/MAX_VOLUME, */
+/*     spu.h:52-53).                                                    */
+/*   - the phases (UpdateADSREnvelope, spu.cpp:1160-1193): Attack —     */
+/*     target 32767, increasing, the attack rate/mode; Decay — target   */
+/*     min((sustain_level+1)*0x800, 0x7FFF), decreasing, ALWAYS         */
+/*     exponential; Sustain — target 0, the sustain rate/direction/     */
+/*     mode (the phase never advances on its target, spu.cpp:1199);     */
+/*     Release — target 0, decreasing, the release rate/mode. The      */
+/*     advance law (TickADSR, spu.cpp:1195-1209): a non-Sustain phase    */
+/*     whose level crossed its target advances (GetNextADSRPhase,       */
+/*     spu.cpp:1008-1031: Attack->Decay->Sustain; Sustain stays;        */
+/*     Release -> Off — the voice ends).                                */
+/*   - key on/off (spu.cpp:972-1006): KeyOn = Attack from level 0;       */
+/*     KeyOff (a no-op from Off/Release) = Release; the game's own      */
+/*     stops ride it (Sd_SfxStop -> SdVoKeyOff: adsr_set (the tone's    */
+/*     OWN pair) + SpuSetKey(SPU_OFF), smf_snd.c:1297-1332).            */
+/*   - the application (SampleVoice, spu.cpp:1377-1396): the frame's    */
+/*     sample is ApplyVolume(sample, adsr_volume) — the truncating      */
+/*     (sample*level)>>15 of spu.h:309 — BEFORE the per-channel volume, */
+/*     and TickADSR runs AFTER the frame's sample (the SPU cadence:     */
+/*     one envelope tick per output frame at 44100).                    */
+/*                                                                      */
+/* THE PLAYER CONTRACT (the W110-B interop): the envelope engages ONLY  */
+/* when the voice carries an ADSR pair (the GLB "adsr" field,            */
+/* ipd2gltf.py:3394) — a voice with no pair keeps the W110 law EXACTLY  */
+/* (flat gain; the one-shot verdict stop unchanged). A loop:false one-  */
+/* shot with a pair now decays naturally between the key-on and the     */
+/* hard stop. The rr_off pair (0,0 — the driver's own silence form,     */
+/* smf_io.c:808-816) is the flat law (the corpus carries no 0/0 tone). */
+/* ==================================================================== */
+enum { SH1_ADSR_OFF = 0, SH1_ADSR_ATTACK = 1, SH1_ADSR_DECAY = 2,
+       SH1_ADSR_SUSTAIN = 3, SH1_ADSR_RELEASE = 4 };
+
+typedef struct {
+    /* the register pair (provenance; the VagAtr fields the game's      */
+    /* adsr_set writes per voice)                                        */
+    unsigned adsr1, adsr2;
+    /* the decoded fields (spu.h:106-125)                               */
+    int sustain_level, decay_rate, attack_rate, attack_exp;
+    int release_rate, release_exp, sustain_rate, sustain_dec, sustain_exp;
+    /* the live envelope (Voice: adsr_envelope/adsr_phase/adsr_target,   */
+    /* spu.h:248-250 + regs.adsr_volume spu.h:155)                       */
+    int phase;          /* SH1_ADSR_* — the ADSRPhase enum, spu.h:225   */
+    int target;         /* the phase target                              */
+    int level;          /* the adsr_volume, 0..0x7FFF                    */
+    int counter;        /* VolumeEnvelope::counter (spu.h:204)          */
+    int rate;           /* VolumeEnvelope::rate (spu.h:205)             */
+    int decreasing, exponential;   /* spu.h:206-207                      */
+    int on;             /* the pair is present and nonzero              */
+} Sh1Adsr;
+
+/* the rate table — ComputeADSRTableEntries verbatim (spu.cpp:1033-1072)*/
+typedef struct { int ticks; int step; } Sh1AdsrTabEntry;
+#define SH1_ADSR_RATES 128
+static Sh1AdsrTabEntry sh1_adsr_table[2][SH1_ADSR_RATES];
+static int sh1_adsr_table_built = 0;
+static void sh1_adsr_table_build(void) {
+    if (sh1_adsr_table_built) return;
+    for (int decreasing = 0; decreasing < 2; decreasing++) {
+        for (int rate = 0; rate < SH1_ADSR_RATES; rate++) {
+            if (rate < 48) {
+                sh1_adsr_table[decreasing][rate].ticks = 1;
+                if (decreasing)
+                    sh1_adsr_table[decreasing][rate].step =
+                        (int)((unsigned)(-8 + (rate & 3)) << (11 - (rate >> 2)));
+                else
+                    sh1_adsr_table[decreasing][rate].step =
+                        (7 - (rate & 3)) << (11 - (rate >> 2));
+            } else {
+                sh1_adsr_table[decreasing][rate].ticks =
+                    1 << ((rate >> 2) - 11);
+                if (decreasing)
+                    sh1_adsr_table[decreasing][rate].step = -8 + (rate & 3);
+                else
+                    sh1_adsr_table[decreasing][rate].step = 7 - (rate & 3);
+            }
+        }
+    }
+    sh1_adsr_table_built = 1;
+}
+
+/* VolumeEnvelope::Reset (spu.cpp:1074-1082)                           */
+static void sh1_adsr_env_reset(Sh1Adsr *a, int rate, int decreasing,
+                               int exponential) {
+    sh1_adsr_table_build();
+    a->rate = rate;
+    a->decreasing = decreasing;
+    a->exponential = exponential;
+    a->counter = sh1_adsr_table[decreasing][rate].ticks;
+}
+
+/* UpdateADSREnvelope (spu.cpp:1160-1193) — the phase's target + rate   */
+static void sh1_adsr_update(Sh1Adsr *a) {
+    switch (a->phase) {
+        case SH1_ADSR_OFF:
+            a->target = 0;
+            sh1_adsr_env_reset(a, 0, 0, 0);
+            return;
+        case SH1_ADSR_ATTACK:
+            a->target = 32767;                      /* spu.cpp:1170    */
+            sh1_adsr_env_reset(a, a->attack_rate, 0, a->attack_exp);
+            break;
+        case SH1_ADSR_DECAY:
+            a->target = (a->sustain_level + 1) * 0x800;   /* spu.cpp:1175 */
+            if (a->target > 0x7FFF) a->target = 0x7FFF;
+            sh1_adsr_env_reset(a, a->decay_rate << 2, 1, 1); /* :1177   */
+            break;
+        case SH1_ADSR_SUSTAIN:
+            a->target = 0;                           /* spu.cpp:1181    */
+            sh1_adsr_env_reset(a, a->sustain_rate, a->sustain_dec,
+                               a->sustain_exp);     /* spu.cpp:1182    */
+            break;
+        case SH1_ADSR_RELEASE:
+            a->target = 0;                           /* spu.cpp:1185    */
+            sh1_adsr_env_reset(a, a->release_rate << 2, 1, a->release_exp);
+            break;
+        default: break;
+    }
+}
+
+/* GetNextADSRPhase (spu.cpp:1008-1031)                                 */
+static int sh1_adsr_next_phase(int phase) {
+    switch (phase) {
+        case SH1_ADSR_ATTACK:  return SH1_ADSR_DECAY;
+        case SH1_ADSR_DECAY:   return SH1_ADSR_SUSTAIN;
+        case SH1_ADSR_SUSTAIN: return SH1_ADSR_SUSTAIN;
+        default: break;         /* Release -> Off (spu.cpp:1025-1030)   */
+    }
+    return SH1_ADSR_OFF;
+}
+
+/* VolumeEnvelope::Tick (spu.cpp:1102-1135) — returns the NEW level     */
+static int sh1_adsr_env_tick(Sh1Adsr *a, int current_level) {
+    a->counter--;                    /* spu.cpp:1104                    */
+    if (a->counter > 0) return current_level;   /* spu.cpp:1105-1106     */
+
+    const Sh1AdsrTabEntry *te = &sh1_adsr_table[a->decreasing][a->rate];
+    int step = te->step;              /* spu.cpp:1109                    */
+    a->counter = te->ticks;           /* spu.cpp:1110                    */
+
+    if (a->exponential) {             /* spu.cpp:1112-1131               */
+        if (a->decreasing)
+            step = (step * current_level) >> 15;   /* spu.cpp:1115       */
+        else {
+            if (current_level >= 0x6000) {         /* spu.cpp:1118       */
+                if (a->rate < 40)
+                    step >>= 2;                    /* spu.cpp:1121       */
+                else if (a->rate >= 44)
+                    a->counter >>= 2;              /* spu.cpp:1123       */
+                else {
+                    step >>= 1;                    /* spu.cpp:1126       */
+                    a->counter >>= 1;               /* spu.cpp:1127       */
+                }
+            }
+        }
+    }
+
+    int nl = current_level + step;
+    if (nl < 0) nl = 0;               /* ENVELOPE_MIN_VOLUME, spu.h:52    */
+    if (nl > 0x7FFF) nl = 0x7FFF;     /* ENVELOPE_MAX_VOLUME, spu.h:53    */
+    return nl;                        /* spu.cpp:1133-1134                */
+}
+
+/* TickADSR (spu.cpp:1195-1209) — the level tick + the phase advance     */
+static void sh1_adsr_frame(Sh1Adsr *a) {
+    a->level = sh1_adsr_env_tick(a, a->level);   /* spu.cpp:1197          */
+    if (a->phase != SH1_ADSR_SUSTAIN) {          /* spu.cpp:1199          */
+        const int reached = a->decreasing
+            ? (a->level <= a->target) : (a->level >= a->target);
+        if (reached) {                          /* spu.cpp:1201-1207      */
+            a->phase = sh1_adsr_next_phase(a->phase);
+            sh1_adsr_update(a);
+        }
+    }
+}
+
+/* Voice::KeyOn (spu.cpp:972-988)                                       */
+static void sh1_adsr_key_on(Sh1Adsr *a) {
+    if (!a->on) return;
+    a->level = 0;                     /* regs.adsr_volume = 0 (:976)    */
+    a->phase = SH1_ADSR_ATTACK;        /* adsr_phase = Attack (:986)     */
+    sh1_adsr_update(a);
+}
+
+/* Voice::KeyOff (spu.cpp:990-997)                                      */
+static void sh1_adsr_key_off(Sh1Adsr *a) {
+    if (!a->on) return;
+    if (a->phase == SH1_ADSR_OFF || a->phase == SH1_ADSR_RELEASE)
+        return;                       /* spu.cpp:992                    */
+    a->phase = SH1_ADSR_RELEASE;      /* spu.cpp:995                    */
+    sh1_adsr_update(a);
+}
+
+/* Voice::ForceOff (spu.cpp:999-1006)                                   */
+static void sh1_adsr_force_off(Sh1Adsr *a) {
+    if (!a->on) return;
+    if (a->phase == SH1_ADSR_OFF) return;
+    a->level = 0;
+    a->phase = SH1_ADSR_OFF;
+}
+
+/* the register decode: a pair of u16s -> the fields (spu.h:106-125).    */
+/* Returns 0 for the flat law (the pair absent or the rr_off 0,0 form).  */
+static int sh1_adsr_set_regs(Sh1Adsr *a, unsigned adsr1, unsigned adsr2) {
+    a->adsr1 = adsr1 & 0xFFFFu;      /* the registers are u16 domain     */
+    a->adsr2 = adsr2 & 0xFFFFu;
+    if (a->adsr1 == 0 && a->adsr2 == 0) {   /* rr_off, smf_io.c:808-816  */
+        a->on = 0;
+        return 0;
+    }
+    a->sustain_level = a->adsr1 & 0xF;                 /* bits 0-3      */
+    a->decay_rate   = (a->adsr1 >> 4) & 0xF;           /* bits 4-7      */
+    a->attack_rate  = (a->adsr1 >> 8) & 0x7F;          /* bits 8-14     */
+    a->attack_exp   = (a->adsr1 >> 15) & 1;            /* bit 15        */
+    a->release_rate = a->adsr2 & 0x1F;                 /* bits 16-20    */
+    a->release_exp  = (a->adsr2 >> 5) & 1;              /* bit 21        */
+    a->sustain_rate = (a->adsr2 >> 6) & 0x7F;           /* bits 22-28    */
+    a->sustain_dec  = (a->adsr2 >> 14) & 1;            /* bit 30        */
+    a->sustain_exp  = (a->adsr2 >> 15) & 1;            /* bit 31        */
+    a->phase = SH1_ADSR_OFF;
+    a->level = 0;
+    a->on = 1;
+    return 1;
+}
+
 typedef struct {
     short *pcm;             /* PCM16 mono frames (malloc'd)              */
     int frames;             /* frame count                               */
@@ -92,6 +344,7 @@ typedef struct {
     int loopStart, loopEnd; /* SPU loop points, frames (smpl semantics)  */
     int looping;            /* loop.sustain                               */
     float gain;             /* 0..1, the SdUtKeyOnV law / 0x3FFF         */
+    Sh1Adsr adsr;           /* W111: the tone's ADSR1/2 pair + envelope  */
     /* W110: the SPU voice state — the hardware pitch-counter law
      * (swanstation spu.cpp:1400-1410): counter.bits += min(pitch,
      * 0x3FFF) per output frame; the sample position = counter>>12; the
@@ -100,6 +353,12 @@ typedef struct {
     unsigned long long counter;  /* the pitch counter (12-bit fraction) */
     unsigned pitch;               /* the pitch register (capped 0x3FFF)    */
     int playing;
+    int serialXa;                 /* W111: the CD-XA serial-input voice —
+                                   * the hardware law (spu.cpp:1699-1707:
+                                   * the CD audio sums per frame straight
+                                   * into the mix, ApplyVolume(cd, vol) —
+                                   * NO voice interpolator, NO pitch
+                                   * counter, NO ADSR): a 1:1 flag */
 } Sh1AudioVoice;
 
 #define SH1_AUDIO_MAX_VOICES 16
@@ -303,6 +562,32 @@ static int bed_rows_parse(const JValue *bed) {
                 if (pitch < 0) pitch = 0;
                 if (pitch > 0x3FFF) pitch = 0x3FFF;
                 v->pitch = (unsigned)pitch;
+                /* W111: the tone's ADSR register pair — the GLB voice's
+                 * "adsr": [adsr1, adsr2] (the ipd2gltf.py:3394 emission —
+                 * the VagAtr adsr1/adsr2 u16 fields, VH +0x820+i*32+16,
+                 * libsnd.h:131-132). The element reads are the array
+                 * value-node law (sh1_bgm.c:689-704's el->type == JV_NUM
+                 * pattern); a hostile/non-numeric element or an absent
+                 * field leaves the flat W110 law (the exact current
+                 * behavior — the reject-not-crash contract).           */
+                {
+                    const JValue *aj = jarr(vj, "adsr");
+                    if (jcount(aj) >= 2) {
+                        const JValue *e0 = jat(aj, 0);
+                        const JValue *e1 = jat(aj, 1);
+                        unsigned a1 = 0, a2 = 0;
+                        int ok2 = e0 && e0->type == JV_NUM;
+                        int ok3 = e1 && e1->type == JV_NUM;
+                        if (ok2 && !(e0->num > -65536.0 &&
+                                     e0->num < 65536.0)) ok2 = 0;
+                        if (ok3 && !(e1->num > -65536.0 &&
+                                     e1->num < 65536.0)) ok3 = 0;
+                        if (ok2) a1 = (unsigned)(int)e0->num;
+                        if (ok3) a2 = (unsigned)(int)e1->num;
+                        if (ok2 && ok3)
+                            sh1_adsr_set_regs(&v->adsr, a1, a2);
+                    }
+                }
                 /* W110-B: the ONE-SHOT law — the row's own verdict (the
                  * table's loop:false + the CUTSCENE-ONE-SHOT class, the
                  * W106 decomp-derived stop evidence) OVERRIDES the VAG's
@@ -336,6 +621,101 @@ static int bed_rows_parse(const JValue *bed) {
     return g_voiceCount;
 }
 
+/* ==================================================================== */
+/* W111: the ADSR self-check — the FOGPOC_ADSRDUMP harness (the
+ * FOGPOC_BGMDUMP precedent, sh1_bgm.c's bgm_selfcheck). Runs at the
+ * room-audio parse when FOGPOC_ADSRDUMP is set: walks the FULL envelope
+ * law on a PRIVATE copy of each parsed bed voice's pair (the live voice
+ * state stays pristine for the dump/mix), one tick per output frame
+ * (the SPU cadence), with a key-off at 3 s so the Release-to-zero law
+ * is exercised too. The checkpoint lines carry (frame, level, phase)
+ * for the Python gate's independent swanstation port to compare
+ * against. FOGPOC_ADSR_PROBE="0xHHHH,0xHHHH;..." walks ADDITIONAL real
+ * register pairs (the gate passes VAB pairs that exercise law forms the
+ * room's own bed does not carry — the linear modes, a real sustain
+ * level) — the probe surface is the envelope LAW, never new game data.
+ * ==================================================================== */
+#define SH1_ADSR_WALK_S   8.0    /* the walk length (covers the release)  */
+#define SH1_ADSR_KEYOFF_S 3.0    /* the key-off time                     */
+static void adsr_selfcheck_walk(Sh1Adsr a, const char *tag) {
+    const int nFrames = (int)(44100 * SH1_ADSR_WALK_S);
+    const int keyOffAt = (int)(44100 * SH1_ADSR_KEYOFF_S);
+    printf("[adsr] walk: %d frames @ 44100 (%.1f s); key-off at %d\n",
+           nFrames, SH1_ADSR_WALK_S, keyOffAt);
+    sh1_adsr_key_on(&a);
+    int attack_done = -1, decay_done = -1, sustain_lvl = -1;
+    int release_zero = -1;
+    for (int f = 0; f < nFrames; f++) {
+        if (f == keyOffAt) {
+            sh1_adsr_key_off(&a);
+            printf("[adsr] keyoff f=%d level=%d phase=%d\n", f, a.level,
+                   a.phase);
+        }
+        if ((f < 600 || (f % 441) == 0))
+            printf("[adsr] env f=%d lvl=%d ph=%d\n", f, a.level, a.phase);
+        if (attack_done < 0 && a.phase != SH1_ADSR_ATTACK)
+            attack_done = f;          /* the first frame past the attack */
+        if (decay_done < 0 && a.phase == SH1_ADSR_SUSTAIN) {
+            decay_done = f;           /* the sustain entry               */
+            sustain_lvl = a.level;    /* the plateau value at the entry  */
+        }
+        if (release_zero < 0 && f >= keyOffAt && a.phase == SH1_ADSR_OFF)
+            release_zero = f;         /* the release reached zero        */
+        if (a.phase != SH1_ADSR_OFF)
+            sh1_adsr_frame(&a);       /* TickADSR (spu.cpp:1395-1396)    */
+    }
+    printf("[adsr] done: %s attack_done=%d decay_done=%d sustain_lvl=%d "
+           "release_zero=%d end_phase=%d\n",
+           tag, attack_done, decay_done, sustain_lvl, release_zero, a.phase);
+}
+
+static void adsr_selfcheck(void) {
+    const char *e = getenv("FOGPOC_ADSRDUMP");
+    if (!e || !e[0]) return;
+    int probed = 0;
+    for (int i = 0; i < g_voiceCount && i < 32; i++) {
+        const Sh1AudioVoice *v = &g_voices[i];
+        if (!v->adsr.on) continue;
+        char tag[48];
+        snprintf(tag, sizeof tag, "voice%d", i);
+        printf("[adsr] probe: bed voice %d adsr1=0x%X adsr2=0x%X "
+               "pitch=0x%X frames=%d\n",
+               i, v->adsr.adsr1, v->adsr.adsr2, v->pitch, v->frames);
+        adsr_selfcheck_walk(v->adsr, tag);
+        probed++;
+        if (probed >= 4) break;      /* the harness cap (the gate's two) */
+    }
+    if (!probed)
+        printf("[adsr] probe: no ADSR voices in the bed (the flat law)\n");
+    /* the law-variant probes — REAL VAB register pairs the gate passes */
+    const char *pv = getenv("FOGPOC_ADSR_PROBE");
+    if (pv && pv[0]) {
+        char buf[128];
+        snprintf(buf, sizeof buf, "%s", pv);
+        char *cur = buf;
+        while (*cur && probed < 12) {
+            char *end = NULL;
+            unsigned long a1 = strtoul(cur, &end, 16);
+            if (end == cur) break;
+            cur = end;
+            while (*cur == ' ' || *cur == ',') cur++;
+            unsigned long a2 = strtoul(cur, &end, 16);
+            if (end == cur) break;
+            cur = end;
+            while (*cur == ';' || *cur == ' ') cur++;
+            if ((a1 | a2) == 0) continue;   /* the rr_off flat form  */
+            Sh1Adsr a;
+            memset(&a, 0, sizeof a);
+            sh1_adsr_set_regs(&a, (unsigned)(a1 & 0xFFFF),
+                              (unsigned)(a2 & 0xFFFF));
+            printf("[adsr] probe: pair adsr1=0x%X adsr2=0x%X "
+                   "(FOGPOC_ADSR_PROBE)\n", a.adsr1, a.adsr2);
+            adsr_selfcheck_walk(a, "probe");
+            probed++;
+        }
+    }
+}
+
 int sh1_audio_parse(const JValue *json) {
     sh1_audio_free();
     { const char *e = getenv("FOGPOC_AUDIO");
@@ -354,6 +734,7 @@ int sh1_audio_parse(const JValue *json) {
      * a room with no bed still carries its BGM song) */
     sh1_bgm_parse(aud);
     bed_rows_parse(bed);
+    adsr_selfcheck();   /* W111: FOGPOC_ADSRDUMP — the envelope proof   */
     return g_voiceCount;
 }
 
@@ -387,6 +768,10 @@ void sh1_audio_bed_start(int weatherRain) {
             v->counter = 0;      /* the SPU key-on: counter.bits = 0
                                   * (swanstation spu.cpp:975)          */
             v->playing = 1;
+            /* W111: the SPU key-on — the envelope starts its Attack from
+             * level 0 (Voice::KeyOn, spu.cpp:972-988; the game's key-on
+             * writes the tone's own pair first — smf_io.c:1064-1073)   */
+            sh1_adsr_key_on(&v->adsr);
             started++;
         }
     }
@@ -394,11 +779,32 @@ void sh1_audio_bed_start(int weatherRain) {
 }
 
 void sh1_audio_bed_stop(void) {
+    int releasing = 0;
     for (int i = 0; i < g_voiceCount; i++) {
-        g_voices[i].playing = 0;
-        g_voices[i].counter = 0;
+        Sh1AudioVoice *v = &g_voices[i];
+        /* W111: the engine's own stop law — Sd_SfxStop -> SdVoKeyOff
+         * (sd_call.c:658-678 -> smf_snd.c:1297-1332): adsr_set (the
+         * tone's OWN pair, re-written verbatim) + SpuSetKey(SPU_OFF) ->
+         * the SPU KeyOff (spu.cpp:990-997) = the Release phase. The
+         * sustain loop KEEPS LOOPING through the release (the key-off
+         * never touches the loop flags — SampleVoice spu.cpp:1421-1428
+         * governs them alone); the voice dies when the envelope's
+         * level reaches 0 (Release -> Off, spu.cpp:1025-1030). A voice
+         * with no pair keeps the flat law: the immediate stop — the
+         * exact W110 behavior.                                          */
+        if (v->adsr.on && v->playing &&
+            v->adsr.phase != SH1_ADSR_OFF) {
+            sh1_adsr_key_off(&v->adsr);
+            if (v->adsr.phase != SH1_ADSR_OFF)
+                releasing++;      /* the release tail runs on           */
+            else
+                v->playing = 0;
+        } else {
+            v->playing = 0;
+            v->counter = 0;
+        }
     }
-    g_active = 0;
+    g_active = releasing > 0;
 }
 
 void sh1_audio_mute(int m) { g_muted = m ? 1 : 0; }
@@ -500,6 +906,7 @@ static void cs_fire_row(int i) {
         Sh1AudioVoice *v = &g_voices[r->voiceIdx[k]];
         v->counter = 0;      /* the SPU key-on reset (spu.cpp:975) */
         v->playing = 1;
+        sh1_adsr_key_on(&v->adsr);   /* W111: Attack from 0 (spu.cpp:986) */
     }
     g_active = 1;
 }
@@ -668,10 +1075,14 @@ static void cs_xa_resolve(void) {
          * (sd_call.c:896 -> Sd_XaVolumeSet(84,84) :900-901 -> the SPU
          * serial-input volume, SdSetSerialVol :1170-1173) */
         v->gain = 84.0f / 128.0f;
-        /* the pitch register: 44100 (the wav44 zigzag form) -> 0x1000 =
-         * the identity — the XA stream never passes an SPU voice's
-         * interpolator; the native-rate fallback resamples through the
-         * SPU's own Gaussian (the bed's universal law) */
+        /* W111: the SERIAL-INPUT law — the 44100 wav44 payload IS the
+         * CD-ROM output-stage stream (the ripper's zigzag form): it sums
+         * per output frame straight into the mix (spu.cpp:1699-1707),
+         * bypassing the voice interpolator entirely (the old pitch
+         * 0x1000 "identity" premise was false — the Gaussian never is:
+         * DC gain 0.826 at ii=0). A native-rate payload (no wav44) has
+         * no serial stream and rides the Gaussian resample fallback. */
+        v->serialXa = (v->rate == 44100) ? 1 : 0;
         int pitch = (int)(((long long)v->rate * 0x1000LL + 22050)
                            / 44100);
         if (pitch < 0) pitch = 0;
@@ -832,8 +1243,20 @@ void sh1_audio_cutscene_tick(double t) {
     for (int i = 0; i < g_bedCount && i < SH1_AUDIO_MAX_BED; i++) {
         if (g_csStop[i] >= 0.0 && t >= g_csStop[i]) {
             Sh1AudioBedRow *r = &g_bed[i];
-            for (int k = 0; k < r->voiceCount; k++)
-                g_voices[r->voiceIdx[k]].playing = 0;
+            for (int k = 0; k < r->voiceCount; k++) {
+                /* W111: the row's stopAt is the driver's own Sd_SfxStop
+                 * (the cutscene timeline stop) — the Release law, not the
+                 * flat cut (see sh1_audio_bed_stop's cite)               */
+                Sh1AudioVoice *v = &g_voices[r->voiceIdx[k]];
+                if (v->adsr.on && v->playing &&
+                    v->adsr.phase != SH1_ADSR_OFF) {
+                    sh1_adsr_key_off(&v->adsr);
+                    if (v->adsr.phase == SH1_ADSR_OFF)
+                        v->playing = 0;
+                } else {
+                    v->playing = 0;
+                }
+            }
             continue;
         }
         if (t >= g_csAt[i] && (g_csAt[i] > 0.0 || g_csRepeat[i] > 0.0)) {
@@ -1050,9 +1473,37 @@ static void mix_frame_at(short *out, int nOut) {
     if (!g_muted) {
         int *acc = g_mixAcc;
         memset(acc, 0, (size_t)nOut * sizeof(int));
+        int bedLive = 0;
         if (g_active) for (int i = 0; i < g_voiceCount; i++) {
             Sh1AudioVoice *v = &g_voices[i];
             if (!v->playing || !v->pcm) continue;
+            bedLive++;
+            /* W111: the CD-XA SERIAL INPUT — swanstation's own mix law
+             * (spu.cpp:1699-1707): the CD audio frame sums STRAIGHT into
+             * the mix accumulator (ApplyVolume(cd_audio, cd_volume) — no
+             * interpolation, no pitch counter, no ADSR envelope: the
+             * serial input is not an SPU voice). The old path routed the
+             * XA payload through sh1_spu_gauss_sample with pitch 0x1000
+             * under a "0x1000 = the identity" premise that is FALSE (the
+             * Gaussian kernel at ii=0 is a fixed FIR with DC gain
+             * 0.826 — every voiceline played ~17% quiet + low-passed).
+             * The serial flag rides ONLY the 44100 wav44 payload (the
+             * exact CD-ROM output-stage stream); a 37800 native payload
+             * has no serial stream and keeps the Gaussian resample as
+             * the documented fallback. */
+            if (v->serialXa) {
+                unsigned long long ctr = v->counter;
+                for (int f = 0; f < nOut; f++) {
+                    if (ctr >= (unsigned long long)v->frames) {
+                        v->playing = 0;   /* the serial stream's own end */
+                        break;
+                    }
+                    acc[f] += (int)((double)v->pcm[ctr] * (double)v->gain);
+                    ctr++;
+                }
+                v->counter = ctr;
+                continue;
+            }
             unsigned long long ctr = v->counter;
             const unsigned pitch = v->pitch;
             for (int f = 0; f < nOut; f++) {
@@ -1060,6 +1511,11 @@ static void mix_frame_at(short *out, int nOut) {
                 int idx = sh1_spu_walk_pos(ctr, v->loopStart, v->loopEnd,
                                           v->looping, v->frames, &wrapped);
                 if (idx < 0) {
+                    /* the one-shot natural end — the hardware's own stop
+                     * is the loop_end block without loop_repeat
+                     * (spu.cpp:1421-1428: the address jumps +
+                     * ForceOff, :999-1006): the envelope goes Off     */
+                    sh1_adsr_force_off(&v->adsr);
                     v->playing = 0;
                     break;
                 }
@@ -1068,11 +1524,39 @@ static void mix_frame_at(short *out, int nOut) {
                                                 v->loopStart, v->loopEnd,
                                                 v->looping, wrapped, idx,
                                                 ii);
+                /* W111: the envelope product — SampleVoice's own order
+                 * (swanstation spu.cpp:1377-1391): the frame's sample is
+                 * ApplyVolume(sample, adsr_volume) — the truncating
+                 * (sample*level)>>15 of spu.h:309 — BEFORE the voice
+                 * gain (the engine's per-channel volume domain). A voice
+                 * with no pair skips the product entirely — the exact
+                 * W110 mix.                                              */
+                if (v->adsr.on)
+                    smp = (smp * v->adsr.level) >> 15;
                 acc[f] += (int)((double)smp * (double)v->gain);
+                /* TickADSR AFTER the frame's sample (spu.cpp:1395-1396:
+                 * the level ticks once per output frame; frame f sounds
+                 * the level left by frame f-1's tick)                     */
+                if (v->adsr.on && v->adsr.phase != SH1_ADSR_OFF)
+                    sh1_adsr_frame(&v->adsr);
+                /* the envelope's own end: Release reached zero -> Off
+                 * (GetNextADSRPhase, spu.cpp:1025-1030) — the voice is
+                 * Off; from the next frame it contributes nothing      */
+                if (v->adsr.on && v->adsr.phase == SH1_ADSR_OFF) {
+                    v->playing = 0;
+                    break;
+                }
                 ctr += pitch;
             }
             v->counter = ctr;
         }
+        /* W111: the release-tail death bookkeeping — a bed whose every
+         * voice ended (the release envelopes reached zero) is no longer
+         * active; the status line and the dump gate read the true state
+         * (the cutscene timeline may re-fire rows independent of the
+         * bed flag — the armed program keeps its own state).           */
+        if (g_active && !bedLive && !g_csArmed)
+            g_active = 0;
         /* W99-G: the KDT BGM rides the SAME frames (additive; its own
          * gate — a room with no bed still plays its BGM song)         */
         sh1_bgm_mix(acc, nOut);

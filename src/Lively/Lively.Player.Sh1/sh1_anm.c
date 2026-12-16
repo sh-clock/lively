@@ -88,7 +88,7 @@
     (((animIdx) << 1) | ((isActive) ? 1 : 0))
 
 #define ANM_MAX_BONES 64
-#define ANM_MAX_CHARAS 4
+#define ANM_MAX_CHARAS 6  /* W111: the decomp's own NPC_COUNT_MAX (chara.h:14) — the 6-slot NPC work array the finale roster fills */
 #define ANM_MAX_INSTANCES 16
 
 /* defined later in the unity build (sh1_mapdata.c:651, non-static) — the
@@ -831,6 +831,25 @@ static const struct { const char *dms; const char *chara; } ANM_DMS_NAMES[] = {
                                    * Dms_CharacterTransformGet(..., "BLS",
                                    * ...) — the only cutscene the BLISA
                                    * model is used in) */
+    /* W111 (the content punch list's top gap): the six LIVE roster
+     * spellings the corpus actually carries but the map never listed —
+     * the decomp's own law is strncmp(call, entry, 4) (dms.c:79-93
+     * Dms_CharacterGetIdxByName), so a roster entry "SIBY" matches the
+     * map calls "SIBYL" (map7_s03_3.c:5197) and vice versa. 20
+     * principal instances over 16 cutscenes were binding NOTHING:
+     * Cybil invisible in 8, Dahlia in 9, the twin GhostDoctors in the
+     * HIDDEN1 finale, the Flauros in AMUSE2. Each row's chara + stem is
+     * grounded in CHARA_FILE_INFOS (chara_file_infos.c): Cybil ->
+     * SIBYL_ILM :34, Dahlia -> DARIA_ILM :38, GhostDoctor -> DOC_ILM
+     * :50, Flauros -> BFLU_ILM :48; the map-side spawn evidence:
+     * HIDDEN1 loads Chara_Dahlia + Chara_Kaufmann + 2x Chara_GhostDoctor
+     * (map7_s02_2.c:1824-1828, the DOC1/DOC2 DMS names :2071-2072). */
+    { "SIBY", "Cybil" },        /* AQRM/AQSH1/CAFE/ENDAA/ENDC/LAST12/SIP/LAST4 */
+    { "DARI", "Dahlia" },       /* AMUSE2B/CHRC* et al (map6_s01_2.c:590 "DARIA") */
+    { "DAHL", "Dahlia" },       /* the "DAHLIA" calls' first-4 (map7_s02_2.c:2242) */
+    { "DOC1", "GhostDoctor" },  /* HIDDEN1 (map7_s02_2.c:2071, Chara_GhostDoctor :1825) */
+    { "DOC2", "GhostDoctor" },  /* HIDDEN1 (map7_s02_2.c:2072, Chara_GhostDoctor :1825) */
+    { "BFLA", "Flauros" },      /* AMUSE2 (map6_s04_2.c:3244 "BFLAU"'s first-4) */
     { NULL, NULL }
 };
 /* e_CharaId (chara.h:69-125) — the full roster (W110: the corpus is now
@@ -863,6 +882,11 @@ static const struct { const char *name; int id; } ANM_CHARA_IDS[] = {
 static const struct { const char *chara; const char *stem; } ANM_CHARA_STEMS[] = {
     { "Harry", "HERO" }, { "Creeper", "COC" }, { "Cheryl", "SRL" },
     { "Alessa", "AR" }, { "Lisa", "LISA" }, { "BloodyLisa", "BLISA" },
+    /* W111: the four charas the new roster rows bind (CHARA_FILE_INFOS'
+     * own modelFileIdx rows — the staged glbs_chara/<STEM>.glb names):
+     * SIBYL :34, DARIA :38, DOC :50, BFLU :48) */
+    { "Cybil", "SIBYL" }, { "Dahlia", "DARIA" },
+    { "GhostDoctor", "DOC" }, { "Flauros", "BFLU" },
     { NULL, NULL }
 };
 
