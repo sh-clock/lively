@@ -3112,7 +3112,11 @@ static int lp_vcam_reinit(LiveApp *A) {
         fwd = v3_len(d) > 1e-9f ? v3_norm(d) : (v3){0.0f, 0.0f, -1.0f};
     } else {
         double yaw = ev.yaw * CAM_DEG;
-        fwd = (v3){(float)sin(yaw), 0.0f, (float)-cos(yaw)};
+        /* V45 F1 twin: camdat yawDeg forward = (-sin, 0, -cos)
+         * (three.js YXZ) — the +sin form was X-mirrored. The boot site
+         * (main()'s --vcam block) and the sh1_vcam.c runtime were fixed
+         * at V45 F1; this seam site was missed. */
+        fwd = (v3){(float)-sin(yaw), 0.0f, (float)-cos(yaw)};
     }
     Sh1Vcam *V = vcam_global();
     if (ns->sh1x.mapData.hasMapData)
