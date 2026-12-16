@@ -717,6 +717,12 @@ static int   g_userLightRotGlbDefault = 0; /* W54: 1 = the rot is ONLY the GLB's
                                       * engine lightRotation copy) — NOT a
                                       * creative authoring; the water-framing
                                       * default beam may override it */
+/* W113 (R7 fix A): the DMS L_IN aim is an AUTHORED rotation (the driver
+ * writes lightRotation, effects.c:211-219) — the takeover clears the
+ * GLB-default flag so the beam follows the authored aim instead of the
+ * fixed SH_LIGHT_DIR_CAM_Q12 constant (the pitch-black NURSE2 class). */
+void sh1_user_light_rot_glb_default_set(int v) { g_userLightRotGlbDefault = v; }
+
 static float g_userLightRot[3] = { -15.0f, 0.0f, 0.0f };  /* pitch,yaw,roll */
 static int   g_userLightHasOffset = 0;  /* 1 = an authored camera-local off */
 /* v49-audit (A1-2/A4-1): the engine quantizes the Harry torso offset
@@ -1006,7 +1012,9 @@ static int sh_light_query_pos(const ShEnv *env, int posX, int posY, int posZ) {
  *   UNR  = UNRDivide(H=16, SZ3)
  *   sxC  = clamp((Sx >> 16), -1024, 1023) + 1024   (s16 DVECTOR store)
  *   syC  = clamp((Sy >> 16), -1024, 1023) + 1024
- *   dp   = clamp((UNR*DQA + 0) >> 12, 0, 0x7FFF)   (stdp = IR0)
+ *   dp   = clamp((UNR*DQA + 0) >> 12, 0, 0x1000)   (stdp = IR0 — see the
+ *         v8 CORRECTION note at the code: DuckStation TruncateAndSetIR<0>
+ *         saturates IR0 to [0, 0x1000], not 0x7FFF)
  * value = ((sxC*syC) + syC*(dp>>4)) >> 5;  -= 16; clamp >= 0;
  *         += field_20 >> 5 (worldLightIntensity ambient);
  *         += min((sxC>>1) + (dp>>2), 48);

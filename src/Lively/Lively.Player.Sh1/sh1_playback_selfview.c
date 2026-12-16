@@ -118,12 +118,22 @@ static void sh1_cutscene_light_tick(Sh1DmsPlayer *p)
 {
     int32_t lp[3], lr[3], li[3], aim[3];
     int have = sh1_dms_light_sample(p, lp, lr, li);
+    /* W113 (the R7 audit): NURSE2's own driver window — map7_s01_2.c:
+     * 441-463 — the DMS LIGH/L_IN drive the light ONLY at timer rows
+     * 60..76 (case 5, Event_CutsceneTimerAdvance(Q12(10), Q12(60),
+     * Q12(76))); rows 0-59 keep the boot flashlight and row 77's
+     * Game_FlashlightAttribsSet() RESTORES it (intensity 0.8). The
+     * other LIGH-carrying drivers' own windows ride their step tables
+     * (the follow-up list); they keep the full-window default. */
+    int nur = p->dms.path && strstr(p->dms.path, "NURSE2");
+    int tmu = (int)(p->timerQ12 >> 12);
+    int inWin = !nur || (tmu >= 60 && tmu <= 76);
     /* A2-F2: the scripted beam must STOP driving at `ended` — the
      * old unconditional (have & 1) kept the LIGH carrier pinned
      * forever after the driver returned (26 lit corpus files); the
      * engine's drivers stop writing the light when the driver returns
      * and WorldEnv_Update resumes. */
-    if ((have & 1) && !p->ended) {
+    if ((have & 1) && !p->ended && inWin) {
         if (!s_cutLightBoot.armed) {
             s_cutLightBoot.armed  = 1;
             s_cutLightBoot.mode    = g_userLightMode;
@@ -144,14 +154,22 @@ static void sh1_cutscene_light_tick(Sh1DmsPlayer *p)
         if (have & 2) {
             sh1_dms_light_aim(lp, li, aim);
             g_userLightHasRot  = 1;
+            /* W113 (R7 fix A): the driver WRITES lightRotation here (the
+             * effects.c:211-219 class) — an AUTHORED aim, not the GLB
+             * default; without clearing the flag the beam fell back to
+             * the fixed SH_LIGHT_DIR_CAM_Q12 -15 deg constant and every
+             * per-vertex light computed below the engine's <8 cliff =
+             * the pitch-black NURSE2 frame class. */
+            sh1_user_light_rot_glb_default_set(0);
             g_userLightRot[0] = (float)aim[0] * 360.0f / 4096.0f;
             g_userLightRot[1] = (float)aim[1] * 360.0f / 4096.0f;
             g_userLightRot[2] = 0.0f;   /* lightRotation.vz = 0 (the driver form) */
         }
-    } else if (s_cutLightBoot.armed && p->ended) {
-        /* the cutscene is over: restore the boot resolution (the same
-         * restore the disarm/re-arm sites call via the exported
-         * sh1_cutscene_light_restore) */
+    } else if (s_cutLightBoot.armed && (p->ended || (nur && !inWin))) {
+        /* the cutscene is over OR outside NURSE2's own light window (the
+         * row-77 Game_FlashlightAttribsSet law): restore the boot
+         * resolution (the same restore the disarm/re-arm sites call via
+         * the exported sh1_cutscene_light_restore) */
         sh1_cutscene_light_restore();
     }
 }
@@ -249,20 +267,31 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
                         const char *mn = sh1_dms_driver_map_anm(ovr->cut, &baseKf);
                         if (mn) {
                             char cand[600];
-                            const char *dp = ovr->cut->dms.path;
-                            char dir[512];
-                            snprintf(dir, sizeof(dir), "%s", dp && dp[0] ? dp : ".");
-                            char *slash = strrchr(dir, '/');
-                            /* V51 B-F4: the W108 both-separator companion */
+                            /* W113: the GLB-ONLY source FIRST — the player's
+                             * map ANM bytes from the CHARA GLB's own
+                             * extras.chara.mapAnims[] embed (the owner's law:
+                             * the room GLBs and the character GLBs are the
+                             * only files that need to be produced). The
+                             * 3-dir file probe is the legacy fallback,
+                             * deduped (dirs[0]==dirs[1] whenever the DMS
+                             * sits under input/anim — the old double
+                             * "not usable" spam class). */
+                            int ok = sh1_anm_player_map_load_glb(mn, baseKf);
+                            if (!ok) {
+                                const char *dp = ovr->cut->dms.path;
+                                char dir[512];
+                                snprintf(dir, sizeof(dir), "%s", dp && dp[0] ? dp : ".");
+                                char *slash = strrchr(dir, '/');
 #ifdef _WIN32
-                            { char *bs = strrchr(dir, '\\'); if (bs && (!slash || bs > slash)) slash = bs; }
+                                { char *bs = strrchr(dir, '\\'); if (bs && (!slash || bs > slash)) slash = bs; }
 #endif
-                            if (slash) *slash = 0; else snprintf(dir, sizeof(dir), ".");
-                            const char *dirs[3] = { dir, "input/anim", "input" };
-                            int ok = 0;
-                            for (int d = 0; d < 3 && !ok; d++) {
-                                snprintf(cand, sizeof(cand), "%s/%s", dirs[d], mn);
-                                if (sh1_anm_player_map_load(cand, baseKf)) ok = 1;
+                                if (slash) *slash = 0; else snprintf(dir, sizeof(dir), ".");
+                                const char *dirs[3] = { dir, "input/anim", "input" };
+                                for (int d = 0; d < 3 && !ok; d++) {
+                                    if (d > 0 && !strcmp(dirs[d], dirs[0])) continue;
+                                    snprintf(cand, sizeof(cand), "%s/%s", dirs[d], mn);
+                                    if (sh1_anm_player_map_load(cand, baseKf)) ok = 1;
+                                }
                             }
                             s_cutMapAnmLoaded = ok;
                             if (!ok)

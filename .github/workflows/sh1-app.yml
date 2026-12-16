@@ -68,6 +68,91 @@ jobs:
           python tools/sh1_yaml_check.py
           if ($LASTEXITCODE -ne 0) { throw "YAML CHECK FAILED" }
 
+      # ---- W114 THE FACTORY FEED: the shipped GLBs come from the PoC's ----
+      # CI-built full-corpus release asset (sh1-glbs-full-<tag>.zip attached
+      # to PoC releases) instead of the committed prebuilt bundle. The
+      # PoC repo is PUBLIC, so the feed reads it ANONYMOUSLY by default;
+      # the POC_PAT secret is an OPTIONAL accelerator/fallback (never
+      # required). The committed GLBs stay the FALLBACK: the step skips
+      # GRACEFULLY when no release carries the asset yet or the public
+      # read is rate-limited — never a build failure. (W114 primary: the
+      # PAT cannot be set via the API — its fine-grained scopes lack the
+      # Actions-secrets permission — and the repos are public anyway.)
+      - name: "Factory feed: fresh GLBs from the PoC release (W114)"
+        env:
+          POC_PAT: ${{ secrets.POC_PAT }}
+        shell: pwsh
+        run: |
+          # W114 primary: the PUBLIC read first — no secret needed. The
+          # release listing and the asset download of a public repo are
+          # anonymous operations; POC_PAT (if present) only rides the
+          # headers for a higher rate limit / private-turned case.
+          $auth = $null
+          if (-not [string]::IsNullOrWhiteSpace($env:POC_PAT)) {
+            $auth = "Bearer $env:POC_PAT"
+            Write-Host "factory feed: using POC_PAT (the optional accelerator)"
+          } else {
+            Write-Host "factory feed: no POC_PAT secret — reading the PUBLIC sh-clock/PoC releases anonymously"
+          }
+          function GhHdr([string]$accept) {
+            $h = @{ Accept = $accept; "X-GitHub-Api-Version" = "2022-11-28"; "User-Agent" = "sh1-twin-ci" }
+            if ($auth) { $h["Authorization"] = $auth }
+            return $h
+          }
+          $ErrorActionPreference = 'Stop'
+          $tmp = Join-Path $env:RUNNER_TEMP "sh1_factory_feed"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          try {
+            $rels = Invoke-RestMethod `
+              -Uri "https://api.github.com/repos/sh-clock/PoC/releases?per_page=20" `
+              -Headers (GhHdr "application/vnd.github+json")
+            $asset = $null
+            foreach ($r in $rels) {
+              $a = $r.assets | Where-Object { $_.name -like "sh1-glbs-full-*.zip" } |
+                   Select-Object -First 1
+              if ($a) { $asset = $a; Write-Host "factory feed: release $($r.tag_name) carries $($a.name)"; break }
+            }
+            if (-not $asset) {
+              Write-Host "==================================================================="
+              Write-Host "FACTORY FEED FALLBACK: no sh1-glbs-full-<tag>.zip asset on any"
+              Write-Host "recent PoC release yet — the committed prebuilt GLBs ship."
+              Write-Host "==================================================================="
+              exit 0
+            }
+            $zip = Join-Path $tmp $asset.name
+            Invoke-RestMethod -Uri $asset.url -Headers (GhHdr "application/octet-stream") `
+              -OutFile $zip
+            if (-not (Test-Path $zip)) { throw "asset download produced no file" }
+            $set = Join-Path $tmp "set"
+            Expand-Archive -Path $zip -DestinationPath $set -Force
+            # select Lively's own subset: every GLB the wallpaper bundle ships
+            # (the 61 room GLBs + the ERFFFE glass room + the 4 chara GLBs) —
+            # matched by basename anywhere in the fresh set; a GLB the fresh
+            # set lacks keeps its committed bytes with a loud note.
+            $bundleDir = "bundle/wallpapers/sh1-wallpaper/sh1"
+            $fresh = Get-ChildItem $set -Recurse -Filter "*.glb"
+            $refreshed = 0; $stale = 0
+            foreach ($old in Get-ChildItem $bundleDir -Filter "*.glb") {
+              $new = $fresh | Where-Object { $_.Name -eq $old.Name } | Select-Object -First 1
+              if ($new) { Copy-Item $new.FullName $old.FullName -Force; $refreshed++ }
+              else { Write-Host "FACTORY FEED NOTE: $($old.Name) not in the fresh set — committed bytes ship"; $stale++ }
+            }
+            Write-Host "factory feed: $refreshed GLBs refreshed from $($asset.name), $stale kept committed"
+            # repack the shipped zip from the refreshed source dir (the E-7
+            # rule: the zip mirrors the bundle dir; non-GLB entries pass
+            # through untouched) + the freshness check.
+            python scripts/w70_zip_update.py bundle/wallpapers/2.zip $bundleDir --sync-root bundle/wallpapers/sh1-wallpaper --in-place
+            if ($LASTEXITCODE -ne 0) { throw "w70_zip_update (in-place) FAILED" }
+            python scripts/w70_zip_update.py bundle/wallpapers/2.zip $bundleDir --sync-root bundle/wallpapers/sh1-wallpaper --check
+            if ($LASTEXITCODE -ne 0) { throw "E-7 freshness check FAILED" }
+          } catch {
+            Write-Host "==================================================================="
+            Write-Host "FACTORY FEED FALLBACK (download/extract failed): $($_.Exception.Message)"
+            Write-Host "The committed prebuilt GLBs ship this build."
+            Write-Host "==================================================================="
+            exit 0
+          }
+
       - name: "Nested-props restore gate (S19 panel-schema fix)"
         shell: pwsh
         run: |
