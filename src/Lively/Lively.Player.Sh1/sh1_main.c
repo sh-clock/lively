@@ -3319,6 +3319,21 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
                     camdat_free((Camdat *)A->cd);
                     memcpy((Scene *)A->R.sc, &nsc, sizeof(nsc));
                     memcpy((Camdat *)A->cd, &ncd, sizeof(ncd));
+                    /* W2-A3: disarm a Z-armed cutscene at the swap. The
+                     * switch claims "full reload like the app restart
+                     * path" and the host never passes --cutscene, so a
+                     * fresh boot of the NEW room has NO cutscene armed —
+                     * but the switch block had no ovr.cut handling at
+                     * all: the old room's DMS kept driving (the new room
+                     * rendered through the OLD room's cutscene camera,
+                     * coordinates outside the new geometry) and the tail
+                     * audio re-arm contradicted the still-armed cutscene
+                     * program. Disarm releases UI/anim/camera/light, and
+                     * its audio restore re-arms the OLD room's program
+                     * which the tail's unconditional re-arm then replaces
+                     * with the NEW room's — the fresh-boot end state.    */
+                    if (A->ovr.cut)
+                        live_cutscene_disarm(A);
                     /* W89-j (mapdata parity): the --map-data-debug plane
                      * anchor — the boot site captures the MAIN room's own
                      * bmin.y BEFORE the neighbor merge (sh1_main.c boot,
