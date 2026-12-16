@@ -3080,6 +3080,11 @@ static LRESULT CALLBACK lp_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 'A': k = K_LYAWL;  break;
         case 'E': k = K_LYAWR;  break;
         case 'Z': k = K_Z;      break;  /* W95-P4b: cutscene toggle   */
+        case 'X': k = K_X;      break;  /* W2-A6: the audio mute the  */
+                                    /* boot status line advertises */
+                                    /* (K_X mutes — the plain loops */
+                                    /* route it, sh1_main.c:1587;  */
+                                    /* the seamwndproc forgot it)  */
         case VK_TAB: k = K_TAB; break;  /* v9: the mode browser       */
         default: break;
         }
@@ -3265,7 +3270,7 @@ static int run_window_lively(LiveApp *A, const char *lpSceneGlb,
     if (sh1_audio_device_open(44100)) {
         char ast[128];
         sh1_audio_status(ast, (int)sizeof(ast));
-        lp_send_console(1, "audio: ON (K_X mutes)");
+        lp_send_console(0, "audio: ON (K_X mutes)");
         printf("realtime: ambient bed audio ON (K_X mutes) — %s\n", ast);
     }
     else
