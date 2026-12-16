@@ -23,8 +23,21 @@
  *
  * The WAV payload is a LOSSLESS PCM16 mono decode of the SPU ADPCM at
  * the SPU playback rate 44100*pitch/0x1000 (see ipd2gltf _room_audio).
- * The players resample to the device rate (linear interpolation — the
- * modern-DAC approximation of the SPU's fractional-step output).
+ * W110 (the end-to-end fidelity audit): the players resample with the
+ * SPU's OWN law — the 4-tap Gaussian kernel of SPU::Voice::Interpolate
+ * (swanstation spu.cpp:1252-1329, the taps :1324-1327) driven by the
+ * hardware pitch counter (spu.cpp:1400-1410: counter.bits +=
+ * min(pitch,0x3FFF); the sample position = counter>>12, the
+ * interpolation index = counter bits 4..12, spu.h:165-166) — replacing
+ * the old linear 2-tap approximation (the "modern-DAC" stopgap).
+ * The MIX sums the voices in a wide accumulator and saturates at the
+ * DAC exactly like the SPU (spu.cpp:1669-1684: int32 left_sum += every
+ * voice; :1726 ApplyVolume(Clamp16(left_sum), main_volume) — the sum
+ * is CLAMPED (spu.h:307) BEFORE the master volume) — the old
+ * (short)(out[f] + (short)(s*gain)) WRAPPED mod 2^16 on every
+ * over-full-scale sum (ER04FE's 2-voice bed: the true sum peaked
+ * 1.186x FS, 1.36% of all frames wrapped — the owner's "distorted and
+ * clipping" report).
  *
  * W101: vagBytes is the RAW 4-bit SPU-ADPCM VAG payload, base64 — the
  * byte-exact game data (the SAME law the KDT BGM's bgm.vags table
@@ -79,9 +92,13 @@ typedef struct {
     int loopStart, loopEnd; /* SPU loop points, frames (smpl semantics)  */
     int looping;            /* loop.sustain                               */
     float gain;             /* 0..1, the SdUtKeyOnV law / 0x3FFF         */
-    /* the runtime cursor */
-    double cursor;          /* play position, frames (float for the
-                             * linear resample step)                     */
+    /* W110: the SPU voice state — the hardware pitch-counter law
+     * (swanstation spu.cpp:1400-1410): counter.bits += min(pitch,
+     * 0x3FFF) per output frame; the sample position = counter>>12; the
+     * Gaussian interpolation index = counter bits 4..12 (spu.h:165).
+     * u64 so the "absolute samples since key-on" never wraps.        */
+    unsigned long long counter;  /* the pitch counter (12-bit fraction) */
+    unsigned pitch;               /* the pitch register (capped 0x3FFF)    */
     int playing;
 } Sh1AudioVoice;
 
@@ -215,7 +232,7 @@ int  sh1_bgm_parse(const JValue *aud);
 void sh1_bgm_free(void);
 void sh1_bgm_start(void);
 void sh1_bgm_stop(void);
-void sh1_bgm_mix(short *out, int nOut);
+void sh1_bgm_mix(int *acc, int nOut);   /* W110: the wide accumulator */
 void sh1_bgm_tick(double dt);
 int  sh1_bgm_playing(void);
 void sh1_audio_beep_start(double seconds);
@@ -272,6 +289,20 @@ static int bed_rows_parse(const JValue *bed) {
                  * vol arg — sd_call.c:427-431: targetVol -=
                  * (targetVol*vol)/255; a fraction on our linear gain) */
                 v->gain *= (float)jnum(row, "volume", 1.0);
+                /* W110: the SPU pitch register — the emitted Note2Pitch
+                 * value (ipd2gltf.py:3394); a legacy/hostile block
+                 * without one derives it from the WAV rate (the
+                 * rateLaw's own inverse, 44100*pitch/0x1000) and the
+                 * hardware cap applies (swanstation spu.cpp:1400:
+                 * step = std::min(step, 0x3FFF) — the SPU never plays
+                 * faster than just under 44100)                              */
+                int pitch = jint(vj, "pitch", 0);
+                if (pitch <= 0)
+                    pitch = (int)(((long long)v->rate * 0x1000LL + 22050)
+                                   / 44100);
+                if (pitch < 0) pitch = 0;
+                if (pitch > 0x3FFF) pitch = 0x3FFF;
+                v->pitch = (unsigned)pitch;
                 r->voiceIdx[r->voiceCount++] = g_voiceCount;
                 g_voiceCount++;
             } else {
@@ -333,7 +364,8 @@ void sh1_audio_bed_start(int weatherRain) {
         if (r->weatherDependent && !g_rainNow) continue;
         for (int k = 0; k < r->voiceCount; k++) {
             Sh1AudioVoice *v = &g_voices[r->voiceIdx[k]];
-            v->cursor = 0.0;
+            v->counter = 0;      /* the SPU key-on: counter.bits = 0
+                                  * (swanstation spu.cpp:975)          */
             v->playing = 1;
             started++;
         }
@@ -344,7 +376,7 @@ void sh1_audio_bed_start(int weatherRain) {
 void sh1_audio_bed_stop(void) {
     for (int i = 0; i < g_voiceCount; i++) {
         g_voices[i].playing = 0;
-        g_voices[i].cursor = 0.0;
+        g_voices[i].counter = 0;
     }
     g_active = 0;
 }
@@ -446,7 +478,7 @@ static void cs_fire_row(int i) {
     Sh1AudioBedRow *r = &g_bed[i];
     for (int k = 0; k < r->voiceCount; k++) {
         Sh1AudioVoice *v = &g_voices[r->voiceIdx[k]];
-        v->cursor = 0.0;
+        v->counter = 0;      /* the SPU key-on reset (spu.cpp:975) */
         v->playing = 1;
     }
     g_active = 1;
@@ -547,44 +579,204 @@ void sh1_audio_cutscene_tick(double t) {
     }
 }
 
+/* ==================================================================== */
+/* W110: the SPU output stage — the verbatim SwanStation port              */
+/*                                                                        */
+/* The SPU::Voice::Interpolate() Gaussian kernel (swanstation src/core/  */
+/* spu.cpp:1252-1329 — the table verbatim at :1254-1321, the taps at    */
+/* :1324-1327):                                                           */
+/*   out = gauss[0x0FF-i]*s[-3] + gauss[0x1FF-i]*s[-2] +                */
+/*        gauss[0x100+i]*s[-1] + gauss[0x000+i]*s[-0]  (out >> 15)      */
+/* with i = the counter's interpolation index (spu.h:165 — bits 4..12,  */
+/* i.e. the fractional pitch phase quantized to 1/256) and s the        */
+/* decoded sample stream (the ring of 3 history + 28 current samples,  */
+/* spu.h:48-49). The kernel is IDENTICAL in DuckStation master (the     */
+/* gauss table cross-checked entry-for-entry). A key-on reads ZERO      */
+/* history (spu.cpp:972-984: "Samples from the previous block for       */
+/* interpolation should be zero"); a wrapped sustain loop reads the     */
+/* loop TAIL for the 3 back taps (the ring carries the loop_end        */
+/* block's last samples — DecodeBlock spu.cpp:1225-1228).               */
+/* ==================================================================== */
+static const short sh1_spu_gauss[0x200] = {
+    -0x001, -0x001, -0x001, -0x001, -0x001, -0x001, -0x001, -0x001,
+    -0x001, -0x001, -0x001, -0x001, -0x001, -0x001, -0x001, -0x001,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0001,
+    0x0001, 0x0001, 0x0001, 0x0002, 0x0002, 0x0002, 0x0003, 0x0003,
+    0x0003, 0x0004, 0x0004, 0x0005, 0x0005, 0x0006, 0x0007, 0x0007,
+    0x0008, 0x0009, 0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x000E,
+    0x000F, 0x0010, 0x0011, 0x0012, 0x0013, 0x0015, 0x0016, 0x0018,
+    0x0019, 0x001B, 0x001C, 0x001E, 0x0020, 0x0021, 0x0023, 0x0025,
+    0x0027, 0x0029, 0x002C, 0x002E, 0x0030, 0x0033, 0x0035, 0x0038,
+    0x003A, 0x003D, 0x0040, 0x0043, 0x0046, 0x0049, 0x004D, 0x0050,
+    0x0054, 0x0057, 0x005B, 0x005F, 0x0063, 0x0067, 0x006B, 0x006F,
+    0x0074, 0x0078, 0x007D, 0x0082, 0x0087, 0x008C, 0x0091, 0x0096,
+    0x009C, 0x00A1, 0x00A7, 0x00AD, 0x00B3, 0x00BA, 0x00C0, 0x00C7,
+    0x00CD, 0x00D4, 0x00DB, 0x00E3, 0x00EA, 0x00F2, 0x00FA, 0x0101,
+    0x010A, 0x0112, 0x011B, 0x0123, 0x012C, 0x0135, 0x013F, 0x0148,
+    0x0152, 0x015C, 0x0166, 0x0171, 0x017B, 0x0186, 0x0191, 0x019C,
+    0x01A8, 0x01B4, 0x01C0, 0x01CC, 0x01D9, 0x01E5, 0x01F2, 0x0200,
+    0x020D, 0x021B, 0x0229, 0x0237, 0x0246, 0x0255, 0x0264, 0x0273,
+    0x0283, 0x0293, 0x02A3, 0x02B4, 0x02C4, 0x02D6, 0x02E7, 0x02F9,
+    0x030B, 0x031D, 0x0330, 0x0343, 0x0356, 0x036A, 0x037E, 0x0392,
+    0x03A7, 0x03BC, 0x03D1, 0x03E7, 0x03FC, 0x0413, 0x042A, 0x0441,
+    0x0458, 0x0470, 0x0488, 0x04A0, 0x04B9, 0x04D2, 0x04EC, 0x0506,
+    0x0520, 0x053B, 0x0556, 0x0572, 0x058E, 0x05AA, 0x05C7, 0x05E4,
+    0x0601, 0x061F, 0x063E, 0x065C, 0x067C, 0x069B, 0x06BB, 0x06DC,
+    0x06FD, 0x071E, 0x0740, 0x0762, 0x0784, 0x07A7, 0x07CB, 0x07EF,
+    0x0813, 0x0838, 0x085D, 0x0883, 0x08A9, 0x08D0, 0x08F7, 0x091E,
+    0x0946, 0x096F, 0x0998, 0x09C1, 0x09EB, 0x0A16, 0x0A40, 0x0A6C,
+    0x0A98, 0x0AC4, 0x0AF1, 0x0B1E, 0x0B4C, 0x0B7A, 0x0BA9, 0x0BD8,
+    0x0C07, 0x0C38, 0x0C68, 0x0C99, 0x0CCB, 0x0CFD, 0x0D30, 0x0D63,
+    0x0D97, 0x0DCB, 0x0E00, 0x0E35, 0x0E6B, 0x0EA1, 0x0ED7, 0x0F0F,
+    0x0F46, 0x0F7F, 0x0FB7, 0x0FF1, 0x102A, 0x1065, 0x109F, 0x10DB,
+    0x1116, 0x1153, 0x118F, 0x11CD, 0x120B, 0x1249, 0x1288, 0x12C7,
+    0x1307, 0x1347, 0x1388, 0x13C9, 0x140B, 0x144D, 0x1490, 0x14D4,
+    0x1517, 0x155C, 0x15A0, 0x15E6, 0x162C, 0x1672, 0x16B9, 0x1700,
+    0x1747, 0x1790, 0x17D8, 0x1821, 0x186B, 0x18B5, 0x1900, 0x194B,
+    0x1996, 0x19E2, 0x1A2E, 0x1A7B, 0x1AC8, 0x1B16, 0x1B64, 0x1BB3,
+    0x1C02, 0x1C51, 0x1CA1, 0x1CF1, 0x1D42, 0x1D93, 0x1DE5, 0x1E37,
+    0x1E89, 0x1EDC, 0x1F2F, 0x1F82, 0x1FD6, 0x202A, 0x207F, 0x20D4,
+    0x2129, 0x217F, 0x21D5, 0x222C, 0x2282, 0x22DA, 0x2331, 0x2389,
+    0x23E1, 0x2439, 0x2492, 0x24EB, 0x2545, 0x259E, 0x25F8, 0x2653,
+    0x26AD, 0x2708, 0x2763, 0x27BE, 0x281A, 0x2876, 0x28D2, 0x292E,
+    0x298B, 0x29E7, 0x2A44, 0x2AA1, 0x2AFF, 0x2B5C, 0x2BBA, 0x2C18,
+    0x2C76, 0x2CD4, 0x2D33, 0x2D91, 0x2DF0, 0x2E4F, 0x2EAE, 0x2F0D,
+    0x2F6C, 0x2FCC, 0x302B, 0x308B, 0x30EA, 0x314A, 0x31AA, 0x3209,
+    0x3269, 0x32C9, 0x3329, 0x3389, 0x33E9, 0x3449, 0x34A9, 0x3509,
+    0x3569, 0x35C9, 0x3629, 0x3689, 0x36E8, 0x3748, 0x37A8, 0x3807,
+    0x3867, 0x38C6, 0x3926, 0x3985, 0x39E4, 0x3A43, 0x3AA2, 0x3B00,
+    0x3B5F, 0x3BBD, 0x3C1B, 0x3C79, 0x3CD7, 0x3D35, 0x3D92, 0x3DEF,
+    0x3E4C, 0x3EA9, 0x3F05, 0x3F62, 0x3FBD, 0x4019, 0x4074, 0x40D0,
+    0x412A, 0x4185, 0x41DF, 0x4239, 0x4292, 0x42EB, 0x4344, 0x439C,
+    0x43F4, 0x444C, 0x44A3, 0x44FA, 0x4550, 0x45A6, 0x45FC, 0x4651,
+    0x46A6, 0x46FA, 0x474E, 0x47A1, 0x47F4, 0x4846, 0x4898, 0x48E9,
+    0x493A, 0x498A, 0x49D9, 0x4A29, 0x4A77, 0x4AC5, 0x4B13, 0x4B5F,
+    0x4BAC, 0x4BF7, 0x4C42, 0x4C8D, 0x4CD7, 0x4D20, 0x4D68, 0x4DB0,
+    0x4DF7, 0x4E3E, 0x4E84, 0x4EC9, 0x4F0E, 0x4F52, 0x4F95, 0x4FD7,
+    0x5019, 0x505A, 0x509A, 0x50DA, 0x5118, 0x5156, 0x5194, 0x51D0,
+    0x520C, 0x5247, 0x5281, 0x52BA, 0x52F3, 0x532A, 0x5361, 0x5397,
+    0x53CC, 0x5401, 0x5434, 0x5467, 0x5499, 0x54CA, 0x54FA, 0x5529,
+    0x5558, 0x5585, 0x55B2, 0x55DE, 0x5609, 0x5632, 0x565B, 0x5684,
+    0x56AB, 0x56D1, 0x56F6, 0x571B, 0x573E, 0x5761, 0x5782, 0x57A3,
+    0x57C3, 0x57E2, 0x57FF, 0x581C, 0x5838, 0x5853, 0x586D, 0x5886,
+    0x589E, 0x58B5, 0x58CB, 0x58E0, 0x58F4, 0x5907, 0x5919, 0x592A,
+    0x593A, 0x5949, 0x5958, 0x5965, 0x5971, 0x597C, 0x5986, 0x598F,
+    0x5997, 0x599E, 0x59A4, 0x59A9, 0x59AD, 0x59B0, 0x59B2, 0x59B3,
+};
+
+/* the interpolated sample at stream position `idx`, phase `ii` — the
+ * taps reach 3 samples back (spu.cpp:1324-1327):
+ *   - a voice that has NOT wrapped (first pass): idx-3 < 0 reads ZERO
+ *     (the key-on zero history, spu.cpp:972-984), idx-3 < loopStart on
+ *     the first pass reads the pre-loop data directly;
+ *   - a WRAPPED sustain loop: idx-3 < loopStart reads the loop TAIL —
+ *     the SPU ring carries the loop_end block's last samples across
+ *     the wrap (DecodeBlock's history shift, spu.cpp:1225-1228), i.e.
+ *     tap t maps to t + (loopEnd - loopStart) inside the loop.        */
+static int sh1_spu_gauss_sample(const short *pcm, int frames,
+                                int loopStart, int loopEnd, int looping,
+                                int wrapped, int idx, unsigned ii) {
+    int s[4];
+    for (int k = 0; k < 4; k++) {
+        int t = idx - 3 + k;
+        if (t < 0) { s[k] = 0; continue; }
+        if (looping && wrapped && t < loopStart) {
+            t += loopEnd - loopStart;
+            if (t >= frames) t = frames - 1;   /* malformed-loop paranoia */
+        }
+        s[k] = pcm[t];
+    }
+    long long o = (long long)sh1_spu_gauss[0x0FF - ii] * s[0]
+                + (long long)sh1_spu_gauss[0x1FF - ii] * s[1]
+                + (long long)sh1_spu_gauss[0x100 + ii] * s[2]
+                + (long long)sh1_spu_gauss[0x000 + ii] * s[3];
+    return (int)(o >> 15);
+}
+
+/* the per-frame position walk — the SPU pitch counter law
+ * (spu.cpp:1400-1410 + spu.h:165-166): counter.bits += min(pitch,
+ * 0x3FFF) per output frame (the pitch is stored pre-capped at parse);
+ * the absolute sample position = counter>>12 (the 12-bit fraction);
+ * the interpolation index = counter bits 4..12 (the fractional phase
+ * quantized to 1/256 — the hardware stair-steppy phase). The sustain
+ * loop wraps as the ADDRESS jump (spu.cpp:1421-1428): a position at or
+ * past loopEnd maps to loopStart + (pos-loopEnd) mod loopLen — the
+ * counter keeps counting (the hardware never rewrites the counter at
+ * the loop, only the sample address).                                       */
+static int sh1_spu_walk_pos(unsigned long long ctr, int loopStart,
+                             int loopEnd, int looping, int frames,
+                             int *wrappedOut) {
+    unsigned long long pos = ctr >> 12;
+    int wrapped = 0;
+    int end = looping ? loopEnd : frames;
+    if ((long long)pos >= end) {
+        if (looping) {
+            unsigned long long len =
+                (unsigned long long)(loopEnd - loopStart);
+            pos = (unsigned long long)loopStart +
+                  ((pos - (unsigned long long)loopEnd) % len);
+            wrapped = 1;
+        } else {
+            return -1;          /* the one-shot natural end: the voice dies */
+        }
+    }
+    *wrappedOut = wrapped;
+    return (int)pos;
+}
+
 /* ------------------------------------------------------------------ */
 /* the mixer: nOut frames at g_audioRate, S16 mono                    */
 /* ------------------------------------------------------------------ */
+/* W110: the accumulator — the SPU sums every voice into a wide bus and
+ * the DAC saturates (swanstation spu.cpp:1669-1684: int32_t left_sum
+ * += SampleVoice(voice) for all 24 voices; :1726 the output sample is
+ * ApplyVolume(Clamp16(left_sum), main_volume) — the SUM IS CLAMPED
+ * (spu.h:307: -0x8000..0x7FFF) BEFORE the main volume). The old
+ * (short)(out[f] + (short)(s*gain)) WRAPPED mod 2^16: any over-FS sum
+ * (measured: ER04FE's 2-voice bed, true peak 1.186x FS — 1.36% of
+ * frames) came out sign-INVERTED (the "distorted" owner report); the
+ * SPU's own law saturates instead. The chunk contract: every caller
+ * mixes at most 2048 frames (the SDL tick's cap, the waveOut WO_FRAMES,
+ * the dump's 1024) — a static accumulator, no allocation to fail.   */
+#define SH1_AUDIO_MIX_CHUNK 2048
+static int g_mixAcc[SH1_AUDIO_MIX_CHUNK];
+
 static void mix_frame_at(short *out, int nOut) {
-    memset(out, 0, (size_t)nOut * sizeof(short));
+    if (nOut < 0) nOut = 0;
+    memset(out, 0, (size_t)nOut * sizeof(short));  /* the whole request */
+    if (nOut > SH1_AUDIO_MIX_CHUNK)
+        nOut = SH1_AUDIO_MIX_CHUNK;   /* the defensive chunk cap (the
+                                       * tail above stays silent, never
+                                       * stale) */
     if (!g_muted) {
+        int *acc = g_mixAcc;
+        memset(acc, 0, (size_t)nOut * sizeof(int));
         if (g_active) for (int i = 0; i < g_voiceCount; i++) {
             Sh1AudioVoice *v = &g_voices[i];
             if (!v->playing || !v->pcm) continue;
-            double step = (double)v->rate / (double)g_audioRate;
+            unsigned long long ctr = v->counter;
+            const unsigned pitch = v->pitch;
             for (int f = 0; f < nOut; f++) {
-                /* the SPU loop law: a sustain loop jumps from the END of
-                 * the loop_end block back to the loop_start block's
-                 * address (swanstation spu.cpp:1421-1428) — the wrap
-                 * point is loopEnd, NOT the file end (a VAG may carry a
-                 * release tail past loopEnd that the loop never plays). */
-                double end = v->looping ? (double)v->loopEnd
-                                        : (double)v->frames;
-                if (v->cursor >= end) {
-                    if (v->looping) {
-                        v->cursor = (double)v->loopStart;
-                    } else {
-                        v->playing = 0;
-                        break;
-                    }
+                int wrapped = 0;
+                int idx = sh1_spu_walk_pos(ctr, v->loopStart, v->loopEnd,
+                                          v->looping, v->frames, &wrapped);
+                if (idx < 0) {
+                    v->playing = 0;
+                    break;
                 }
-                int i0 = (int)v->cursor;
-                double t = v->cursor - (double)i0;
-                int i1 = i0 + 1 < v->frames ? i0 + 1 : i0;
-                double s = (double)v->pcm[i0] * (1.0 - t) +
-                           (double)v->pcm[i1] * t;
-                out[f] = (short)(out[f] + (short)(s * (double)v->gain));
-                v->cursor += step;
+                unsigned ii = (unsigned)((ctr >> 4) & 0xFF);
+                int smp = sh1_spu_gauss_sample(v->pcm, v->frames,
+                                                v->loopStart, v->loopEnd,
+                                                v->looping, wrapped, idx,
+                                                ii);
+                acc[f] += (int)((double)smp * (double)v->gain);
+                ctr += pitch;
             }
+            v->counter = ctr;
         }
         /* W99-G: the KDT BGM rides the SAME frames (additive; its own
          * gate — a room with no bed still plays its BGM song)         */
-        sh1_bgm_mix(out, nOut);
+        sh1_bgm_mix(acc, nOut);
         /* W105: the bisection beep (only while armed) */
         if (g_beepLeft > 0.0) {
             double step = 6.283185307179586 * 440.0 / (double)g_audioRate;
@@ -595,14 +787,21 @@ static void mix_frame_at(short *out, int nOut) {
                 g_beepPhase += step;
                 if (g_beepPhase >= 6.283185307179586)
                     g_beepPhase -= 6.283185307179586;
-                int v = out[f] + (int)s;
-                out[f] = (short)(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
+                acc[f] += (int)s;
             }
             g_beepLeft -= (double)nOut / (double)g_audioRate;
             if (g_beepLeft <= 0.0) {
                 g_beepLeft = -1.0;
                 g_beepPhase = 0.0;
             }
+        }
+        /* W110: the DAC saturation — sum-then-Clamp16 (spu.cpp:1726,
+         * Clamp16 spu.h:307). The master volume applies AFTER the clamp
+         * (the SPU's own order: ApplyVolume(Clamp16(sum), main_vol)). */
+        for (int f = 0; f < nOut; f++) {
+            int s = acc[f];
+            out[f] = (short)(s > 0x7FFF ? 0x7FFF :
+                             (s < -0x8000 ? -0x8000 : s));
         }
     }
     /* W107: the HOST volume bus — the frame's final gain (the Lively

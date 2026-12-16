@@ -1553,6 +1553,10 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
             char dir[512];
             snprintf(dir, sizeof(dir), "%s", glbPath);
             char *slash = strrchr(dir, '/');
+            /* V51 B-F4: the W108 both-separator companion */
+#ifdef _WIN32
+            { char *bs = strrchr(dir, '\\'); if (bs && (!slash || bs > slash)) slash = bs; }
+#endif
             if (slash) *slash = 0;
             else snprintf(dir, sizeof(dir), ".");
             const char *cands[3] = { "input/anim", "input", dir };

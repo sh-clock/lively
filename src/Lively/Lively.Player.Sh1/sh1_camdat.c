@@ -594,6 +594,11 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
         const JValue *m = jat(models, i);
         const char *f = jstr(m, "file", "");
         const char *fb = strrchr(f, '/');
+        /* V51 B-F5: the W108 both-separator companion (latent: hand-edited
+         * camdat.json backslash file values) */
+#ifdef _WIN32
+        { const char *bs = strrchr(f, '\\'); if (bs && (!fb || bs > fb)) fb = bs; }
+#endif
         if (!fb) fb = f; else fb++;
         if (!strcmp(fb, baseName)) { model = m; break; }
         if (!model) model = m;                     /* fallback: first model */
@@ -813,8 +818,9 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
  * lookAt — sh1_camera.c; the JS twin's evalTrack is identical), so the
  * lookAt/lookMode writes alone never move the camera's aim (the W70
  * gap: a resolved track sat at the game EYE with the AUTHORED aim).
- * The euler written below reproduces quat_from_lookat(eye, watch) —
- * the exact orientation the --fixcam CLI boots — at the quaternion
+ * The euler written below reproduces the float three.js lookAt form —
+ * the fixed evaluator's own aim (V51 C-F1: the --cam/--fixcam CLI now
+ * boots the ENGINE chain, clk_engine_lookat_quat) — at the quaternion
  * level (verified on the corpus cameras; the degenerate eye==watch
  * resolves to the identity via the (eye - watch) atan2 argument form
  * — see the note at the write).                                       */
@@ -861,7 +867,8 @@ static void camdat_resolve_fixcams(Camdat *cd, const Sh1x *sx) {
              * written in the (eye - watch) form: mathematically the same
              * as atan2(-dx,-dz), but the degenerate eye==watch case
              * resolves to atan2(+0,+0) = 0 (the identity, matching
-             * quat_from_lookat's -Z fallback) instead of atan2(-0,-0)
+             * the float lookAt's -Z fallback, removed V51 C-F1) instead
+             * of atan2(-0,-0)
              * = -pi (a 180-degree flip). pitch =
              * atan2(dy,hypot(dx,dz)); exactly-vertical aims match in
              * direction (the roll differs from three.js's perturbation

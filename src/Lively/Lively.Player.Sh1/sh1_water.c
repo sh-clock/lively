@@ -3868,6 +3868,47 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                 sh1xItemMask[i] = 1;
             }
         }
+        /* FLEET-5 (W108-a): the merged-neighbour CHUNK-STREAM gate — the
+         * engine's own WorldMap_ChunkLoad law (map.c:740-807, verbatim
+         * port in sh1_sh1x_ot.c:sh1x_chunkstream_gate) evaluated PER
+         * FRAME with the CAMERA's engine Q8 position — the same
+         * curPosX/curPosZ the subcell window above derived from cam->pos
+         * (the render's own camera: --cam / camdat / selfview all feed
+         * this render_frame, so the gate follows whatever camera the
+         * frame uses). THE SAME SKIP the subcell window uses: the
+         * gated-out neighbour items (their whole merged range, BILLBOARD
+         * anchors included — the anchors are DrawItems in the range)
+         * get mask 0 and the collect loop below skips them exactly like
+         * the frustum/backface-gated items. No alloc churn — the merge
+         * stays boot-static; only this mask toggles per frame.
+         * Exterior rooms only: the interior merged set is the boot
+         * Fs_QueueChunksLoad stand-in (map.c:774 — the interior ring
+         * never admits neighbours; see sh1_sh1x_ot.c's INTERIOR note). */
+        if (g_chunkStream && sc->nbChunkCount > 0 && sc->sh1x.mapLink.isExterior) {
+            unsigned char nbVis[8];
+            sh1x_chunkstream_gate(sc, curPosX, curPosZ, nbVis);
+            for (int n = 0; n < sc->nbChunkCount && n < 8; n++) {
+                if (nbVis[n]) continue;
+                int lo = sc->nbChunk[n].firstItem;
+                int hi = lo + sc->nbChunk[n].itemCount;
+                if (lo < 0) lo = 0;
+                if (hi > nItems) hi = nItems;
+                for (int i = lo; i < hi; i++) sh1xItemMask[i] = 0;
+            }
+            if (getenv("FOGPOC_SH1X_DEBUG")) {
+                fprintf(stderr, "[sh1x] chunk-stream: cam Q8 (%d,%d) activeChunks %d —",
+                        curPosX, curPosZ, sc->sh1x.mapLink.activeChunks);
+                for (int n = 0; n < sc->nbChunkCount && n < 8; n++) {
+                    int d = sh_cs_dist_edge_q8(curPosX, curPosZ,
+                                               sc->nbChunk[n].chunkX,
+                                               sc->nbChunk[n].chunkZ);
+                    fprintf(stderr, " cell(%d,%d) distQ8 %d (%.2f m)%s",
+                            sc->nbChunk[n].chunkX, sc->nbChunk[n].chunkZ,
+                            d, (double)d / 256.0, nbVis[n] ? " ACTIVE" : "");
+                }
+                fprintf(stderr, "\n");
+            }
+        }
     }
     int nMeshOtfDrop = 0;   /* V45 B2-F1: the guard's drop counter (below) */
     for (int i = 0; i < nItems; i++) {

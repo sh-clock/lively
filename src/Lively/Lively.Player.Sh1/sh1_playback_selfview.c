@@ -253,6 +253,10 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
                             char dir[512];
                             snprintf(dir, sizeof(dir), "%s", dp && dp[0] ? dp : ".");
                             char *slash = strrchr(dir, '/');
+                            /* V51 B-F4: the W108 both-separator companion */
+#ifdef _WIN32
+                            { char *bs = strrchr(dir, '\\'); if (bs && (!slash || bs > slash)) slash = bs; }
+#endif
                             if (slash) *slash = 0; else snprintf(dir, sizeof(dir), ".");
                             const char *dirs[3] = { dir, "input/anim", "input" };
                             int ok = 0;
@@ -385,7 +389,8 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
         CamPose cp;
         memset(&cp, 0, sizeof(cp));
         cp.pos = ovr->eye;
-        cp.q = quat_from_lookat(ovr->eye, ovr->target);
+        /* V51 C-F1: the engine's own chain (was the float quat_from_lookat) */
+        cp.q = clk_engine_lookat_quat(ovr->eye, ovr->target);
         cp.fovDeg = ovr->fovDeg;
         v3 X, Y, Z;
         quat_axes(cp.q, &X, &Y, &Z);

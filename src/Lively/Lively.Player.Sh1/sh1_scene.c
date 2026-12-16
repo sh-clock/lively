@@ -2294,6 +2294,28 @@ typedef struct {
     SceneBounds bounds;
     char srcFile[512];
     Sh1x sh1x;                /* v24: WorldMap_Draw window data (may be empty) */
+    /* FLEET-5 (W108-a): the merged-neighbour CHUNK TABLE — one row per
+     * mapLink neighbour GLB actually MERGED at boot (the merge machinery
+     * itself is unchanged: scene_merge still merges everything present,
+     * the silent no-op contract for absent files intact). The per-frame
+     * proximity gate (sh1x_chunkstream_gate, src/sh1_sh1x_ot.c) reads this
+     * table — no alloc churn: the merge is boot-static, only the render
+     * draw-mask toggles per frame.
+     *   chunkX/chunkZ — the neighbour's own map cell: the room's
+     *     SH1X.mapLink chunkX/Z + the extras' neighbour dx/dz (the
+     *     absolute cell its geometry sits in — the engine's own
+     *     placement law, chunkEdgeX = chunkX * Q8(CHUNK_SIZE),
+     *     world/map.c:1371-1372; the ripper bakes the same absolute
+     *     position into the GLB, MAP_CELL=10240 = Q8(CHUNK_SIZE 40.0),
+     *     ipd2gltf.py:329 — the merge is an IDENTITY transform).
+     *   firstItem/itemCount — the DrawItem range scene_merge appended
+     *     (every item nbMerged=1, billboard anchors included — the gate
+     *     skips anchors the same range way the draw collect skips
+     *     masked-out items).
+     * A declared neighbour with NO file merges nothing: no row, no gate,
+     * no error (the W59/v27 contract). */
+    int nbChunkCount;
+    struct { int chunkX, chunkZ; int firstItem, itemCount; } nbChunk[8];
 } Scene;
 
 /* ---- GLB container --------------------------------------------------- */

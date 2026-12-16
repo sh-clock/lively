@@ -624,6 +624,11 @@ void sh1_dms_driver_attach(Sh1DmsPlayer *p) {
     if (!p->dms.path[0]) return;
     char base[64];
     const char *slash = strrchr(p->dms.path, '/');
+    /* V51 B-F3: the W108 both-separator companion (sh1_main.c:289-292) —
+     * a Windows backslash DMS path must split the same way '/' does. */
+#ifdef _WIN32
+    { const char *bs = strrchr(p->dms.path, '\\'); if (bs && (!slash || bs > slash)) slash = bs; }
+#endif
     const char *b = slash ? slash + 1 : p->dms.path;
     size_t n = 0;
     while (b[n] && b[n] != '.' && n < sizeof(base) - 1) {

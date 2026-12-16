@@ -389,7 +389,6 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
     sh1_dms_driver_attach(&g_cutPlayer);
     sh1_cutscene_ui_reset();
     sh1_cutscene_anim_script_reset();
-
     /* W99 (mapmsg): the FONT16 atlas for the driver messages (the engine
      * loads FILE_TIM_FONT16_TIM at boot, fs_queue.c:643-681; the PoC
      * loads lazily at the FIRST cutscene arm, once — the loader is
@@ -414,6 +413,10 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
             if (g_cutPlayer.dms.path[0]) {
                 snprintf(dmsDir, sizeof(dmsDir), "%s", g_cutPlayer.dms.path);
                 char *slash = strrchr(dmsDir, '/');
+                /* V51 B-F4: the W108 both-separator companion */
+#ifdef _WIN32
+                { char *bs = strrchr(dmsDir, '\\'); if (bs && (!slash || bs > slash)) slash = bs; }
+#endif
                 if (slash) *slash = 0; else snprintf(dmsDir, sizeof(dmsDir), ".");
             }
             dir[3] = dmsDir;
@@ -435,9 +438,15 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
      * SysFlag_CutsceneActive, then step 2's Event_ScreenFadeCmd(Start,
      * fadeOut=false, ScreenFadeType_Black, Q12(3.0)) — the black fade-in
      * at timestep 3.0 (full reveal in 1/3 s at the empty file queue). */
-
     sh1_cutscene_border_force_show();
     sh1_screen_fade_timestep_reset();
+    /* the engine's own load gap: the driver sits in ResetTimestep for the
+     * async Fs_QueueStartRead ticks and Screen_FadeUpdate runs each one —
+     * the FIRST tick clears the timestep and parks the fade at FULL
+     * (progress 1.0, FadeInStart's fallthrough, fade.c:111-115). The PoC
+     * boot is synchronous, so the ONE tick is taken here (idempotent —
+     * further ticks hold at FadeOutComplete). Without it the fade-in
+     * would decrement from progress 0 and never darken the boot. */
     sh1_screen_fade_tick(0, 0);
     sh1_cutscene_event_fade_cmd(1, 0, 0 /*Black*/, 3 * 4096 /*Q12(3.0)*/);
     if (ovr->useFixed)
@@ -539,7 +548,10 @@ static int live_cutscene_arm(LiveApp *A, const char *path, const char *name) {
 static void live_cutscene_disarm(LiveApp *A) {
     sh1_cutscene_ui_reset();
     sh1_cutscene_anim_script_reset();
-    /* W96: the player's anim status returns to the standing default */
+    /* W96: the player's anim status returns to the standing default
+     * (the --chara boot's own: the sharedFunc's PlayerState_WalkForward
+     * entry status 4 — the disarm is the map driver's release back to
+     * gameplay) */
     sh1_anm_player_set_status(4);
     A->ovr.cut = NULL;
     A->ovr.useFixed = g_cutPrevUseFixed;
@@ -4393,6 +4405,20 @@ int main(int argc, char **argv) {
             }
             g_mapLinkLoad = ml != 0;
         }
+        else if (!strcmp(a, "--chunk-stream") && i + 1 < argc) {
+            /* FLEET-5 (W108-a): 1 = the engine's own per-frame neighbour
+             * proximity law (WorldMap_ChunkLoad, world/map.c:740-807 — the
+             * neighbours merged at boot get a per-frame 'active chunk'
+             * draw flag from the camera's position; DEFAULT), 0 = the
+             * v27 static merge (regression A/B: every merged neighbour
+             * always draws). The merge itself is unchanged either way. */
+            int cs = 0;    /* V46-F12 class: cli_int rejects "1abc" */
+            if (!cli_int(argv[++i], &cs)) {
+                fprintf(stderr, "bad --chunk-stream (0 or 1: '%s')\n", argv[i]);
+                return 1;
+            }
+            g_chunkStream = cs != 0;
+        }
         else if (!strcmp(a, "--maplink-dir") && i + 1 < argc) {
             /* W90c (the 4-chunk composite): an EXTRA search dir for the
              * mapLink neighbor probe (repeatable, max 8; probed in order
@@ -5653,6 +5679,15 @@ int main(int argc, char **argv) {
                    "                   held from t=0, pan to (Y,P) deg at the engine\n"
                    "                   rate; prints the restriction proof)\n"
                    "  --day            start in the day fog env (pair {1,1}, default)\n"
+                   "  --chunk-stream 0/1  FLEET-5 (W108-a, default 1): the engine's own\n"
+                   "                   per-frame neighbour streaming — the mapLink\n"
+                   "                   neighbours (still merged at boot) draw ONLY when\n"
+                   "                   WorldMap_ChunkLoad's admission passes at the live\n"
+                   "                   camera (PaddedDistanceToChunkEdgeGet <= 0,\n"
+                   "                   map.c:780-781; exterior pad 4096 Q8, map.c:711;\n"
+                   "                   the 4-closest active-chunk cap, terrain.h:8) —\n"
+                   "                   the authentic PS1 pop-in. 0 = the v27 static\n"
+                   "                   always-drawn merge (regression A/B)\n"
                    "  --flashlight     flashlight ON at start (engine auto-off\n"
                    "                   applies on identical pairs — the day street\n"
                    "                   {1,1} turns it off at the first tick)\n"
@@ -6337,6 +6372,25 @@ int main(int argc, char **argv) {
             printf("mapLink: %d neighbor room(s) merged (cliff continuation)\n",
                    nb);
     }
+    /* FLEET-5 (W108-a): the boot line — the streaming law is ACTIVE. The
+     * merged neighbours are NOT drawn statically any more (exterior
+     * rooms): per frame, WorldMap_ChunkLoad's own admission
+     * (WorldMap_PaddedDistanceToChunkEdgeGet <= 0, world/map.c:780-781)
+     * with the live camera decides which merged neighbour cells draw —
+     * the authentic PS1 pop-in (the engine's own 4096-Q8 exterior pad,
+     * map.c:711; the authentic behavior the owner demanded: the real
+     * game's pop-in IS this late). --chunk-stream 0 restores the v27
+     * static always-drawn merge (the A/B). Interior rooms keep the boot
+     * Fs_QueueChunksLoad stand-in (the engine's interior ring never
+     * admits neighbour cells, map.c:774). */
+    if (g_chunkStream)
+        printf("chunk-stream: ACTIVE — WorldMap_ChunkLoad law (map.c:740-807):"
+               " %d merged neighbour cell(s)%s gated per-frame by camera"
+               " proximity (exterior pad 4096 Q8, keep %d closest);"
+               " --chunk-stream 0 = static merge\n",
+               sc.nbChunkCount,
+               sc.sh1x.mapLink.isExterior ? "" : " [interior: boot set, no ring law]",
+               sc.sh1x.hasMapLink ? sc.sh1x.mapLink.activeChunks : 4);
     /* v41 (audit A-3): the map-load WorldObjectsInit stand-in — the
      * engine's Map_WorldObjectsInit (map5_s00.c:1247-1250) calls
      * func_800CB0D8 (the water-ripple spawn: 49 shared-RNG draws)
@@ -6891,7 +6945,7 @@ int main(int argc, char **argv) {
         printf(")\n");
     /* W89-f: the track's own lens flare tier slot — the authored value
      * (0..5) or the inheritance marker, printed next to the RESOLVED
-     * ladder verdict in the engine env print below (:5758's
+     * ladder verdict in the engine env print below (:4189's
      * `lensFlare=%d`, A.env.lensFlareType — the audit doc's "the engine
      * print reports the resolved flare"). */
     printf("  track lensFlare: %d%s\n", track->lensFlare,
@@ -6923,27 +6977,26 @@ int main(int argc, char **argv) {
     if (bootWeatherTarget < 0 && track->weatherTarget >= 0 &&
         !camdatAuto && !camdatEnvOff)
         bootWeatherTarget = track->weatherTarget;
-    /* W89-f (the §6.3 item 2 spec, PoC audit/w89-flareschema 2aef2d5): the
-     * PER-TRACK LENS FLARE of the ACTIVE track (tracks[].lensFlare, parsed
-     * sh1_camdat.c camdat_load_track — the clamp mirrors the env-level
-     * parse :553-557). Before this, an author could only get a per-track
-     * flare through the IMPLICIT fixCam inheritance (PR#328, the tier
-     * below at :5107-5109); now an authored 0..5 on the track wins over
-     * that inheritance. TIER LADDER, highest first (every fold below keeps
-     * the `lensFlareType < 0` guard, so a higher tier already resolved
-     * blocks every lower one):
-     *   1. the CLI --lensflare N (V41 E-10 — URL/CLI params override the
-     *      saved env, the editor's own documented precedence)
+    /* W89-f (the §6.3 item 2 spec): the PER-TRACK LENS FLARE of the ACTIVE
+     * track (tracks[].lensFlare, parsed sh1_camdat.c camdat_load_track —
+     * the clamp mirrors the env-level parse :553-557). Before this, an
+     * author could only get a per-track flare through the IMPLICIT fixCam
+     * inheritance (PR#328, the tier below at :3513-3515); now an authored
+     * 0..5 on the track wins over that inheritance. TIER LADDER, highest
+     * first (every fold below keeps the `lensFlareType < 0` guard, so a
+     * higher tier already resolved blocks every lower one):
+     *   1. the CLI --lensflare N (parsed :1847; V41 E-10 — URL/CLI params
+     *      override the saved env, the editor's own documented precedence)
      *   2. THIS fold: the ACTIVE track's authored lensFlare (more
      *      specific than the model env — the track is what becomes live;
      *      the same slot/rule as the v31 weatherTarget above). Absent
      *      (-1) leaves the ladder open for the tiers below.
-     *   3. the model env lensFlare (:5115 — cd.envLensFlare, folded only
+     *   3. the model env lensFlare (:3520 — cd.envLensFlare, folded only
      *      when this fold left lensFlareType < 0)
-     *   4. the PR#328 fixCam inheritance tier (:5149-5157 — the ACTIVE
+     *   4. the PR#328 fixCam inheritance tier (:3553-3561 — the ACTIVE
      *      track's resolved fixCam carrying its room camera's own flare,
-     *      or the --fixcam boot flare) — deliberately BELOW every
-     *      authored tier (its own comment at :5152-5156: "below the CLI
+     *      or the --fixcam boot flare :3163) — deliberately BELOW every
+     *      authored tier (its own comment at :3556-3560: "below the CLI
      *      and the camdat's authored env flare"), and OUTSIDE the
      *      camdat-env gates so --no-camdat-env keeps the game camera's
      *      own flare
@@ -7014,7 +7067,7 @@ int main(int argc, char **argv) {
      * already set its flare above) and no --vcam (the per-frame road read
      * owns the flare there, the tier below). Authored tiers keep their
      * precedence: the CLI --lensflare, the W89-f per-track lensFlare fold
-     * (:5087-5089) and the camdat env lensFlare all land ABOVE this
+     * (:3499-3501) and the camdat env lensFlare all land ABOVE this
      * (lensFlareType >= 0 blocks it).                      */
     if (fixcamLensFlare < 0 && !vcamOn && track->fixCam >= 0 &&
         track->fixCam < sc.sh1x.camFixCount)
@@ -7147,16 +7200,28 @@ int main(int argc, char **argv) {
         if (!fp) { fprintf(stderr, "cannot write %s\n", camDumpPath); return 1; }
         double T = camtrack_cycle_duration(track);
         if (!isfinite(T) || T <= 0) T = 8.0;      /* static: 8 s window */
-        fprintf(fp, "idx,t,px,py,pz,hasLook,lx,ly,lz,yaw,pitch,fov\n");
+        /* FLEET-6 parity aid (not a gate): FOGPOC_QUATDBG=1 appends the
+         * exact look-at target quat (cam_ev_target_quat — the engine
+         * ratan2/LUT chain, sh1_camera.c) as 4 extra columns; the plain
+         * 12-column format every other consumer reads is unchanged.       */
+        int quatDbg = getenv("FOGPOC_QUATDBG") != NULL;
+        fprintf(fp, "idx,t,px,py,pz,hasLook,lx,ly,lz,yaw,pitch,fov%s\n",
+                quatDbg ? ",qx,qy,qz,qw" : "");
         for (int k = 0; k <= camDumpSteps; k++) {
             double t = (double)k / (double)camDumpSteps * T;
             TrackEv ev = camtrack_eval(track, t);
             fprintf(fp, "%d,%.17g,%.17g,%.17g,%.17g,%d,%.17g,%.17g,%.17g,"
-                        "%.17g,%.17g,%.17g\n",
+                        "%.17g,%.17g,%.17g",
                     k, t, (double)ev.pos.x, (double)ev.pos.y, (double)ev.pos.z,
                     ev.hasLookAt,
                     (double)ev.lookAt.x, (double)ev.lookAt.y, (double)ev.lookAt.z,
                     ev.yaw, ev.pitch, (double)ev.fovDeg);
+            if (quatDbg) {
+                Quat q = cam_ev_target_quat(&ev, ev.pos);
+                fprintf(fp, ",%.9g,%.9g,%.9g,%.9g",
+                        (double)q.x, (double)q.y, (double)q.z, (double)q.w);
+            }
+            fputc('\n', fp);
         }
         fclose(fp);
         printf("cam-dump: %d evalTrack samples over [0,%.6f]s -> %s\n",

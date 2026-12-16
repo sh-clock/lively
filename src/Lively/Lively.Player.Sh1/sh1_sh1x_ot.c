@@ -633,6 +633,156 @@ static int scene_merge(Scene *dst, Scene *src) {
     return 1;
 }
 
+/* ---- FLEET-5 (W108-a): the per-frame neighbour CHUNK-STREAM gate --------
+ * THE ENGINE'S OWN LAW, verbatim from the decomp (src/bodyprog/world/map.c):
+ *
+ *   WorldMap_ChunkLoad (:740-807) — per tick:
+ *     chunkX = FLOOR_TO_STEP(Q12_TO_Q8(posX), Q8(CHUNK_SIZE))  (:758-759;
+ *     CHUNK_SIZE = 40.0f, formats/ipd.h:19 — 40 m cells; FLOOR_TO_STEP is
+ *     the floor-division macro, arithmetic.h:113-114);
+ *     iterate the 3x3 ring (curChunkZ/X = -1..1, :770-772); a neighbour
+ *     cell loads ONLY when WorldMap_PaddedDistanceToChunkEdgeGet(posX,
+ *     posZ, nextChunkX, nextChunkZ, isExterior) <= Q12(0.0f) (:780-781);
+ *     the ring is exterior-only beyond the current cell (:774
+ *     `terrain->isExterior || (curChunkX == 0 && curChunkZ == 0)`).
+ *   WorldMap_PaddedDistanceToChunkEdgeGet (:704-719) — dist =
+ *     WorldMap_DistanceToChunkEdgeGet(Q12_TO_Q8(posX), Q12_TO_Q8(posZ),
+ *     chunkX, chunkZ); exterior: dist -= Q12(1.0f), clamped at 0 (:711-715);
+ *     interior: unpadded.
+ *   WorldMap_DistanceToChunkEdgeGet (:721-738) — the OUTSIDE_DIST macro
+ *     per axis (:723-724) on the Q8 grid (chunkEdgeX = chunkX *
+ *     Q8(CHUNK_SIZE) = chunkX*10240, :732-733), then vwRet3DLength(dx,
+ *     Q12(0.0f), dz) (:737) — the fixed-point magnitude PRESERVES the
+ *     input scale (vc_main.c:2944-2955: the shift/<< pair cancels;
+ *     Math_Vector3MagCalc, math.h:204-205), so the whole law runs on the
+ *     Q8 grid (256/m) — cross-evidenced by the engine's own Q8-typed pad on
+ *     the SAME call family, Q8(4.5f) at map.c:1073.
+ *   ACTIVE_CHUNK_COUNT_MAX = 4 (include/bodyprog/map/terrain.h:8);
+ *     eviction: WorldMap_FreeChunkGet (:917-987) reclaims the least-close
+ *     slot when the 4 are full; a chunk whose paddedDistanceToEdge == 0
+ *     (the camera inside/on it — the room's OWN chunk) is NEVER evicted
+ *     (:971-974 `if (curDist == Q12(0.0f)) continue;`).
+ *
+ * THE PAD, spelled exactly as the decomp does it: `dist -= Q12(1.0f)`
+ * (map.c:711) subtracts the RAW 4096 from the Q8-scaled distance — on the
+ * Q8 grid 4096 = 16 m (the decomp's own Q8-typed pad for the same
+ * chunk-distance family is spelled Q8(4.5f) at :1073, so the scale mix
+ * here is the decomp's own text). The exterior admission is therefore
+ * distQ8 <= 4096 — the neighbour appears when the camera comes within
+ * 16 m OUTSIDE its cell (0 inside the box). The brief's "1m PAD" reads
+ * the Q12 macro's NAME, not the Q8 grid the subtraction lands on; this
+ * port follows the arithmetic (the decomp is the authority).
+ *
+ * INTERIOR: the engine's ring NEVER admits a neighbour cell for interior
+ * maps (map.c:774 admits only the current chunk, dx=dz=0) — the interior
+ * neighbours the PoC merges are the map's BOOT queue set (Fs_QueueChunks-
+ * Load; the ER chain's activeChunks=2, W59's documented reading), which
+ * has no per-tick proximity law to port. The gate is therefore EXTERIOR-
+ * only (mapLink.isExterior): interior merged sets stay visible exactly as
+ * the v27/W59 contract draws them (--chunk-stream 0 restores the same
+ * behavior for exterior rooms).
+ *
+ * The PoC port: the neighbours are STILL merged at boot (the merge
+ * machinery is unchanged — no alloc churn); each merged neighbour's items
+ * get a per-frame 'active chunk' draw flag computed from this law with
+ * the CAMERA's engine Q8 position (the render's own camera — the same
+ * curPosX/curPosZ the WorldMap_Draw subcell window uses, sh1_water.c: the
+ * GLB frame IS the engine world frame mapped (x,-y,-z), so engine meters
+ * = (glTF x, -glTF z)). The POP-IN is the law itself: as the camera
+ * moves, a neighbour's items appear exactly when its cell enters the
+ * 16 m pad (and the 3x3 ring — a cell 2+ cells away is always >= 40 m
+ * out, so the pad alone implies the ring, map.c:770-781).                    */
+static int g_chunkStream = 1;   /* --chunk-stream 0 disables (regression A/B) */
+
+/* OUTSIDE_DIST, map.c:723-724 — verbatim */
+static int sh_cs_outside_dist(int val, int lo, int hi) {
+    return (val < lo) ? (lo - val) : ((hi <= val) ? (val - hi) : 0);
+}
+
+/* WorldMap_DistanceToChunkEdgeGet, map.c:721-738 — the Q8-grid distance to
+ * the cell's 40x40 box (0 inside). vwRet3DLength(dx, Q12(0), dz) is the
+ * integer magnitude (SquareRoot0 of the squared sum — the double form is
+ * exact for every Q8 sum in the world range; the engine's pre-shift
+ * (vc_main.c:2950-2954) is an overflow guard whose quantization differs
+ * only at >64 m magnitudes, past the admission pad either way).        */
+static int sh_cs_dist_edge_q8(int posQ8x, int posQ8z, int chunkX, int chunkZ) {
+    /* Q8(CHUNK_SIZE 40.0f) = 10240 — formats/ipd.h:19, map.c:732-733.
+     * Unsigned multiply: the w64-s2 defined-wrap idiom (the subcell
+     * window's own chunkEdgeX, sh1_water.c).                            */
+    int edgeX = (int)((unsigned)chunkX * 10240u);
+    int edgeZ = (int)((unsigned)chunkZ * 10240u);
+    int dx = sh_cs_outside_dist(posQ8x, edgeX, edgeX + 10240);
+    int dz = sh_cs_outside_dist(posQ8z, edgeZ, edgeZ + 10240);
+    return (int)floor(sqrt((double)dx * dx + (double)dz * dz));
+}
+
+/* WorldMap_PaddedDistanceToChunkEdgeGet, map.c:704-719 — verbatim */
+static int sh_cs_padded_dist_edge_q8(int posQ8x, int posQ8z,
+                                     int chunkX, int chunkZ, int isExterior) {
+    int dist = sh_cs_dist_edge_q8(posQ8x, posQ8z, chunkX, chunkZ);
+    if (isExterior) {
+        dist -= 4096;              /* map.c:711 — Q12(1.0f), raw 4096 on Q8 */
+        if (dist < 0) dist = 0;    /* map.c:712-715 */
+    }
+    return dist;
+}
+
+/* The per-frame gate: vis[i] = 1 iff merged neighbour i's cell passes the
+ * engine's ring admission at the camera's ENGINE Q8 position AND survives
+ * the active-chunk cap. The cap emulates the eviction law the brief
+ * sanctions ("rank by padded distance, keep the closest") — the room's own
+ * chunk is always active (map.c:971-974: a paddedDistance == 0 chunk is
+ * never evicted) and is NOT counted against the neighbours; the engine's
+ * own FreeChunkGet tie-break is materialCount-first (map.c:977) — the
+ * ranking here is by the raw Q8 distance-to-edge (the monotone pre-clamp
+ * form of the padded distance: every admitted chunk clamps to 0, so the
+ * raw value is the only discriminator), ties by merge order.                */
+static void sh1x_chunkstream_gate(const Scene *sc, int curPosX, int curPosZ,
+                                  unsigned char vis[8]) {
+    const Sh1xMapLink *ml = &sc->sh1x.mapLink;
+    const int isExt = ml->isExterior;
+    int n = sc->nbChunkCount;
+    if (n > 8) n = 8;
+    int keep = ml->activeChunks;
+    if (keep < 1) keep = 1;
+    if (keep > 4) keep = 4;       /* ACTIVE_CHUNK_COUNT_MAX, terrain.h:8 */
+    keep -= 1;                    /* the room's own chunk always active  */
+    int dist[8];
+    for (int i = 0; i < 8; i++) vis[i] = 0;
+    for (int i = 0; i < n; i++) {
+        dist[i] = sh_cs_dist_edge_q8(curPosX, curPosZ,
+                                      sc->nbChunk[i].chunkX, sc->nbChunk[i].chunkZ);
+        /* admission (map.c:780-781): PaddedDistanceToChunkEdgeGet <= 0 */
+        vis[i] = (sh_cs_padded_dist_edge_q8(curPosX, curPosZ,
+                                            sc->nbChunk[i].chunkX,
+                                            sc->nbChunk[i].chunkZ,
+                                            isExt) <= 0) ? 1 : 0;
+    }
+    /* the cap: drop the beyond-rank admitted cells (the eviction analog) */
+    for (int i = 0; i < n; i++) {
+        if (!vis[i]) continue;
+        int rank = 0;
+        for (int j = 0; j < n; j++) {
+            if (!vis[j] || j == i) continue;
+            if (dist[j] < dist[i] || (dist[j] == dist[i] && j < i)) rank++;
+        }
+        if (rank >= keep) vis[i] = 0;
+    }
+}
+
+/* record one merged neighbour's cell + item range (called right after the
+ * scene_merge that appended its items) */
+static void sh1x_nbchunk_record(Scene *sc, int chunkX, int chunkZ,
+                                int firstItem, int itemCount) {
+    if (sc->nbChunkCount >= 8) return;      /* Sh1xMapLinkNb cap (8)      */
+    if (firstItem < 0 || itemCount <= 0) return;
+    sc->nbChunk[sc->nbChunkCount].chunkX = chunkX;
+    sc->nbChunk[sc->nbChunkCount].chunkZ = chunkZ;
+    sc->nbChunk[sc->nbChunkCount].firstItem = firstItem;
+    sc->nbChunk[sc->nbChunkCount].itemCount = itemCount;
+    sc->nbChunkCount++;
+}
+
 /* Load the mapLink neighbors of the room at glbPath into sc. Returns the
  * number merged. Rooms without mapLink extras or without join-data
  * neighbors are a no-op. W59: the old isExterior gate was RETIRED — the
@@ -764,7 +914,21 @@ static int sh1x_load_neighbors(Scene *sc, const char *glbPath) {
             free(ns);
             continue;
         }
-        if (scene_merge(sc, ns)) loaded++;
+        /* FLEET-5 (W108-a): capture the append range + the neighbour's
+         * own cell BEFORE scene_merge — scene_merge's scene_free(src)
+         * memsets the source, so ns->itemCount is gone afterwards. The
+         * cell = the ROOM's mapLink chunk + this entry's dx/dz (the
+         * absolute cell the ripper baked the neighbour's geometry at —
+         * WorldMap_MakeGrid's filename grid, map.c:386-419, the same
+         * derivation the extras' dx/dz carry).                           */
+        int firstItem = sc->itemCount, nItems = ns->itemCount;
+        if (scene_merge(sc, ns)) {
+            loaded++;
+            sh1x_nbchunk_record(sc,
+                                sc->sh1x.mapLink.chunkX + nb->dx,
+                                sc->sh1x.mapLink.chunkZ + nb->dz,
+                                firstItem, nItems);
+        }
         free(ns);                     /* scene_free freed the fields */
     }
     return loaded;

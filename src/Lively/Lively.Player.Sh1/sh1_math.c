@@ -105,36 +105,12 @@ static Quat quat_slerp(Quat a, Quat b, float t) {
     return r;
 }
 
-/* V46 K1-F3: the Shepperd basis->quat conversion, factored out of
- * quat_from_lookat below (body follows the lookat builder). */
+/* V46 K1-F3: the Shepperd basis->quat conversion. */
 static Quat quat_from_basis(v3 x, v3 y, v3 z);
 
-/* three.js Matrix4.lookAt(eye, target, up=(0,1,0)) -> camera MODEL
- * quaternion (z = normalize(eye-target), x = norm(cross(up,z)),
- * y = cross(z,x); the parallel-up fallback perturbs z exactly like
- * three.js r170). */
-static Quat quat_from_lookat(v3 eye, v3 target) {
-    v3 up = {0.0f, 1.0f, 0.0f};
-    v3 z = v3_sub(eye, target);
-    if (v3_dot(z, z) == 0.0f) { z.z += 1.0f; }  /* three.js: eye==target */
-    z = v3_norm(z);
-    v3 x = v3_cross(up, z);
-    if (v3_dot(x, x) == 0.0f) {
-        /* up parallel to z — three.js perturbs z and retries */
-        if (fabsf(up.z) == 1.0f) { z.x += 0.0001f; }
-        else                     { z.z += 0.0001f; }
-        z = v3_norm(z);
-        x = v3_cross(up, z);
-    }
-    x = v3_norm(x);
-    v3 y = v3_cross(z, x);
-
-    return quat_from_basis(x, y, z);
-}
-
 /* rotation matrix with columns x|y|z -> quaternion (Shepperd) — factored
- * from quat_from_lookat (V46 K1-F3): the r2view noised-basis pose needs
- * the conversion on a directly-supplied basis. */
+ * out (V46 K1-F3): the r2view noised-basis pose needs the conversion on
+ * a directly-supplied basis. */
 static Quat quat_from_basis(v3 x, v3 y, v3 z) {
     float m00 = x.x, m10 = x.y, m20 = x.z;   /* column 0 */
     float m01 = y.x, m11 = y.y, m21 = y.z;   /* column 1 */

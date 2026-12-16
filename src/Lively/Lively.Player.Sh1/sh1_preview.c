@@ -161,7 +161,8 @@ static CamPose playback_current_pose(const Playback *P, const CamTrack *tr,
     memset(&cp, 0, sizeof(cp));
     if (ovr && ovr->useFixed) {
         cp.pos = ovr->eye;
-        cp.q = quat_from_lookat(ovr->eye, ovr->target);
+        /* V51 C-F1: the engine's own chain (was the float quat_from_lookat) */
+        cp.q = clk_engine_lookat_quat(ovr->eye, ovr->target);
         cp.fovDeg = ovr->fovDeg;
     } else {
         TrackEv ev = camtrack_eval(tr, P->t);

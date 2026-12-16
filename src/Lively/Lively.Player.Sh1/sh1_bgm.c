@@ -45,10 +45,12 @@
  *     song head; loop_count 127 = infinite (smf_mid.c:939-953). A
  *     10-minute wall-clock viewer cap (BGM_SESSION_CAP) stops the
  *     session — the documented viewer convenience.
- *   - the mix: the same linear-resample walk as the bed's mix_frame_at
- *     (sh1_audio.c:295-326 — the SPU loop law, swanstation
- *     spu.cpp:1421-1428), ADDITIVE onto the caller's frame (the bed
- *     owns the zero-init; the integrator sums bed + BGM).
+ *   - the mix: the W110 SPU output stage — the same pitch-counter walk
+ *     as the bed's mix_frame_at (sh1_audio.c: the SPU::Voice::Interpolate
+ *     4-tap Gaussian, swanstation spu.cpp:1252-1329, + the counter law
+ *     spu.cpp:1400-1410), ADDITIVE onto the caller's per-frame int
+ *     ACCUMULATOR (the bed owns the zero-init; the integrator sums
+ *     bed + BGM and saturates ONCE — the DAC Clamp16 law, spu.cpp:1726).
  */
 
 #include <stdio.h>
@@ -88,7 +90,9 @@ void sh1_bgm_free(void);
 void sh1_bgm_start(void);                 /* clock = 0, note-off all       */
 void sh1_bgm_stop(void);
 void sh1_bgm_tick(double dt);             /* fire due events + the loop wrap */
-void sh1_bgm_mix(short *out, int nOut);   /* additive onto out[]          */
+void sh1_bgm_mix(int *acc, int nOut);    /* additive onto acc[] (W110: the
+                                           * wide int accumulator — the
+                                           * integrator clamps once) */
 int  sh1_bgm_playing(void);
 
 /* the FOGPOC_BGMDUMP self-check (the last section) — called from
@@ -169,9 +173,11 @@ typedef struct {
                          * distinct slots — see bgm_voice_alloc)         */
     int startSeq;       /* the allocation order (the oldest-steal key)   */
     const BgmPcm *pcm;  /* the shared decode-cache entry                 */
-    double rate;        /* the SPU playback rate                         */
+    unsigned pitch;     /* W110: the SPU pitch register (capped 0x3FFF —
+                         * the counter advance, spu.cpp:1400)           */
     double gain;
-    double cursor;      /* play position, frames (the resample walk)     */
+    unsigned long long counter; /* W110: the SPU pitch counter (12-bit
+                         * fraction — the walk law, spu.cpp:1400-1410)  */
     int looping;        /* the sustain loop while unreleased            */
     int playing;
 } BgmLiveVoice;
@@ -458,9 +464,13 @@ static void bgm_fire(const BgmEvent *ev) {
             v->evSeq = keyOnSeq;
             v->startSeq = ++g_bgmSeq;
             v->pcm = pcm;
-            v->rate = evv->rate;
+            /* W110: the SPU pitch register (the counter advance,
+             * spu.cpp:1400: step = std::min(step, 0x3FFF)) + the key-on
+             * counter reset (spu.cpp:975: counter.bits = 0)           */
+            v->pitch = (evv->pitch > 0x3FFF) ? 0x3FFFu
+                          : (evv->pitch < 0 ? 0u : (unsigned)evv->pitch);
             v->gain = evv->gain;
-            v->cursor = 0.0;
+            v->counter = 0;
             /* the sustain loop while it carries one (the SPU 0x04/0x01/0x02
              * block flags — the decode records them); key-off releases it */
             v->looping = (pcm->sustain && pcm->loopStart >= 0 &&
@@ -544,7 +554,7 @@ static void bgm_all_off(void) {          /* note-off all — the key_on law */
     for (int i = 0; i < BGM_MAX_VOICES; i++) {
         g_bgmVoice[i].inUse = 0;
         g_bgmVoice[i].playing = 0;
-        g_bgmVoice[i].cursor = 0.0;
+        g_bgmVoice[i].counter = 0;
     }
 }
 
@@ -572,13 +582,17 @@ void sh1_bgm_stop(void) {
 int sh1_bgm_playing(void) { return g_bgmPlaying; }
 
 /* ==================================================================== */
-/* the mixer — the mix_frame_at walk (sh1_audio.c:295-326) verbatim:   */
-/* the linear resample at the device rate + the SPU loop law (a sustain */
-/* voice wraps from loopEnd back to loopStart — swanstation            */
-/* spu.cpp:1421-1428; a released/one-shot voice runs to the file end),  */
-/* ADDITIVE onto the caller's frame.                                     */
-/* ==================================================================== */
-void sh1_bgm_mix(short *out, int nOut) {
+/* the mixer — the W110 SPU output stage: the SAME walk the bed's
+ * mix_frame_at runs (sh1_audio.c's sh1_spu_walk_pos + sh1_spu_gauss_
+ * sample — the SPU::Voice::Interpolate 4-tap Gaussian, swanstation
+ * spu.cpp:1252-1329, on the pitch counter law spu.cpp:1400-1410; the
+ * sustain-loop wrap spu.cpp:1421-1428; a released/one-shot voice runs
+ * to the file end), ADDITIVE onto the caller's per-frame int ACCUMULATOR
+ * — the integrator (mix_frame_at) clamps ONCE at the DAC (spu.cpp:1726
+ * Clamp16): the old (short)(out[f]+(short)(s*vgain)) wrapped mod 2^16 on
+ * every over-FS bed+BGM sum.
+ * ==================================================================== */
+void sh1_bgm_mix(int *acc, int nOut) {
     if (!g_bgmPlaying || g_bgmDisabled || nOut <= 0) return;
     /* W109: the whole-BGM master — the layer-1 slot volume (the
      * volumeBgm law, sd_call.c:804) multiplies EVERY live voice, and
@@ -598,35 +612,31 @@ void sh1_bgm_mix(short *out, int nOut) {
          * advances the cursor; the write is guarded (a silent write of
          * zeros is a no-op — skip the cost). */
         const BgmPcm *p = v->pcm;
-        double step = v->rate / (double)g_bgmMixRate;
+        unsigned long long ctr = v->counter;
+        const unsigned pitch = v->pitch;
         for (int f = 0; f < nOut; f++) {
-            double end = v->looping ? (double)p->loopEnd : (double)p->frames;
-            if (v->cursor >= end) {
-                if (v->looping) {
-                    v->cursor = (double)p->loopStart;  /* the repeat address */
-                } else {
-                    /* the natural end: the voice dies here */
-                    v->playing = 0;
-                    v->inUse = 0;
-                    g_bgmStatStops++;
-                    break;
-                }
+            int wrapped = 0;
+            int idx = sh1_spu_walk_pos(ctr, p->loopStart, p->loopEnd,
+                                       v->looping, p->frames, &wrapped);
+            if (idx < 0) {
+                /* the natural end: the voice dies here */
+                v->playing = 0;
+                v->inUse = 0;
+                g_bgmStatStops++;
+                break;
             }
-            int i0 = (int)v->cursor;
-            double t = v->cursor - (double)i0;
-            int i1 = i0 + 1 < p->frames ? i0 + 1 : i0;
-            double s = (double)p->pcm[i0] * (1.0 - t) +
-                       (double)p->pcm[i1] * t;
-            /* the bed's accumulation law verbatim (sh1_audio.c:322) —
-             * the inner cast is gain-bounded (gain <= 1/32 * vel/127 *
-             * toneVol/127 <= 1/8), the outer sum is the bed's own wrap
-             * class (the integrator owns the bed+BGM headroom). A
-             * layer-muted voice (vgain == 0) writes nothing but still
-             * advances (the muted-running law above). */
+            unsigned ii = (unsigned)((ctr >> 4) & 0xFF);
+            int smp = sh1_spu_gauss_sample(p->pcm, p->frames,
+                                           p->loopStart, p->loopEnd,
+                                           v->looping, wrapped, idx, ii);
+            /* the SPU keeps the per-voice product in the wide bus
+             * (ApplyVolume's int32 domain, spu.h:309) — no per-voice
+             * cast; the integrator saturates once at the DAC.        */
             if (vgain > 0.0)
-                out[f] = (short)(out[f] + (short)(s * vgain));
-            v->cursor += step;
+                acc[f] += (int)((double)smp * vgain);
+            ctr += pitch;
         }
+        v->counter = ctr;
     }
 }
 
@@ -817,6 +827,15 @@ int sh1_bgm_parse(const JValue *aud) {
                     continue;
                 }
                 dv->rate = (double)sr;
+                /* W110: the SPU pitch register for the counter walk — the
+                 * emitted Note2Pitch value is authoritative; a block that
+                 * carries only sampleRate derives it (the rateLaw's own
+                 * inverse); the hardware cap 0x3FFF applies at the fire
+                 * (spu.cpp:1400). The emitted rate (dv->rate) stays the
+                 * dump/provenance field.                                 */
+                if (dv->pitch <= 0)
+                    dv->pitch = (int)(((long long)sr * 0x1000LL + 22050)
+                                       / 44100);
                 /* W99-G1: the payload resolves from the per-song vags
                  * table by vag number (the emitted once-per-VAG dedupe);
                  * the legacy per-voice vagBytes form is the fallback */
@@ -932,18 +951,21 @@ static void bgm_selfcheck(void) {
 
     /* the simulated walk: 10 s at the 60 Hz vsync cadence (the
      * sh1_audio_tick top-up cadence, sh1_audio.c:390-392), the mixer
-     * consuming the same frames the clock advances                     */
+     * consuming the same frames the clock advances. W110: the walk
+     * accumulates in the WIDE int domain — the reported peak is the
+     * TRUE pre-clamp sum peak (the DAC saturation, spu.cpp:1726
+     * Clamp16, is the integrator's stage, not the sequencer's).       */
     sh1_bgm_start();
     double dt = 1.0 / 60.0;
     int steps = (int)(BGM_DUMP_WALK_S / dt);   /* 600 */
-    short buf[1024];
+    int buf[1024];
     int peak = 0;
     for (int s = 0; s < steps; s++) {
         sh1_bgm_tick(dt);
         int frames = (int)((double)g_bgmMixRate * dt + 0.5);   /* 735 */
         for (int done = 0; done < frames; ) {
             int chunk = frames - done < 1024 ? frames - done : 1024;
-            memset(buf, 0, (size_t)chunk * sizeof(short));
+            memset(buf, 0, (size_t)chunk * sizeof(int));
             sh1_bgm_mix(buf, chunk);
             for (int i = 0; i < chunk; i++) {
                 int a = buf[i] < 0 ? -buf[i] : buf[i];
