@@ -192,6 +192,16 @@ static const struct { const char *name; const char *room; } k_dmsRoom[] = {
  * glb), and the CWD. */
 static const char *k_dmsGlbDirs[] = { "glbs_all", "glbs", "input", "." };
 
+/* W118-P1b: the BOOTED room GLB's own directory (the W115 accessor —
+ * sh1_main.c:231 sh1_main_glb_dir, the same third search dir the audio
+ * corpus scan and the --cutscene auto-actor probe ride). The loader
+ * probes it BEFORE the fixed dirs so the owner's GLB-only law holds
+ * from ANY CWD: the booted room GLB is the only file needed for its
+ * cutscenes (the booted GLB itself whenever the booted room is the
+ * cutscene's authored room — the corpus's own embed law — and the
+ * authored room's GLB staged beside the booted one for a foreign boot). */
+extern const char *sh1_main_glb_dir(void);
+
 /* the base-name law the driver attach + the audio arm share
  * (sh1_dms_driver_attach / sh1_audio_cutscene_arm): the UPPER-CASED
  * stem — every path form keys the same cutscene ("OPEN", "open.dms",
@@ -215,7 +225,8 @@ static void dms_base_name(const char *path, char *out, size_t cap) {
 
 /* the room GLB's embed node for a cutscene name (scenes[0].extras.SH1X.
  * cutscenes.<NAME>); opens the authored room's GLB (the map row + the
- * dir probe) and returns the node with the Glb held OPEN for the
+ * dir probe — W118-P1b: the BOOTED GLB's own dir FIRST, then the fixed
+ * dirs) and returns the node with the Glb held OPEN for the
  * caller's string reads (the JValue tree is the Glb's — close after
  * consuming). NULL = no embed anywhere (the loose file stands). */
 static const JValue *dms_glb_node(const char *name, Glb *g,
@@ -227,9 +238,25 @@ static const JValue *dms_glb_node(const char *name, Glb *g,
             break;
         }
     if (!room) return NULL;
+    /* W118-P1b: the dir probe list — the BOOTED GLB's own dir FIRST
+     * (sh1_main_glb_dir — the owner's law: the booted room GLB serves
+     * its cutscenes from ANY CWD, never the loose input/anim file nor
+     * a hard failure), then the fixed dirs, deduped (the bootDir's
+     * relative form can BE one of them, e.g. --glb glbs_all/X.glb). */
+    const char *bootDir = sh1_main_glb_dir();
+    const char *dirs[6];
+    int nd = 0;
+    if (bootDir && bootDir[0] && strcmp(bootDir, ".") != 0)
+        dirs[nd++] = bootDir;
     for (int d = 0; d < (int)(sizeof(k_dmsGlbDirs) / sizeof(k_dmsGlbDirs[0])); d++) {
+        int dup = 0;
+        for (int e = 0; e < nd; e++)
+            if (!strcmp(dirs[e], k_dmsGlbDirs[d])) { dup = 1; break; }
+        if (!dup) dirs[nd++] = k_dmsGlbDirs[d];
+    }
+    for (int d = 0; d < nd; d++) {
         char cand[600];
-        snprintf(cand, sizeof(cand), "%s/%s.glb", k_dmsGlbDirs[d], room);
+        snprintf(cand, sizeof(cand), "%s/%s.glb", dirs[d], room);
         if (!glb_open(g, cand)) continue;
         const JValue *scenes = jarr(g->json, "scenes");
         const JValue *scene0 = jat(scenes, 0);
@@ -463,8 +490,8 @@ static int sh1_dms_load(Sh1Dms *d, const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "cutscene: cannot open %s (the room GLB embed for "
-                "'%s' was not found either — the authored room's GLB was "
-                "probed in glbs_all/glbs/input/.)\n", path, base);
+                "'%s' was not found either — the BOOTED GLB's own dir, "
+                "then glbs_all/glbs/input/. were probed)\n", path, base);
         return 0;
     }
     fseek(f, 0, SEEK_END);
@@ -716,6 +743,17 @@ typedef struct Sh1DmsPlayer {
     char           glbMapAnmName[24];
     int32_t        glbMapAnmBaseKf;
     int            glbRow;
+    /* W118-P0: the verbatim Event_CutsceneTimerAdvance law state —
+     * tabWait = the active row's CONCURRENT Event_WaitTimer accumulator
+     * (sysStateStepData[1], events_util.c:88-95), lawRow = the row the
+     * accumulator belongs to (any cursor change resets it). W118-P1a:
+     * npcAnimRow = the last-fired driver NPC SetState row (-1 = none);
+     * lastTimerQ12 = the prior tick's timer (a backward timer — the
+     * scrub — re-arms the NPC row latch). */
+    double         tabWait;
+    int            lawRow;
+    int            npcAnimRow;
+    int32_t        lastTimerQ12;
 } Sh1DmsPlayer;
 
 /* the singleton --cutscene player (sh1_main.c boots it; the LiveApp copies
@@ -748,6 +786,11 @@ static void sh1_dms_player_init(Sh1DmsPlayer *p, double rate) {
     p->glbMapAnmName[0] = 0;
     p->glbMapAnmBaseKf = 0;
     p->glbRow = 0;
+    /* W118: the verbatim-law state (a fresh arm = a fresh case table) */
+    p->tabWait = 0.0;
+    p->lawRow = 0;
+    p->npcAnimRow = -1;
+    p->lastTimerQ12 = 0;
     sh1_mapmsg_clear();
     p->rateQ12 = (int32_t)(rate * (double)(1 << DMS_Q12_SHIFT));
     if (p->rateQ12 < 1) p->rateQ12 = 1;    /* 0 would freeze the cutscene */
@@ -970,10 +1013,6 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                     rows[i].fromQ12 = jint(r, "fromQ12", 0);
                     rows[i].rateQ12 = jint(r, "rateQ12", 0);
                     rows[i].capQ12 = jint(r, "capQ12", -1);
-                    /* W117: the per-row law modifiers (absent on every
-                     * shipped embed — the defaults keep the legacy law) */
-                    rows[i].exitQ12 = jint(r, "exitQ12", -1);
-                    rows[i].noClamp = (uint8_t)jint(r, "noClamp", 0);
                 }
                 for (int i = 0; i < nAnim; i++) {
                     const JValue *a = jat(animJ, i);
@@ -1178,11 +1217,184 @@ int sh1_dms_chara_roster(const Sh1DmsPlayer *p, char names[][5], int cap) {
     return n;
 }
 
+/* ---- W118-P0: the verbatim Event_CutsceneTimerAdvance row law ----------
+ * The generated tables (k_dmsTabRows + the GLB embeds' identical rows)
+ * carry each driver's (from, rate, cap) triples but the GENERATOR
+ * (tools/gen_cutscene_drivers.py, "one row per distinct timer law")
+ * collapsed the engine's per-call FLAGS — the audit's P0: the walk
+ * ALWAYS clamped + ALWAYS advanced at the cap, so NURSE2's wait-gated
+ * row 4 (101 -> 152) ran its full 5.1 s cap, entered row 5 (101 -> 142)
+ * at 152 and CLAMPED THE TIMER BACKWARD to 142 — the camera and every
+ * DMS actor re-playing the final ~10 frames (wall 15 s timer 151.469
+ * -> wall 16 s 150.965, the visible stutter/rewind). The engine's law
+ * (include/maps/common/shared/Event_CutsceneTimerAdvance.h:20-42,
+ * VERBATIM):
+ *   floor:   timer < startTime -> timer = startTime; RETURN (the
+ *            clamp-up tick advances nothing)
+ *   advance: timer += Q12_MULT_PRECISE(g_DeltaTime, rate)
+ *   cap:     timer > endTime -> { if (clampToEnd) timer = endTime;
+ *                                 if (autoAdvance) StateStepIncrement }
+ * and the state exit for an autoAdvance=FALSE row is the CONCURRENT
+ * Event_WaitTimer (src/bodyprog/events/events_util.c:88-95 — the delay
+ * accumulates g_DeltaTimeRaw every tick in the state; delay < accum
+ * increments the step): map7_s01_2.c:478-481 case 9 runs
+ * (10, 101, 152, true, FALSE) + Event_WaitTimer(Q12(0.3f)) — the timer
+ * walks 101 -> ~104 during the 0.3 s wait and the WAIT advances the
+ * state; case 11 (map7_s01_2.c:488) runs (10, 101, 142, FALSE, true)
+ * from ~104 — clampToEnd FALSE, never clamped; case 13 (:495)
+ * (10, 101, 152, true, false) runs ~142 -> 152 and HOLDS. MONOTONE
+ * 101 -> 104 -> 142 -> 152, never a backward jump.
+ *
+ * The flags + the wait seconds per GENERATED row ride this overlay
+ * (keyed by the file's base name — the GLB rows and the compiled rows
+ * are the same data, one overlay serves both walks). A file/row WITHOUT
+ * an overlay entry keeps the standing (clamp, advance) default: the
+ * contiguous-row class's engine forms (true,true)/(false,true) differ
+ * only sub-tick there, and the re-assignment class (AMUSE2's 455 -> 10
+ * hard cut, the engine's own `g_Cutscene_Timer = NO_VALUE` + the 0-floor
+ * between sub-drivers, map6_s04_2.c:3014 + :3052) reproduces through
+ * the cap clamp exactly as it did before. */
+typedef struct {
+    int8_t clampToEnd;      /* Event_CutsceneTimerAdvance.h:33-36 */
+    int8_t autoAdvance;     /* :38-41 */
+    float  waitSeconds;     /* the concurrent Event_WaitTimer's delay */
+} Sh1DmsTabLaw;
+
+/* NURSE2's 7 generated rows (map7_s01_2.c:431/:435/:449/:469/:479+480/
+ * :488/:495 — the twin map7_s02_2.c:565/:569/:583/:604/:614+615/:623/
+ * :630 identical; NURSE2 has NO consecutive duplicate triples, the
+ * generated row i is the decomp's case row i verbatim). */
+static const Sh1DmsTabLaw s_nurse2Laws[] = {
+    { 1, 1, 0.0f },  /* row 0: case 2  (10,   0,  43, true,  true)  */
+    { 1, 1, 0.0f },  /* row 1: case 3  (10,  44,  59, true,  true)  */
+    { 1, 1, 0.0f },  /* row 2: case 5  (10,  60,  76, true,  true)  */
+    { 1, 1, 0.0f },  /* row 3: case 7  (10,  77, 100, true,  true)  */
+    { 1, 0, 0.3f },  /* row 4: case 9  (10, 101, 152, true, FALSE) +
+                       * Event_WaitTimer(Q12(0.3f)) :480 — the state exit */
+    { 0, 1, 0.0f },  /* row 5: case 11 (10, 101, 142, FALSE, true) :488 */
+    { 1, 0, 0.0f },  /* row 6: case 13 (10, 101, 152, true, false) :495
+                       * — the terminal hold (the fade + the trailing waits
+                       * own the exit; the latch at the last row) */
+};
+static const struct { const char *name; const Sh1DmsTabLaw *laws; int count; }
+k_dmsTabLawFiles[] = {
+    { "NURSE2", s_nurse2Laws, 7 },
+    { NULL, NULL, 0 }
+};
+
+/* the row's law (NULL = the (clamp, advance, no-wait) default) */
+static const Sh1DmsTabLaw *sh1_dms_tab_law(const char *base, int row) {
+    if (!base || !base[0]) return NULL;
+    for (int i = 0; k_dmsTabLawFiles[i].name; i++) {
+        if (strcmp(k_dmsTabLawFiles[i].name, base) != 0) continue;
+        if (row < 0 || row >= k_dmsTabLawFiles[i].count) return NULL;
+        return &k_dmsTabLawFiles[i].laws[row];
+    }
+    return NULL;
+}
+
+/* one row's verbatim walk tick — the cursor is the caller's (&p->tabRow
+ * or &p->glbRow); the law keys on the file's base name. */
+static void sh1_dms_tab_row_step(Sh1DmsPlayer *p, const Sh1DmsTabRow *rows,
+                                 int rowCount, int *cursor, const char *base,
+                                 double dt, int32_t dtQ12) {
+    if (*cursor >= rowCount) *cursor = rowCount - 1;
+    const Sh1DmsTabRow *r = &rows[*cursor];
+    const Sh1DmsTabLaw *law = sh1_dms_tab_law(base, *cursor);
+    int clampToEnd = law ? law->clampToEnd : 1;
+    int autoAdvance = law ? law->autoAdvance : 1;
+    double waitS = law ? (double)law->waitSeconds : 0.0;
+    /* the concurrent WaitTimer's accumulator (sysStateStepData[1]) is the
+     * STATE's — any cursor change (the cap advance, a scrub
+     * re-derivation, a re-arm) resets it */
+    if (p->lawRow != *cursor) {
+        p->lawRow = *cursor;
+        p->tabWait = 0.0;
+    }
+    if (p->timerQ12 < r->fromQ12) {
+        /* the floor clamp-up — Event_CutsceneTimerAdvance.h:21-24: the
+         * clamp-up tick advances nothing (the RETURN) */
+        p->timerQ12 = r->fromQ12;
+    } else {
+        int32_t trate = DMS_Q12_MULT_PRECISE(r->rateQ12, p->rateScaleQ12);
+        p->timerQ12 += DMS_Q12_MULT_PRECISE(dtQ12, trate);
+        if (p->timerQ12 > r->capQ12) {
+            if (clampToEnd) p->timerQ12 = r->capQ12;   /* :33-36 */
+            if (autoAdvance && *cursor + 1 < rowCount) {
+                (*cursor)++;   /* :38-41 — the next row's floor clamp runs
+                               * on its OWN next tick (the W112-C law) */
+            }
+        }
+    }
+    if (waitS > 0.0) {
+        /* the concurrent Event_WaitTimer (events_util.c:88-95): the
+         * autoAdvance=FALSE state's real exit — the wait accumulates
+         * EVERY tick in the row (the floor tick included: the case body
+         * runs BOTH calls, map7_s01_2.c:479-480), and the expiry
+         * (delay < accum) increments the state step */
+        p->tabWait += dt;
+        if (p->tabWait > waitS && *cursor + 1 < rowCount)
+            (*cursor)++;
+    }
+}
+
+/* ---- W118-P1a: the driver's NPC SetState rows ---------------------------
+ * The engine drives the cutscene NPCs through the SAME SetState command
+ * the player gets: Event_CharaAnimCmdExecute(CharaAnimCmd_SetState,
+ * &NPC_CHARA(n), state, false) (events_util.c:97-113 — the NPC branch
+ * routes to g_MapOverlayHdr.charaAnimStateSet -> Chara_AnimStateSet
+ * writes properties.npc.controlState, src/maps/common/chara_util.c:
+ * 58-65), and the chara's OWN controller maps the controlState to the
+ * anim: bloody_lisa.c:93-101 `case BloodyLisaControl_6:
+ * Model_AnimStatusSet(&model, BloodyLisaAnim_Walk, false)` — the packed
+ * ANIM_STATUS(Walk=1, false) = 2, BLOODY_LISA_ANIM_INFOS' blend-in
+ * entry (the table the census tools/chara_anim_infos.json carries from
+ * bloody_lisa.h:23-28 — sh1_anm.c resolves it). The PoC row rides to
+ * sh1_anm_npc_set_status: the same Model_AnimStatusSet write (model.h:
+ * 144-151 — the status ONLY, the blend rows read the live pose) applied
+ * to the chara's instances. The rows are timer-sorted (the LAST atQ12
+ * <= timer wins — the same edge-triggered law the PLAYER anim rows
+ * use, sh1_playback_selfview.c:409-465). */
+typedef struct {
+    int32_t     atQ12;      /* the DMS timeline position of the case body */
+    const char *chara;      /* the engine's spawned chara (NPC_CHARA(n)) */
+    int         status;     /* the controller's ANIM_STATUS write */
+} Sh1DmsNpcSetState;
+
+/* NURSE2: map7_s01_2.c:426 (the twin map7_s02_2.c:560) — case 1, the
+ * pre-advance state (timer 0, before case 2's (0,43) row):
+ * SetState(&NPC_CHARA(0), 6) — NPC_CHARA(0) is the case-0 spawn
+ * Chara_Spawn(Chara_BloodyLisa, 0, ...) (map7_s01_2.c:415). */
+static const Sh1DmsNpcSetState s_nurse2NpcRows[] = {
+    { 0, "BloodyLisa", 2 },
+};
+static const struct {
+    const char *file; const Sh1DmsNpcSetState *rows; int count;
+} k_dmsNpcSetStateFiles[] = {
+    { "NURSE2", s_nurse2NpcRows, 1 },
+    { NULL, NULL, 0 },
+};
+
+/* sh1_anm.c's NPC twin of the player status write (the unity build's
+ * include order — sh1_dms.c precedes sh1_anm.c — needs the prototype) */
+extern void sh1_anm_npc_set_status(const char *charaName, int packedStatus);
+
 /* one game tick (dt seconds — 1/30 in lockstep; 0 = hold, the paused/scrub
  * path): the engine's own accumulation + the MIN(timer, end) clamp. */
 static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
     if (dt <= 0.0) return;                 /* Anim_TimestepGet: unlocked only */
     int32_t dtQ12 = DMS_DT_Q12(dt);
+    /* W116-DIAG (the W115-B BLISA diagnosis): the per-tick timer trace —
+     * the last row before a --shot's render is the frame the shot actually
+     * sampled (the A/B gate's window arithmetic rides on it). */
+    {
+        static int s_timTraceOn = -1;
+        if (s_timTraceOn < 0)
+            s_timTraceOn = getenv("FOGPOC_TIMTRACE") ? 1 : 0;
+        if (s_timTraceOn)
+            fprintf(stderr, "[TIM] before=%0.3f tabRow=%d glbRow=%d\n",
+                    (double)p->timerQ12 / 4096.0, p->tabRow, p->glbRow);
+    }
     /* W101/A1-F1 (MAJOR): the timeline END is the LAST keyframe index
      * (totalFrames - 1), never totalFrames — the engine's own exit law
      * (map0_s00_2.c:162's Q12(72.0) on OPEN's 73 frames; CAFE's last
@@ -1228,102 +1440,40 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
         dEnd = p->driver->rates[p->driver->rateCount - 1].capQ12;
         if (dEnd > end) dEnd = end;
     } else if (p->glbRows) {
-        /* W114-R2: the GLB-EMBEDDED table schedule — the room GLB's own
-         * rows walked with the IDENTICAL law of the compiled branch
-         * below (the same source data, the same Event_CutsceneTimerAdvance
-         * + inline MIN/add idioms; the cursor is glbRow, the rate ladder
-         * scale applies the same, and the LAST row's cap is the exit). */
-        if (p->glbRow >= p->glbRowCount) p->glbRow = p->glbRowCount - 1;
-        const Sh1DmsTabRow *grows = p->glbRows;
-        const Sh1DmsTabRow *r = &grows[p->glbRow];
-        if (p->timerQ12 < r->fromQ12) {
-            p->timerQ12 = r->fromQ12;           /* the floor clamp-up */
-        } else {
-            int32_t trate = DMS_Q12_MULT_PRECISE(r->rateQ12, p->rateScaleQ12);
-            p->timerQ12 += DMS_Q12_MULT_PRECISE(dtQ12, trate);
-            /* W117: the row's own transition value + clamp law —
-             * exitQ12 >= 0 is a WaitTimer early exit (the row advances
-             * when the timer crosses it, UNCLAMPED — the engine's
-             * concurrent-wait law, e.g. NURSE2 case 9's 0.3 s); noClamp
-             * is the engine's clampToEnd=false (the timer passes
-             * THROUGH the cap, Event_CutsceneTimerAdvance.h:36-41). */
-            int32_t exitAt = (r->exitQ12 >= 0 && r->exitQ12 < r->capQ12)
-                             ? r->exitQ12 : r->capQ12;
-            if (p->timerQ12 > exitAt) {
-                if (exitAt == r->capQ12 && !r->noClamp)
-                    p->timerQ12 = r->capQ12;    /* clampToEnd: the cap write */
-                if (p->glbRow + 1 < p->glbRowCount) {
-                    p->glbRow++;   /* the autoAdvance; the next row's floor
-                                     clamps on its OWN next tick (W112-C) */
-                } else {
-                    p->glbRow = p->glbRowCount - 1;  /* the latch holds */
-                }
-            }
-        }
-        dEnd = grows[p->glbRowCount - 1].capQ12;
+        /* W114-R2 + W118-P0: the GLB-EMBEDDED table schedule — the room
+         * GLB's own rows walked with the IDENTICAL verbatim law of the
+         * compiled branch (the same source data, the same
+         * Event_CutsceneTimerAdvance clampToEnd/autoAdvance flags + the
+         * concurrent Event_WaitTimer exit via sh1_dms_tab_law's overlay
+         * — keyed on the file's base name, one overlay serves both
+         * walks); the cursor is glbRow, the rate ladder scale applies
+         * the same, and the LAST row's cap is the exit. */
+        char base[64];
+        dms_base_name(p->dms.path, base, sizeof(base));
+        sh1_dms_tab_row_step(p, p->glbRows, p->glbRowCount, &p->glbRow,
+                             base, dt, dtQ12);
+        dEnd = p->glbRows[p->glbRowCount - 1].capQ12;
         if (dEnd > end) dEnd = end;
         tabWalk = 1;
     } else if (p->tabIdx >= 0) {
-        /* W101: the generated table schedule — the file's OWN decomp-
-         * proven rows (room_cutscene_table.json's rates, one row per
-         * distinct timer law in state-machine order). The walk is the
-         * engine's own law per row (Event_CutsceneTimerAdvance + the
-         * inline MIN/add idioms — the table's fields doc):
-         *   floor: timer < from -> timer = from (the clamp-up; the
-         *          engine RETURNS without advancing that tick)
-         *   advance: timer += dt * rate
-         *   cap: timer > cap -> timer = cap, the autoAdvance to the
-         *        next row — the timer is NEVER rewound on the step
-         *        advance (Event_CutsceneTimerAdvance.h: the step
-         *        handler only increments; the NEXT row's first call
-         *        does its own floor clamp — a forward gap skips
-         *        frames (CAFE 194->207, and an explicit engine
-         *        `g_Cutscene_Timer = Q12(x)` assignment lands as the
-         *        next row's from, the clamp-up reproduces it); a
-         *        backward/equal gap is a NO-OP — the engine CONTINUES
-         *        FROM THE CAP (V50 D-F1: the old unconditional
-         *        rewind-to-from replayed segments the engine never
-         *        replays — HSPTL6's three (1,2.5,44/62/65) rows ran
-         *        the opening three times, 2x the engine's duration)
-         * The LAST row's cap is the driver's own exit point (CAFE 308
+        /* W101 + W118-P0: the generated table schedule — the file's OWN
+         * decomp-proven rows (room_cutscene_table.json's rates, one row
+         * per distinct timer law in state-machine order), walked by the
+         * VERBATIM per-row law (sh1_dms_tab_row_step: the floor
+         * clamp-up without an advance that tick, the advance, the cap
+         * with clampToEnd/autoAdvance flags, and the concurrent
+         * Event_WaitTimer exit — the overlay carries the engine's own
+         * per-case flags; the standing (clamp, advance) default for the
+         * files without overlay rows, exactly the pre-W118 behavior for
+         * the contiguous-row and the re-assignment classes). The LAST
+         * row's cap is the driver's own exit point (CAFE 308
          * = totalFrames-1, the A1-F1 law). */
         const Sh1DmsTabFile *tf = &k_dmsTabFiles[p->tabIdx];
-        if (p->tabRow >= tf->count) p->tabRow = tf->count - 1;
-        const Sh1DmsTabRow *rows = &k_dmsTabRows[tf->first];
-        const Sh1DmsTabRow *r = &rows[p->tabRow];
-        if (p->timerQ12 < r->fromQ12) {
-            p->timerQ12 = r->fromQ12;           /* the floor clamp-up */
-        } else {
-            int32_t trate = DMS_Q12_MULT_PRECISE(r->rateQ12, p->rateScaleQ12);
-            p->timerQ12 += DMS_Q12_MULT_PRECISE(dtQ12, trate);
-            /* W117: exitQ12/noClamp — the GLB branch's own comment (the
-             * WaitTimer early exit + the engine's clampToEnd=false). */
-            int32_t exitAt = (r->exitQ12 >= 0 && r->exitQ12 < r->capQ12)
-                             ? r->exitQ12 : r->capQ12;
-            if (p->timerQ12 > exitAt) {
-                if (exitAt == r->capQ12 && !r->noClamp)
-                    p->timerQ12 = r->capQ12;    /* clampToEnd: the cap write */
-                if (p->tabRow + 1 < tf->count) {
-                    p->tabRow++;
-                    /* W112-C: the next row's floor clamp-up happens on
-                     * the NEXT tick, NOT here — the engine's own law
-                     * (Event_CutsceneTimerAdvance.h: the capping call
-                     * only clamps + increments the state STEP; the NEXT
-                     * row's own call runs its `if (timer < startTime)
-                     * { timer = startTime; return; }` on the NEXT
-                     * frame). The old immediate clamp-up here applied
-                     * the next row's floor ONE TICK EARLY — every row
-                     * gap (NURSE2's 43->44, 59->60, 76->77, 100->101,
-                     * including the 4.15 m camera cut at 100->101)
-                     * fired a tick ahead of the engine. A next row whose
-                     * cap < the held timer still clamps on its own
-                     * first advance tick (the instant CUT, unchanged) */
-                } else {
-                    p->tabRow = tf->count - 1;  /* the latch holds */
-                }
-            }
-        }
-        dEnd = rows[tf->count - 1].capQ12;
+        char base[64];
+        dms_base_name(p->dms.path, base, sizeof(base));
+        sh1_dms_tab_row_step(p, &k_dmsTabRows[tf->first], tf->count,
+                             &p->tabRow, base, dt, dtQ12);
+        dEnd = k_dmsTabRows[tf->first + tf->count - 1].capQ12;
         if (dEnd > end) dEnd = end;
         tabWalk = 1;
     }
@@ -1337,6 +1487,43 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
         if (p->timerQ12 >= dEnd) p->timerQ12 = dEnd;
     }
     if (p->timerQ12 < 0) p->timerQ12 = 0;
+
+    /* W118-P1a: the driver's NPC SetState rows — the LAST row whose
+     * atQ12 <= timer is the ACTIVE state (the engine's case body runs
+     * once at its state step; the edge-triggered CHANGE fires the write
+     * — Model_AnimStatusSet's own one-shot stateStep==0 guard, model.h:
+     * 146-150). A backward timer (the viewer's scrub) re-arms the
+     * latch so a replay re-fires the earlier row (the engine is linear
+     * — no scrub; the PoC viewer's documented semantics). */
+    {
+        char base[64];
+        dms_base_name(p->dms.path, base, sizeof(base));
+        const Sh1DmsNpcSetState *npcRows = NULL;
+        int npcCount = 0;
+        for (int i = 0; k_dmsNpcSetStateFiles[i].file; i++)
+            if (!strcmp(k_dmsNpcSetStateFiles[i].file, base)) {
+                npcRows = k_dmsNpcSetStateFiles[i].rows;
+                npcCount = k_dmsNpcSetStateFiles[i].count;
+                break;
+            }
+        if (npcRows) {
+            if (p->timerQ12 < p->lastTimerQ12) p->npcAnimRow = -1;
+            p->lastTimerQ12 = p->timerQ12;
+            int row = -1;
+            for (int i = 0; i < npcCount; i++)
+                if (p->timerQ12 >= npcRows[i].atQ12) row = i;
+            if (row >= 0 && row != p->npcAnimRow) {
+                if (getenv("FOGPOC_CUTTRACE"))
+                    fprintf(stderr, "[cuttrace] NPC anim row %d fires at "
+                            "timer=%0.2f -> '%s' status %d\n",
+                            row, (double)p->timerQ12 / 4096.0,
+                            npcRows[row].chara, npcRows[row].status);
+                sh1_anm_npc_set_status(npcRows[row].chara,
+                                       npcRows[row].status);
+                p->npcAnimRow = row;
+            }
+        }
+    }
 
     /* W99-F2: the OPENING sub-state machine (map0_s00_2.c's EventStates
      * 7..13 — the message-gated walk + the terminal holds). Runs only
@@ -1464,30 +1651,42 @@ double sh1_dms_player_wall_total(const Sh1DmsPlayer *p) {
         }
         return t;
     }
-    if (p->glbRows) {
-        /* W114-R2: the GLB-embedded schedule's own sum (the same law as
-         * the compiled branch below — the wall total of the rows
-         * actually played) */
-        double t = 0.0;
-        for (int i = 0; i < p->glbRowCount; i++) {
-            const Sh1DmsTabRow *r = &p->glbRows[i];
-            double span = (double)(r->capQ12 - r->fromQ12) / 4096.0;
-            double rr   = (double)r->rateQ12 / 4096.0;
-            t += (rr > 0.0) ? span / rr : 0.0;
-        }
-        return t;
-    }
-    if (p->tabIdx >= 0) {
-        /* W101: the table schedule's own sum — the wall total of the
-         * file's own rate rows (the segments actually played; the
-         * inter-row waits/messages are not in the table) */
-        const Sh1DmsTabFile *tf = &k_dmsTabFiles[p->tabIdx];
-        double t = 0.0;
-        for (int i = 0; i < tf->count; i++) {
-            const Sh1DmsTabRow *r = &k_dmsTabRows[tf->first + i];
-            double span = (double)(r->capQ12 - r->fromQ12) / 4096.0;
-            double rr   = (double)r->rateQ12 / 4096.0;
-            t += (rr > 0.0) ? span / rr : 0.0;
+    if (p->glbRows || p->tabIdx >= 0) {
+        /* W118-P0: the table schedule's LAW-AWARE sum — a wait-gated row
+         * (sh1_dms_tab_law) contributes its wait seconds (the state
+         * exits at the expiry, NOT at the cap), and the rows after it
+         * run from the timer the wait left them at: NURSE2's engine law
+         * is 4.3 + 1.5 + 1.6 + 2.3 + 0.3 + 3.8 + 1.0 = ~14.8 s of
+         * timer law (~15.2 s with the terminal fade/waits), where the
+         * old flat (cap-from)/rate sum printed 24.0 s — the wait row
+         * (101 -> 152) counted its full 5.1 s cap. The floor clamp-ups
+         * (one tick per row gap) and the terminal holds are excluded
+         * exactly like the old sum's own ticks (a diagnostic print). */
+        const Sh1DmsTabRow *rows = p->glbRows ? p->glbRows :
+            &k_dmsTabRows[k_dmsTabFiles[p->tabIdx].first];
+        int rowCount = p->glbRows ? p->glbRowCount :
+            k_dmsTabFiles[p->tabIdx].count;
+        char base[64];
+        dms_base_name(p->dms.path, base, sizeof(base));
+        double t = 0.0, timer = 0.0;
+        for (int i = 0; i < rowCount; i++) {
+            const Sh1DmsTabRow *r = &rows[i];
+            const Sh1DmsTabLaw *law = sh1_dms_tab_law(base, i);
+            double rate = (double)r->rateQ12 / 4096.0;
+            double from = (double)r->fromQ12 / 4096.0;
+            double cap  = (double)r->capQ12 / 4096.0;
+            if (law && law->waitSeconds > 0.0f) {
+                if (timer < from) timer = from;
+                timer += (double)law->waitSeconds * rate;
+                t += (double)law->waitSeconds;
+                continue;
+            }
+            if (timer < from) timer = from;
+            if (cap < timer) cap = timer;   /* the re-assignment cut */
+            if (rate > 0.0) {
+                t += (cap - timer) / rate;
+                timer = cap;
+            }
         }
         return t;
     }
@@ -1662,6 +1861,132 @@ void sh1_dms_light_aim(const int32_t posQ12[3], const int32_t intQ12[3],
     rotOutQ12[0] = -dms_ratan2_light(dy, dms_vec2_mag(dx, dz));
     rotOutQ12[1] = dms_ratan2_light(dx, dz);
     rotOutQ12[2] = 0;
+}
+
+/* ---- W117: the cutscene WORLD-OBJECT + NPC model-clear driver laws --------
+ * The map drivers sample their DMS for the CAMERA, the ACTORS and the
+ * WORLD OBJECTS — the animated scenery the same overlay submits to the
+ * per-frame WorldObjects list. NURSE2's own driver, VERBATIM
+ * (map7_s01_2.c:552-565):
+ *   if (g_Cutscene_Timer >= Q12(0.0f)) {
+ *       Dms_CharacterTransformGet(&PLAYER_CHARA().position, ..., "HERO", ...);
+ *       Dms_CharacterTransformGet(&NPC_CHARA(0).position, ..., "BLS", ...);
+ *       if (D_800E1671 != 0) {
+ *           Dms_CharacterTransformGet(&g_WorldObject_Door.position,
+ *                                     &g_WorldObject_Door.rotation, "ADOOR",
+ *                                     g_Cutscene_Timer, (s_DmsHeader*)FS_BUFFER_11);
+ *       }
+ *       vcChangeProjectionValue(Dms_CameraTargetsGet(...));
+ *   }
+ * D_800E1671 is set at case 6 (map7_s01_2.c:458) — the step the timer enters
+ * when the 60..76 advance clamps, whose fall-through-to-case-7 tick clamps
+ * the timer UP to 77.0 (Event_CutsceneTimerAdvance.h:21-25 startTime floor)
+ * — i.e. the ADOOR query is live from the timer's first 77.0 tick, which is
+ * exactly the PoC table row {77,10,100}'s own floor-clamp tick. The door
+ * world object itself is WorldObject_Init'd at the pose the entry's
+ * keyframe 0 carries (map7_s01_2.c:2155 "DOOR_HID" @ 182.5247, 0, -106.064,
+ * rot 0 == ADOOR kf0 (182.53, 0, -106.07) rot 0), so the pre-gate ticks are
+ * pose-identical either way; the gate is still modeled verbatim. The draw
+ * feed is WorldObjects_Add (draw.c:463-537: Q12_TO_Q8 pos, Q12_TO_Q10 rot
+ * x/z, rot y raw) -> WorldObjects_Draw (draw.c:557-580:
+ * Math_RotMatrixZxyNeg at :577) — the consumer composes that matrix.       */
+
+/* the drivers' world-object DMS queries (the file, the 4-char entry, and
+ * the timer the driver's own gate (the D_800E1671-class latch) goes live
+ * at — the overlay case code's law, one row per driver site) */
+static const struct {
+    const char *dms;         /* the DMS base name (the driver's file)     */
+    const char *entry;        /* the 4-char world-object entry             */
+    int32_t     liveFromQ12; /* the gate-on timer (the latch's tick)      */
+} k_dmsWorldObj[] = {
+    /* NURSE2: map7_s01_2.c:458 (D_800E1671 = 1 at case 6) + :559 (the
+     * "ADOOR" query) — live at the timer's 77.0 clamp-up tick */
+    { "NURSE2", "ADOOR", DMS_Q12(77.0f) },
+};
+
+/** The cutscene WORLD-OBJECT TRS (the engine's g_WorldObject_* overwrite,
+ *  the drivers' own Dms_CharacterTransformGet-by-name site). Returns 1 with
+ *  pos (Q19.12 m, ENGINE Y-down frame) + rot (Q3.12) sampled at the player's
+ *  timer; 0 = this file's driver has no world-object query (or its gate is
+ *  not live yet — the world object keeps its authored WorldObject_Init pose,
+ *  which the item's own matrix already carries). */
+int sh1_dms_worldobj_sample(const Sh1DmsPlayer *p, const char *entry,
+                            int32_t posQ12[3], int32_t rotQ12[3])
+{
+    if (!p || !p->dms.buf || !entry) return 0;
+    char base[64];
+    dms_base_name(p->dms.path, base, sizeof(base));
+    for (int i = 0; i < (int)(sizeof(k_dmsWorldObj) / sizeof(k_dmsWorldObj[0]));
+         i++) {
+        if (strcmp(base, k_dmsWorldObj[i].dms) != 0) continue;
+        if (strncmp(entry, k_dmsWorldObj[i].entry, 4) != 0) continue;
+        if (p->timerQ12 < k_dmsWorldObj[i].liveFromQ12) return 0;
+        return dms_character_transform_get(posQ12, rotQ12, entry,
+                                           p->timerQ12, &p->dms);
+    }
+    return 0;
+}
+
+/* ---- W117: the drivers' case-table NPC MODEL-CLEAR laws -------------------
+ * The overlay drivers REMOVE their own cutscene NPC mid-scene — the engine's
+ * "the actress leaves the stage" beat. NURSE2 case 8, VERBATIM
+ * (map7_s01_2.c:472-476):
+ *   case 8:
+ *       Event_CharaAnimCmdExecute(CharaAnimCmd_SetState, &PLAYER_CHARA(), 158, false);
+ *       Chara_ModelCharaIdClear(&NPC_CHARA(0), 0, 0);
+ *       Sfx_WithFlagsPlay(Sfx_DoorCloseM7S01, &g_WorldObject_Door.position, ...);
+ *       SysWork_StateStepIncrement(0);
+ * Chara_ModelCharaIdClear (spawn.c:128-142) sets model.charaId = Chara_None;
+ * the draw law is npc_main.c:251-260 (`if (curNpc->model.charaId ==
+ * Chara_None || ...) continue;` — the whole record is skipped, the :362-365
+ * WorldGfx_CharaDraw never runs; the same loop runs during the cutscene,
+ * game_sys_states.c:182-183). The cleared NPC is the driver's own case-0
+ * spawn (map7_s01_2.c:415 Chara_Spawn(Chara_BloodyLisa, ...) — the "BLS"
+ * DMS entry's chara). The timing: case 7's Event_CutsceneTimerAdvance(...
+ * Q12(100.0f), true, true) (map7_s01_2.c:469) autoAdvances at timer > 100
+ * (Event_CutsceneTimerAdvance.h:31-41, STRICT >); the case-8 body runs the
+ * NEXT tick — the tick with the timer held at exactly 100.0 still draws her,
+ * the clear is live from the first tick past it. clearAtQ12 is that
+ * boundary: cleared iff timer > clearAtQ12 (STRICT).                    */
+static const struct {
+    const char *dms;          /* the DMS base name (the driver's file)     */
+    const char *entry;         /* the 4-char NPC entry the driver clears   */
+    int32_t     clearAtQ12;    /* the case-8 boundary (timer > this)       */
+} k_dmsNpcClear[] = {
+    /* NURSE2: case 8 at the 100.0 boundary — the door-slam tick (the
+     * Sfx_DoorCloseM7S01 fires the same case; the ADOOR track's own kf 25
+     * = rot 0, the slammed door, lands on the same frame). */
+    { "NURSE2", "BLS", DMS_Q12(100.0f) },
+};
+
+/** The cutscene's NPC MODEL-CLEAR (the engine's Chara_ModelCharaIdClear law
+ *  at the driver's own case boundary). Returns 1 when the chara paired to
+ *  the named DMS entry is model-cleared at the player's timer (the chara's
+ *  draw is skipped — npc_main.c:256's `continue`); 0 = drawn (no law for
+ *  the file, the entry is not the driver's NPC, or the timer has not passed
+ *  the case boundary — the boundary tick itself still draws).
+ *  FOGPOC_NPCLEAR=1 is the A/B EVIDENCE toggle (default OFF = the engine
+ *  law verbatim): it bypasses the clear so a shot can show what the law
+ *  removes — at NURSE2's t=10+ the slammed door (ADOOR kf 25, rot 0)
+ *  already covers her region, so the toggled frame shows the closed-door
+ *  room exactly like the engine's own post-clear frames. */
+int sh1_dms_npc_model_cleared(const Sh1DmsPlayer *p, const char *dmsEntryName)
+{
+    {
+        static int s_npclear = -1;
+        if (s_npclear < 0) s_npclear = getenv("FOGPOC_NPCLEAR") ? 1 : 0;
+        if (s_npclear) return 0;
+    }
+    if (!p || !p->dms.buf || !dmsEntryName) return 0;
+    char base[64];
+    dms_base_name(p->dms.path, base, sizeof(base));
+    for (int i = 0; i < (int)(sizeof(k_dmsNpcClear) / sizeof(k_dmsNpcClear[0]));
+         i++) {
+        if (strcmp(base, k_dmsNpcClear[i].dms) != 0) continue;
+        if (strncmp(dmsEntryName, k_dmsNpcClear[i].entry, 4) != 0) continue;
+        return p->timerQ12 > k_dmsNpcClear[i].clearAtQ12;
+    }
+    return 0;
 }
 
 /* ---- W90b: --cutscene-light-dump — the cutscene light-state audit ------

@@ -702,6 +702,59 @@ static int s_mapTableArmedDefault = 0;
 static int sh1_anm_map_table_armed_default(void) { return s_mapTableArmedDefault; }
 static void sh1_anm_map_table_arm_default_set(void) { s_mapTableArmedDefault = 1; }
 
+/* ---- W118-P1a: the NPC charas' OWN s_AnimInfo tables --------------------
+ * The engine resolves an NPC's anim the same way the player's resolves:
+ * Anim_CharaUpdate -> Anim_InfoGet (anim.c:181-203) -> the chara's own
+ * table row [status] -> the row's playbackFunc. The decomp carries the
+ * principal cutscene NPCs' tables as the commented reconstructions in
+ * the character headers (the census tools/chara_anim_infos.json
+ * transcribes them — "animInfoSource: header transcription"); the rows
+ * below are VERBATIM. The status indexes the array directly
+ * (ANIM_STATUS(animIdx, isActive) = (animIdx << 1) | isActive —
+ * anim.h:50-51 — the /false rows at the even, the /true rows at the
+ * odd indexes, so the table count is the chara's own status range). */
+/* BLOODY_LISA_ANIM_INFOS (bloody_lisa.h:23-28, the census's BLS.ANM
+ * entry — 4 statuses; bloody_lisa.c:42 Chara_AnimUpdate passes it):
+ *   [0] Still/false: BlendLinear rate  0 kfEnd   0 (the frozen spawn)
+ *   [1] Still/true : PlayLoop   rate 30 kfEnd   1
+ *   [2] Walk/false : BlendLinear rate 10 kfEnd   0 -> link [3]
+ *   [3] Walk/true  : PlayOnce   rate 10 kf 0..100 -> link [3] (the
+ *   self-link holds the final frame) */
+static const AnmInfo NPC_BLOODY_LISA_ANIM_INFOS[] = {
+    { anm_blend_linear, ANIM_STATUS(0, 0), 0, 0,
+      ANM_Q12(0.0f),  ANM_NO_VALUE, 0 },
+    { anm_play_loop,   ANIM_STATUS(0, 1), 0, ANM_NO_VALUE,
+      ANM_Q12(30.0f), ANM_NO_VALUE, 1 },
+    { anm_blend_linear, ANIM_STATUS(1, 0), 0, ANIM_STATUS(1, 1),
+      ANM_Q12(10.0f), ANM_NO_VALUE, 0 },
+    { anm_play_once,   ANIM_STATUS(1, 1), 0, ANIM_STATUS(1, 1),
+      ANM_Q12(10.0f), 0,          100 },
+};
+/* the registry: the chara name (the GLB extras' scene name) -> the
+ * table. More of the cutscene roster drops in row-for-row (the census
+ * carries KAU.ANM/AR.ANM/DOC.ANM; LISA/SIBYL/DARIA's headers carry the
+ * commented tables but their ANMs are not in the staged census). */
+static const struct {
+    const char   *chara;
+    const AnmInfo *infos;
+    int           count;
+} ANM_CHARA_NPC_INFOS[] = {
+    { "BloodyLisa", NPC_BLOODY_LISA_ANIM_INFOS, 4 },
+    { NULL, NULL, 0 }
+};
+
+/* the chara's own NPC table (NULL = the synthetic PlayLoop class) */
+static const AnmInfo *sh1_anm_npc_table(const char *charaName, int *countOut) {
+    if (countOut) *countOut = 0;
+    if (!charaName || !charaName[0]) return NULL;
+    for (int i = 0; ANM_CHARA_NPC_INFOS[i].chara; i++)
+        if (!strcmp(ANM_CHARA_NPC_INFOS[i].chara, charaName)) {
+            if (countOut) *countOut = ANM_CHARA_NPC_INFOS[i].count;
+            return ANM_CHARA_NPC_INFOS[i].infos;
+        }
+    return NULL;
+}
+
 /* the s_AnimInfo.playbackFunc call (anim.c:210, Anim_CharaUpdate) */
 static void anm_playback_exec(AnmModel *model, const Sh1Anm *anmHdr,
                               AnmBoneCoord *boneCoords, const AnmInfo *info,
@@ -801,6 +854,14 @@ typedef struct {
     uint8_t *mapBytes[64];
     size_t   mapSizes[64];
     int      mapCount;
+    /* W118-P1a: the chara's OWN s_AnimInfo table (the NPC twin of the
+     * player's HARRY_BASE_ANIM_INFOS) — the driver's NPC SetState rows
+     * (sh1_dms.c's k_dmsNpcSetStateFiles) write the instance's
+     * anim.status and THIS table resolves it (Anim_InfoGet, anim.c:181-
+     * 203 — the status indexes the table). NULL = the synthetic
+     * PlayLoop range stands (the table-less NPC class). */
+    const AnmInfo *npcAnimInfos;
+    int            npcAnimCount;
     /* the dump row name */
     char     dumpName[32];
 } AnmChara;
@@ -1598,6 +1659,40 @@ static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
             if (c->isPlayer && c->lowerStatus >= 0) {
                 anm_player_two_pass(&c->anm, inst->bones,
                                     &inst->lower, &inst->upper, dtQ12);
+            } else if (c->npcAnimInfos && c->npcAnimCount > 0) {
+                /* W118-P1a: the DMS-driven NPC anim — the chara's OWN
+                 * s_AnimInfo table resolves the instance's anim.status
+                 * (Anim_InfoGet, anim.c:181-203: the status INDEXES the
+                 * table; the /false blend rows read the live pose — the
+                 * driver's SetState write is Model_AnimStatusSet's
+                 * status-only, model.h:144-151). The engine's NPC is a
+                 * single model — no upper/lower two-pass (that split is
+                 * the player's own, player_control.c:1248-1262). */
+                if (getenv("FOGPOC_ANM_TRACE"))
+                    fprintf(stderr, "[anm-trace] t%03d NPC %s st=%d "
+                            "time=%7.3f kf=%4d a=%4d\n",
+                            g_anmTick, c->dumpName,
+                            inst->lower.anim.status,
+                            inst->lower.anim.time / 4096.0,
+                            inst->lower.anim.keyframeIdx,
+                            inst->lower.anim.alpha);
+                if ((int)inst->lower.anim.status >= c->npcAnimCount) {
+                    /* the terminator-row guard (the W113 class): a status
+                     * past the chara's table skips loudly, never an OOB
+                     * row read */
+                    static int s_npcWarned = 0;
+                    if (!s_npcWarned) {
+                        s_npcWarned = 1;
+                        fprintf(stderr, "[anm] NPC %s: status %d past the "
+                                "chara's anim-info table (%d rows) — "
+                                "skipped\n", c->dumpName,
+                                inst->lower.anim.status, c->npcAnimCount);
+                    }
+                } else {
+                    anm_playback_exec(&inst->lower, &c->anm, inst->bones,
+                                      &c->npcAnimInfos[inst->lower.anim.status],
+                                      dtQ12);
+                }
             } else if (c->kfStart >= 0) {
                 /* the synthetic NPC range (NOT engine data — the NPC
                  * status tables live in the unreconstructed map overlays
@@ -1845,7 +1940,24 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
     c->kfInfo.duration = ANM_Q12(30.0f);
     c->kfInfo.startKeyframeIdx = 0;
     c->kfInfo.endKeyframeIdx = 0;
-    if (c->hasAnm && !c->isPlayer) {
+    /* W118-P1a: the chara's OWN NPC anim-info table (the engine's law —
+     * the NPC's anim resolves through the chara's s_AnimInfo table like
+     * the player's through HARRY_BASE_ANIM_INFOS; the Creeper-Idle
+     * synthetic range is the TABLE-LESS class's documented substitution).
+     * A table-armed chara ALSO takes the ENGINE's spawn state (the
+     * zeroed model.anim: time 0, keyframeIdx 0, status 0 = the table's
+     * own /false entry) — the Creeper seed is the table-less form only. */
+    if (c->hasAnm && !c->isPlayer)
+        c->npcAnimInfos = sh1_anm_npc_table(c->name, &c->npcAnimCount);
+    if (c->hasAnm && !c->isPlayer && c->npcAnimInfos) {
+        printf("[anm-chara] %s: the chara's own anim-info table armed "
+               "(%d statuses — the DMS driver's NPC SetState rows resolve "
+               "through it)\n", glbPath, c->npcAnimCount);
+        c->kfStart = 0;               /* the engine's zeroed spawn state */
+        c->kfEnd = c->anm.keyframeCount - 1;
+        c->kfInfo.startKeyframeIdx = 0;
+        c->kfInfo.endKeyframeIdx = (int16_t)c->kfEnd;
+    } else if (c->hasAnm && !c->isPlayer) {
         c->kfEnd = c->anm.keyframeCount - 1;
         if (c->kfEnd >= 94) {
             c->kfStart = 94;    /* the Creeper Idle seed (creeper.c:69) */
@@ -2287,6 +2399,53 @@ void sh1_anm_player_set_status(int packedStatus) {
         inst->lower.anim.status = (uint8_t)packedStatus;
         inst->upper.anim.status = (uint8_t)packedStatus;
     }
+}
+
+/* W118-P1a: the NPC instance status write — the engine's OWN law
+ * (Event_CharaAnimCmdExecute(SetState, &NPC_CHARA(n), state) ->
+ * charaAnimStateSet -> the chara's controller -> Model_AnimStatusSet,
+ * model.h:144-151: the status write ONLY; the /false blend rows read the
+ * live pose and blend from it — the standing anim's mid-play state is
+ * exactly the SetState precondition). The PoC keys the write by the
+ * chara NAME (the driver's NPC slot is the spawned chara — the row
+ * carries the engine's own chara, sh1_dms.c's k_dmsNpcSetStateFiles);
+ * the chara's OWN anim-info table (npcAnimInfos) resolves it on the next
+ * tick (the Anim_InfoGet law). A chara without the table takes only a
+ * loud note (the synthetic class keeps its range — the write has nothing
+ * to resolve through); a status past the table is refused loudly (the
+ * W113 terminator discipline). */
+void sh1_anm_npc_set_status(const char *charaName, int packedStatus) {
+    if (!charaName || !charaName[0] || packedStatus < 0) return;
+    for (int i = 0; i < g_anmCharaCount; i++) {
+        AnmChara *c = &g_anmCharas[i];
+        if (!c->name[0] || strcmp(c->name, charaName) != 0) continue;
+        if (!c->npcAnimInfos || c->npcAnimCount <= 0) {
+            printf("[anm-chara] %s: driver SetState -> status %d — the "
+                   "chara has no own anim-info table (the synthetic range "
+                   "stands)\n", charaName, packedStatus);
+            return;
+        }
+        if (packedStatus >= c->npcAnimCount) {
+            fprintf(stderr, "[anm-chara] %s: driver SetState -> status %d "
+                    "past the chara's anim-info table (%d rows) — "
+                    "refused\n", charaName, packedStatus, c->npcAnimCount);
+            return;
+        }
+        int written = 0;
+        for (int k = 0; k < g_anmInstCount; k++) {
+            if (g_anmInsts[k].c != c) continue;
+            g_anmInsts[k].lower.anim.status = (uint8_t)packedStatus;
+            written++;
+        }
+        printf("[anm-chara] %s: driver SetState -> anim status %d "
+               "(%d instance%s)\n", charaName, packedStatus,
+               written, written == 1 ? "" : "s");
+        return;
+    }
+    /* the engine's own spawn class: the driver's chara was never staged
+     * (the auto-actor probe failed) — the loud note, never silence */
+    printf("[anm-chara] driver SetState -> '%s': no staged instance "
+           "(the write has no target)\n", charaName);
 }
 
 /* the charaSpawns fallback: one instance per matching spawn (COC-bearing
