@@ -34,7 +34,9 @@
 /*             gte_rtpt=0x4A280030 (inline_no_dmpsx.h:8-18): sf=1, lm=0.      */
 /*   out_xy    SXY2 — s16[2], the screen coords on the PS1 320x224 grid:      */
 /*             OFX/OFY-relative (center at OFX>>16,OFY>>16), each component    */
-/*             the >>16 TRUNCATION of MAC0 clamped to [-1024,1023].            */
+/*             the MAC0 SAR 16 (arithmetic shift — floor toward -inf, NOT     */
+/*             truncation toward zero: swanstation gte.cpp:698 `Sx >> 16` on  */
+/*             int64) clamped to [-1024,1023].                              */
 /*   sz_out    SZ3 — u16, z>>12 clamped to [0,0xFFFF] (the fog/depth feed).  */
 /*                                                                            */
 /* The SZ/SXY FIFO companions (SZ1..2, SXY0/1) are a consumer concern: the    */
@@ -117,13 +119,42 @@ void sh1_gte_rtps(int16_t vx, int16_t vy, int16_t vz,
 /*   raster time, exactly like gte_snap_screen's callers).                    */
 /*                                                                            */
 /* Outputs.                                                                   */
-/*   SXY2: s16[2] — MAC0 = UNR*IR + OFX (OFY) >> 16 — a TRUNCATION (arithmetic  */
-/*   shift, no +0x8000 rounding) — then PushSXY clamps each component to      */
-/*   [-1024,1023] (swanstation gte.cpp:698 + :353-380).                        */
+/*   SXY2: s16[2] — MAC0 = UNR*IR + OFX (OFY) then SAR 16 — an ARITHMETIC      */
+/*   shift = floor toward -inf (the R2 discriminators: Sy = 3584*-5 = -17920  */
+/*   floors to -1 where trunc-toward-zero gives 0, and Sy = 0x1FFFF*-5 =     */
+/*   -655355 floors to -10 where trunc gives -9; no +0x8000 rounding;          */
+/*   swanstation gte.cpp:698 `int32_t(Sx >> 16)` on int64) — then the         */
+/*   [-1024,1023] clamp per component (swanstation gte.cpp:698 + :353-380).   */
 /*   SZ3: u16 — z>>12 clamped to [0,0xFFFF] (swanstation gte.cpp:659 +        */
 /*   :382-399). This is the value the game's fog feed consumes:                */
 /*   bodyprog_80056D8C.c:565-567 — sz < (1<<fog.depthShift) ?                  */
 /*   fogRamp[(sz << 7) >> fog.depthShift] : 0xFF.                             */
 /* ========================================================================== */
+
+/* R2 AUDIT (R2_Agent_c2_GteFixedPoint): the four GTE fixed-point laws were   */
+/* re-diffed against the ACTUAL swanstation source compiled natively as an  */
+/* oracle (the real gte.cpp bodies, no transcription):                        */
+/*   (1) UNR reciprocal saturation — gte.cpp:414-460 (rhs*2 <= lhs ->        */
+/*       0x1FFFF at :416-420; min(0x1FFFF) at :459)                          */
+/*   (2) the s16 matrix-element law — the IR123 window [-0x8000,0x7FFF]     */
+/*       (gte.cpp:23-24) through TruncateAndSetIR (:93-126) at every        */
+/*       MVMVA/rtir compose store (:462-511); the RT register itself is      */
+/*       int16_t[3][3] (gte_types.h:96) and register writes store the        */
+/*       16-bit halves as-is (WriteRegister :328-333) — the saturation is     */
+/*       the compose's IR window, which is what the PoC's compose runs       */
+/*       (clamp16)                                                            */
+/*   (3) the shift law — SAR 12 / SAR 16 = arithmetic shift = floor toward   */
+/*       -inf on negatives (gte.cpp:88 `value >>= shift`, :698                */
+/*       `Sx >> 16`) — NOT truncation toward zero and NOT rounding           */
+/*   (4) the saturation windows — PushSXY [-1024,1023] (:353-380), PushSZ   */
+/*       [0,0xFFFF] (:382-399), SetOTZ [0,0xFFFF] (:337-351); the game's     */
+/*       own consumption: Gfx_MeshDraw bodyprog_80056D8C.c:707-734 (OTZ =    */
+/*       MAX of 4 SZ; <=0 skip; <=32 -> 32; > field_1C skip; addPrim(&tag[    */
+/*       (OTZ >> otShift) >> 2])). Result: 589,824 UNR cases + 400,000       */
+/*       randomized RTPS register sets (sf in {0,1}, lm in {0,1}) + all      */
+/*       four laws' targeted corners: 0 mismatches — the TU was already     */
+/*       behaviorally identical on every law; only this header's wording      */
+/*       was tightened to the exact verified SAR/floor semantics (the        */
+/*       earlier "TRUNCATION" wording was imprecise). Zero code-path change.  */
 
 #endif /* SH1_GTE_H */

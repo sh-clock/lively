@@ -60,6 +60,26 @@ static char *jparse_string_raw(JParser *p) {
     p->pos++;
     size_t cap = 32, n = 0;
     char *out = (char *)malloc(cap);
+    /* W111 (perf): the escape-free run fast path. The GLB JSON chunk
+     * carries megabytes of base64 payload strings (rawTex pixels, ANM
+     * raw, audio) with NO escapes; scanning ahead to the closing quote or
+     * the first backslash and bulk-copying the verbatim run is byte- and
+     * position-identical to the per-char loop below for escape-free runs
+     * (same bytes appended, same p->pos on entry to the remainder), and
+     * strings WITH an escape fall into the original loop at the backslash
+     * — the slow path is the original code, untouched. */
+    {
+        size_t q = p->pos;
+        while (q < p->len && p->s[q] != '"' && p->s[q] != '\\') q++;
+        size_t run = q - p->pos;
+        if (run) {
+            while (n + run + 1 > cap) cap = cap * 2 + 4;
+            out = (char *)realloc(out, cap);
+            memcpy(out + n, p->s + p->pos, run);
+            n += run;
+            p->pos = q;
+        }
+    }
     while (p->pos < p->len && p->s[p->pos] != '"') {
         char c = p->s[p->pos++];
         if (c == '\\' && p->pos < p->len) {

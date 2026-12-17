@@ -61,7 +61,7 @@ static int write_presented_png(const char *path, const Frame *src) {
     return ok;
 }
 
-static int write_frame_png(const char *path, const Frame *fb) {
+static int write_frame_png_field(const char *path, const Frame *fb) {
     if (g_interlace) {
         int field = frame_interlace_blit(fb);
         char base[1024];
@@ -114,6 +114,25 @@ static int write_frame_png(const char *path, const Frame *fb) {
     if (g_presentW <= 0 || g_presentH <= 0)
         return write_png_rgb(path, fb->rgb, fb->w, fb->h);
     return write_presented_png(path, fb);   /* W78 */
+}
+/* W114 primary (AU1's audit trap): a STILL snapshot under --interlace must
+ * carry the DETERMINISTIC pair + weave — one call drew ONE field (the first
+ * pass is always odd) and the `_480i.png` weave (written on an even pass)
+ * was unreachable from every single-shot path (--shot/--r2shot/--save-final
+ * /the S key/the self-tests), while the callers' "wrote <path>.png" message
+ * named a file that was never written. THE FIX: a still gets BOTH passes
+ * from the SAME raster — the odd field, then the even field (the emulator's
+ * static-screen 480i form: both fields of one frame; the weave completes
+ * the full 448-row image). A LIVE sequence is untouched (the realtime
+ * blit path drives the parity itself; only the snapshot calls land here). */
+static int write_frame_png(const char *path, const Frame *fb) {
+    if (!g_interlace)
+        return write_frame_png_field(path, fb);
+    if (!write_frame_png_field(path, fb)) return 0;   /* the odd pass   */
+    if (!write_frame_png_field(path, fb)) return 0;   /* even + weave   */
+    printf("interlace still: wrote the field pair + weave (%s_{odd,even,480i}"
+           ".png)\n", path);
+    return 1;
 }
 
 /* the 32bpp presentation for the window backend that cannot stretch (the
@@ -199,6 +218,20 @@ static int g_cutPrevPoseValid = 0;
 /* resolution, BEFORE the W72 owned-GLB-path free; the CUTSCENES search   */
 /* path + the browser enumeration read it at the LiveApp init)            */
 static char g_cutGlbDir[512] = ".";
+
+
+
+/* W115: the accessor the audio corpus scan rides (sh1_audio.c's         */
+/* cs_xa_corpus_scan) — the SAME third search dir the --cutscene          */
+/* auto-actor probes (sh1_main.c:4972's dirs[]).  The chara GLBs sit     */
+/* BESIDE the booted room GLB on the ANDROID twin (the flat assets/sh1   */
+/* staging — the JNI passes --input <filesDir>/sh1 but never chdir's,    */
+/* so a CWD-relative "glbs_chara" probe can never resolve on-device;     */
+/* the booted GLB's own dir is the only portable truth).  Returns NULL   */
+/* for the untouched "." default so the scan's dir list stays lean.      */
+const char *sh1_main_glb_dir(void) {
+    return (g_cutGlbDir[0] && strcmp(g_cutGlbDir, ".")) ? g_cutGlbDir : NULL;
+}
 
 /* case-insensitive name compare (the browser list's dedupe + sort; the   */
 /* rip's own file names vary in case)                                     */
@@ -1707,7 +1740,7 @@ static int run_window_win32(LiveApp *A, int winW, int winH) {
         double t0 = now_sec();
         double dt = t0 - prev;
         prev = t0;
-        sh1_bgm_tick(dt);   /* W99-G: the KDT BGM event clock (the frame delta) */
+        if (!A->play.paused) sh1_bgm_tick(dt);   /* W99-G: the KDT BGM event clock (the frame delta); W112-H: the clock HOLDS on pause (the cutscene clock's dt=0 hold) */
         sh1_audio_tick();   /* W104-A: the device top-up on the Windows path */
         /* v20: whole-tick 30 Hz lockstep (see live_advance) — the camera,
          * light pose and snow advance together on the engine tick grid,
@@ -2079,7 +2112,7 @@ static int run_window_sdl(LiveApp *A, int winW, int winH) {
         double t0 = now_sec();
         double dt = t0 - prev;
         prev = t0;
-        sh1_bgm_tick(dt);   /* W99-G: the KDT BGM event clock (the frame delta) */
+        if (!A->play.paused) sh1_bgm_tick(dt);   /* W99-G: the KDT BGM event clock (the frame delta); W112-H: the clock HOLDS on pause (the cutscene clock's dt=0 hold) */
         /* v20: whole-tick 30 Hz lockstep — same as the Win32 loop above */
         CamPose cp = live_advance(A, dt);
         if (live_done(A)) break;
@@ -2328,7 +2361,7 @@ static int run_window_x11(LiveApp *A) {
         double t0 = now_sec();
         double dt = t0 - prev;
         prev = t0;
-        sh1_bgm_tick(dt);   /* W99-G: the KDT BGM event clock (the frame delta) */
+        if (!A->play.paused) sh1_bgm_tick(dt);   /* W99-G: the KDT BGM event clock (the frame delta); W112-H: the clock HOLDS on pause (the cutscene clock's dt=0 hold) */
         sh1_audio_tick();   /* W105: the device top-up on the X11 path — the
                             * W104-audit finding: bgm_tick without the device
                             * top-up starves the queue on the no-SDL2 loop */
@@ -6628,6 +6661,17 @@ int main(int argc, char **argv) {
             if (sh1_cutscene_name_resolve(cutModeBuf, sizeof(cutModeBuf),
                                          cutModeName, g_cutGlbDir)) {
                 cutPath = cutModeBuf;   /* the SAME boot block arms it    */
+            } else if (sh1_dms_glb_has(cutModeName)) {
+                /* W114 primary (the W114-R2 REMAINS item): the disk probe
+                 * missed but a staged ROOM GLB carries the embed — hand
+                 * the bare NAME to the boot block; sh1_dms_load's GLB-first
+                 * route (the room half of the GLB-only law) serves the
+                 * payload with NO loose DMS on disk. */
+                snprintf(cutModeBuf, sizeof(cutModeBuf), "%s", cutModeName);
+                cutPath = cutModeBuf;
+                printf("cutscene-mode: %s not on disk — serving from the "
+                       "ROOM GLB embed (scenes[0].extras.SH1X.cutscenes)\n",
+                       cutModeName);
             } else {
                 /* the graceful no-op: the room renders without a cutscene
                  * (the Z key's own not-found contract) — exit 0          */
@@ -6872,6 +6916,40 @@ int main(int argc, char **argv) {
         /* W59: --no-camdat-env keeps the auto camdat at track-only even
          * when it matches the booted room (the launcher's plain-default
          * contract; the user still selects other envs live). */
+        if (camdatAuto) {
+            /* W114 primary (AU1's audit trap): the auto camdat is authored
+             * for ANOTHER room — its track flies the WRONG world while the
+             * booted room renders (the black-void + lone-flare-dot frame).
+             * Loud warning + the room's OWN camera 0 when the user gave no
+             * camera intent; the cutscene arm overrides this later by its
+             * own law (the --cutscene-overrides note). */
+            const Sh1x *sx = &sc.sh1x;
+            printf("WARNING: the auto-discovered camdat is authored for "
+                   "%s, but the booted GLB is %s — its camera track flies "
+                   "the WRONG world (the black-void frame)\n", mb, gb);
+            if (fixCamIdx < 0 && !vcamOn && !ovr.useFixed && !cutPath &&
+                sx->camFixCount > 0) {
+                const Sh1xCam *fc = &sx->camFixed[0];
+                ovr.useFixed = 1;
+                ovr.eye.x = fc->eye[0];   ovr.eye.y = fc->eye[1];
+                ovr.eye.z = fc->eye[2];
+                ovr.target.x = fc->watch[0]; ovr.target.y = fc->watch[1];
+                ovr.target.z = fc->watch[2];
+                ovr.fovDeg = fc->fovDeg;
+                fixcamLensFlare = fc->lensFlareIdx; /* W76: the zone's flare */
+                printf("auto-fixcam: falling back to the room's own camera 0 "
+                       "(eye %.3f,%.3f,%.3f watch %.3f,%.3f,%.3f fov %.4f)%s"
+                       " — pass --camdat FILE to fly a proper track, or "
+                       "--fixcam N to pick another room camera\n",
+                       fc->eye[0], fc->eye[1], fc->eye[2],
+                       fc->watch[0], fc->watch[1], fc->watch[2], fc->fovDeg,
+                       fc->isolated ? " [isolated zone]" : "");
+            } else {
+                printf("WARNING: no usable fallback camera selected — pass "
+                       "--fixcam N (this GLB has %d room camera(s)), "
+                       "--camdat FILE or --input DIR\n", sx->camFixCount);
+            }
+        }
     }
     /* W73 (audit F1): mirror the boot-path camdat rules for the live
      * scene-switch / "camdat" property paths (run_window_lively). The

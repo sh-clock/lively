@@ -413,9 +413,16 @@ static const char *g_backend = "none";   /* W104: sdl2 | waveOut | none */
 #define SYS_DLSYM(h, n) (void *)GetProcAddress((HMODULE)(h), n)
 #else
 #include <dlfcn.h>
+#include <dirent.h>    /* W114 (TASK-1): the chara-GLB corpus scan    */
 #define SYS_DLOPEN(n) dlopen(n, RTLD_NOW | RTLD_LOCAL)
 #define SYS_DLSYM(h, n) dlsym((h), (n))
 #endif
+
+/* W115: the booted-GLB dir accessor (sh1_main.c — the auto-actor's own
+ * third search dir): the audio corpus scan probes the chara GLBs BESIDE
+ * the booted room GLB when the CWD has no glbs_chara/ (the Android twin's
+ * flat assets staging; the desktop zip layout is unaffected). */
+const char *sh1_main_glb_dir(void);
 
 /* ------------------------------------------------------------------ */
 /* the WAV payload parse (RIFF PCM16 mono + the smpl loop chunk)       */
@@ -544,9 +551,15 @@ static int bed_rows_parse(const JValue *bed) {
             memset(v, 0, sizeof(*v));
             v->gain = (float)jnum(vj, "gain", 1.0);
             if (nb > 0 && wav_parse(raw, nb, v)) {
-                /* W106: the row's own volume multiplier (Sd_SfxPlay's Q8
-                 * vol arg — sd_call.c:427-431: targetVol -=
-                 * (targetVol*vol)/255; a fraction on our linear gain) */
+                /* W106: the row's own volume multiplier — the RESOLVED
+                 * fraction the ripper emits (gen_cutscene_audio.py:205-
+                 * 215): the direct Sd_SfxPlay family carries the
+                 * COMPLEMENT 1-volQ8/255 (sd_call.c:432-433's
+                 * targetVol -= (targetVol*vol)/255 applied at emit time),
+                 * the flags family the plain volQ8/255 (sfx.c:202's
+                 * ~adjVol double complement) — either way `volume` is
+                 * already the linear fraction applied here, NOT the raw
+                 * Q8 arg (applying the raw arg would invert the law). */
                 v->gain *= (float)jnum(row, "volume", 1.0);
                 /* W110: the SPU pitch register — the emitted Note2Pitch
                  * value (ipd2gltf.py:3394); a legacy/hostile block
@@ -936,7 +949,21 @@ static void cs_fire_row(int i) {
 /* mono downmix of the stereo stream (the player-side mono collapse of  */
 /* the SPU's own left/right output sums).                                */
 /* ==================================================================== */
-#define SH1_AUDIO_MAX_XA 16
+/* W114 (TASK-1): the registry cap. The corpus's own voiceline set is
+ * 38 unique sfxIds after the W115-audit dialog additions (the original 18
+ * = HERO 6, BLISA 2, LISA 1, SIBYL 1, BAR 2, TAR 2, EndingCybil 2,
+ * Incubator 2; + the 20 map2_s01 dialog lines — tools/chara_voice_table.
+ * json's DARIA 14 + HERO 6 (the W115-audit re-verification moved msg 24
+ * "Stay back!" to Dahlia: the JPN 近づかないで！ feminine request form +
+ * the PLAYER anim-113 approach staging + the audio MFCC/F0 profile),
+ * g_Cutscene_MapMsgAudioCmds, map2_s01_2.c:171);
+ * the W110 cap of 16 predated the speaker-staging corpus scan below, the
+ * W115 cap of 32 predates the dialog corpus — 37 payloads register in
+ * one session (the pool voice is created per arm; the REGISTRY is
+ * session-scoped and idempotent by sfxId; the cap counts unique sfxIds,
+ * 38 rows / 37 payloads).
+ * ==================================================================== */
+#define SH1_AUDIO_MAX_XA 64
 
 typedef struct {
     int    sfxId;          /* the SD_Call task id (row & 0xFFF) */
@@ -1049,10 +1076,125 @@ int sh1_audio_xa_info(int i, int *sfxId, int *frames, int *rate) {
     return 1;
 }
 
+/* ==================================================================== */
+/* W114 (TASK-1): the SPEAKER-STAGING corpus scan — the payload-gap fix.  */
+/*                                                                        */
+/* THE ENGINE'S OWN LAW: a cutscene driver stages the SPEAKER chara by   */
+/* its own hard-coded call, NOT through the DMS's chara roster —         */
+/* func_800E9260(Chara_Incubator, 1) in func_800E4714's block           */
+/* (map7_s03_3.c:5968's 4696 site), func_800E9260(Chara_EndingCybil, 5)  */
+/* (the ENDC driver's 4698 site, map7_s03_3.c:7104), func_800E9260(      */
+/* Chara_BloodyIncubator, 5) at the ENDAB scene head (the 4708 site,     */
+/* map7_s03_3.c:7330), Chara_Spawn(Chara_Cybil...) (the CAFE 4108 site, */
+/* map0_s01_events.c:40). The PoC's auto-actor law loads ONLY the DMS   */
+/* roster's own entries (LAST5 = HERO/MAR/DARI/LIGH/L_IN — no SIBYL for  */
+/* the EndingCybil speaker; LAST12/LAST3 stage MAR.glb, which carries    */
+/* NO voices; ENDAA's roster has no BAR), so five sites' payloads never  */
+/* registered and the rows sat data-only — the "most voicelines are      */
+/* missing" family. The AUDIO side now stages the payload itself: a      */
+/* one-time scan of the staged chara corpus (every .glb under            */
+/* glbs_chara — the owner's embed law: every line's WAV payload lives    */
+/* in the chara's own GLB extras) registers EVERY corpus voiceline; the  */
+/* resolve then binds by sfxId exactly as the staged path does. A user's */
+/* explicit --chara staging still wins (the register is idempotent,      */
+/* first-come).                                                          */
+/* ==================================================================== */
+static int s_xaCorpusScanned = 0;
+
+static void cs_xa_corpus_register(const char *path) {
+    Glb g;
+    if (!glb_open(&g, path)) return;
+    const JValue *scenes = jarr(g.json, "scenes");
+    const JValue *sceneDef = jat(scenes, jint(g.json, "scene", 0));
+    const JValue *chInfo = jget(jget(sceneDef, "extras"), "chara");
+    const JValue *voices = jarr(chInfo, "voices");
+    int n = jcount(voices);
+    for (int i = 0; i < n; i++) {
+        const JValue *v = jat(voices, i);
+        if (!v || v->type != JV_OBJ) continue;
+        const JValue *p = jget(v, "payload");
+        if (!p || p->type != JV_OBJ) continue;    /* the data-only line */
+        const char *b64 = jstr(p, "wav44", NULL);
+        if (!b64) b64 = jstr(p, "wav", NULL);
+        if (!b64 || !b64[0]) continue;
+        int sfxId = jint(v, "sfxId", 0);
+        if (sfxId <= 0) continue;
+        if (sh1_audio_xa_register(sfxId, b64))
+            printf("[audio] chara voiceline registered from %s: sfxId %d "
+                   "(%s, %s, %.1f s) [the corpus scan — the driver stages "
+                   "the speaker hard-coded; the DMS roster does not carry "
+                   "it]\n", path, sfxId, jstr(v, "sfxEnum", "?"),
+                   jstr(v, "speaker", "?"), jnum(v, "durationSec", 0.0));
+    }
+    glb_close(&g);
+}
+
+static void cs_xa_corpus_scan(void) {
+    if (s_xaCorpusScanned) return;
+    s_xaCorpusScanned = 1;
+    /* the staged chara corpus dir (the same first search dir the
+     * --cutscene auto-actor probes, sh1_main.c:4940).
+     * W115: + the BOOTED GLB's own dir (sh1_main_glb_dir()) — the
+     * auto-actor's own third dir (sh1_main.c:4972's dirs[] law).  On the
+     * ANDROID twin the chara GLBs sit BESIDE the booted room GLB (the
+     * flat assets staging; the JNI passes --input <filesDir>/sh1 but
+     * never chdir's, so a CWD-relative "glbs_chara" can never resolve
+     * on-device) — without this dir the speaker corpus scan finds
+     * nothing on-device and EVERY voiceline sits data-only (the
+     * "most voicelines missing" family).  Desktop boots: the booted
+     * GLB's dir is the repo/zip root — the same place glbs_chara
+     * already lives, a harmless duplicate probe. */
+    const char *dirs[3];
+    int nd = 0;
+    dirs[nd++] = "glbs_chara";
+    {
+        const char *boot = sh1_main_glb_dir();
+        if (boot) dirs[nd++] = boot;
+    }
+    for (int d = 0; d < nd; d++) {
+#ifndef _WIN32
+        DIR *dp = opendir(dirs[d]);
+        if (!dp) continue;
+        struct dirent *e;
+        while ((e = readdir(dp)) != NULL) {
+            size_t nl = strlen(e->d_name);
+            if (nl < 5 || strcmp(e->d_name + nl - 4, ".glb")) continue;
+            char cand[600];
+            snprintf(cand, sizeof(cand), "%s/%s", dirs[d], e->d_name);
+            cs_xa_corpus_register(cand);
+        }
+        closedir(dp);
+#else
+        char pat[600];
+        snprintf(pat, sizeof(pat), "%s/*.glb", dirs[d]);
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(pat, &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            char cand[600];
+            snprintf(cand, sizeof(cand), "%s/%s", dirs[d], fd.cFileName);
+            cs_xa_corpus_register(cand);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+#endif
+    }
+}
+
 /* bind the pending cutscene events rows to the registered payloads (the
  * pool voice is created per arm — the registry survives arms; rows with
  * no payload stay data-only exactly like the ripper's contract) */
 static void cs_xa_resolve(void) {
+    /* W114 (TASK-1): a row with no staged payload pulls the corpus scan
+     * (the speaker-staging law above) BEFORE the bind loop — the scan is
+     * one-shot and idempotent, so an already-scanned corpus costs
+     * nothing and a genuinely-absent payload stays data-only (the
+     * ripper's data-only row contract) */
+    for (int i = 0; i < g_csXaCount; i++) {
+        int have = 0;
+        for (int k = 0; k < g_xaCount; k++)
+            if (g_xa[k].sfxId == g_csXa[i].sfxId) { have = 1; break; }
+        if (!have) { cs_xa_corpus_scan(); break; }
+    }
     for (int i = 0; i < g_csXaCount; i++) {
         if (g_csXa[i].voiceIdx >= 0) continue;
         int x = -1;
@@ -1080,10 +1222,12 @@ static void cs_xa_resolve(void) {
          * globalVolumeSe) with the boot default globalVolumeSe =
          * Q7(1.0)-1 = 127 (sd_call.c:315) -> 83, everything else ->
          * 84. All Q7; Sd_XaVolumeSet(vol,vol) :900-901 -> the SPU
-         * serial-input volume (SdSetSerialVol :1170-1173). The 723/724/
-         * 725-class lines (enum 4819..4821) played 1.68x/2.1x too loud
-         * and clipped the summing bus (the owner's "voices distorted
-         * and clipping"). W112-H twin-carry from the PoC a4fa3f0. */
+         * serial-input volume (SdSetSerialVol :1170-1173). The W2-D
+         * PR's own form switched on the RAW enum and matched nothing
+         * (Harry's Sfx_XaAudio53 = 4149, not 53) — reimplemented on
+         * the engine's own & 0xFFF domain. The 723/724/725-class lines
+         * (enum 4819..4821) played 1.68x/2.1x too loud and clipped
+         * the summing bus (the owner's "voices distorted and clipping"). */
         {
             int xaIdx = g_csXa[i].sfxId & 0xFFF;   /* sd_call.c:830 */
             int volXa = 84;                     /* the default branch     */
@@ -1653,7 +1797,11 @@ static sdl_closedev_t p_CloseAudioDevice;
 /* 44.1 kHz). CALLBACK_NULL polling — no callbacks, no threads.        */
 /* ------------------------------------------------------------------ */
 #if defined(_WIN32)
-#define WO_NBUF 8
+/* W112-H: 16 (was 8) — the in-flight cushion (WO_NBUF-2 headers)
+ * rises 278 ms -> ~650 ms: a single mid-cutscene stall (the synchronous
+ * map-ANM/chara GLB load class) no longer runs the device dry into a
+ * pop; the ring stays a static array (16 x 4 KB = 64 KB, BSS). */
+#define WO_NBUF 16
 #define WO_FRAMES 2048
 static void *g_mmsys = NULL;         /* winmm.dll module handle            */
 static void *g_waveout = NULL;      /* the HWAVEOUT                       */
@@ -1828,14 +1976,26 @@ int sh1_audio_device_open(int rate) {
  * path needs no callback). The winmm path mirrors the law.           */
 void sh1_audio_tick(void) {
     if (g_audiodev && p_GetQueuedAudioSize && p_QueueAudio) {
+        /* W112-H (the starvation cliff): the old form queued at most ONE
+         * 2048-frame (46.4 ms) chunk per render frame — a hard
+         * production ceiling of 44100/2048 = 21.5 fps. Any sustained
+         * frame period above that (a slow box's software render + GDI
+         * present) drained the 150 ms queue to zero: 46 ms of voice,
+         * a gap, 46 ms… — the chopped/garbled "heavily distorted
+         * voices" the owner reported. The loop form refills the whole
+         * deficit in 2048-frame chunks (the mix_frame_at chunk cap —
+         * the W110 accumulator contract), so the production keeps up at
+         * ANY frame rate; the queue law (the 150 ms jitter cushion, the
+         * W104 comment) is unchanged. */
         unsigned have = p_GetQueuedAudioSize(g_audiodev);
         unsigned wantBytes = (unsigned)(g_audioRate * 2 * 0.15);
-        if (have < wantBytes) {
+        while (have + 4096 < wantBytes) {
             short buf[2048];
             int n = (int)((wantBytes - have) / 2);
             if (n > 2048) n = 2048;
             mix_frame_at(buf, n);
             p_QueueAudio(g_audiodev, buf, (unsigned)(n * 2));
+            have = p_GetQueuedAudioSize(g_audiodev);
         }
         return;
     }

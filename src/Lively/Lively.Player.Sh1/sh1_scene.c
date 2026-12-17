@@ -902,15 +902,32 @@ static void sh_watertex_default(void) {
 }
 
 /* standard base64 decode (RFC 4648) — the waterTex EXTRAs carry the
- * 8192-byte 4bpp sheet base64-encoded (the compact verbatim form). */
+ * 8192-byte 4bpp sheet base64-encoded (the compact verbatim form).
+ * W111 (perf): the per-char 64-way LINEAR alphabet scan (the GLBs carry
+ * megabytes of rawTex/audio/ANM base64 per boot, ~64 compares/input char
+ * — the #1 self-time entry of the profile) is replaced by a 256-entry
+ * reverse LUT built ONCE from the same alphabet table. The mapping
+ * char->value is identical by construction (the alphabet's 64 chars are
+ * unique; every other char — including 'A'..'Z' vs 'a'..'z' case look-
+ * alikes and every byte >= 0x80 — maps to -1 = "skip", exactly the old
+ * scan's miss), so the emitted bytes are bit-identical for every input
+ * (the '= break', the group emission, the outMax bound checks and the
+ * 2/3-char tails are the original code, untouched). */
 static int sh_b64_decode(const char *s, unsigned char *out, int outMax) {
     static const char tbl[64] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static signed char lut[256];
+    static int lutInit = 0;
+    if (!lutInit) {
+        memset(lut, -1, sizeof(lut));
+        for (int k = 0; k < 64; k++)
+            lut[(unsigned char)tbl[k]] = (signed char)k;
+        lutInit = 1;
+    }
     int vals[4], nv = 0, n = 0;
     for (const char *p = s; *p; p++) {
         if (*p == '=') break;      /* padding: the pending vals process below */
-        int v = -1;
-        for (int k = 0; k < 64; k++) if (tbl[k] == *p) { v = k; break; }
+        int v = lut[(unsigned char)*p];
         if (v < 0) continue;          /* whitespace/unknown skipped        */
         vals[nv++] = v;
         if (nv == 4) {

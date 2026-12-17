@@ -657,11 +657,39 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
             ddaDudy = (uint32_t)(int32_t)((int64_t)det_ux * 4096 / det) << 12;
             ddaDvdx = (uint32_t)(int32_t)((int64_t)det_vy * 4096 / det) << 12;
             ddaDvdy = (uint32_t)(int32_t)((int64_t)det_vx * 4096 / det) << 12;
+            /* W2-B2 F1: anchor at the CORE VERTEX, DuckStation's own choice
+             * (gpu_sw_backend.cpp:409-447 + the i_group init at :491-500).
+             * The cvtemp network — decode: every branch of the comparison
+             * chain marks the slot holding the x-MINIMUM vertex (v1<=v0 &&
+             * v2<=v1 -> slot 2; v1<=v0 && v2>v1 -> slot 1, v1 is min;
+             * v1>v0 && v2<v0 -> slot 2, v2 is min; else slot 0, v0 is min),
+             * and the y-sort swap network that follows permutes the cvtemp
+             * bits so the FINAL core_vertex = cvtemp>>1 still indexes that
+             * same x-min vertex (verified by tracing the permutations).
+             * Why the anchor matters: the steps are the TRUNCATED s32
+             * quotients (slope error < 1 Q12 unit each); u(x) = u_anchor +
+             * S*(x - x_anchor) is exact from ANY anchor, but the VALUE at
+             * any far vertex differs per anchor by slope_err * lever_arm —
+             * anchoring at V0 (a corner) left the whole triangle's sampling
+             * offset vs the emulator by up to slope_err * full_span (~0.24
+             * texel on a 1000-px span). Anchoring at DuckStation's own
+             * vertex removes the constant offset: with the same truncated
+             * steps and the same +2048 rounding, the Q24 accumulator at
+             * every pixel is now bit-identical (the per-pixel readout here
+             * is exact i64 math + a u32 cast; DuckStation's u32 wrapping
+             * adds/multiplies give the same mod-2^32 value — ring
+             * homomorphism, no inner truncating shifts on either side).  */
+            int core;
+            if (ex[1] <= ex[0]) {
+                if (ex[2] <= ex[1]) core = 2;
+                else                core = 1;
+            } else if (ex[2] < ex[0]) core = 2;
+            else                      core = 0;
             /* UVStepper::Init: (u << 12) + (1 << 11), all << 12 -> Q24 texel */
-            ddaU0 = ((uint32_t)(uint8_t)iu[0] << 24) + (2048u << 12);
-            ddaV0 = ((uint32_t)(uint8_t)iv[0] << 24) + (2048u << 12);
-            ddaX0 = (int64_t)ex[0] * 4096;   /* anchor pos, Q12 engine px   */
-            ddaY0 = (int64_t)ey[0] * 4096;
+            ddaU0 = ((uint32_t)(uint8_t)iu[core] << 24) + (2048u << 12);
+            ddaV0 = ((uint32_t)(uint8_t)iv[core] << 24) + (2048u << 12);
+            ddaX0 = (int64_t)ex[core] * 4096;   /* anchor pos, Q12 engine px */
+            ddaY0 = (int64_t)ey[core] * 4096;
             ddaKX = 4096.0 / (double)engScaleX; /* output px -> Q12 engine px */
             ddaKY = 4096.0 / (double)engScaleY;
             ddaValid = 1;

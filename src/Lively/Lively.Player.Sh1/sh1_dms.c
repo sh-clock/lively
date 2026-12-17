@@ -131,29 +131,162 @@ static void dms_entry_view_init(DmsEntryView *e, const uint8_t *buf, size_t size
     (void)size; (void)isCamera;
 }
 
-/* Load + validate one DMS. Bounds-checked with clean errors (never a
- * crash, never a traceback — the camera_roads.py parse_dms discipline).
- * Every one of the 44 rip files passes: each offset chain closes at
- * exactly EOF (see cutscene_findings.md §2). */
-static int sh1_dms_load(Sh1Dms *d, const char *path) {
-    memset(d, 0, sizeof(*d));
-    snprintf(d->path, sizeof(d->path), "%s", path);
-    FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "cutscene: cannot open %s\n", path); return 0; }
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz < 0x2C) { fclose(f); fprintf(stderr, "cutscene: %s: not a DMS file "
-            "(%ld B < the 44 B header + inline camera entry)\n", path, sz); return 0; }
-    d->buf = (uint8_t *)malloc((size_t)sz);
-    if (!d->buf) { fclose(f); fprintf(stderr, "cutscene: out of memory\n"); return 0; }
-    if (fread(d->buf, 1, (size_t)sz, f) != (size_t)sz) {
-        fclose(f); free(d->buf); d->buf = NULL;
-        fprintf(stderr, "cutscene: %s: short read\n", path); return 0;
+/* ---- W114-R2: the GLB-ONLY source — the DMS bytes + the driver table
+ * from the ROOM GLB's embed (the owner's law, verbatim: "the DMS bytes
+ * into the room GLBs (the room GLB = the only file for its cutscenes —
+ * the law's room half)" + "The DMS cutscene driver tables as GLB
+ * extras"). The loose input/anim .DMS files are the FALLBACK only — the
+ * exact structure of W113's map-ANM law (sh1_anm.c's sh1_anm_player_
+ * map_load_glb: the CHARA GLB's extras.chara.mapAnims[] embed FIRST, the
+ * 3-dir file probe the legacy fallback; here it is the ROOM GLB's
+ * scenes[0].extras.SH1X.cutscenes.<NAME> embed).
+ *
+ * The engine's own load path the embed replaces: Fs_QueueStartRead
+ * (FILE_ANIM_<NAME>_DMS, FS_BUFFER_n) at the driver's boot site (e.g.
+ * src/maps/map0_s00/map0_s00_2.c:109 Fs_QueueStartRead(FILE_ANIM_OPEN_
+ * DMS, FS_BUFFER_16); include/main/file_enum.USA.inc:147 the file index)
+ * then Dms_HeaderFixOffsets (src/bodyprog/chara/dms.c:16) — the PoC
+ * ports the async queue as a synchronous read of the SAME bytes from
+ * the embed (tools/glb_dms_embed.py; each node's .law note carries the
+ * file's own boot-site citation). */
+
+/* the DMS name -> AUTHORED ROOM map — the W93-D law (package_release.
+ * sh's RUN_CUTSCENES derivation, the decomp-proven rule): the DMS's own
+ * camera POSITION extent midpoint -> the 40 m cell (terrain.h
+ * CHUNK_SIZE / world_map.c ConvertHexToS8) + the overlay's dominant
+ * area tag (tools/room_env_table.json) -> the room whose name encodes
+ * the cell (OPEN.DMS -> THRFF03, MapEvent_CutsceneOpening's map0_s00
+ * cell (-1,3); CAFE.DMS -> THR0006; 44 files -> 28 rooms). Build-time
+ * provenance data — the same class as the compiled driver table
+ * (k_dmsTabFiles, generated from tools/room_cutscene_table.json);
+ * tools/tests/dms_glb_test.py re-derives the map at test time and
+ * refuses drift. */
+static const struct { const char *name; const char *room; } k_dmsRoom[] = {
+    { "AMUSE1",  "APU0002"  }, { "PARK",    "APU0002"  },
+    { "AMUSE2",  "APUFFFF"  }, { "AMUSE2B", "APUFFFF"  },
+    { "LOOKAR",  "APUFFFF"  }, { "CHRC",    "ER0000"   },
+    { "SQSU",    "ER0001"   }, { "HSPTL6",  "ER00FC"   },
+    { "KITCHEN1", "ER00FE"  }, { "GARAGE1", "ER0200"   },
+    { "ENDAA",   "ER02FC"   }, { "ENDBA",   "ER02FC"   },
+    { "HALLWAY", "ER02FD"   }, { "POOL1",   "ER0300"   },
+    { "ENDAB",   "ER03FD"   }, { "ENDBB",   "ER03FD"   },
+    { "ENDC",    "ER03FD"   }, { "LAST12",  "ER03FD"   },
+    { "LAST3",   "ER03FD"   }, { "LAST4",   "ER03FD"   },
+    { "LAST5",   "ER03FD"   }, { "HIDDEN1", "ER03FE"   },
+    { "AQRM",    "ER0401"   }, { "AQSH1",   "ER0401"   },
+    { "NURSE2",  "ER04FD"   }, { "NURSE1",  "ERFBFC"   },
+    { "DRIVR",   "ERFEFC"   }, { "SIP",     "ERFF01"   },
+    { "UFO4",    "ERFF01"   }, { "HP1F03",  "HP0202"   },
+    { "HSPTL2",  "HP0202"   }, { "HSPTL3",  "HU0103"   },
+    { "HSPTL4",  "HU0103"   }, { "HSPTL5",  "HU0103"   },
+    { "DWSTWY",  "HU0303"   }, { "UFO3",    "RSRFCFF"  },
+    { "UFO5",    "RSU01FF"  }, { "RSU",     "RSUFF05"  },
+    { "LOCKER",  "SCFE00"   }, { "UFO2",    "SPU03FF"  },
+    { "UFO1",    "SUFFFF"   }, { "CAFE",    "THR0006"  },
+    { "CAFE2",   "THR0006"  }, { "OPEN",    "THRFF03"  },
+};
+
+/* the room-GLB search dirs, first hit wins: the PoC corpus (glbs_all),
+ * the legacy set (glbs), the release package's staging root (input — the
+ * zips stage the authored rooms there, RUN_CUTSCENE's input/THRFF03.
+ * glb), and the CWD. */
+static const char *k_dmsGlbDirs[] = { "glbs_all", "glbs", "input", "." };
+
+/* the base-name law the driver attach + the audio arm share
+ * (sh1_dms_driver_attach / sh1_audio_cutscene_arm): the UPPER-CASED
+ * stem — every path form keys the same cutscene ("OPEN", "open.dms",
+ * "input/anim/OPEN.DMS" and the GLB label "glbs_all/THRFF03.glb/OPEN"). */
+static void dms_base_name(const char *path, char *out, size_t cap) {
+    out[0] = 0;
+    if (!path) return;
+    const char *slash = strrchr(path, '/');
+#ifdef _WIN32
+    { const char *bs = strrchr(path, '\\');
+      if (bs && (!slash || bs > slash)) slash = bs; }
+#endif
+    const char *b = slash ? slash + 1 : path;
+    size_t n = 0;
+    while (b[n] && b[n] != '.' && n < cap - 1) {
+        out[n] = (char)toupper((unsigned char)b[n]);
+        n++;
     }
-    fclose(f);
-    d->size = (size_t)sz;
+    out[n] = 0;
+}
+
+/* the room GLB's embed node for a cutscene name (scenes[0].extras.SH1X.
+ * cutscenes.<NAME>); opens the authored room's GLB (the map row + the
+ * dir probe) and returns the node with the Glb held OPEN for the
+ * caller's string reads (the JValue tree is the Glb's — close after
+ * consuming). NULL = no embed anywhere (the loose file stands). */
+static const JValue *dms_glb_node(const char *name, Glb *g,
+                                  char *glbPathOut, size_t cap) {
+    const char *room = NULL;
+    for (int i = 0; i < (int)(sizeof(k_dmsRoom) / sizeof(k_dmsRoom[0])); i++)
+        if (!strcmp(k_dmsRoom[i].name, name)) {
+            room = k_dmsRoom[i].room;
+            break;
+        }
+    if (!room) return NULL;
+    for (int d = 0; d < (int)(sizeof(k_dmsGlbDirs) / sizeof(k_dmsGlbDirs[0])); d++) {
+        char cand[600];
+        snprintf(cand, sizeof(cand), "%s/%s.glb", k_dmsGlbDirs[d], room);
+        if (!glb_open(g, cand)) continue;
+        const JValue *scenes = jarr(g->json, "scenes");
+        const JValue *scene0 = jat(scenes, 0);
+        const JValue *ex = scene0 ? jget(scene0, "extras") : NULL;
+        const JValue *sh = ex ? jget(ex, "SH1X") : NULL;
+        const JValue *cs = sh ? jget(sh, "cutscenes") : NULL;
+        const JValue *node = cs ? jget(cs, name) : NULL;
+        if (node && node->type == JV_OBJ) {
+            snprintf(glbPathOut, cap, "%s", cand);
+            return node;
+        }
+        glb_close(g);   /* an embed-less/pre-embed GLB — next dir */
+    }
+    return NULL;
+}
+
+/* W114 primary: the embed PROBE for the --cutscene-mode NAME resolver
+ * (sh1_main.c's W95-P4b disk-only probe's GLB fallback — the W114-R2
+ * REMAINS item). TRUE = some staged room GLB carries scenes[0].extras.
+ * SH1X.cutscenes.<NAME> (the authored room per k_dmsRoom), so the caller
+ * may hand the bare NAME to sh1_dms_load — its GLB-first route (the
+ * W114-R2 law) serves the payload with NO loose file on disk. The name
+ * is upper-cased here (the k_dmsRoom keys + the base-name law). */
+static int sh1_dms_glb_has(const char *name) {
+    if (!name || !name[0]) return 0;
+    char up[64];
+    size_t n = 0;
+    for (; name[n] && n < sizeof(up) - 1; n++)
+        up[n] = (char)toupper((unsigned char)name[n]);
+    up[n] = 0;
+    if (n < 1) return 0;
+    Glb g;
+    char glbPath[600];
+    const JValue *node = dms_glb_node(up, &g, glbPath, sizeof(glbPath));
+    if (!node) return 0;
+    glb_close(&g);
+    return 1;
+}
+
+/* the shared parse + validate — the GLB payload and the loose file land
+ * here with the SAME law (the %CAM format gate, the caps, the
+ * bounds-checked offset chains; every refusal is a clean loud message,
+ * never a crash — the camera_roads.py parse_dms discipline). Takes
+ * ownership of buf (frees it on every refusal path). d->path = label. */
+static int sh1_dms_parse_buf(Sh1Dms *d, uint8_t *buf, size_t sz,
+                             const char *label) {
+    memset(d, 0, sizeof(*d));
+    snprintf(d->path, sizeof(d->path), "%s", label);
+    d->buf = buf;
+    d->size = sz;
     const uint8_t *b = d->buf;
+    if (sz < 0x2C) {
+        free(d->buf); d->buf = NULL;
+        fprintf(stderr, "cutscene: %s: not a DMS file (%zu B < the 44 B "
+                "header + inline camera entry)\n", d->path, sz);
+        return 0;
+    }
 
     /* the inline camera entry is tagged "%CAM" (dms.h:36 name[4] — every
      * one of the 44 rip files carries it at 0x1C+4): the cheap format
@@ -166,20 +299,20 @@ static int sh1_dms_load(Sh1Dms *d, const char *path) {
     if (memcmp(camTag, "%CAM", 4) != 0) {
         free(d->buf); d->buf = NULL;
         fprintf(stderr, "cutscene: %s: not a DMS file (the inline camera "
-                "entry tag is '%s', expected \"%%CAM\")\n", path, camTag);
+                "entry tag is '%s', expected \"%%CAM\")\n", d->path, camTag);
         return 0;
     }
     int chrN = b[1], segN = b[2];
     if (chrN > DMS_MAX_CHARAS) {
         free(d->buf); d->buf = NULL;
         fprintf(stderr, "cutscene: %s: %d character entries (cap %d)\n",
-                path, chrN, DMS_MAX_CHARAS);
+                d->path, chrN, DMS_MAX_CHARAS);
         return 0;
     }
     if (segN > DMS_MAX_SEGS) {
         free(d->buf); d->buf = NULL;
         fprintf(stderr, "cutscene: %s: %d segments (cap %d)\n",
-                path, segN, DMS_MAX_SEGS);
+                d->path, segN, DMS_MAX_SEGS);
         return 0;
     }
     uint32_t segOff = b[8] | (b[9] << 8) | ((uint32_t)b[10] << 16) |
@@ -187,7 +320,7 @@ static int sh1_dms_load(Sh1Dms *d, const char *path) {
     if (!dms_fits(segOff, 4u * (size_t)segN, d->size)) {
         free(d->buf); d->buf = NULL;
         fprintf(stderr, "cutscene: %s: %d segments @0x%x overrun the %zu B file\n",
-                path, segN, segOff, d->size);
+                d->path, segN, segOff, d->size);
         return 0;
     }
     uint32_t ceOff = b[24] | (b[25] << 8) | ((uint32_t)b[26] << 16) |
@@ -195,7 +328,7 @@ static int sh1_dms_load(Sh1Dms *d, const char *path) {
     if (!dms_fits(ceOff, 16u * (size_t)chrN, d->size)) {
         free(d->buf); d->buf = NULL;
         fprintf(stderr, "cutscene: %s: %d character entries @0x%x overrun the "
-                "%zu B file\n", path, chrN, ceOff, d->size);
+                "%zu B file\n", d->path, chrN, ceOff, d->size);
         return 0;
     }
     for (int i = 0; i < 3; i++)
@@ -230,13 +363,13 @@ static int sh1_dms_load(Sh1Dms *d, const char *path) {
              * make the kf_idx_get clamp produce -1 and read BEFORE kfOff. */
             free(d->buf); d->buf = NULL;
             fprintf(stderr, "cutscene: %s: entry '%s' has %d keyframes "
-                    "(corpus min is 1)\n", path, e->name, e->keyframeCount);
+                    "(corpus min is 1)\n", d->path, e->name, e->keyframeCount);
             return 0;
         }
         if (!dms_fits(e->holdOff, 6u * (size_t)e->holdRangeCount, d->size)) {
             free(d->buf); d->buf = NULL;
             fprintf(stderr, "cutscene: %s: entry '%s' hold ranges @0x%x overrun "
-                    "the %zu B file\n", path, e->name, e->holdOff, d->size);
+                    "the %zu B file\n", d->path, e->name, e->holdOff, d->size);
             return 0;
         }
         int kfSz = (i == 0) ? 16 : 12;   /* [0] is the camera (16 B kf) */
@@ -244,7 +377,7 @@ static int sh1_dms_load(Sh1Dms *d, const char *path) {
                       d->size)) {
             free(d->buf); d->buf = NULL;
             fprintf(stderr, "cutscene: %s: entry '%s' keyframes @0x%x overrun "
-                    "the %zu B file\n", path, e->name, e->kfOff, d->size);
+                    "the %zu B file\n", d->path, e->name, e->kfOff, d->size);
             return 0;
         }
     }
@@ -260,6 +393,93 @@ static int sh1_dms_load(Sh1Dms *d, const char *path) {
                d->charas[i].keyframeCount, d->charas[i].holdRangeCount);
     printf("\n");
     return 1;
+}
+
+/* W114-R2: the GLB-FIRST load — the byte-exact payload from the authored
+ * room's GLB embed. Returns 1 with d parsed; 0 = no embed (or an embed
+ * that failed validation — the loud note, then the loose file fallback). */
+static int sh1_dms_load_glb(Sh1Dms *d, const char *name) {
+    if (!name || !name[0]) return 0;
+    Glb g;
+    char glbPath[600];
+    const JValue *node = dms_glb_node(name, &g, glbPath, sizeof glbPath);
+    if (!node) return 0;   /* no embed — the loose file stands */
+    int ok = 0;
+    const char *b64 = jstr(node, "dmsBytes", NULL);
+    int need = jint(node, "dmsSize", -1);
+    if (!b64 || !b64[0]) {
+        fprintf(stderr, "[cutscene] %s: the room GLB %s embed carries no "
+                "dmsBytes — the loose file fallback stands\n", name, glbPath);
+    } else if (need < 0x2C) {
+        fprintf(stderr, "[cutscene] %s: the room GLB %s embed dmsSize %d is "
+                "not a DMS (the embed is INVALID) — the loose file "
+                "fallback stands\n", name, glbPath, need);
+    } else {
+        uint8_t *raw = (uint8_t *)malloc((size_t)need);
+        if (!raw) {
+            fprintf(stderr, "cutscene: out of memory\n");
+        } else {
+            int nb = sh_b64_decode(b64, raw, need);
+            if (nb != need) {
+                free(raw);
+                fprintf(stderr, "[cutscene] %s: the room GLB %s embed "
+                        "dmsBytes decodes to %d B (dmsSize %d) — the embed "
+                        "is INVALID, the loose file fallback stands\n",
+                        name, glbPath, nb, need);
+            } else {
+                /* the label: the room GLB path + the NAME — the base-name
+                 * law (dms_base_name / the driver attach / the audio arm)
+                 * keys "OPEN" off it, and the ".glb/" form routes the
+                 * driver attach's own GLB-first read. 672 = the glbPath
+                 * cap (600) + '/' + the name cap (63) + the NUL (8 slack
+                 * for the 512-bounded d->path copy below). */
+                char label[672];
+                snprintf(label, sizeof(label), "%s/%s", glbPath, name);
+                ok = sh1_dms_parse_buf(d, raw, (size_t)nb, label);
+                if (ok)
+                    printf("[cutscene] %s: served from the ROOM GLB embed "
+                           "(scenes[0].extras.SH1X.cutscenes.%s: %d B, "
+                           "dmsSha256-verified at embed time) — the law's "
+                           "room half (W114-R2)\n", name, name, nb);
+            }
+        }
+    }
+    glb_close(&g);
+    return ok;
+}
+
+/* Load + validate one DMS. Bounds-checked with clean errors (never a
+ * crash, never a traceback — the camera_roads.py parse_dms discipline).
+ * Every one of the 44 rip files passes: each offset chain closes at
+ * exactly EOF (see cutscene_findings.md §2). W114-R2 (the owner's law):
+ * the ROOM GLB's embed FIRST — the room GLB = the only file for its
+ * cutscenes; the loose input/anim file is the fallback (the W113
+ * map-ANM law's structure, mirrored). */
+static int sh1_dms_load(Sh1Dms *d, const char *path) {
+    char base[64];
+    dms_base_name(path, base, sizeof(base));
+    if (base[0] && sh1_dms_load_glb(d, base))
+        return 1;
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "cutscene: cannot open %s (the room GLB embed for "
+                "'%s' was not found either — the authored room's GLB was "
+                "probed in glbs_all/glbs/input/.)\n", path, base);
+        return 0;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0x2C) { fclose(f); fprintf(stderr, "cutscene: %s: not a DMS file "
+            "(%ld B < the 44 B header + inline camera entry)\n", path, sz); return 0; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(f); fprintf(stderr, "cutscene: out of memory\n"); return 0; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        fclose(f); free(buf);
+        fprintf(stderr, "cutscene: %s: short read\n", path); return 0;
+    }
+    fclose(f);
+    return sh1_dms_parse_buf(d, buf, (size_t)sz, path);
 }
 
 static void sh1_dms_free(Sh1Dms *d) {
@@ -446,6 +666,12 @@ static int dms_character_transform_get(int32_t posQ12[3], int32_t rotQ12[3],
  * per-step rates 10x/8x/5x/4x/1x being state-machine constants. The PoC
  * exposes the rate directly (--cutscene-rate); the timer stays the engine's
  * own Q19.12 playback-frame counter. */
+/* W114-R2: the generated driver table is included HERE (BEFORE the
+ * player struct — the player's GLB-side schedule fields below use the
+ * table row types Sh1DmsTabRow/Sh1DmsTabAnim); the table's own W101/W102
+ * documentation block sits at its original site further below. */
+#include "sh1_dms_dr_tab.h"
+
 /* W96: forward — the driver script type (defined below, after the
  * player; the player carries a const pointer to it) */
 typedef struct Sh1DmsDriver Sh1DmsDriver;
@@ -478,6 +704,18 @@ typedef struct Sh1DmsPlayer {
     int      drvPhase;
     double   phaseWait;
     Sh1MapMsg msg;
+    /* W114-R2: the GLB-EMBEDDED driver table — the room GLB's own
+     * cutscenes.<NAME>.driver rows (the GLB-FIRST source; malloc'd at the
+     * attach, freed at the next). NULL/0 = no embed (the compiled
+     * k_dmsTabFiles fallback stands). glbRow = the cursor (tabRow's
+     * twin). */
+    Sh1DmsTabRow  *glbRows;
+    int            glbRowCount;
+    Sh1DmsTabAnim *glbAnims;
+    int            glbAnimCount;
+    char           glbMapAnmName[24];
+    int32_t        glbMapAnmBaseKf;
+    int            glbRow;
 } Sh1DmsPlayer;
 
 /* the singleton --cutscene player (sh1_main.c boots it; the LiveApp copies
@@ -498,6 +736,18 @@ static void sh1_dms_player_init(Sh1DmsPlayer *p, double rate) {
     p->drvPhase = 0;
     p->phaseWait = 0.0;
     memset(&p->msg, 0, sizeof(p->msg));
+    /* W114-R2: the GLB tab arrays are the ATTACH's — freed HERE too (a
+     * re-init without a fresh attach must not leak the prior embed's
+     * rows), then NULL so a never-attached player cannot free garbage */
+    free(p->glbRows);
+    free(p->glbAnims);
+    p->glbRows = NULL;
+    p->glbRowCount = 0;
+    p->glbAnims = NULL;
+    p->glbAnimCount = 0;
+    p->glbMapAnmName[0] = 0;
+    p->glbMapAnmBaseKf = 0;
+    p->glbRow = 0;
     sh1_mapmsg_clear();
     p->rateQ12 = (int32_t)(rate * (double)(1 << DMS_Q12_SHIFT));
     if (p->rateQ12 < 1) p->rateQ12 = 1;    /* 0 would freeze the cutscene */
@@ -600,7 +850,9 @@ typedef struct Sh1DmsDriver {
  * APIs below grew the table branch only. status -1 = UNRESOLVED (the
  * map's g_MapHeaderTable_38 unreconstructed in the decomp — the
  * engine's own no-row-matching write-nothing law). */
-#include "sh1_dms_dr_tab.h"
+/* (the #include itself moved ABOVE the player struct — W114-R2: the
+ * player's GLB-side schedule fields use the row types. The generated
+ * tables below this point are unchanged.) */
 
 /* the OPEN.DMS script (MapEvent_CutsceneOpening, VERBATIM rows) */
 static const Sh1DmsDriverRate s_openRates[] = {
@@ -630,6 +882,136 @@ static const Sh1DmsDriver s_openDriver = {
     s_openMsg19, 1.5, 1.0,
 };
 
+/* ---- W114-R2: the GLB-EMBEDDED driver table (the attach's GLB source) --
+ * The room GLB's cutscenes.<NAME>.driver node carries the SAME rows the
+ * gen_cutscene_drivers output compiles in (rows/anims/mapAnm — see the
+ * embed tool's DRIVER_LAW note); the player walks them with the IDENTICAL
+ * law of the compiled branch (floor clamp-up / advance / cap / the
+ * autoAdvance on the NEXT tick / the latch; the last row's cap = the
+ * driver's own exit, the A1-F1 law). */
+
+/* the GLB label split — the GLB-first load writes d->path as
+ * "<roomglbpath>/<NAME>"; this recovers the room GLB path (the prefix
+ * before the last '/' ends in .glb). 0 = a plain path (a loose-loaded
+ * file: no GLB driver to read; the compiled fallback stands). */
+static int dms_glb_label_split(const char *path, char *glbOut, size_t cap) {
+    if (!path) return 0;
+    const char *slash = strrchr(path, '/');
+#ifdef _WIN32
+    { const char *bs = strrchr(path, '\\');
+      if (bs && (!slash || bs > slash)) slash = bs; }
+#endif
+    if (!slash || slash == path) return 0;
+    size_t n = (size_t)(slash - path);
+    if (n < 5 || n >= cap) return 0;
+    /* the .glb suffix test, case-insensitive (no <strings.h> in the
+     * unity build's platform layer — the local compare) */
+    {
+        const char *e = path + n - 4;
+        char a[5];
+        for (int i = 0; i < 4; i++) a[i] = (char)toupper((unsigned char)e[i]);
+        if (memcmp(a, ".GLB", 4) != 0) return 0;
+    }
+    memcpy(glbOut, path, n);
+    glbOut[n] = 0;
+    return 1;
+}
+
+/* the prior attach's GLB rows (every attach re-derives; the player init
+ * frees them too for the disarm path) */
+static void sh1_dms_glb_tab_free(Sh1DmsPlayer *p) {
+    free(p->glbRows);
+    free(p->glbAnims);
+    p->glbRows = NULL;
+    p->glbRowCount = 0;
+    p->glbAnims = NULL;
+    p->glbAnimCount = 0;
+    p->glbMapAnmName[0] = 0;
+    p->glbMapAnmBaseKf = 0;
+    p->glbRow = 0;
+}
+
+/* the loader: the room GLB's cutscenes.<NAME>.driver -> the player's GLB
+ * schedule. 1 = attached (p->glb* malloc'd); 0 = no driver node / a
+ * refused payload (the compiled k_dmsTabFiles fallback stands). */
+static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
+                                const char *name) {
+    Glb g;
+    if (!glb_open(&g, glbPath)) return 0;
+    const JValue *scenes = jarr(g.json, "scenes");
+    const JValue *scene0 = jat(scenes, 0);
+    const JValue *ex = scene0 ? jget(scene0, "extras") : NULL;
+    const JValue *sh = ex ? jget(ex, "SH1X") : NULL;
+    const JValue *cs = sh ? jget(sh, "cutscenes") : NULL;
+    const JValue *node = cs ? jget(cs, name) : NULL;
+    const JValue *drv = node ? jget(node, "driver") : NULL;
+    int ok = 0;
+    if (drv && drv->type == JV_OBJ) {
+        const JValue *rowsJ = jarr(drv, "rows");
+        const JValue *animJ = jarr(drv, "anims");
+        int nRows = jcount(rowsJ), nAnim = jcount(animJ);
+        /* the defensive caps: the compiled tables carry <= 30 timer laws
+         * and <= ~20 anim rows per file; a hostile JSON chunk can declare
+         * millions — refuse (the compiled fallback stands), never a huge
+         * malloc or a long walk. An EMPTY rows[] (the not-yet-extracted
+         * files: HIDDEN1/KITCHEN1/LAST12) also refuses here — the file's
+         * own compiled table entry does not exist either (the fallback
+         * law covers both sides identically). */
+        if (nRows >= 1 && nRows <= 1024 && nAnim <= 1024) {
+            Sh1DmsTabRow *rows = (Sh1DmsTabRow *)malloc(
+                sizeof(Sh1DmsTabRow) * (size_t)nRows);
+            Sh1DmsTabAnim *anims = NULL;
+            if (nAnim > 0)
+                anims = (Sh1DmsTabAnim *)malloc(
+                    sizeof(Sh1DmsTabAnim) * (size_t)nAnim);
+            if (rows && (!nAnim || anims)) {
+                for (int i = 0; i < nRows; i++) {
+                    const JValue *r = jat(rowsJ, i);
+                    rows[i].fromQ12 = jint(r, "fromQ12", 0);
+                    rows[i].rateQ12 = jint(r, "rateQ12", 0);
+                    rows[i].capQ12 = jint(r, "capQ12", -1);
+                    /* W117: the per-row law modifiers (absent on every
+                     * shipped embed — the defaults keep the legacy law) */
+                    rows[i].exitQ12 = jint(r, "exitQ12", -1);
+                    rows[i].noClamp = (uint8_t)jint(r, "noClamp", 0);
+                }
+                for (int i = 0; i < nAnim; i++) {
+                    const JValue *a = jat(animJ, i);
+                    anims[i].atQ12 = jint(a, "atQ12", 0);
+                    anims[i].status = jint(a, "status", -1);
+                }
+                const JValue *ma = jget(drv, "mapAnm");
+                const char *mn = (ma && ma->type == JV_OBJ)
+                                 ? jstr(ma, "name", NULL) : NULL;
+                int32_t base = (ma && ma->type == JV_OBJ)
+                               ? (int32_t)jint(ma, "baseKf", 676) : 676;
+                sh1_dms_glb_tab_free(p);
+                p->glbRows = rows;
+                p->glbRowCount = nRows;
+                p->glbAnims = anims;
+                p->glbAnimCount = nAnim;
+                if (mn && mn[0]) {
+                    snprintf(p->glbMapAnmName, sizeof(p->glbMapAnmName),
+                             "%s", mn);
+                    p->glbMapAnmBaseKf = base;
+                }
+                p->glbRow = 0;
+                ok = 1;
+                printf("[cutscene] driver table from the ROOM GLB embed "
+                       "(%s: %d row(s), %d anim row(s)%s) — the GLB-first "
+                       "law (W114-R2; the compiled table is the fallback)\n",
+                       name, nRows, nAnim,
+                       p->glbMapAnmName[0] ? ", mapAnm" : "");
+            } else {
+                free(rows);
+                free(anims);
+            }
+        }
+    }
+    glb_close(&g);
+    return ok;
+}
+
 /* the driver-table attach: keyed by the file's upper-cased base name
  * ("OPEN.DMS" matches "input/anim/OPEN.DMS" and "open.dms") — PUBLIC:
  * the arm (cutscene_arm_loaded, sh1_main.c) calls it right after
@@ -637,24 +1019,32 @@ static const Sh1DmsDriver s_openDriver = {
 void sh1_dms_driver_attach(Sh1DmsPlayer *p) {
     p->driver = NULL;
     p->driverRow = 0;
+    p->tabIdx = -1;
+    p->tabRow = 0;
+    /* W114-R2: every attach re-derives the GLB tab — free the prior
+     * embed's rows first (the arrays are this attach's) */
+    sh1_dms_glb_tab_free(p);
     if (!p->dms.path[0]) return;
     char base[64];
-    const char *slash = strrchr(p->dms.path, '/');
-    /* V51 B-F3: the W108 both-separator companion (sh1_main.c:289-292) —
-     * a Windows backslash DMS path must split the same way '/' does. */
-#ifdef _WIN32
-    { const char *bs = strrchr(p->dms.path, '\\'); if (bs && (!slash || bs > slash)) slash = bs; }
-#endif
-    const char *b = slash ? slash + 1 : p->dms.path;
-    size_t n = 0;
-    while (b[n] && b[n] != '.' && n < sizeof(base) - 1) {
-        base[n] = (char)toupper((unsigned char)b[n]);
-        n++;
-    }
-    base[n] = 0;
+    dms_base_name(p->dms.path, base, sizeof(base));
     if (!strcmp(base, "OPEN")) {
         p->driver = &s_openDriver;
         return;
+    }
+    /* W114-R2: the GLB-FIRST table — the room GLB's OWN embedded driver
+     * rows (the owner's law: "The DMS cutscene driver tables as GLB
+     * extras"). The GLB-first load labels the DMS
+     * "<roomglbpath>/<NAME>"; that label routes here. OPEN keeps its
+     * compiled FULL driver above (the W99 map-message sub-machine + the
+     * terminal holds are the driver's own CODE, not table data — the
+     * player's richer port; the GLB's OPEN rows serve a fresh consumer
+     * with the same rate law). The compiled k_dmsTabFiles scan below is
+     * the fallback (a loose-loaded file / an embed-less GLB). */
+    {
+        char glbPath[600];
+        if (dms_glb_label_split(p->dms.path, glbPath, sizeof glbPath) &&
+            sh1_dms_glb_tab_load(p, glbPath, base))
+            return;
     }
     /* W101: the generated table — the file's OWN decomp-proven rate
      * schedule drives the generic walk in sh1_dms_player_step (the
@@ -694,6 +1084,16 @@ static int sh1_dms_driver_row(const Sh1DmsPlayer *p, int32_t timerQ12) {
  * write @23) does not displace the earlier row's standing status. */
 int sh1_dms_driver_anim_state(const Sh1DmsPlayer *p, int32_t timerQ12) {
     if (!p->driver) {
+        /* W114-R2: the GLB-EMBEDDED anim rows FIRST (the same last-row-
+         * wins law; the -1 UNRESOLVED filter identical). */
+        if (p->glbAnims && p->glbAnimCount > 0) {
+            int state = -1;
+            for (int i = 0; i < p->glbAnimCount; i++)
+                if (timerQ12 >= p->glbAnims[i].atQ12 &&
+                    p->glbAnims[i].status >= 0)
+                    state = i;
+            return state;
+        }
         if (p->tabIdx >= 0 && k_dmsTabFiles[p->tabIdx].animCount > 0) {
             const Sh1DmsTabFile *tf = &k_dmsTabFiles[p->tabIdx];
             int state = -1;
@@ -717,6 +1117,12 @@ int sh1_dms_driver_anim_state(const Sh1DmsPlayer *p, int32_t timerQ12) {
  * write-nothing law). */
 int sh1_dms_driver_anim_status(const Sh1DmsPlayer *p, int row) {
     if (!p->driver) {
+        /* W114-R2: the GLB row's status FIRST (the same -1 = UNRESOLVED
+         * skip law — sh1_anm_player_set_status guards it). */
+        if (p->glbAnims && p->glbAnimCount > 0) {
+            if (row < 0 || row >= p->glbAnimCount) return -1;
+            return p->glbAnims[row].status;
+        }
         if (p->tabIdx >= 0) {
             const Sh1DmsTabFile *tf = &k_dmsTabFiles[p->tabIdx];
             if (row < 0 || row >= tf->animCount) return -1;
@@ -735,6 +1141,11 @@ int sh1_dms_driver_anim_status(const Sh1DmsPlayer *p, int row) {
  * statuses are >= the map range 76; NULL = base-only statuses). */
 const char *sh1_dms_driver_map_anm(const Sh1DmsPlayer *p, int *baseKf) {
     if (!p->driver) {
+        /* W114-R2: the GLB driver's own map-ANM name/base FIRST. */
+        if (p->glbMapAnmName[0]) {
+            if (baseKf) *baseKf = p->glbMapAnmBaseKf;
+            return p->glbMapAnmName;
+        }
         if (p->tabIdx >= 0) {
             const Sh1DmsTabFile *tf = &k_dmsTabFiles[p->tabIdx];
             if (!tf->mapAnmName) { if (baseKf) *baseKf = 0; return NULL; }
@@ -816,6 +1227,42 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
          * fires from the phase walk. */
         dEnd = p->driver->rates[p->driver->rateCount - 1].capQ12;
         if (dEnd > end) dEnd = end;
+    } else if (p->glbRows) {
+        /* W114-R2: the GLB-EMBEDDED table schedule — the room GLB's own
+         * rows walked with the IDENTICAL law of the compiled branch
+         * below (the same source data, the same Event_CutsceneTimerAdvance
+         * + inline MIN/add idioms; the cursor is glbRow, the rate ladder
+         * scale applies the same, and the LAST row's cap is the exit). */
+        if (p->glbRow >= p->glbRowCount) p->glbRow = p->glbRowCount - 1;
+        const Sh1DmsTabRow *grows = p->glbRows;
+        const Sh1DmsTabRow *r = &grows[p->glbRow];
+        if (p->timerQ12 < r->fromQ12) {
+            p->timerQ12 = r->fromQ12;           /* the floor clamp-up */
+        } else {
+            int32_t trate = DMS_Q12_MULT_PRECISE(r->rateQ12, p->rateScaleQ12);
+            p->timerQ12 += DMS_Q12_MULT_PRECISE(dtQ12, trate);
+            /* W117: the row's own transition value + clamp law —
+             * exitQ12 >= 0 is a WaitTimer early exit (the row advances
+             * when the timer crosses it, UNCLAMPED — the engine's
+             * concurrent-wait law, e.g. NURSE2 case 9's 0.3 s); noClamp
+             * is the engine's clampToEnd=false (the timer passes
+             * THROUGH the cap, Event_CutsceneTimerAdvance.h:36-41). */
+            int32_t exitAt = (r->exitQ12 >= 0 && r->exitQ12 < r->capQ12)
+                             ? r->exitQ12 : r->capQ12;
+            if (p->timerQ12 > exitAt) {
+                if (exitAt == r->capQ12 && !r->noClamp)
+                    p->timerQ12 = r->capQ12;    /* clampToEnd: the cap write */
+                if (p->glbRow + 1 < p->glbRowCount) {
+                    p->glbRow++;   /* the autoAdvance; the next row's floor
+                                     clamps on its OWN next tick (W112-C) */
+                } else {
+                    p->glbRow = p->glbRowCount - 1;  /* the latch holds */
+                }
+            }
+        }
+        dEnd = grows[p->glbRowCount - 1].capQ12;
+        if (dEnd > end) dEnd = end;
+        tabWalk = 1;
     } else if (p->tabIdx >= 0) {
         /* W101: the generated table schedule — the file's OWN decomp-
          * proven rows (room_cutscene_table.json's rates, one row per
@@ -849,17 +1296,28 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
         } else {
             int32_t trate = DMS_Q12_MULT_PRECISE(r->rateQ12, p->rateScaleQ12);
             p->timerQ12 += DMS_Q12_MULT_PRECISE(dtQ12, trate);
-            if (p->timerQ12 > r->capQ12) {
-                p->timerQ12 = r->capQ12;
+            /* W117: exitQ12/noClamp — the GLB branch's own comment (the
+             * WaitTimer early exit + the engine's clampToEnd=false). */
+            int32_t exitAt = (r->exitQ12 >= 0 && r->exitQ12 < r->capQ12)
+                             ? r->exitQ12 : r->capQ12;
+            if (p->timerQ12 > exitAt) {
+                if (exitAt == r->capQ12 && !r->noClamp)
+                    p->timerQ12 = r->capQ12;    /* clampToEnd: the cap write */
                 if (p->tabRow + 1 < tf->count) {
                     p->tabRow++;
-                    /* the engine NEVER rewinds on the step advance —
-                     * the next row's own floor clamp-up (the tick
-                     * AFTER this one) is the only jump; a next row
-                     * whose cap < the held timer clamps on its first
-                     * advance tick (the engine's instant camera CUT) */
-                    if (rows[p->tabRow].fromQ12 > p->timerQ12)
-                        p->timerQ12 = rows[p->tabRow].fromQ12;
+                    /* W112-C: the next row's floor clamp-up happens on
+                     * the NEXT tick, NOT here — the engine's own law
+                     * (Event_CutsceneTimerAdvance.h: the capping call
+                     * only clamps + increments the state STEP; the NEXT
+                     * row's own call runs its `if (timer < startTime)
+                     * { timer = startTime; return; }` on the NEXT
+                     * frame). The old immediate clamp-up here applied
+                     * the next row's floor ONE TICK EARLY — every row
+                     * gap (NURSE2's 43->44, 59->60, 76->77, 100->101,
+                     * including the 4.15 m camera cut at 100->101)
+                     * fired a tick ahead of the engine. A next row whose
+                     * cap < the held timer still clamps on its own
+                     * first advance tick (the instant CUT, unchanged) */
                 } else {
                     p->tabRow = tf->count - 1;  /* the latch holds */
                 }
@@ -1003,6 +1461,19 @@ double sh1_dms_player_wall_total(const Sh1DmsPlayer *p) {
                                    p->driver->rates[i].fromQ12) / 4096.0;
             double r    = (double)p->driver->rates[i].rateQ12 / 4096.0;
             t += (r > 0.0) ? span / r : 0.0;
+        }
+        return t;
+    }
+    if (p->glbRows) {
+        /* W114-R2: the GLB-embedded schedule's own sum (the same law as
+         * the compiled branch below — the wall total of the rows
+         * actually played) */
+        double t = 0.0;
+        for (int i = 0; i < p->glbRowCount; i++) {
+            const Sh1DmsTabRow *r = &p->glbRows[i];
+            double span = (double)(r->capQ12 - r->fromQ12) / 4096.0;
+            double rr   = (double)r->rateQ12 / 4096.0;
+            t += (rr > 0.0) ? span / rr : 0.0;
         }
         return t;
     }

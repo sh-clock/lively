@@ -113,21 +113,163 @@ void sh1_cutscene_light_restore(void) {
  *  domain func_8003F4DC consumes (the "Q12-angle Custom-branch aim" —
  *  the angle-distinction beam, sh_light_dir_from_rot). The engine frame is
  *  Y-down Q12 meters; the userLight carrier is glTF (x, -y, -z) meters
- *  and degrees. */
+ *  and degrees.
+ *
+ * W114 (TASK-2): the per-driver LIGH WINDOW table — the decomp sweep of
+ * EVERY map-overlay driver that takes over the cutscene light (every
+ * Dms_CharacterTransformGet(&g_SysWork.lightPosition, ..., "LIGHT") site
+ * across the src/maps tree — 17 sites, NURSE2's twin overlays counted
+ * once): each driver writes the light ONLY inside its own case block's
+ * timer window, and the LIGH-carrying DMS files whose drivers NEVER
+ * sample the light must NOT arm at all (the old whole-window default
+ * armed them for the whole playback). 26 rip DMS files carry a LIGH
+ * entry; 18 of them have a driver that writes the light — the windows
+ * below, verbatim rows; the other 8 (NURSE1, KITCHEN1, LOOKAR, ENDAA,
+ * ENDBA, ENDBB, ENDAB, ENDC) never arm (their drivers set only
+ * lightIntensity constants, never lightPosition from the DMS — e.g.
+ * LOOKAR's func_800E558C, map6_s04_2.c:3254+, only lightIntensity). */
+typedef struct {
+    int lo, hi;             /* ONE verbatim window (timer rows) */
+} Sh1CutLightRange;
+typedef struct {
+    const char *dms;
+    Sh1CutLightRange win[3];
+    int nWin;               /* 1..3 driver phases */
+} Sh1CutLightWin;
+#define SH1_CUTLIGH_HI_INF 0x7FFFFFFF   /* the driver guard has no upper bound */
+static const Sh1CutLightWin s_cutLightWins[] = {
+    /* NURSE2 (the Lisa death cutscene, BOTH overlays):
+     * case 5 rows 60..76 (map7_s01_2.c:449 Event_CutsceneTimerAdvance
+     * (Q12(10), Q12(60), Q12(76)) + the LIGHT/L_INT writes :450-454);
+     * the twin map7_s02_2.c:585-601 (case 5 the same window).  Case 6
+     * (row 77) restores: LensFlare_LensFlareEnable + Game_Flashlight-
+     * AttribsSet + lightIntensity Q12(0.8) (map7_s01_2.c:457-463). */
+    { "NURSE2", { { 60, 76 } }, 1 },
+    /* AQRM: phase 2's tail only — map4_s01_2.c:1097-1103's write block
+     * gated `if (g_SysWork.sysStateSteps[0] >= 21)`; case 21 sets
+     * g_Cutscene_Timer3 = Q12(217.0f) (:1013) and steps 25/26 run rows
+     * 217..259 (:1034/:1038).  Phase 1 (func_800D2F74, rows 0..93) and
+     * steps < 21 keep the driver's FIXED light (:1009-1010/:1074 the
+     * Math_Vector3Set/Math_SetSVectorFast forms), never the DMS LIGH. */
+    { "AQRM", { { 217, 259 } }, 1 },
+    /* PARK: three driver phases over the one DMS — phase 1
+     * func_800E1D50 rows 0..19 (case 0 sets timer Q12(0.0f) :1947,
+     * case 2 advance 0->19 :1981, the guard `g_Cutscene_Timer >=
+     * Q12(0.0f)` :2001-2013); phase 2 func_800E219C rows 21..95 (case 0
+     * sets timer Q12(21.0f) :2035, case 2 rows 21..68 :2049, case 4
+     * 69..80 :2058, case 7 81..95 :2072 — the whole phase rides the
+     * same `>= Q12(0.0f)` guard :2119-2141, so the light drives through
+     * row 95, the phase's fade-out tail included; the default sets
+     * NO_VALUE :2080); phase 3 MapEvent_CutsceneCybilDeath rows 96..195
+     * (case 0 sets timer Q12(96.0f) :2320, case 4 96..131 :2345, case 7
+     * 131..195 :2371; the guard is the STRICT `g_Cutscene_Timer >
+     * Q12(96.0f)` :2402-2424 — the writes run from row 96.0x, so the
+     * integer-floor window is 96, one frame past the case-0 boot).  Each
+     * phase's default case restores the intensity (1.0, :2287/:2396). */
+    { "PARK", { { 0, 19 }, { 21, 95 }, { 96, 195 } }, 3 },
+    /* the whole-timeline drivers — the engine's own guard is
+     * `g_Cutscene_Timer >= Q12(0.0f)` (no upper bound; the write runs
+     * every driver tick until the driver returns):
+     *   HIDDEN1 map7_s02_2.c:2064-2080 (arm :1841-1846, 0.6)
+     *   HALLWAY map7_s02_2.c:2236-2253 (arm :2131-2135, 0.8)
+     *   DWSTWY  map3_s02_2.c:376-392 (its own D_800D1FEC timer; arm
+     *          :323-327, 0.7)
+     *   AQSH1   map4_s01_2.c:654-668 (the whole g_Cutscene_Timer0 span)
+     *   HSPTL5  map4_s04_2.c:654-670
+     *   POOL1   map5_s02_2.c:832-850 (MapEvent_KaufmannBarFightCutscene)
+     *   GARAGE1 map5_s03_2.c:590-606
+     *   SIP     map6_s01_2.c:588-602 (the LIGHT/L_INT writes are NOT
+     *          flag-gated — only the SIBYL/DARIA chara transforms are)
+     *   AMUSE2/AMUSE2B map6_s04_2.c:3204-3217 (func_800E3EF4, both
+     *          files' own runs) */
+    { "HIDDEN1", { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "HALLWAY", { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "DWSTWY",  { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "AQSH1",   { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "HSPTL5",  { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "POOL1",   { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "GARAGE1", { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "SIP",     { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "AMUSE2",  { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "AMUSE2B", { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    /* AMUSE1: the whole timeline past the boot frame — the guard is
+     * `if (g_Cutscene_Timer > Q12(0.0f))` (map6_s04_2.c:2700-2715;
+     * case 0 sets timer 0 :2463, case 2 advances 0->24 :2492 — the
+     * writes run from row 0.0x, so the integer-floor window is 0, one
+     * frame past the boot tick itself). */
+    { "AMUSE1",  { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    /* the FINALE chain: LAST12 -> LAST3 -> LAST4 -> LAST5 ride ONE
+     * shared per-frame updater — Map_CutsceneObjectsUpdate
+     * (map7_s03_3.c:5187-5250, the single guard `g_Cutscene_Timer >=
+     * Q12(0.0f)`, the light sampled from the ACTIVE DMS via
+     * D_800ED230[D_800F4806]) called at the driver tail (:5525 by
+     * func_800E3390, the chain driver that boots LAST12 :5307 then
+     * LAST3 :5390, LAST4 :5398, LAST5 :5435).  The light drives for the
+     * whole timeline of every chain leg. */
+    { "LAST12",  { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "LAST3",   { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "LAST4",   { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "LAST5",   { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+};
+
+/* the window table lookup: the DMS's upper-cased base name.  NULL = the
+ * file's driver NEVER writes the DMS light (NURSE1, KITCHEN1, LOOKAR,
+ * ENDAA, ENDBA, ENDBB, ENDAB, ENDC — the decomp sweep found no LIGHT
+ * write in their drivers) — never arm. */
+static void cutlight_base_name(const char *path, char *out, size_t cap)
+{
+    out[0] = 0;
+    if (!path) return;
+    const char *slash = strrchr(path, '/');
+#ifdef _WIN32
+    { const char *bs = strrchr(path, '\\');
+      if (bs && (!slash || bs > slash)) slash = bs; }
+#endif
+    const char *b = slash ? slash + 1 : path;
+    size_t n = 0;
+    while (b[n] && b[n] != '.' && n < cap - 1) {
+        out[n] = (char)toupper((unsigned char)b[n]);
+        n++;
+    }
+    out[n] = 0;
+}
+static const Sh1CutLightWin *cutlight_win_for(const char *dmsPath)
+{
+    if (!dmsPath || !dmsPath[0]) return NULL;
+    char base[64];
+    cutlight_base_name(dmsPath, base, sizeof(base));
+    for (int i = 0; i < (int)(sizeof(s_cutLightWins) /
+                               sizeof(s_cutLightWins[0])); i++)
+        if (!strcmp(base, s_cutLightWins[i].dms))
+            return &s_cutLightWins[i];
+    return NULL;
+}
+
+/* W114: the light trace — the FOGPOC_LIGHTTRACE harness (the FOGPOC_
+ * CUTTRACE precedent): the arm / window-exit / restore transitions and
+ * the never-armed verdicts, one line each (the per-tick spam would be
+ * thousands of lines; the transitions are the test surface). */
+static int cutlight_trace_on(void) {
+    const char *e = getenv("FOGPOC_LIGHTTRACE");
+    return e && e[0] && e[0] != '0';
+}
+
 static void sh1_cutscene_light_tick(Sh1DmsPlayer *p)
 {
     int32_t lp[3], lr[3], li[3], aim[3];
     int have = sh1_dms_light_sample(p, lp, lr, li);
-    /* W113 (the R7 audit): NURSE2's own driver window — map7_s01_2.c:
-     * 441-463 — the DMS LIGH/L_IN drive the light ONLY at timer rows
-     * 60..76 (case 5, Event_CutsceneTimerAdvance(Q12(10), Q12(60),
-     * Q12(76))); rows 0-59 keep the boot flashlight and row 77's
-     * Game_FlashlightAttribsSet() RESTORES it (intensity 0.8). The
-     * other LIGH-carrying drivers' own windows ride their step tables
-     * (the follow-up list); they keep the full-window default. */
-    int nur = p->dms.path && strstr(p->dms.path, "NURSE2");
+    const Sh1CutLightWin *w = cutlight_win_for(p->dms.path);
     int tmu = (int)(p->timerQ12 >> 12);
-    int inWin = !nur || (tmu >= 60 && tmu <= 76);
+    int inWin = 0;
+    for (int i = 0; w && i < w->nWin; i++)
+        if (tmu >= w->win[i].lo && tmu <= w->win[i].hi) { inWin = 1; break; }
+    static const Sh1DmsPlayer *lastNever = NULL;   /* the trace's once-note */
+    if (cutlight_trace_on() && !w && p != lastNever) {
+        lastNever = p;
+        printf("[light] %s: never armed — the driver never samples the "
+               "DMS light (the decomp sweep: no LIGHT write in its "
+               "case blocks)\n", p->dms.path);
+    }
     /* A2-F2: the scripted beam must STOP driving at `ended` — the
      * old unconditional (have & 1) kept the LIGH carrier pinned
      * forever after the driver returned (26 lit corpus files); the
@@ -143,6 +285,10 @@ static void sh1_cutscene_light_tick(Sh1DmsPlayer *p)
                 s_cutLightBoot.world[i] = g_userLightWorld[i];
                 s_cutLightBoot.rot[i]   = g_userLightRot[i];
             }
+            if (cutlight_trace_on())
+                printf("[light] %s row %d: armed — the LIGH/L_IN pair "
+                       "drives the light (the driver's own window)\n",
+                       p->dms.path, tmu);
         }
         /* the engine's NULL-bone-coord path (Gfx_FlashlightPositionUpdate
          * coord1==NULL, bodyprog_80055028.c:244-275): the raw world pose  */
@@ -165,11 +311,19 @@ static void sh1_cutscene_light_tick(Sh1DmsPlayer *p)
             g_userLightRot[1] = (float)aim[1] * 360.0f / 4096.0f;
             g_userLightRot[2] = 0.0f;   /* lightRotation.vz = 0 (the driver form) */
         }
-    } else if (s_cutLightBoot.armed && (p->ended || (nur && !inWin))) {
-        /* the cutscene is over OR outside NURSE2's own light window (the
-         * row-77 Game_FlashlightAttribsSet law): restore the boot
-         * resolution (the same restore the disarm/re-arm sites call via
-         * the exported sh1_cutscene_light_restore) */
+    } else if (s_cutLightBoot.armed && (p->ended || (w && !inWin))) {
+        /* the cutscene is over OR the driver's own window exited (the
+         * row-77 Game_FlashlightAttribsSet class, map7_s01_2.c:461):
+         * restore the boot resolution (the same restore the disarm/
+         * re-arm sites call via the exported sh1_cutscene_light_restore).
+         * W114: a driver that never writes the light (w == NULL) never
+         * arms, so it never takes this branch either — the boot light
+         * simply stands for the whole cutscene, exactly the engine's
+         * own law (WorldEnv_Update keeps the room light). */
+        if (cutlight_trace_on())
+            printf("[light] %s row %d: window exit — the boot light "
+                   "restored (%s)\n", p->dms.path, tmu,
+                   p->ended ? "ended" : "the driver's own restore row");
         sh1_cutscene_light_restore();
     }
 }

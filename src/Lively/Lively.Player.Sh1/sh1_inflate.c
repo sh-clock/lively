@@ -26,7 +26,24 @@ static int inf_bits(InflateState *s, int need) {
 }
 
 /* canonical Huffman decoder */
-typedef struct { short count[16]; short sym[288]; } Huff;
+/* W111 (perf): the fast peek table. The old huff_decode walked EVERY code
+ * bit-by-bit (1 inf_bits call per bit — 68M calls per boot in the profile,
+ * the #2 self-time family together with inflate_codes). The table maps a
+ * 9-bit PEEK of the unconsumed stream (LSB = next bit, exactly the order
+ * inf_bits emits) to {symbol, code length} for every code of length <= 9,
+ * built from the same canonical first/index recurrence the walk implements
+ * — the fast hit returns the SAME symbol the walk would return at the SAME
+ * stream position (codes are prefix-free, so the first <=9-bit match is
+ * the match). Patterns the table marks len=0 (codes longer than 9, or the
+ * holes of an incomplete tree) and the short-input/EOF cases fall through
+ * to the ORIGINAL walk below, so stream positions, symbols and failure/
+ * EOF behavior are bit-identical for every input. */
+#define INF_FASTB 9
+typedef struct { uint8_t len; int16_t sym; } HuffFast;
+typedef struct {
+    short count[16]; short sym[288];
+    HuffFast fast[1u << INF_FASTB];
+} Huff;
 
 /* V46 (O1-b): puff.c construct() / zlib inftrees.c acceptance semantics.
  * Returns 0 = complete set (or all-zero: usable, decode fails only if a
@@ -36,12 +53,18 @@ typedef struct { short count[16]; short sym[288]; } Huff;
 static int huff_build(Huff *h, const short *lengths, int n) {
     for (int i = 0; i < 16; i++) h->count[i] = 0;
     for (int i = 0; i < n; i++) h->count[lengths[i]]++;
-    if (h->count[0] == n) return 0;   /* complete, but decode() will fail */
+    if (h->count[0] == n) {   /* complete, but decode() will fail */
+        memset(h->fast, 0, sizeof(h->fast));   /* W111: all-miss table */
+        return 0;
+    }
     int left = 1;                     /* Kraft residual */
     for (int len = 1; len <= 15; len++) {
         left <<= 1;
         left -= h->count[len];
-        if (left < 0) return left;    /* over-subscribed -- reject */
+        if (left < 0) return left;    /* over-subscribed -- reject
+                                         (the caller never decodes with a
+                                         rejected tree; the fast table is
+                                         not consulted on this path) */
     }                                 /* left > 0 means incomplete */
     short offs[16];
     offs[0] = offs[1] = 0;
@@ -49,9 +72,51 @@ static int huff_build(Huff *h, const short *lengths, int n) {
         offs[len + 1] = (short)(offs[len] + h->count[len]);
     for (int i = 0; i < n; i++)
         if (lengths[i]) h->sym[offs[lengths[i]]++] = (short)i;
+    /* W111 (perf): fill the peek table — see the Huff comment. The
+     * recurrence mirrors the walk's first/index evolution exactly, so
+     * entry (sym, L) lands on every peek pattern whose low L bits are the
+     * bit-reversal of sym's canonical code (the peek's bit 0 is the code's
+     * MSB — the first bit the walk consumes). */
+    memset(h->fast, 0, sizeof(h->fast));
+    {
+        int code = 0, off = 0;
+        for (int len = 1; len <= INF_FASTB; len++) {
+            for (int j = 0; j < h->count[len]; j++) {
+                int c = code + j;               /* this symbol's code value */
+                int rev = 0;
+                for (int b = 0; b < len; b++) { rev = (rev << 1) | (c & 1); c >>= 1; }
+                int sym = h->sym[off + j];
+                int hiN = 1 << (INF_FASTB - len);
+                for (int hi = 0; hi < hiN; hi++) {
+                    HuffFast *e = &h->fast[rev | (hi << len)];
+                    e->len = (uint8_t)len;
+                    e->sym = (int16_t)sym;
+                }
+            }
+            code = (code + h->count[len]) << 1;
+            off += h->count[len];
+        }
+    }
     return left;
 }
 static int huff_decode(InflateState *s, const Huff *h) {
+    /* W111 (perf): refill to >= INF_FASTB bits WITHOUT consuming (the
+     * identical refill inf_bits performs internally), then one probe.
+     * Only a full-width peek takes the fast path — a short tail (fewer
+     * than 9 bits left in the whole stream) defers to the walk, which
+     * fails/finishes exactly as before. */
+    while (s->bitcnt < INF_FASTB && s->inPos < s->inN) {
+        s->bitbuf |= (uint32_t)s->in[s->inPos++] << s->bitcnt;
+        s->bitcnt += 8;
+    }
+    if (s->bitcnt >= INF_FASTB) {
+        const HuffFast *e = &h->fast[s->bitbuf & ((1u << INF_FASTB) - 1u)];
+        if (e->len) {
+            s->bitbuf >>= e->len;
+            s->bitcnt -= e->len;
+            return e->sym;
+        }
+    }
     int code = 0, first = 0, index = 0;
     for (int len = 1; len <= 15; len++) {
         int b = inf_bits(s, 1);
@@ -104,9 +169,19 @@ static int inflate_codes(InflateState *s, const Huff *lc, const Huff *dc) {
                 while (s->outPos + (size_t)len > s->outN) s->outN += 4096;
                 s->out = (uint8_t *)realloc(s->out, s->outN);
             }
-            for (int i = 0; i < len; i++) {
-                s->out[s->outPos] = s->out[s->outPos - (size_t)dist];
-                s->outPos++;
+            /* W111 (perf): dist >= len -> the copy ranges provably never
+             * overlap, so memcpy is byte-identical to the loop; the
+             * overlapping LZ77 case (dist < len) keeps the verbatim
+             * byte-by-byte replication semantics. */
+            if ((size_t)dist >= (size_t)len) {
+                memcpy(s->out + s->outPos, s->out + s->outPos - (size_t)dist,
+                       (size_t)len);
+                s->outPos += (size_t)len;
+            } else {
+                for (int i = 0; i < len; i++) {
+                    s->out[s->outPos] = s->out[s->outPos - (size_t)dist];
+                    s->outPos++;
+                }
             }
         }
     }
@@ -220,8 +295,27 @@ static uint8_t *inflate_zlib(const uint8_t *in, size_t inN, size_t *outN) {
 }
 
 /* PNG decoder: 8-bit RGB/RGBA/palette/gray, non-interlaced (glTF rips).
- * Returns RGBA8 (w*h*4) or NULL. */
+ * Returns RGBA8 (w*h*4) or NULL.
+ * W111 (perf): the probeOnly twin — png_probe_rgba — runs the IDENTICAL
+ * validation pipeline (the chunk walk, the header/color-type checks, the
+ * inflate, the rawN size check, and the per-row filter-byte legality
+ * scan — the un-filter's own default-case failure, the ONLY post-inflate
+ * failure the materializing decode can hit) but skips the un-filter,
+ * the RGBA expansion and the blob bytes. It answers "would the full
+ * decode succeed, and with which w/h" for callers that never
+ * dereference the blob (the W103 rawTex-only materials — see the probe
+ * call site in sh1_sh1x_ot.c) at a fraction of the cost, with the SAME
+ * success/failure set as the materializing decode. */
+static uint8_t *png_decode_impl(const uint8_t *d, size_t n, int *wOut, int *hOut,
+                                 int probeOnly);
 static uint8_t *png_decode_rgba(const uint8_t *d, size_t n, int *wOut, int *hOut) {
+    return png_decode_impl(d, n, wOut, hOut, 0);
+}
+static int png_probe_rgba(const uint8_t *d, size_t n, int *wOut, int *hOut) {
+    return png_decode_impl(d, n, wOut, hOut, 1) != NULL;
+}
+static uint8_t *png_decode_impl(const uint8_t *d, size_t n, int *wOut, int *hOut,
+                                 int probeOnly) {
     static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
     if (n < 8 || memcmp(d, sig, 8) != 0) return NULL;
     size_t p = 8;
@@ -286,7 +380,37 @@ static uint8_t *png_decode_rgba(const uint8_t *d, size_t n, int *wOut, int *hOut
     size_t stride = (size_t)w * (size_t)channels;
     if (rawN < (stride + 1) * (size_t)h) { free(raw); return NULL; }
 
+    if (probeOnly) {
+        /* the un-filter's failure set: only an illegal filter byte can
+         * fail past this point (the RGBA expansion cannot fail) — the
+         * scan replicates exactly which images the materializing decode
+         * would reject */
+        for (int y = 0; y < h; y++)
+            if (raw[(size_t)y * (stride + 1)] > 4) { free(raw); return NULL; }
+        free(raw);
+        *wOut = w; *hOut = h;
+        return (uint8_t *)1;              /* success sentinel — never freed */
+    }
+
     /* un-filter */
+    /* W111 (perf): the filter switch and the a/b/c lane tests are hoisted
+     * OUT of the per-byte loop (the profile's #1 remaining self-time —
+     * 0.38 s of a 0.63 s run: one switch + 2-3 ternaries per BYTE). The
+     * per-byte ARITHMETIC is unchanged and evaluated in the same x order
+     * (row-sequential reads of freshly written dst[] kept), so the
+     * unfiltered bytes are bit-identical:
+     *   - Sub (1):   x < ch -> a = 0 (plain copy); else v + dst[x-ch].
+     *   - Up (2):    no prev row -> b = 0 (memcpy); else v + prev[x].
+     *   - Average(3):x < ch -> a = 0 -> (b) >> 1; else (a + b) >> 1;
+     *                no prev -> b = 0 too.
+     *   - Paeth (4): the verbatim general predictor for x >= ch with a
+     *                prev row. For the x < ch head (a = c = 0): p = b,
+     *                pa = b, pb = 0, pc = b -> pa<=pb only at b = 0 (then
+     *                a = 0 = b) else pb<=pc picks b — predictor = b for
+     *                EVERY b, with a prev row; without one (b = c = 0)
+     *                the head is a plain copy. For x >= ch without prev
+     *                (b = c = 0): p = a, pa = 0 <= pb = pc = a ->
+     *                predictor = a.                                              */
     uint8_t *lines = (uint8_t *)malloc(stride * (size_t)h);
     for (int y = 0; y < h; y++) {
         const uint8_t *src = raw + (size_t)y * (stride + 1);
@@ -294,26 +418,58 @@ static uint8_t *png_decode_rgba(const uint8_t *d, size_t n, int *wOut, int *hOut
         const uint8_t *cur = src + 1;
         uint8_t *dst = lines + (size_t)y * stride;
         const uint8_t *prev = y > 0 ? lines + (size_t)(y - 1) * stride : NULL;
-        for (size_t x = 0; x < stride; x++) {
-            int a = x >= (size_t)channels ? dst[x - (size_t)channels] : 0;
-            int b = prev ? prev[x] : 0;
-            int c = (prev && x >= (size_t)channels) ? prev[x - (size_t)channels] : 0;
-            int v = cur[x];
-            switch (filter) {
-            case 0: dst[x] = (uint8_t)v; break;
-            case 1: dst[x] = (uint8_t)(v + a); break;
-            case 2: dst[x] = (uint8_t)(v + b); break;
-            case 3: dst[x] = (uint8_t)(v + ((a + b) >> 1)); break;
-            case 4: {
-                int pp = a + b - c;
-                int pa = pp > a ? pp - a : a - pp;
-                int pb = pp > b ? pp - b : b - pp;
-                int pc = pp > c ? pp - c : c - pp;
-                dst[x] = (uint8_t)(v + ((pa <= pb && pa <= pc) ? a : (pb <= pc) ? b : c));
-                break;
+        const size_t ch = (size_t)channels;
+        const size_t head = ch < stride ? ch : stride;
+        switch (filter) {
+        case 0:                    /* None: the row is already the output */
+            memcpy(dst, cur, stride);
+            break;
+        case 1:                     /* Sub: a = dst[x-ch] (0 for x < ch) */
+            for (size_t x = 0; x < head; x++) dst[x] = cur[x];
+            for (size_t x = ch; x < stride; x++)
+                dst[x] = (uint8_t)(cur[x] + dst[x - ch]);
+            break;
+        case 2:                     /* Up: b = prev[x] (0 with no prev row) */
+            if (prev)
+                for (size_t x = 0; x < stride; x++)
+                    dst[x] = (uint8_t)(cur[x] + prev[x]);
+            else
+                memcpy(dst, cur, stride);
+            break;
+        case 3:                     /* Average: v + ((a + b) >> 1) */
+            if (!prev) {
+                for (size_t x = 0; x < head; x++) dst[x] = cur[x];
+                for (size_t x = ch; x < stride; x++)
+                    dst[x] = (uint8_t)(cur[x] + (dst[x - ch] >> 1));
+            } else {
+                for (size_t x = 0; x < head; x++)
+                    dst[x] = (uint8_t)(cur[x] + (prev[x] >> 1));
+                for (size_t x = ch; x < stride; x++)
+                    dst[x] = (uint8_t)(cur[x] + ((dst[x - ch] + prev[x]) >> 1));
             }
-            default: free(raw); free(lines); return NULL;
+            break;
+        case 4:                     /* Paeth */
+            if (!prev) {
+                for (size_t x = 0; x < head; x++) dst[x] = cur[x];
+                for (size_t x = ch; x < stride; x++) {
+                    int a = dst[x - ch];
+                    dst[x] = (uint8_t)(cur[x] + a);  /* predictor = a */
+                }
+            } else {
+                for (size_t x = 0; x < head; x++)
+                    dst[x] = (uint8_t)(cur[x] + prev[x]);  /* predictor = b */
+                for (size_t x = ch; x < stride; x++) {
+                    int a = dst[x - ch], b = prev[x], c = prev[x - ch];
+                    int pp = a + b - c;
+                    int pa = pp > a ? pp - a : a - pp;
+                    int pb = pp > b ? pp - b : b - pp;
+                    int pc = pp > c ? pp - c : c - pp;
+                    dst[x] = (uint8_t)(cur[x] +
+                        ((pa <= pb && pa <= pc) ? a : (pb <= pc) ? b : c));
+                }
             }
+            break;
+        default: free(raw); free(lines); return NULL;
         }
     }
     free(raw);

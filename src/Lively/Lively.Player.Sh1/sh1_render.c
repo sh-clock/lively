@@ -490,6 +490,13 @@ static int gteCmpOn(void) {
     if (on < 0) on = getenv("FOGPOC_GTECMP") ? 1 : 0;
     return on;
 }
+/* W116-DIAG: the BLISA trace gate (see the transform_item2 site) */
+static int blisaTraceOn(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("FOGPOC_BLISA_TRACE") ? 1 : 0;
+    return on;
+}
+#define g_blisaTrace blisaTraceOn()
 static void gte_cmp_report(void) {
     if (!gteCmpOn() || !g_gteCmpN) return;
     const double n = g_gteCmpCmp ? (double)g_gteCmpCmp : 1.0;
@@ -975,6 +982,38 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
             o->sx = (GTE_SCREEN_CX + (float)sx2) * R->enginePixScale;
             o->sy = (GTE_SCREEN_CY + (float)sy2) * R->enginePixScaleY;
             o->z = (float)sz3 * (1.0f / 256.0f);
+            /* W116-DIAG: per-vertex GTE-vs-float trace for one named item
+             * (the W115-B BLISA zero-pixel diagnosis). Env-gated, OFF by
+             * default; prints the raw world vert, the anchor, the composed
+             * fixed-point matrix, the GTE SXY2/SZ3 and the float screen. */
+            if (g_blisaTrace && strstr(it->name, "BLISA")) {
+                const float *v0 = mv.m;
+                float ex = -(v0[0]*v0[12] + v0[1]*v0[13] + v0[2]*v0[14]);
+                float ey = -(v0[4]*v0[12] + v0[5]*v0[13] + v0[6]*v0[14]);
+                float ez = -(v0[8]*v0[12] + v0[9]*v0[13] + v0[10]*v0[14]);
+                float fcx = viewProj->m[0]*x + viewProj->m[4]*y + viewProj->m[8]*z  + viewProj->m[12];
+                float fcy = viewProj->m[1]*x + viewProj->m[5]*y + viewProj->m[9]*z  + viewProj->m[13];
+                float fcw = viewProj->m[3]*x + viewProj->m[7]*y + viewProj->m[11]*z + viewProj->m[15];
+                float fsx = -1e9f, fsy = -1e9f;
+                if (fcw > 1e-6f) {
+                    float ndcX = fcx / fcw, ndcY = fcy / fcw;
+                    fsx = (ndcX + 1.0f) * 0.5f * (float)R->fb_w;
+                    fsy = (1.0f - (ndcY + 1.0f) * 0.5f) * (float)R->fb_h;
+                }
+                fprintf(stderr,
+                        "[BLISA-T] item='%s' v%d w=(%.3f,%.3f,%.3f) "
+                        "anchor=(%.3f,%.3f,%.3f) eye=(%.3f,%.3f,%.3f) "
+                        "camQ8=(%d,%d,%d) h=%d gm.tr=(%d,%d,%d) "
+                        "gm.rt0=(%d,%d,%d) sx2=%d sy2=%d sz3=%d "
+                        "fsx=%.1f fsy=%.1f\n",
+                        it->name, i, x, y, z,
+                        gteAnchorM[0], gteAnchorM[1], gteAnchorM[2],
+                        ex, ey, ez,
+                        G->camQ8[0], G->camQ8[1], G->camQ8[2], G->h,
+                        gm.tr[0], gm.tr[1], gm.tr[2],
+                        gm.rt[0][0], gm.rt[0][1], gm.rt[0][2],
+                        (int)sx2, (int)sy2, (int)sz3, fsx, fsy);
+            }
             /* FOGPOC_GTECMP — the numeric harness: the same vertex through
              * the legacy float path, deltas in native GTE px. The stats
              * exclude the BY-DESIGN divergent sets: behind-camera (float
@@ -1331,6 +1370,42 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
     /* v15: the avg-depth output is OPTIONAL (the v13 per-mesh sort is long
      * gone — render_frame passes NULL; kept for the audit/debug callers)   */
     if (depthAvgOut) *depthAvgOut = n ? (float)(dsum / n) : 1e9f;
+    /* W116-DIAG: per-item depth/screen-extent summary (the W115-B BLISA
+     * zero-pixel diagnosis — who occludes her). Env-gated, OFF by default.
+     * FOGPOC_BLISA_TRACE=2: the full per-vertex dump + the item's index
+     * list (the offline OT/painter replica consumes it). */
+    if (blisaTraceOn() && n > 0) {
+        int mnz = 0x7FFFFFFF, mxz = 0, hasZ = 0;
+        float mnx = 1e30f, mxx = -1e30f, mny = 1e30f, mxy = -1e30f;
+        for (int i = 0; i < n; i++) {
+            const RVert *o = &out[i];
+            int q8 = (int)floorf(o->z * 256.0f);
+            if (q8 < mnz) mnz = q8;
+            if (q8 > mxz) { mxz = q8; hasZ = 1; }
+            if (o->sx < mnx) mnx = o->sx;
+            if (o->sx > mxx) mxx = o->sx;
+            if (o->sy < mny) mny = o->sy;
+            if (o->sy > mxy) mxy = o->sy;
+        }
+        fprintf(stderr, "[ITEM-SUM] '%s' n=%d sz3=%d..%d screen=(%.0f..%.0f, %.0f..%.0f)\n",
+                it->name, n, hasZ ? mnz : 0, mxz, mnx, mxx, mny, mxy);
+        const char *blG = getenv("FOGPOC_BLISA_TRACE");
+        if (blG && atoi(blG) >= 2) {
+            int matOk = it->matIdx >= 0 && it->matIdx < sc->matCount;
+            fprintf(stderr, "[ITEM-IDX] '%s' ibase=%d icount=%d vbase=%d vcount=%d "
+                    "otBase=%d matIdx=%d alphaMode=%d posed=%d idxs:",
+                    it->name, it->ibase, it->icount, it->vbase, it->vcount,
+                    it->otBase, it->matIdx,
+                    matOk ? sc->mat[it->matIdx].alphaMode : -1,
+                    it->posedInst);
+            for (int k = 0; k < it->icount; k++)
+                fprintf(stderr, " %u", (unsigned)sc->idxs[it->ibase + k]);
+            fprintf(stderr, "\n");
+            for (int i = 0; i < n; i++)
+                fprintf(stderr, "[V] '%s' %d sx=%.1f sy=%.1f z=%.4f\n",
+                        it->name, i, out[i].sx, out[i].sy, out[i].z);
+        }
+    }
 }
 
 /* ---- Particle_SnowDraw — 1:1 (render phase; mutations live in snow_tick) ----
@@ -2673,6 +2748,25 @@ static void sh1x_anims_draw_apply(Scene *sc) {
         it->model = g_animBase[i];            /* reset to authored pose  */
         if (it->animIdx >= 0 && it->animIdx < sc->sh1x.nAnims)
             sh1x_anim_apply(sc, it, &sc->sh1x.anims[it->animIdx]);
+    }
+    /* TEMP EXP: force the DOOR_HID items' rotation (deg) for the ADOO test */
+    {
+        const char *dh = getenv("FOGPOC_DOORHACK");
+        if (dh && dh[0]) {
+            double deg = atof(dh);
+            for (int i = 0; i < sc->itemCount; i++) {
+                DrawItem *it = &sc->item[i];
+                if (strncmp(it->name, "DOOR_HID", 8) != 0) continue;
+                mat4 M = it->model;
+                /* glTF rot y = -engine rot y under (x,-y,-z) */
+                double a = -deg * 3.14159265358979323846 / 180.0;
+                float c = (float)cos(a), s = (float)sin(a);
+                M.m[0] = c;  M.m[4] = 0.0f; M.m[8]  = s;
+                M.m[1] = 0;  M.m[5] = 1.0f; M.m[9]  = 0;
+                M.m[2] = -s; M.m[6] = 0.0f; M.m[10] = c;
+                it->model = M;
+            }
+        }
     }
 }
 

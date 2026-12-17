@@ -5,9 +5,26 @@
 /* from swanstation's GTE core (src/core/gte.cpp, GPL-3 — the same       */
 /* port source the sh1_env.c GTE color opcodes cite). Everything here   */
 /* is value-faithful: the GTE FLAG register is diagnostic only (it      */
-/* feeds nothing the game reads on this path), so the saturation and    */
-/* overflow FLAG writes are cited where they occur but not carried.     */
+/* feeds nothing the game reads on this path — the decomp NEVER calls   */
+/* gte_stflg), so the saturation and overflow FLAG writes are cited    */
+/* where they occur but not carried.                                    */
 /* Public seam + the register-input Q-format findings: sh1_gte.h.       */
+/*                                                                      */
+/* R2 AUDIT (R2_Agent_c2_GteFixedPoint): this TU was re-diffed against */
+/* the ACTUAL swanstation gte.cpp — the real function bodies cut from  */
+/* the emulator source and compiled natively as a linked C++ oracle    */
+/* (no transcription) — across the four fixed-point laws: the UNR      */
+/* reciprocal saturation (gte.cpp:414-460), the s16 IR window         */
+/* [-0x8000,0x7FFF] (the matrix compose law, :93-126 + :23-24), the   */
+/* SAR 12/SAR 16 shift law (floor toward -inf on negatives — NOT       */
+/* truncation toward zero; gte.cpp:88 `value >>= shift` + :698         */
+/* `Sx >> 16`), and the saturation windows PushSXY [-1024,1023] /     */
+/* PushSZ+SetOTZ [0,0xFFFF] (:353-380/:382-399/:337-351). 589,824 UNR */
+/* cases + 400,000 randomized RTPS register sets + every targeted     */
+/* corner: 0 mismatches — the TU is behaviorally identical to         */
+/* swanstation on every law; only the shift-law WORDING below was     */
+/* tightened (the old "TRUNCATION" comment was imprecise: the C >>    */
+/* floors toward -inf, it does not truncate toward zero).              */
 /*                                                                      */
 /* The engine already carries a verbatim UNRDivide for the color paths   */
 /* (sh1_env.c:301-343, gte_unr_divide + GTE_UNR_TABLE); this TU keeps  */
@@ -197,11 +214,13 @@ void sh1_gte_rtps(int16_t vx, int16_t vy, int16_t vz,
     const int64_t sy = result * (int64_t)ir2 + (int64_t)ofy;
 
     /* SX2 = MAC0 SAR 10000h; SY2 = MAC1 SAR 10000h — gte.cpp:698 +         */
-    /* PushSXY :353-380: the >>16 is a TRUNCATION (arithmetic shift, no     */
-    /* +0x8000 rounding — the v7 note), then the [-1024,1023] clamp per      */
-    /* component. (swanstation's PGXP block :700-767 is a host-side         */
-    /* enhancement, not console behavior; the `last` depth-cue tail         */
-    /* :769-775 computes IR0 from DQA/DQB — the game's fog feeds off SZ3    */
+    /* PushSXY :353-380: the >>16 on int64 is an ARITHMETIC shift — FLOOR   */
+    /* toward -inf on negatives, NOT truncation toward zero (the R2       */
+    /* discriminators: -17920 >> 16 = -1 vs trunc 0; -655355 >> 16 = -10   */
+    /* vs trunc -9; no +0x8000 rounding — the v7 note), then the            */
+    /* [-1024,1023] clamp per component. (swanstation's PGXP block :700-767  */
+    /* is a host-side enhancement, not console behavior; the `last` depth-cue   */
+    /* tail :769-775 computes IR0 from DQA/DQB — the game's fog feeds off SZ3   */
     /* instead, and this seam does not carry DQA/DQB/IR0.)                   */
     out_xy[0] = (int16_t)sh1_gte_push_sxy((int32_t)(sx >> 16));
     out_xy[1] = (int16_t)sh1_gte_push_sxy((int32_t)(sy >> 16));
