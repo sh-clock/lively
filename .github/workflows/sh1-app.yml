@@ -147,9 +147,14 @@ jobs:
             $set = Join-Path $tmp "set"
             Expand-Archive -Path $zip -DestinationPath $set -Force
             # select Lively's own subset: every GLB the wallpaper bundle ships
-            # (the 61 room GLBs + the ERFFFE glass room + the 4 chara GLBs) —
+            # (the 61 room GLBs + the ERFFFE glass room + the staged chara
+            # GLBs — the W118 naming law: one <ILM-stem>.glb per CHARA/ model
+            # file, the 5 shared-ILM alias rows folded into their hosts) —
             # matched by basename anywhere in the fresh set; a GLB the fresh
-            # set lacks keeps its committed bytes with a loud note.
+            # set lacks keeps its committed bytes with a loud note (the
+            # retired alias names EndingCybil.glb/Incubator.glb/DummyDoctor
+            # .glb/... are gone from the bundle AND the corpus, so nothing
+            # stages them back).
             $bundleDir = "bundle/wallpapers/sh1-wallpaper/sh1"
             $fresh = Get-ChildItem $set -Recurse -Filter "*.glb"
             $refreshed = 0; $stale = 0
