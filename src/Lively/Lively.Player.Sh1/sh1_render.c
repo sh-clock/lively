@@ -2720,7 +2720,8 @@ static void sh1x_anims_bind_scene_reset(void) {
     g_animBaseN = 0;
 }
 static void sh1x_anims_draw_apply(Scene *sc) {
-    if (!sc || !sc->sh1x.nAnims) return;
+    if (!sc) return;
+    if (sc->sh1x.nAnims > 0) {
     if (g_animBoundFor != (int)(size_t)(void *)sc ||
         g_animBaseN != sc->itemCount) {
         /* v43 (E-12-1): restore the authored base BEFORE the rebind —
@@ -2748,6 +2749,73 @@ static void sh1x_anims_draw_apply(Scene *sc) {
         it->model = g_animBase[i];            /* reset to authored pose  */
         if (it->animIdx >= 0 && it->animIdx < sc->sh1x.nAnims)
             sh1x_anim_apply(sc, it, &sc->sh1x.anims[it->animIdx]);
+    }
+    } /* sc->sh1x.nAnims > 0 (W117: the cutscene world-object law below
+       * runs even for an anim-less room GLB — the driver's ADOOR query is
+       * the engine's own cutscene code, not a prop anim) */
+    /* W117 — the cutscene WORLD-OBJECT law (the NURSE2 ADOOR half): the
+     * map drivers overwrite their cutscene's animated scenery world objects
+     * with the DMS entry's TRS every tick (map7_s01_2.c:557-560:
+     * `if (D_800E1671 != 0) Dms_CharacterTransformGet(&g_WorldObject_Door
+     * .position, &g_WorldObject_Door.rotation, "ADOOR", timer, ...)`) and
+     * the per-frame WorldObjects_Add (draw.c:463-537, submitted at the
+     * driver's own chunk cell — map7_s01_2.c:2441-2442) feeds that pose to
+     * WorldObjects_Draw (draw.c:557-580: the Q8/Q10-quantized pos/rot +
+     * Math_RotMatrixZxyNeg at :577). The engine order per tick is
+     * updateWorldObjects FIRST (game_sys_states.c:136-140) then the state
+     * func's DMS query — the DMS write WINS over the prop-anim driver; the
+     * same order here (the loop above, then this override). The gate is the
+     * driver's own D_800E1671 latch (sh1_dms_worldobj_sample — live from
+     * the timer's 77.0 clamp-up tick); before it the door holds the
+     * WorldObject_Init pose (map7_s01_2.c:2155), which the authored item
+     * matrix already carries. THE VISIBILITY BUG THIS FIXES: without the
+     * ADOOR swing the door sits in its CLOSED pose all cutscene; the
+     * death-shot camera (frames 77..100, eye crossing the doorway at x=
+     * 182.4..179.8 looking east at BLS 4.5 m behind the door plane) had
+     * the closed 1.07 m slab stretched across the whole screen — BLISA
+     * contributed ZERO pixels for the entire pull-back segment (the W115-B
+     * owner's test). With the swing (ADOOR kf 1..12 = 2.6..56 deg through
+     * frames 76..87, the door open as the camera passes, closing behind
+     * it to kf 24 (16 deg), slamming to kf 25 rot 0 at frame 100) she is
+     * visible through the opening — the real game's own shot. */
+    if (g_cutPlayer.dms.buf) {
+        int32_t posQ12[3], rotQ12[3];
+        if (sh1_dms_worldobj_sample(&g_cutPlayer, "ADOOR",
+                                   posQ12, rotQ12)) {
+            /* WorldObjects_Add (draw.c:504-506): rot x/z -> the Q10 grid
+             * (Q12_TO_Q10 >>2), rot y RAW Q12 — the drawn Q10_TO_Q12 <<2
+             * restores x/z exactly; the same quantizer sh1x_anim_apply
+             * applies. */
+            int rotQ[3] = { rotQ12[0], rotQ12[1], rotQ12[2] };
+            rotQ[0] = (rotQ[0] >> 2) * 4;
+            rotQ[2] = (rotQ[2] >> 2) * 4;
+            int m9[9];
+            sh1x_rot_matrix_zxy_neg(rotQ, m9);
+            /* M_gl = S*M_eng*S, column-major (the engine rotation conjugated
+             * by the glTF axis flip — the SAME compose sh1x_anim_apply
+             * uses; entry (r,c) negated iff exactly one of r,c in {1,2}) */
+            mat4 M;
+            memset(&M, 0, sizeof(M));
+            for (int c = 0; c < 3; c++)
+                for (int r = 0; r < 3; r++) {
+                    float sgn = ((r == 1 || r == 2) ^ (c == 1 || c == 2))
+                                ? -1.0f : 1.0f;
+                    M.m[c * 4 + r] = sgn * (float)m9[r * 3 + c] / 4096.0f;
+                }
+            M.m[15] = 1.0f;
+            /* the translation: WorldObjects_Add's Q12_TO_Q8 pos grid
+             * (draw.c:501-503, >>4) fed UNCHANGED by WorldObjects_Draw
+             * (:568-570) — meters = (q12>>4)/256, the glTF axis map
+             * (x,-y,-z), the same form sh1x_anim_apply's replace uses */
+            M.m[12] =  (float)(posQ12[0] >> 4) * (16.0f / 4096.0f);
+            M.m[13] = -(float)(posQ12[1] >> 4) * (16.0f / 4096.0f);
+            M.m[14] = -(float)(posQ12[2] >> 4) * (16.0f / 4096.0f);
+            for (int i = 0; i < sc->itemCount; i++) {
+                DrawItem *it = &sc->item[i];
+                if (strncmp(it->name, "DOOR_HID", 8) != 0) continue;
+                it->model = M;
+            }
+        }
     }
     /* TEMP EXP: force the DOOR_HID items' rotation (deg) for the ADOO test */
     {

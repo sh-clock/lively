@@ -2465,6 +2465,29 @@ static int sh1x_drool_fx_collect(const Renderer *R, const CamPose *cam,
     return nPost;
 }
 
+/* W117 — the cutscene NPC MODEL-CLEAR item gate: does this item's vertex
+ * slice belong to a chara instance the cutscene's driver has model-cleared
+ * (the engine's Chara_ModelCharaIdClear + the npc_main.c draw skip — see
+ * the sh1_dms_npc_model_cleared law note)? The item -> instance link is the
+ * skin vert slice (the anm merge writes each instance's skinned verts at
+ * its sceneVertBase; an item whose [vbase, vbase+vcount) overlaps the
+ * instance's slice IS that chara's skin — the same test the QD diag uses).
+ * Returns 1 = skip the item's draw (the engine's record-level `continue`). */
+static int sh1_cutscene_npc_cleared(const DrawItem *it) {
+    if (!g_cutPlayer.dms.buf || it->vcount <= 0) return 0;
+    for (int ci = 0; ci < g_anmInstCount; ci++) {
+        int lo = g_anmInsts[ci].sceneVertBase;
+        int hi = lo + g_anmInsts[ci].c->vertCount;
+        if (it->vbase >= hi || it->vbase + it->vcount <= lo)
+            continue;                 /* not this chara's skin slice */
+        int di = g_anmInsts[ci].dmsIdx;
+        if (di < 0 || di >= g_cutPlayer.dms.charaCount) return 0;
+        return sh1_dms_npc_model_cleared(
+            &g_cutPlayer, g_cutPlayer.dms.charas[di].name);
+    }
+    return 0;
+}
+
 static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
     const Scene *sc = R->sc;
     if (g_lightDump && R->env) {
@@ -3918,6 +3941,18 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
         if (R->dbgItem >= 0 && i != R->dbgItem) continue;
         if (sh1xItemMask && !sh1xItemMask[i]) continue;   /* v24 window  */
         const DrawItem *it = &sc->item[i];
+        /* W117 — the cutscene's NPC MODEL-CLEAR law (NURSE2 case 8,
+         * map7_s01_2.c:474: Chara_ModelCharaIdClear(&NPC_CHARA(0), 0, 0)
+         * — spawn.c:128-142 sets model.charaId = Chara_None; the draw law
+         * is npc_main.c:251-260's `charaId == Chara_None -> continue`
+         * skipping the whole record incl. the :362-365 WorldGfx_CharaDraw
+         * — the same loop runs during the cutscene, game_sys_states.c:182-
+         * 183). The chara this item skin-belongs to (its vert slice maps
+         * to the chara instance) is skipped when the driver's own case
+         * boundary has passed (sh1_dms_npc_model_cleared — the timer's
+         * first tick PAST Q12(100.0), the door-slam tick). */
+        if (sh1_cutscene_npc_cleared(it))
+            continue;
         int dbgQ = 0;
         if (s_quadDiagOn) {
             for (int ci = 0; ci < g_anmInstCount && !dbgQ; ci++) {

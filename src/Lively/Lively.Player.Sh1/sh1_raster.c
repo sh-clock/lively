@@ -1330,15 +1330,22 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
 /*     under SetDrawMode(dr,0,1,32|64): WHITE fade = tpage 32 = ABR-1   */
 /*     ADDITIVE (B+F), BLACK fade = tpage 64 = ABR-2 SUBTRACTIVE (B-F)  */
 /*     — Screen_FadeDrawModeSet (fade.c:33-43).                         */
-/*   - THE UI-OT DRAW ORDER: both prims live on the UI ordering table   */
-/*     g_OtTags0[buffer] (16 buckets — a SEPARATE OT from the 3D        */
-/*     g_OrderingTable0): the border AddPrims at bucket [4]              */
-/*     (cutscene_border.c:174-177), the fade at bucket [5]              */
-/*     (fade.c:148-150), the debug/subtitle text at bucket [6] — the    */
-/*     engine draws border UNDER fade UNDER text, after the 3D OT walk  */
-/*     (GsDrawOt, game_main.c:300). The PoC hook (the end of            */
-/*     render_frame, before live_draw_overlay's HUD text) reproduces    */
-/*     exactly that layering.                                           */
+/*   - THE UI-OT DRAW ORDER (W117-corrected): the three prim families  */
+/*     live on the UI ordering table g_OtTags0[buffer] (a SEPARATE OT   */
+/*     from the 3D g_OrderingTable0): the border at bucket [4]          */
+/*     (cutscene_border.c:174), the fade at bucket [5] (fade.c:148),    */
+/*     the subtitle text at bucket [6] (DEFAULT_TEXT_LAYER_IDX — its    */
+/*     own header: "Values < 6 would make text UNAFFECTED BY THE        */
+/*     SCREEN FADE EFFECT", text_draw.h:34 — the engine's proof that    */
+/*     the [6] text IS washed by the [5] fade). GsDrawOt walks          */
+/*     DESCENDING (far first: background.c:68 puts the backdrop at      */
+/*     [ORDERING_TABLE_SIZE-1]; the same law the 3D walk's postent_cmp  */
+/*     bucket DESC implements) — so the engine draws TEXT[6] first,     */
+/*     then the FADE[5] OVER it (the fade washes the subtitles), then   */
+/*     the BORDER[4] LAST (the bars paint over the faded image — a      */
+/*     white fade never re-brightens them). The old PoC order           */
+/*     border->fade->text drew the fade over the bars and left the      */
+/*     text crisp over the fade.                                        */
 /*                                                                      */
 /* THE TICK RATES (verbatim): the border advances on g_DeltaTime         */
 /* (Q12_MULT_FLOAT_PRECISE(dt, 1.0) — full shade in 1.0 s), the fade on  */
@@ -1784,34 +1791,11 @@ static void cut_border_row(Frame *fb, int y, int y0, int y1,
 void sh1_cutscene_ui_draw(Frame *fb, int dither)
 {
     if (!fb || !fb->rgb || fb->w < 1 || fb->h < 1) return;
-    if (g_CutUiDraw.borderActive) {
-        /* draw-env y -> fb row: row = y + 112, scaled to the fb height */
-        int top0 = 0, top1 = 0, bot0 = 0, bot1 = 0;
-        if (fb->w == CUT_SCREEN_WIDTH && fb->h == CUT_FB_H_PROGRESSIVE) {
-            top0 = CUT_BORDER_TOP_OUTER_Y + CUT_FB_H_PROGRESSIVE / 2;    /* 0  */
-            top1 = CUT_BORDER_TOP_INNER_Y + CUT_FB_H_PROGRESSIVE / 2;    /* 16 */
-            bot0 = CUT_BORDER_BOTTOM_INNER_Y + CUT_FB_H_PROGRESSIVE / 2; /* 208 */
-            bot1 = CUT_BORDER_BOTTOM_OUTER_Y + CUT_FB_H_PROGRESSIVE / 2; /* 224 */
-        } else {
-            /* proportional map (non-native fbs: the resampler pipeline) —
-             * the verbatim bar heights 16/224 of the framebuffer, edges
-             * flush with the fb rows                                       */
-            double s = (double)fb->h / (double)CUT_FB_H_PROGRESSIVE;
-            top0 = 0;
-            top1 = (int)((CUT_BORDER_TOP_INNER_Y - CUT_FB_EDGE_TOP) * s + 0.5);
-            bot0 = (int)((CUT_BORDER_BOTTOM_INNER_Y - CUT_FB_EDGE_TOP) * s + 0.5);
-            bot1 = fb->h;
-        }
-        if (top1 < 1) top1 = 1;
-        if (bot1 > fb->h) bot1 = fb->h;
-        if (bot0 > fb->h - 1) bot0 = fb->h - 1;
-        for (int y = top0; y < top1 && y < fb->h; y++)
-            cut_border_row(fb, y, top0, top1, (int)g_CutUiDraw.color0,
-                           (int)g_CutUiDraw.color1, dither);
-        for (int y = bot0; y < bot1 && y < fb->h; y++)
-            cut_border_row(fb, y, bot1, bot0, (int)g_CutUiDraw.color0,
-                           (int)g_CutUiDraw.color1, dither);
-    }
+    /* ---- bucket [6]: the subtitle text — drawn FIRST (far->near);
+     * the [5] fade washes it (text_draw.h:34's own semantics); the
+     * glyph pass writes the FONT16 atlas. -------------------------- */
+    sh1_mapmsg_draw_fb(fb->w, fb->h, fb->rgb);
+    /* ---- bucket [5]: the full-screen fade TILE ---------------------- */
     if (g_CutUiDraw.fadeActive) {
         /* the TILE: full-screen, color = progress Q8. WHITE = ABR-1
          * additive (B+F clamp 31), BLACK = ABR-2 subtractive (B-F clamp
@@ -1841,8 +1825,34 @@ void sh1_cutscene_ui_draw(Frame *fb, int dither)
             }
         }
     }
-    /* W99 (mapmsg): the map message — the engine draws border UNDER fade
-     * UNDER TEXT, after the 3D OT walk (text_draw.c:1154's own layering
-     * note); the glyph pass writes the FONT16 atlas over everything. */
-    sh1_mapmsg_draw_fb(fb->w, fb->h, fb->rgb);
+    /* ---- bucket [4]: the border bars (drawn LAST — they paint OVER
+     * the faded image; a white fade never re-brightens them) --------- */
+    if (g_CutUiDraw.borderActive) {
+        /* draw-env y -> fb row: row = y + 112, scaled to the fb height */
+        int top0 = 0, top1 = 0, bot0 = 0, bot1 = 0;
+        if (fb->w == CUT_SCREEN_WIDTH && fb->h == CUT_FB_H_PROGRESSIVE) {
+            top0 = CUT_BORDER_TOP_OUTER_Y + CUT_FB_H_PROGRESSIVE / 2;    /* 0  */
+            top1 = CUT_BORDER_TOP_INNER_Y + CUT_FB_H_PROGRESSIVE / 2;    /* 16 */
+            bot0 = CUT_BORDER_BOTTOM_INNER_Y + CUT_FB_H_PROGRESSIVE / 2; /* 208 */
+            bot1 = CUT_BORDER_BOTTOM_OUTER_Y + CUT_FB_H_PROGRESSIVE / 2; /* 224 */
+        } else {
+            /* proportional map (non-native fbs: the resampler pipeline) —
+             * the verbatim bar heights 16/224 of the framebuffer, edges
+             * flush with the fb rows                                       */
+            double s = (double)fb->h / (double)CUT_FB_H_PROGRESSIVE;
+            top0 = 0;
+            top1 = (int)((CUT_BORDER_TOP_INNER_Y - CUT_FB_EDGE_TOP) * s + 0.5);
+            bot0 = (int)((CUT_BORDER_BOTTOM_INNER_Y - CUT_FB_EDGE_TOP) * s + 0.5);
+            bot1 = fb->h;
+        }
+        if (top1 < 1) top1 = 1;
+        if (bot1 > fb->h) bot1 = fb->h;
+        if (bot0 > fb->h - 1) bot0 = fb->h - 1;
+        for (int y = top0; y < top1 && y < fb->h; y++)
+            cut_border_row(fb, y, top0, top1, (int)g_CutUiDraw.color0,
+                           (int)g_CutUiDraw.color1, dither);
+        for (int y = bot0; y < bot1 && y < fb->h; y++)
+            cut_border_row(fb, y, bot1, bot0, (int)g_CutUiDraw.color0,
+                           (int)g_CutUiDraw.color1, dither);
+    }
 }

@@ -6917,10 +6917,38 @@ int main(int argc, char **argv) {
         free(glbPathOwned);    /* W72: the owned GLB path */
         return 1;
     }
-    /* v33.8: an auto-discovered camdat whose MATCHED model is exactly the
-     * booted GLB is AUTHORED for this room (the v33 camdatAuto guard dates
-     * from the forced-THR-default boot, where the camdat's env could not
-     * match the street) — its env applies like a --camdat run. */
+    /* v33.8 / W114-AU1 (demanded again): the auto-discovered camdat's MODEL
+     * LAW. The MATCHED model (exactly the booted GLB) is AUTHORED for this
+     * room — its env applies like a --camdat run (v33.8; the v33 camdatAuto
+     * guard dates from the forced-THR-default boot, where the camdat's env
+     * could not match the street) and its track flies. --no-camdat-env
+     * keeps the env off, the track still flies (W59's track-only contract —
+     * the launcher's plain-default; the user still selects other envs
+     * live). A NON-matching model → the camdat is REFUSED ENTIRELY (never
+     * fly a camera track authored for another world), then the W114-AU1 fix
+     * order: (a) cutscene mode — the DMS camera track owns the view; (b)
+     * the GLB's own SH1X.cameras — boot fixcam 0 (the room's own first
+     * camera); (c) neither — a LOUD actionable message + the best-effort
+     * static view (the room from its map center — NOT a black void, NOT
+     * the wrong world).
+     * The engine's own camera law (the decomp citations):
+     *   - the camera data belongs to the BOOTED map overlay — vcInitCamera
+     *     hands the camera system the room's OWN table (vcInitVCSystem(
+     *     map_overlay_ptr->cameraPaths), decomp src/bodyprog/view/vc_util.c
+     *     :25) and every map header embeds its own per-map table
+     *     (`.cameraPaths = { #include "camera_paths.h" }`, decomp
+     *     src/maps/map7_s01/header.c:189-190 — the 43-table census). No
+     *     engine path flies ANOTHER room's camera data in this room.
+     *   - the cutscene camera ownership: the drivers' form
+     *     Dms_CameraTargetsGet(&g_Cutscene_CameraPositionTarget, ...) +
+     *     vcUserCamTarget(&g_Cutscene_CameraPositionTarget, NULL, true)
+     *     (decomp src/maps/map5_s03/map5_s03_2.c:594-595) —
+     *     vcUserCamTarget sets VC_USER_CAM_F (decomp src/bodyprog/view/
+     *     vc_main.c:200-203) and vcExecCamera then SKIPS the auto renewal
+     *     (decomp vc_main.c:337-340 `if (!(vcWork.flags & VC_USER_CAM_F))
+     *     vcAutoRenewalCamTgtPos(...)`) — the cutscene's user target owns
+     *     the camera for the whole cutscene.                                */
+    int camdatRefused = 0;    /* W114-AU1: the wrong-world refusal armed */
     if (camdatAuto) {
         const char *mb = strrchr(cd.modelFile, '/');
         #ifdef _WIN32
@@ -6932,26 +6960,58 @@ int main(int argc, char **argv) {
         { const char *bs2 = strrchr(glbPath, '\\'); if (bs2 && (!gb || bs2 > gb)) gb = bs2; }
         #endif
         gb = gb ? gb + 1 : glbPath;
-        if (mb && gb && !strcmp(mb, gb) && !camdatEnvOff) camdatAuto = 0;
-        /* W59: --no-camdat-env keeps the auto camdat at track-only even
-         * when it matches the booted room (the launcher's plain-default
-         * contract; the user still selects other envs live). */
-        if (camdatAuto) {
-            /* W114 primary (AU1's audit trap): the auto camdat is authored
-             * for ANOTHER room — its track flies the WRONG world while the
-             * booted room renders (the black-void + lone-flare-dot frame;
-             * every first attempt without --camdat/--fixcam hits it when
-             * the CWD's camdat.json is the THRF9FD street). Loud warning +
-             * the room's OWN camera 0 when the user gave no camera intent
-             * (the --fixcam 0 form); else tell them how to fly a proper
-             * track. The cutscene arm overrides this later by its own law
-             * (the --cutscene-overrides note). */
+        const int camdatMatch = (mb[0] != '\0' && !strcmp(mb, gb));
+        if (camdatMatch && !camdatEnvOff)
+            camdatAuto = 0;      /* matched: the env applies (v33.8) */
+        if (!camdatMatch) {
+            /* W114-AU1 (the owner's own boot log trap, demanded again): the
+             * auto camdat is authored for ANOTHER room — REFUSED entirely.
+             * camdat_refuse replaces the loaded wrong-world model with ONE
+             * synthetic FIXED track holding the best-effort fallback view,
+             * so no authored per-track data (the v50 fixCam, the W89-f
+             * lensFlare, the v31 weatherTarget, the --vcam Harry boot pose)
+             * and no model-level block (the v2 env, the legacy flags, the
+             * T7 light) from the other world reaches any consumer. */
+            camdatRefused = 1;
             const Sh1x *sx = &sc.sh1x;
-            printf("WARNING: the auto-discovered camdat is authored for "
-                   "%s, but the booted GLB is %s — its camera track flies "
-                   "the WRONG world (the black-void frame)\n", mb, gb);
-            if (fixCamIdx < 0 && !vcamOn && !ovr.useFixed && !cutPath &&
-                sx->camFixCount > 0) {
+            /* the best-effort static view — the room FROM its map center:
+             * the eye at the map center at the engine's own camera height
+             * over the floor plane (HEIGHT Q12(1.7), the vcSetCameraUseWarp
+             * camera-height constant, decomp vc_util.c:35-36), looking
+             * along the room's LONG axis at the far wall's center, at the
+             * PS1-exact game fov 53.1301 (2*atan(112/224)). A PoC-side
+             * best-effort (the engine has no such path — a room with no
+             * camera table entry has no camera to boot; the guarantee is
+             * the PoC's own: the room visible, never the wrong world,
+             * never a void). */
+            v3 ctr = v3_scale(v3_add(sc.bounds.bmin, sc.bounds.bmax), 0.5f);
+            float spanX = sc.bounds.bmax.x - sc.bounds.bmin.x;
+            float spanZ = sc.bounds.bmax.z - sc.bounds.bmin.z;
+            v3 eye = { ctr.x, sc.bounds.bmin.y + 1.7f, ctr.z };
+            v3 tgt = (spanX >= spanZ)
+                ? (v3){ sc.bounds.bmax.x, sc.bounds.bmin.y + 1.2f, ctr.z }
+                : (v3){ ctr.x, sc.bounds.bmin.y + 1.2f, sc.bounds.bmax.z };
+            camdat_refuse(&cd, eye, tgt, 53.1301f);
+            if (ovr.cut) {
+                /* (a) cutscene mode (--cutscene/--cutscene-mode): the DMS
+                 * camera track owns the view. The armed override
+                 * (cutscene_arm_loaded set ovr->useFixed=1 + ovr->cut)
+                 * refreshes eye/target/fovDeg from Dms_CameraTargetsGet
+                 * every tick (playback_step's W80 branch), so the refused
+                 * placeholder can NEVER fight the cutscene camera — the
+                 * same law as the engine's VC_USER_CAM_F. */
+                printf("note: the auto-discovered camdat is authored for "
+                       "%s, not %s — REFUSED (a camera track authored for "
+                       "another world is never flown); the CUTSCENE camera "
+                       "owns the view (the driver's Dms_CameraTargetsGet -> "
+                       "vcUserCamTarget form, map5_s03_2.c:594-595; "
+                       "VC_USER_CAM_F: vcExecCamera skips the auto renewal, "
+                       "vc_main.c:337-340)\n", mb, gb);
+            } else if (sx->camFixCount > 0 && fixCamIdx < 0 && !vcamOn &&
+                       !ovr.useFixed) {
+                /* (b) the GLB's own SH1X.cameras: boot fixcam 0 — the
+                 * room's own first camera (the game boots a camera from the
+                 * BOOTED room's own table, never another room's data). */
                 const Sh1xCam *fc = &sx->camFixed[0];
                 ovr.useFixed = 1;
                 ovr.eye.x = fc->eye[0];   ovr.eye.y = fc->eye[1];
@@ -6960,17 +7020,46 @@ int main(int argc, char **argv) {
                 ovr.target.z = fc->watch[2];
                 ovr.fovDeg = fc->fovDeg;
                 fixcamLensFlare = fc->lensFlareIdx; /* W76: the zone's flare */
-                printf("auto-fixcam: falling back to the room's own camera 0 "
+                printf("WARNING: the auto-discovered camdat is authored for "
+                       "%s, not %s — REFUSED: the camera track is NOT flown "
+                       "(the booted room's own camera table owns the view: "
+                       "vcInitCamera -> vcInitVCSystem(map_overlay_ptr->"
+                       "cameraPaths), vc_util.c:25)\n", mb, gb);
+                printf("auto-fixcam: booting the room's own camera 0 "
                        "(eye %.3f,%.3f,%.3f watch %.3f,%.3f,%.3f fov %.4f)%s"
                        " — pass --camdat FILE to fly a proper track, or "
                        "--fixcam N to pick another room camera\n",
                        fc->eye[0], fc->eye[1], fc->eye[2],
                        fc->watch[0], fc->watch[1], fc->watch[2], fc->fovDeg,
                        fc->isolated ? " [isolated zone]" : "");
+            } else if (!vcamOn && !ovr.useFixed) {
+                /* (c) neither: a LOUD actionable message + the best-effort
+                 * static view (the room from its map center). */
+                ovr.useFixed = 1;
+                ovr.eye = eye;
+                ovr.target = tgt;
+                ovr.fovDeg = 53.1301f;
+                printf("WARNING: the auto-discovered camdat is authored for "
+                       "%s, not %s — REFUSED: the camera track is NOT flown "
+                       "(the booted room's own camera table owns the view: "
+                       "vcInitCamera -> vcInitVCSystem(map_overlay_ptr->"
+                       "cameraPaths), vc_util.c:25); this GLB has %d room "
+                       "camera(s)\n", mb, gb, sx->camFixCount);
+                printf("fallback view: the room's map center (eye %.3f,"
+                       "%.3f,%.3f watch %.3f,%.3f,%.3f fov 53.1301) — the "
+                       "best-effort static view, NOT the wrong world's "
+                       "track — pass --camdat FILE (one authored for this "
+                       "GLB), --fixcam N or --input DIR to boot a real "
+                       "camera\n",
+                       eye.x, eye.y, eye.z, tgt.x, tgt.y, tgt.z);
             } else {
-                printf("WARNING: no usable fallback camera selected — pass "
-                       "--fixcam N (this GLB has %d room camera(s)), "
-                       "--camdat FILE or --input DIR\n", sx->camFixCount);
+                /* the user's own camera intent stands (--vcam: the game
+                 * road-camera runtime; --cam/--fixcam: the fixed override
+                 * booted above) — the refusal is the whole story. */
+                printf("WARNING: the auto-discovered camdat is authored for "
+                       "%s, not %s — REFUSED: the camera track is NOT flown; "
+                       "your %s camera owns the view\n", mb, gb,
+                       vcamOn ? "--vcam" : "--cam/--fixcam");
             }
         }
     }
@@ -7144,8 +7233,16 @@ int main(int argc, char **argv) {
                farCharaSet ? ", a forced far chara in the enemy scan" : "",
                doorRailWalkMps ? ", walking on from the door" : "");
     }
-    /* v13: report the v2 env object when present */
-    if (cd.hasEnv) {
+    /* v13: report the v2 env object when present.
+     * W114-AU1: a REFUSED camdat reports the refusal instead — the wrong
+     * world's model/flags/env never print as if they were live (the refusal
+     * note above already said what was refused and why; the track report
+     * below then names the placeholder honestly). */
+    if (camdatRefused) {
+        printf("camdat %s: REFUSED (model %s is not this GLB) — the refusal "
+               "placeholder track holds the fallback view\n",
+               camdatPath, cd.modelFile);
+    } else if (cd.hasEnv) {
         printf("camdat %s: model %s (fogon=%d nighton=%d flashlighton=%d)\n"
                "  v2 env: pair {%d,%d} weatherTarget %d bootWeather %d lensFlare %d "
                "flashlight %d psx %d dither %d particles %d engine %d animsDemo %d\n",

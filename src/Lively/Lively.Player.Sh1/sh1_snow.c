@@ -105,6 +105,7 @@ typedef struct {
     /* g_ParticleVectors1.viewPosition (previous tick's view x/z — the RAIN
      * world-anchor delta source, Particle_MovementUpdate case 1)          */
     int32_t   prevViewX, prevViewZ;
+    int       prevViewArmed;  /* W117: the case-0 tail write is pending   */
     int       nextWeather;   /* v8: the W-key cycle state (starts at 2)    */
     /* ---- v12 VERBATIM (D3/D6/D9): the weather-transition driver state --
      * g_SysWork.field_234A         transition lock — D0B18 only acts when

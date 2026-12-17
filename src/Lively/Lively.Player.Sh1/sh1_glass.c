@@ -94,10 +94,17 @@
 /*              tools/extract_glass_tim.py); a SH1X.glassTex EXTRAs      */
 /*              block overrides it at load (the fireTex contract).      */
 /*   event      the break is CUTSCENE-GATED (the PoC has no cutscene    */
-/*              scripting): the debug force-enable fires the overlay's  */
-/*              break(s) at the --glass-break tick (sh1_main.c), the    */
+/*              scripting): the engine NEVER breaks the pane at a fresh  */
+/*              boot — the break fires when the player triggers the      */
+/*              room's own map event, at THAT event's internal clock    */
+/*              (W117, the event-tick law below). The PoC models the     */
+/*              POST-event room (the family enabled = the overlay's own  */
+/*              compilation, glass.c #included by map0_s01_2.c:14 /      */
+/*              map7_s01_2.c:23): the module fires the overlay's        */
+/*              break(s) at the EVENT's own tick by default (the        */
+/*              --glass-break override pins an explicit debug tick; the  */
 /*              two MAP0_S01 breaks 53 ticks apart (the cutscene timer  */
-/*              115 -> 146 at 18/s, map0_s01_events.c:693).             */
+/*              115 -> 146 at 18/s, map0_s01_events.c:693).            */
 /*                                                                      */
 /* DECOMP AMBIGUITY (ported as noted): the spawn walk's two `continue`s  */
 /* (glass.c:103 / :108) sit in a `for (var_s5 = -var_s1; var_s1 >= var_s5;)` */
@@ -134,6 +141,29 @@
 #define GLASS_BREAK2_DTICKS    53    /* the cafe's 2nd break: cutscene timer 115 -> 146
                                        * at Q12(18)/s = 2448/tick = 52 step-16 ticks,
                                        * the step-17 frame is the 53rd (events :693/:701) */
+/* W117 — the break EVENT clocks (the game's own event timing, verbatim
+ * arithmetic over the decomp's own constants; the deterministic waits
+ * only — the fade / TIM-load / player-message frames inside the same
+ * events are I/O-paced and have no static tick):
+ *   MAP7_S01  func_800D8FF8 (map7_s01_2.c:886-992) — the Nowhere window:
+ *             the break at STEP 6 (:962) arrives after step 4's five SFX
+ *             beats (:934-955 — D_800E1680 == 5 at :939, the stepData
+ *             reset at Q12(1.4f) :951) and step 5's Event_WaitTimer
+ *             (Q12(2.5f)) (:958): 4 * 1.4 s + 2.5 s = 8.1 s = 243
+ *             ticks on the 30 Hz grid (g_DeltaTime = 136).
+ *   MAP0_S01  MapEvent_AirScreamerIntroCutscene (map0_s01_events.c:577-729)
+ *             — the cafe: the break at STEP 15 (:688) arrives after the
+ *             g_Cutscene_Timer ramp chain 0 -> 37 -> 52 (case 4 :619 and
+ *             case 9 :643, both +Q12(15)/s), the case-10 jump to 53 +
+ *             Event_WaitTimer(Q12(1.5f)) (:651-655), 53 -> 75 (case 12
+ *             :663, +Q12(15)/s), the case-13 jump to 76 (:675) and
+ *             76 -> 115 (case 14 :680, +Q12(18)/s): 37/15 + 15/15 +
+ *             22/15 + 39/18 s + 1.5 s = 8.6 s = 258 ticks; break 2
+ *             (step 17 :701) at timer 146 = 53 ticks later. The two
+ *             player-paced message steps (5 :627 / 7 :635) sit BEFORE the
+ *             deterministic chain and are excluded (event-internal I/O). */
+#define GLASS_BREAK_EVENT_TICK_MAP7_S01 243
+#define GLASS_BREAK_EVENT_TICK_MAP0_S01 258
 #define GLASS_SEED_DEFAULT     1u
 
 /* the decomp's fixed-point macros, verbatim (fixed_point.h / arithmetic.h) */
@@ -513,6 +543,15 @@ static double  g_glassBreakT = 0.0;        /* --glass-break (seconds)          *
 static int     g_glassAtSet = 0;           /* --glass-at (debug origin shift)  */
 static float   g_glassAt[3];               /* glTF metres                       */
 
+static int glass_event_tick(const Glass *G) {
+    /* W117: the overlay's own break-event clock — MAP7_S01 the Nowhere
+     * window (func_800D8FF8 step 6, 243 ticks), MAP0_S01 the cafe
+     * (MapEvent_AirScreamerIntroCutscene step 15, 258 ticks); the
+     * derivation is the banner's verbatim arithmetic. */
+    return G->overlay == 1 ? GLASS_BREAK_EVENT_TICK_MAP7_S01
+                           : GLASS_BREAK_EVENT_TICK_MAP0_S01;
+}
+
 static void glass_reset(Glass *G) {
     memset(G->p, 0, sizeof(G->p));
     G->activeCount = 0;
@@ -521,7 +560,15 @@ static void glass_reset(Glass *G) {
     G->ticksDone   = 0;
     G->lastTickT   = 0;
     G->breaksDone  = 0;
-    G->breakTick   = (int)floor(g_glassBreakT * 30.0 + 1e-9);
+    /* W117 (the event-tick law): the DEFAULT (g_glassBreakT == 0.0, the
+     * CLI's documented default) fires the break(s) at the room's own
+     * EVENT clock (glass_event_tick — the game's own timing of the break
+     * inside its map event), NOT at tick 0; a positive --glass-break T
+     * pins the explicit debug tick as before (the W82 test-render
+     * switch). 0 therefore means "the event's own tick". */
+    G->breakTick   = g_glassBreakT > 0.0
+                         ? (int)floor(g_glassBreakT * 30.0 + 1e-9)
+                         : glass_event_tick(G);
     if (G->breakTick < 0) G->breakTick = 0;
     G->liveCount   = 0;
     G->dt = 0;

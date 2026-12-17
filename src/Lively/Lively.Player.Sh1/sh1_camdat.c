@@ -900,6 +900,88 @@ static void camdat_resolve_fixcams(Camdat *cd, const Sh1x *sx) {
     }
 }
 
+/* W114-AU1 (demanded again): the WRONG-WORLD REFUSAL. An auto-discovered
+ * camdat whose model is NOT the booted GLB is refused ENTIRELY — never fly
+ * a camera track authored for another world. The engine's own camera law:
+ * the camera data belongs to the BOOTED map overlay — vcInitCamera hands
+ * the camera system the room's OWN table (vcInitVCSystem(map_overlay_ptr->
+ * cameraPaths), decomp src/bodyprog/view/vc_util.c:25) and every map header
+ * embeds its own per-map table (`.cameraPaths = { #include "camera_paths.h"
+ * }`, decomp src/maps/map7_s01/header.c:189-190 — the 43-table census,
+ * tools/gen_camera_table.py); there is NO engine path that flies another
+ * room's camera data in this room, so the PoC must not fly the
+ * auto-discovered camdat's mismatched track either (the trap: the track's
+ * authored-world coordinates point at empty space around the booted room —
+ * the black-void frame).
+ * The refusal REPLACES the loaded wrong-world camdat IN PLACE with ONE
+ * synthetic FIXED track holding the caller's best-effort fallback view, so
+ * EVERY consumer of the ACTIVE track (camdat_resolve_fixcams' per-track
+ * fixCam, the W89-f lensFlare tier, the v31 weatherTarget, the --vcam
+ * Harry boot pose, the playback evaluator, the --cam-dump audit) reads the
+ * placeholder — never the other world's authored data — and the
+ * model-level blocks (the v2 env object, the legacy fogon/nighton/
+ * flashlighton flags, the T7 light) are refused to their absent
+ * sentinels. cd->modelFile is KEPT for the caller's refusal report (the
+ * report names what was refused).                                        */
+static void camdat_refuse(Camdat *cd, v3 eye, v3 target, float fovDeg) {
+    CamTrack *t = (CamTrack *)calloc(1, sizeof(CamTrack));
+    if (!t) return;    /* OOM: the caller's camera override still owns the view */
+    free(cd->tracks);             /* the wrong-world tracks                 */
+    cd->tracks = t;
+    cd->trackCount = 1;
+    cd->activeTrack = 0;
+    t->type = TRK_FIXED;
+    t->enabled = 1;
+    t->lookMode = LOOK_POINT;     /* the resolve path's own write (forward-
+                                   * compat twin; the fixed evaluator below
+                                   * consumes the euler, not the lookAt)   */
+    t->position = eye;
+    t->lookAt = target;
+    /* the fixed evaluator is yaw/pitch-only (camtrack_eval's fixed branch,
+     * sh1_camera.c — the W72 note at camdat_resolve_fixcams above), so the
+     * euler IS the aim: the same (eye - watch) atan2 convention the
+     * resolve path writes for a resolved fixCam.                         */
+    {
+        float gdx = target.x - eye.x, gdy = target.y - eye.y, gdz = target.z - eye.z;
+        t->yawDeg = atan2f(eye.x - target.x, eye.z - target.z) *
+                    (180.0f / (float)M_PI);
+        t->pitchDeg = atan2f(gdy, sqrtf(gdx * gdx + gdz * gdz)) *
+                      (180.0f / (float)M_PI);
+    }
+    t->fovDeg = fovDeg;
+    if (t->fovDeg < 5) t->fovDeg = 5;          /* the loader clamp kept */
+    if (t->fovDeg > 140) t->fovDeg = 140;
+    t->loopMode = LOOP_ONCE;
+    t->fixCam = -1;         /* no game-camera reference (the tier sees absent) */
+    t->weatherTarget = -1;  /* no wrong-world weather transition (the v31 tier) */
+    t->lensFlare = -1;      /* no wrong-world per-track flare (the W89-f tier)  */
+    snprintf(t->name, sizeof(t->name), "REFUSED (wrong-world camdat)");
+    /* the model-level blocks -> their absent sentinels (the loader's own
+     * boot values, camdat_load's init half) — the wrong world's env/light
+     * never folds anywhere                                                   */
+    cd->fogon = 0; cd->nighton = 0; cd->flashlighton = 0;
+    cd->hasEnv = 0;
+    cd->envPair0 = cd->envPair1 = -1;
+    cd->envWeatherTarget = -1;
+    cd->envBootWeather = -1;
+    cd->envLensFlare = -1;
+    cd->envFlashlightOn = -1;
+    cd->envPsxWobble = -1;
+    cd->envDither = -1;
+    cd->envParticles = -1;
+    cd->envEngine = -1;
+    cd->envAnimsDemo = -1;
+    cd->hasLight = 0;
+    cd->lightOn = -1;
+    cd->lightFollow = 0;
+    cd->hasLightRot = 0;
+    cd->hasLightOffset = 0;
+    cd->lightAhead = 0.0f;
+    cd->lightLine = 0;
+    cd->lightLineSpeedMS = 0.0f;
+    cd->lightLineLoop = 0;
+}
+
 static void camdat_free(Camdat *cd) {
     free(cd->tracks);
     memset(cd, 0, sizeof(*cd));

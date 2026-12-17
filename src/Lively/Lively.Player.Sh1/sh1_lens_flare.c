@@ -274,8 +274,17 @@ static void fx_blit_sprite_quad(
             } else {
                 double ua = (ay2 * rx - ax2 * ry) / det;
                 double vb = (ax1 * ry - ay1 * rx) / det;
-                u = (int)(ua * sw);
-                v = (int)(vb * sh);
+                /* W117: the GPU's texel read is floor(u_plane + 0.5) —
+                 * the UV DDA's +2048 (<<12) init bias at the core vertex
+                 * (gpu_sw_backend.cpp:491-492), the same half-texel law
+                 * the v46-B5-F1 sweep put on fx_blit_water_quad
+                 * (sh1_water.c: '+ 0.5') and fx_blit_wsheet_q4. The old
+                 * plain floor sampled one texel lower on every pixel
+                 * whose exact plane value had frac >= 0.5 (~half the
+                 * covered pixels). The A2c axis-aligned CONTROL VARIANT
+                 * above stays byte-frozen (its own identity proof). */
+                u = (int)(ua * sw + 0.5);
+                v = (int)(vb * sh + 0.5);
             }
             if (u < 0 || u >= sw || v < 0 || v >= sh) continue;
             unsigned idxv = idx_plane[(size_t)v * sw + u];

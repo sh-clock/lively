@@ -484,20 +484,22 @@ static void snow_reset_seed(Snow *S, unsigned seed) {
     S->lastTickT = 0.0;
     S->prevX = 0; S->prevZ = 0;        /* g_Particle_PrevPosition at load   */
     S->prevYawQ12 = 0;                 /* PrevRotationY (BSS 0 at load)     */
-    /* v48 audit (A3-1): g_WeatherParticle_Vectors1 is BSS 0 at a fresh
-     * process boot (particle.c:45-46 ".bss data in maps we've matched .bss
-     * for") and its ONLY writer is the SystemUpdate tail
-     * (particle.c:638 `g_WeatherParticle_Vectors1 = g_WeatherParticle_Vectors0;`)
-     * — so a fresh session's FIRST rain tick computes the case-1 delta as
-     * (0 - viewPosition) (particle.c:3274-3275), teleporting the bank by the
-     * full view position. The seek/backward-jump re-sim (snow_sync_live ->
-     * snow_reset -> here) models "a fresh session from the fixed seed" but
-     * kept the PRE-JUMP prevViewX/Z, so its first re-sim tick applied the
-     * small inter-tick camera delta instead — the re-sim diverged from the
-     * fresh-boot replay it must reproduce. Zero it here so EVERY
-     * fresh-session re-seed (seek, K_R, K_B, K_W, boot) gets the BSS-zero
-     * first tick. */
-    S->prevViewX = 0; S->prevViewZ = 0; /* g_WeatherParticle_Vectors1 (BSS 0) */
+    /* W117 (the v48 A3-1 correction): g_WeatherParticle_Vectors1 is BSS 0
+     * only until the FIRST SystemUpdate call — and the map-load call IS a
+     * case-0/-1 call (game_boot.c:283-291: vcInitCamera places the boot
+     * camera, THEN g_MapOverlayHdr.weatherParticleSystemUpdate(0, ...)),
+     * whose tail (particle.c:638, unconditional after the switch — case 0
+     * breaks, never returns) writes Vectors1 = Vectors0 = the PLACED boot
+     * camera position. The runtime weather switch runs the same case-0 form
+     * (map6_s00.c:184-186). So the first STEADY tick's case-1 delta is
+     * (bootCam - tick1Cam) ~ 0, NOT (0 - viewPosition) — the old BSS-zero
+     * model teleported the whole rain bank by the full view position (one
+     * frame of 6 m boundary-mirror hides on any reset with a live bank:
+     * seek, K_R, K_B, the W switch). Model the tail write as "pending":
+     * the next tick arms prevViewX/Z from its own camera read (the engine
+     * wrote the map-load camera; the first steady tick's camera differs by
+     * at most one frame of camera motion). */
+    S->prevViewArmed = 0;  /* the case-0 tail write — armed at the next tick */
     S->boxX  = 0; S->boxZ = 0;
     S->camMoved = 0;
 }
@@ -627,6 +629,13 @@ static void snow_tick(Snow *S, v3 camPos, v3 camFwd, int dtQ12) {
      * origins) — Particle_MovementUpdate case 1                          */
     int32_t curViewX = (int32_t)floorf(camPos.x * 4096.0f + 0.5f);
     int32_t curViewZ = (int32_t)floorf(camPos.z * 4096.0f + 0.5f);
+    /* W117: the pending case-0 tail write — Vectors1 takes THIS reset's
+     * camera position (the engine's map-load/switch-moment write) */
+    if (!S->prevViewArmed) {
+        S->prevViewX = curViewX;
+        S->prevViewZ = curViewZ;
+        S->prevViewArmed = 1;
+    }
     int32_t deltaX1 = S->prevViewX - curViewX;
     int32_t deltaZ1 = S->prevViewZ - curViewZ;
 
