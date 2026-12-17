@@ -949,14 +949,21 @@ static void cs_fire_row(int i) {
 /* mono downmix of the stereo stream (the player-side mono collapse of  */
 /* the SPU's own left/right output sums).                                */
 /* ==================================================================== */
-/* W114 (TASK-1): the registry cap — 32. The corpus's own voiceline set
- * is 18 unique sfxIds (HERO 6, BLISA 2, LISA 1, SIBYL 1, BAR 2, TAR 2,
- * EndingCybil 2, Incubator 2); the W110 cap of 16 predated the
- * speaker-staging corpus scan below, which can register every one of
- * them in one session (the pool voice is created per arm; the REGISTRY
- * is session-scoped and idempotent by sfxId).
+/* W114 (TASK-1): the registry cap. The corpus's own voiceline set is
+ * 38 unique sfxIds after the W115-audit dialog additions (the original 18
+ * = HERO 6, BLISA 2, LISA 1, SIBYL 1, BAR 2, TAR 2, EndingCybil 2,
+ * Incubator 2; + the 20 map2_s01 dialog lines — tools/chara_voice_table.
+ * json's DARIA 14 + HERO 6 (the W115-audit re-verification moved msg 24
+ * "Stay back!" to Dahlia: the JPN 近づかないで！ feminine request form +
+ * the PLAYER anim-113 approach staging + the audio MFCC/F0 profile),
+ * g_Cutscene_MapMsgAudioCmds, map2_s01_2.c:171);
+ * the W110 cap of 16 predated the speaker-staging corpus scan below, the
+ * W115 cap of 32 predates the dialog corpus — 37 payloads register in
+ * one session (the pool voice is created per arm; the REGISTRY is
+ * session-scoped and idempotent by sfxId; the cap counts unique sfxIds,
+ * 38 rows / 37 payloads).
  * ==================================================================== */
-#define SH1_AUDIO_MAX_XA 32
+#define SH1_AUDIO_MAX_XA 64
 
 typedef struct {
     int    sfxId;          /* the SD_Call task id (row & 0xFFF) */
