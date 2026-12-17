@@ -1,0 +1,534 @@
+/* ==================================================================== */
+/* sh1_mapmsg.c — W99: the Silent Hill 1 MAP-MESSAGE state machine       */
+/* ==================================================================== */
+/*
+ * GROUND TRUTH (the game's own code, compiles 1:1 — every law below
+ * cites the decompilation file:line it came from):
+ *
+ *   silent-hill-decomp/src/bodyprog/text/map_msg.c    (Gfx_MapMsg_Draw)
+ *   silent-hill-decomp/src/bodyprog/text/text_draw.c (the control-code
+ *        walk of Gfx_MapMsg_StringDraw + Gfx_StringPositionSet's law)
+ *   silent-hill-decomp/include/bodyprog/text/map_msg.h (the constants)
+ *   silent-hill-decomp/include/bodyprog/text/text_draw.h (the codes)
+ *
+ * WHAT THIS PORTS (the plain-message path — the cutscene drivers'
+ * Event_DisplayMapMsg(false, MAP_MSG(n), ...) form; the selection
+ * dialog path (~S2/~S3 menus) is out of scope: no controller):
+ *
+ *  THE FIRST-CALL INIT (map_msg.c:81-138, the isMsgStringSet==false
+ *  case): mapMsgTimer = NO_VALUE; maxIdx = NO_VALUE; audioType = None;
+ *  rolloutState = 0; displayLength = 0; displayLengthInc =
+ *  ROLLOUT_ADVANCE = 2 (NTSC, map_msg.c:46-47); returns
+ *  MapMsgState_Finish (= NO_VALUE = -1, map_msg.h:57) — which
+ *  Event_DisplayMapMsg treats as <= Idle: NO state advance on the
+ *  boot tick (events_util.c:185-193).
+ *
+ *  THE PER-TICK TRUE CASE (map_msg.c:81-268):
+ *    displayLength += 2, clamped to MAP_MESSAGE_DISPLAY_ALL_LENGTH=400
+ *    (map_msg.h:8-10); if (audioType != None && mapMsgTimer > 0)
+ *    mapMsgTimer -= g_DeltaTimeRaw, clamped >= 0 (map_msg.c:155-160);
+ *    the StringDraw walk (text_draw.c:224-331) — '~' control codes:
+ *      ~J<n>(<sec>)  MAP_MSG_CODE_JUMP arms g_SysWork.mapMsgTimer =
+ *                    Q12(sec) and g_MapMsg_AudioType = n+1 — ONLY while
+ *                    mapMsgTimer == NO_VALUE (text_draw.c:802-841 — the
+ *                    decimal parse of the parenthesized seconds, value
+ *                    -= '0' - digit, Q12 at the decimal count);
+ *      ~E            END — returnCode NO_VALUE, line walk stops
+ *                    (text_draw.c:878-880);
+ *      '\0'          Terminate (text_draw.c:887-889);
+ *      ~N            newline (posY += 16, text_draw.c:312-315);
+ *      ~L<n>         MAP_MSG_CODE_LINE_POSITION — positionIdx = n
+ *                    (text_draw.c:539-541 widths / :763-765 draw — the
+ *                    anchor switch at :697-718; 4 = the riddle rows);
+ *      ~D            display-all (displayLength = 400, :867);
+ *      ~C<n>         color switch (STRING_COLORS[n], :866);
+ *      ~M/~T         align modes (visual only, handled by the glyph
+ *                    module's caller);
+ *    every drawn glyph consumes 1 of displayLength; spaces/'_'/'\t' do
+ *    NOT consume (text_draw.c:241-258). The walk reaching ~E or '\0'
+ *    with the budget still >= the glyph count = the rollout complete;
+ *    SelectionUpdate then reports menuSelection == NO_VALUE (the ~E form)
+ *    or Terminate (the '\0' form, = 1) — EITHER sets rolloutState =
+ *    NO_VALUE on the NEXT tick's curRolloutState read (map_msg.c:249-268
+ *    `menuSelection != None && < YesOrNo` -> rolloutState = NO_VALUE).
+ *
+ *  THE END (map_msg.c:163-184, the curRolloutState == NO_VALUE branch,
+ *  curMenuSelection == NO_VALUE == maxIdx): the FINISH fires when
+ *    (audioType != None && mapMsgTimer == Q12(0.0f)) — the ~J timer
+ *    counted down to zero (an audio-typed message: ~J0 sets type 1 —
+ *    the UNSKIPPABLE bit (map_msg.h:5) gates the input path OFF, so the
+ *    TIMER is the cutscene's end, not the user).
+ *  FINISH: isMsgStringSet = false, displayLength = 0, return
+ *  selectedEntryIdx + 1 = 1 (map_msg.c:268-277) — the ONLY return > Idle
+ *  for a plain message: Event_DisplayMapMsg then advances the driver's
+ *  state step (events_util.c:193-196). Note the one-tick lag: the FINISH
+ *  branch reads the ROLLOUT state set by the PREVIOUS tick's walk.
+ *
+ *  THE DRAW (map_msg.c:150-153 + text_draw.c): the driver messages draw
+ *  WHITE (Gfx_StringColorSet(StringColorId_White)=7, map_msg.c:151) at
+ *  Gfx_StringPositionSet(SCREEN_WIDTH/8, (SCREEN_HEIGHT/3)*2) = (40,160)
+ *  (map_msg.c:149 — top-left pixels of the 320x224 raster, the glyph
+ *  module's documented position law), '\n'/~N lines pitch 16px down
+ *  (text_draw.c:312-315), glyphs via the FONT16 atlas (sh1_glyph.c —
+ *  the text_draw.c:224-331 default branch port).
+ *
+ * WHAT IS DELIBERATELY NOT PORTED (documented divergences):
+ *  - the ~S selection menus + cancel/enter input paths (no controller);
+ *  - the NTSCJ width/JP glyph system (the corpus is VER_USA);
+ *  - the XA voice-stream branch (BgmStatusFlag_VoiceDialog + Sd_Audio*
+ *    streaming — map_msg.c:100-118): the cutscene drivers' ~J0 form is
+ *    the no-voice path; the mapMsgTimer law is identical either way;
+ *  - Gfx_MapMsg_WidthsCompute's multi-line layout table (the ~N walk
+ *    here re-derives the line split from the same '\n'/'~N' boundaries
+ *    the engine's parser consumes — same lines, same order).
+ * ==================================================================== */
+
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <math.h>
+
+#include "sh1_glyph.h"
+
+/* ---- the verbatim constants ---------------------------------------- */
+#define MAPMSG_NO_VALUE              (-1)      /* NO_VALUE (shared.h)      */
+#define MAPMSG_DISPLAY_ALL_LENGTH   400       /* map_msg.h:8 (NTSC)      */
+#define MAPMSG_ROLLOUT_ADVANCE      2         /* map_msg.c:46 (NTSC)     */
+#define MAPMSG_COLOR_WHITE          7         /* StringColorId_White     */
+#define MAPMSG_POS_X                40        /* SCREEN_WIDTH/8          */
+#define MAPMSG_POS_Y                160       /* (SCREEN_HEIGHT/3)*2     */
+#define MAPMSG_LINE_PITCH           16        /* text_draw.c:312-315     */
+#define MAPMSG_LINE_MAX             96       /* a message line's cap    */
+/* V47 (W10-E F-N5): the engine's line cap is 9, not 8 — the draw walk
+ * 'for (lineIdx = 0; lineIdx < FONT_12X16_LINE_COUNT_MAX;)' with
+ * FONT_12X16_LINE_COUNT_MAX 9 (text_draw.h:30, NTSC). An 8-line cap
+ * silently dropped a 9th line.                                       */
+#define MAPMSG_MAX_LINES            9        /* FONT_12X16_LINE_COUNT_MAX */
+#define MAPMSG_Q12(x)               ((int32_t)((x) * 4096.0 + 0.5))
+
+/* the message instance state (the engine's statics, per active draw) */
+typedef struct Sh1MapMsg {
+    const char *text;        /* the raw string (control codes embedded)  */
+    int32_t     timerQ12;    /* g_SysWork.mapMsgTimer (NO_VALUE = -1)   */
+    int         audioType;   /* g_MapMsg_AudioType (0 = None)           */
+    int         displayLength; /* the rollout glyph budget              */
+    int         rolloutDone;  /* the prior tick's walk completed        */
+    int         posIdx;       /* W117: g_MapMsg_ActiveLine.positionIdx —
+                               * 1 at Gfx_MapMsg_Reset (text_draw.c:992-
+                               * 997, called ONLY at init — map_msg.c:93,
+                               * NOT on the V54 chain advance); a ~L
+                               * write persists across chained messages
+                               * (a ~J-less, ~L-less successor INHERITS
+                               * the predecessor's anchor; the old per-
+                               * walk reset-to-1 diverged)              */
+    int         active;       /* isMsgStringSet                          */
+    int         finished;     /* the FINISH latch                        */
+    int         endForm;      /* V54: how the LAST walk ended — 0 = ~E
+                               * (END, text_draw.c:878-880) or the 9-line
+                               * cap; 1 = '\0' (Terminate, text_draw.c:
+                               * 887-889 — map_msg.c:229-283 CHAINS these
+                               * to the next overlay message on timer
+                               * expiry instead of finishing)             */
+    const char *chain[8];    /* V54: the engine's g_MapMsg_CurrentIdx+1
+                               * successors (the overlay table's next
+                               * rows) — consumed one per Terminate     */
+    int         chainN;      /* the chain length                        */
+    int         chainIdx;    /* the next chain slot                     */
+} Sh1MapMsg;
+
+/* the module's current message (one at a time — the engine's own
+ * Gfx_MapMsg_Draw is a singleton over its statics) */
+static Sh1MapMsg *g_mapMsg = NULL;
+
+/* ---- the control-code walk (text_draw.c:224-331, the timing half) ----
+ * Returns the glyph count the string's rollout must cover (the budget
+ * consumed by one full walk), arms the ~J timer once, and splits the
+ * string into NUL-terminated draw lines (~N boundaries — the same
+ * split text_draw's walk makes, text_draw.c:530-533 + :878-882; a
+ * stray '\n' is NOT a split — see the widths law at the loop head).
+ *
+ * linebuf/linemax: the caller's storage for the SPLIT, PLAIN lines
+ * (control codes stripped, '_' preserved — the glyph module maps '_'
+ * to the 6px space, text_draw.c:241-243); each line's leading '\t's
+ * are dropped (text_draw.c:224-226: '\t' advances str with NO pen move
+ * and NO budget consume). posIdxOut receives the walk's final
+ * g_MapMsg_ActiveLine.positionIdx (the ~L codes' law below). Returns
+ * the number of lines (>= 1). */
+static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
+                       int linemax, int *glyphCountOut, int *colorIdOut,
+                       int *posIdxOut)
+{
+    int nlines = 0, glyphs = 0, color = MAPMSG_COLOR_WHITE;
+    /* W117: the engine's g_MapMsg_ActiveLine.positionIdx is STATE —
+     * 1 only at Gfx_MapMsg_Reset (the INIT case, map_msg.c:93 /
+     * text_draw.c:992-997; the V54 chain advance never resets it); the
+     * widths pass re-reads ~L per compute (text_draw.c:539-541) and a
+     * write persists until the next INIT. Start from the state and
+     * store back (the old per-walk reset-to-1 dropped a chained
+     * successor's inherited anchor). */
+    int posIdx = m->posIdx;
+    char *out = linebuf[0];
+    size_t cap = MAPMSG_LINE_MAX - 1;
+    linebuf[0][0] = 0;
+
+    const char *s = m->text;
+    m->endForm = 0;           /* V54: set to 1 if the walk ends at '\0'    */
+    while (*s) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '\t' || c == ' ' || c == '\n') {
+            s++;                              /* W102 A7-F3: the widths   */
+            continue;                        /* pass IGNORES ' ', '\t', */
+        }                                     /* AND '\n' (text_draw.c:   */
+                                              /* 505-512 "Ignore tabs,    */
+                                              /* newlines, and spaces" —  */
+                                              /* no line split, no width,*/
+                                              /* no budget; a '\n' only  */
+                                              /* breaks a line as the     */
+                                              /* '~N' ARG CHAR, eaten by  */
+                                              /* the ~N case's s += 3).   */
+                                              /* The DRAW pass would take */
+                                              /* a stray '\n' as a glyph  */
+                                              /* (its switch has no case  */
+                                              /* — :749-760 — the engine  */
+                                              /* quirk: idx = '\n'-'\'' = */
+                                              /* -29, a garbage atlas     */
+                                              /* sprite); we follow the   */
+                                              /* WIDTHS law — the layout  */
+                                              /* derives from it.         */
+        if (c == '_') {                        /* the message space: the    */
+            if ((size_t)(out - linebuf[nlines]) < cap) *out++ = '_';
+            s++;                              /* glyph module advances the */
+            continue;                          /* pen 6px, NO budget       */
+                                             /* consume (text_draw.c:      */
+                                             /* 241-243 — posX += 6 only) */
+        }
+        if (c == '~') {                       /* MAP_MSG_CODE_MARKER       */
+            unsigned char code = (unsigned char)s[1];
+            if (!code) break;                  /* truncated string: stop   */
+            int arg = (s[2] >= '0' && s[2] <= '9') ? s[2] - '0' : 0;
+            switch (code) {
+            case 'J': {                       /* JUMP: arm the timer once  */
+                s += 3;                        /* -> the '(' (text_draw.c:  */
+                if (*s == '(') s++;            /* 802-841's str+=2 from the */
+                                             /*  arg digit = past the '('  */
+                if (m->timerQ12 == MAPMSG_NO_VALUE) {
+                    int32_t value = 0, decimals = 0, hasDec = 0;
+                    unsigned char d = (unsigned char)*s;
+                    while (d && d != ')') {
+                        if (d == '.') { hasDec = 1; }
+                        else {
+                            if (hasDec) decimals++;
+                            value = value * 10;
+                            value -= (int)(('0' - d));  /* value -= '0'-digit */
+                        }
+                        s++; d = (unsigned char)*s;
+                    }
+                    int32_t t = MAPMSG_Q12((double)value);
+                    for (int i = 0; i < decimals; i++) t /= 10;
+                    m->timerQ12 = t;
+                    m->audioType = arg + 1;   /* g_MapMsg_AudioType = arg+1 */
+                } else {                       /* already armed: skip the   */
+                    while (*s && *s != ')' && *s != ' ' && *s != '\t') s++;
+                    if (*s == ')') s++;
+                }
+                if (*s == ')') s++;
+                break;
+            }
+            case 'E':                          /* END: the walk stops here  */
+                s += 2; goto done;
+            case 'N': {                        /* the ~N newline (text_draw */
+                if (nlines + 1 < linemax) {    /* .c:878-882: glyphIdx=21, */
+                    *out = 0;                 /*  posY += 16)              */
+                    nlines++; out = linebuf[nlines]; *out = 0;
+                } else {
+                    goto done;   /* the 9-line cap: the walk ends here    */
+                }
+                s += 3;
+                break;
+            }
+            case 'D':                          /* display-all: budget to 400 */
+                m->displayLength = MAPMSG_DISPLAY_ALL_LENGTH;
+                s += 3;
+                break;
+            case 'C':                          /* color switch (id 0..7)    */
+                if (s[2] >= '0' && s[2] <= '7') color = s[2] - '0';
+                s += 3;
+                break;
+            case 'L': {                      /* MAP_MSG_CODE_LINE_POSITION */
+                /* the engine stores the RAW byte: posIdx = *++mapMsg-'0'
+                 * into u8 positionIdx (text_draw.c:539-541/:763-765) — a
+                 * non-digit lands >4 (e.g. ' ' -> 240) and the draw's
+                 * switch then matches NO case (vy keeps the caller's own
+                 * 48 -> screen 160); verbatim here, same default below */
+                posIdx = (int)(unsigned char)(s[2] - '0');
+                s += 3;
+                break;
+            }
+            case 'M': case 'T':                /* align codes: visual only  */
+                s += 3;
+                break;
+            default:                           /* unknown code: skip 3     */
+                s += 3;
+                break;
+            }
+            continue;
+        }
+        /* a drawn glyph: consumes 1 budget (text_draw.c:883-890).
+         * V47 (W10-E F-N4): NO hard glyph-count wrap on the NTSC path —
+         * the 21-glyph wrap the old comment cited (text_draw.c:1609)
+         * lives in Gfx_StringDraw_JP inside #if VERSION_REGION_IS(NTSCJ)
+         * (text_draw.c:1196+, the wrap at :1625). The NTSC
+         * Gfx_MapMsg_StringDraw advances a line ONLY at ~N (text_draw
+         * .c:788-810) / '\n', with the 9-line cap; a long line simply
+         * runs wide (msg 15 renders ONE centered line in the engine,
+         * not the 2-line split the JPN wrap made).                        */
+        glyphs++;
+        if ((size_t)(out - linebuf[nlines]) < cap) *out++ = (char)c;
+        s++;
+    }
+done:
+    *out = 0;
+    /* V54: the walk ended at the string's '\0' (the while condition
+     * failed) = the Terminate form (text_draw.c:887-889 returns
+     * MapMsgReturnCode_Terminate = 1 -> map_msg.c's CHAIN branch);
+     * reaching here via ~E (:213, goto done) or the 9-line cap leaves
+     * endForm 0 (the ~E/END form, text_draw.c:878-880).              */
+    if (!*s) m->endForm = 1;
+    if (glyphCountOut) *glyphCountOut = glyphs;
+    if (colorIdOut)    *colorIdOut = color;
+    m->posIdx = posIdx;          /* the ~L writes persist (W117)      */
+    if (posIdxOut)     *posIdxOut = posIdx;
+    return nlines + 1;
+}
+
+/* ---- the public API --------------------------------------------------- */
+
+/** The first-call init (map_msg.c:81-138): starts a message draw. The
+ *  engine's caller (Event_DisplayMapMsg) invokes Gfx_MapMsg_Draw once
+ *  per game tick; the FIRST call only initializes and returns Finish
+ *  (= -1, no state advance), the walk begins on the SECOND tick. The
+ *  PoC mirrors the two-tick lead by starting the message one tick
+ *  BEFORE its first tick advance (the driver calls start() on the
+ *  state-entry tick, tick() from the next tick on).                  */
+void sh1_mapmsg_start(Sh1MapMsg *m, const char *text)
+{
+    memset(m, 0, sizeof(*m));
+    m->text = text;
+    m->timerQ12 = MAPMSG_NO_VALUE;
+    m->audioType = 0;
+    m->displayLength = 0;
+    m->rolloutDone = 0;
+    m->active = 1;
+    m->finished = 0;
+    m->endForm = 0;
+    m->chainN = 0;
+    m->chainIdx = 0;
+    m->posIdx = 1;           /* Gfx_MapMsg_Reset's positionIdx = 1     */
+    g_mapMsg = m;
+}
+
+/* V54: the '\0' (Terminate) chain — the engine's map_msg.c:229-283 law:
+ * a Terminate-form message (no ~E) ADVANCES to the next overlay-table
+ * message on timer expiry (g_MapMsg_CurrentIdx++, mapMsgTimer = NO_VALUE,
+ * displayLength = 0, rolloutState = 0, return MapMsgState_Finish = -1 —
+ * NO driver state advance; the next message displays with its own ~J
+ * timer). The driver authors the successor strings (the overlay table's
+ * following rows). Call AFTER sh1_mapmsg_start. */
+void sh1_mapmsg_set_chain(Sh1MapMsg *m, const char *const *succ, int n)
+{
+    if (n > 8) n = 8;
+    for (int i = 0; i < n; i++) m->chain[i] = succ[i];
+    m->chainN = n;
+    m->chainIdx = 0;
+}
+
+/** One game tick of the true case (map_msg.c:140-268). Returns 1 on
+ *  the tick the message FINISHES (the engine's > Idle return that
+ *  advances the driver's state step), else 0. dt = the game delta
+ *  (seconds; 1/30 in lockstep) — g_DeltaTimeRaw's role in the timer
+ *  countdown (map_msg.c:155-160).                                           */
+int sh1_mapmsg_tick(Sh1MapMsg *m, double dt)
+{
+    if (!m->active) return 0;
+    if (m->finished) return 1;               /* the latch (one-shot)      */
+
+    /* displayLength += displayLengthInc, clamped (map_msg.c:151-157) */
+    m->displayLength += MAPMSG_ROLLOUT_ADVANCE;
+    if (m->displayLength > MAPMSG_DISPLAY_ALL_LENGTH)
+        m->displayLength = MAPMSG_DISPLAY_ALL_LENGTH;
+
+    /* the timer countdown — only from the tick AFTER the ~J parse armed
+     * it (the engine's order: the countdown check reads the audioType
+     * the PREVIOUS tick's walk set; map_msg.c:155-160)               */
+    if (m->audioType != 0 && m->timerQ12 > 0 && dt > 0.0) {
+        m->timerQ12 -= (int32_t)(dt * 4096.0);
+        if (m->timerQ12 < 0) m->timerQ12 = 0;
+    }
+
+    /* W117: the engine's curRolloutState = rolloutState read happens at
+     * the TICK HEAD (map_msg.c:165), BEFORE this tick's draw sets
+     * rolloutState = NO_VALUE (:294-300) — the finish/chain check below
+     * consumes the PREVIOUS tick's completion state, one tick after the
+     * budget survived the last glyph. The old same-tick form fired the
+     * finish on the completing tick itself. */
+    const int rolloutDonePrev = m->rolloutDone;
+
+    /* the walk: one shared re-parse per tick (the engine's StringDraw is
+     * per-tick too — it re-reads the string every call)               */
+    char lines[MAPMSG_MAX_LINES][MAPMSG_LINE_MAX];
+    int glyphs = 0, color = MAPMSG_COLOR_WHITE;
+    int nlines = mapmsg_walk(m, lines, MAPMSG_MAX_LINES, &glyphs, &color,
+                             NULL);
+
+    /* the rollout completion (menuSelection != None && < YesOrNo ->
+     * rolloutState = NO_VALUE, map_msg.c:262-267) — latched one tick
+     * late exactly like the engine's NEXT-tick curRolloutState read.
+     * V47 (W10-E F-N6): the latch needs budget STRICTLY GREATER than
+     * the glyph count — the engine's walk early-returns when
+     * displayLength <= 0 AFTER drawing a glyph (text_draw.c:964-975),
+     * so the ~E/'\0' returnCode (-> rolloutState = NO_VALUE) fires only
+     * when the budget survives the LAST glyph with a unit to spare.
+     * The old >= form latched one budget unit (1/15 s) early.           */
+    if (m->displayLength > glyphs) m->rolloutDone = 1;   /* rolloutState = NO_VALUE */
+    (void)nlines; (void)color;
+
+    /* the FINISH (map_msg.c:163-184): rolloutState == NO_VALUE (set by
+     * the PREVIOUS tick — the latch above), maxIdx == NO_VALUE == the
+     * selection, and the ~J timer counted down to zero                */
+    /* W117: the engine's gate is mapMsgTimer == Q12(0.0f) (map_msg.c:179,
+     * :230) — the decrement CLAMPs at 0 (:161-164, `CLAMP(mapMsgTimer,
+     * Q12(0.0f), INT_MAX)` after the -= while > 0), so an ARMED timer
+     * reaches exactly 0 and stays; the NO_VALUE (-1) a V54 chain leaves
+     * on a ~J-less successor NEVER satisfies == 0 — the engine displays
+     * it forever (its own quirk). The old <= 0 form treated NO_VALUE as
+     * expired and finished/chained after the rollout. */
+    if (rolloutDonePrev && m->audioType != 0 && m->timerQ12 == 0) {
+        /* V54: the '\0' (Terminate) CHAIN — map_msg.c:229-283. The walk's
+         * end form discriminates: the ~E form (menuSelection NO_VALUE)
+         * takes the curMenuSelection == curRolloutState branch (:174)
+         * and FINISHES (return selectedEntryIdx+1 = 1 — the driver
+         * advances); the '\0' form (Terminate = 1) takes the else-if
+         * (:229-230: audioType != None && timer == 0) and CHAINS:
+         * CurrentIdx++ (:242), mapMsgTimer = maxIdx = NO_VALUE (:243),
+         * displayLength = 0 (:268), rolloutState = 0 (:269), return
+         * MapMsgState_Finish = -1 — NO driver advance, the next overlay
+         * message displays with its own ~J. isMsgStringSet stays TRUE
+         * (no re-init — the two-tick lead does NOT re-apply); the
+         * audioType is NOT reset (the engine doesn't — the next ~J
+         * re-arms the timer and re-sets audioType = arg+1). The old
+         * code finished BOTH forms: a '\0'-chained message ended the
+         * driver state early and the successors never displayed (the
+         * OPEN cutscene showed only msg 16 "It's strange..." for 1.5 s
+         * and advanced ~5 s early; the engine chains 16 -> 17 -> 18
+         * (~E) for ~6.5 s of dialog). */
+        if (m->endForm == 1 && m->chainIdx < m->chainN) {
+            m->text = m->chain[m->chainIdx++];
+            m->timerQ12  = MAPMSG_NO_VALUE;
+            m->displayLength = 0;
+            m->rolloutDone   = 0;  /* rolloutState = 0 (map_msg.c:269) —
+                                    * the successor's head-latch reads it
+                                    * (the engine's same-tick reset)     */
+            return 0;              /* MapMsgState_Finish (-1): no advance */
+        }
+        m->finished = 1;                       /* FINISH_MAP_MSG          */
+        m->active = 0;                         /* isMsgStringSet = false  */
+        m->displayLength = 0;
+        return 1;                              /* selectedEntryIdx + 1 = 1 */
+    }
+    return 0;                                  /* MapMsgState_Idle (0)     */
+}
+
+/** The draw (map_msg.c:146-153 + the glyph module): WHITE at (40,160),
+ *  line pitch 16, per-line rollout budgets (the engine's single walk
+ *  consumes the budget across the lines in order — spaces/'_' do not
+ *  consume). Called by the UI layer (sh1_cutscene_ui_draw) AFTER the
+ *  border + fade (the engine's own layering, text_draw.c:1154's note).
+ *  Takes the raw raster pointer (w, h, rgb) — the glyph module's own
+ *  bind API — so this TU stays free of the Frame type (defined later
+ *  in the unity order, sh1_raster.c:8).                            */
+void sh1_mapmsg_draw_fb(int w, int h, unsigned char *rgb)
+{
+    Sh1MapMsg *m = g_mapMsg;
+    if (!m || !m->active || !m->text) return;
+    char lines[MAPMSG_MAX_LINES][MAPMSG_LINE_MAX];
+    int glyphs = 0, color = MAPMSG_COLOR_WHITE, posIdx = 1;
+    /* W99-PR391 / V47 W10-E F-N1: the walk's RETURN is the loop bound —
+     * rows >= nlines are UNINITIALIZED stack (the old `lines[i][0]` scan
+     * read garbage rows as glyph lines: two identical solo runs differed
+     * by 1020 px, and a garbage row could reach the glyph walk — the CI
+     * segfault class; it also stopped at the first legitimately-EMPTY
+     * row, hiding every line after it). Rows < nlines are all initialized
+     * (an empty row draws nothing, the budget passes through). */
+    int nlines = mapmsg_walk(m, lines, MAPMSG_MAX_LINES,
+                             &glyphs, &color, &posIdx);
+    sh1_glyph_target_set(w, h, rgb);   /* bind the glyph raster        */
+    /* V47 (W10-E F-N3) + W102 A7-F2: the engine's POSITION LAW. The
+     * (40,160) the driver passes (Gfx_StringPositionSet(SCREEN_WIDTH/8,
+     * (SCREEN_HEIGHT/3)*2), map_msg.c:143) is OVERWRITTEN before any
+     * glyph is drawn (text_draw.c) — the anchor is keyed on
+     * g_MapMsg_ActiveLine.positionIdx (the switch at text_draw.c:697-718;
+     * 1 = the default Gfx_MapMsg_Reset arms, text_draw.c:992-997):
+     *   positionIdx 1: vy = 76 - ((n-1) * 16)   (text_draw.c:703-705)
+     *     BOTTOM-ANCHORED at center-relative y=76 (screen 112+76=188, the
+     *     block stacking UP as lines are added) — the shipped cutscene
+     *     rows' form (map0_s00's msgs 15-38 carry NO ~L);
+     *   positionIdx 0: vy = -92  (text_draw.c:699-701, screen 20);
+     *   positionIdx 2: vy = -60  (text_draw.c:707-709, screen 52);
+     *   positionIdx 3: vy = 44 - ((n-1) * 16)  (text_draw.c:711-713,
+     *     screen 156 stacking UP);
+     *   positionIdx 4: vy = ((9 - n) * 8) - 76  (text_draw.c:715-717,
+     *     TOP-ANCHORED near screen 36-52, stacking DOWN with the line
+     *     count) — the RIDDLE/NEWSPAPER rows' ~L4 (W102 A7-F2: ~L4 IS
+     *     shipped — the VER_USA rows of map1_s00 (clock riddles 22-24),
+     *     map1_s01 (bird tale 23-25), map5_s03 (48), map7_s01 (31-47),
+     *     map7_s02 (16-31, 146) — NOT map0_s00's; the old "no ~L code
+     *     exists in any shipped map_msgs row" claim was WRONG, the
+     *     worklog's 7-room note counts the NTSCJ ~L1 row of map1_s03);
+     *   any other value: the engine leaves g_StringPosition.vy at the
+     *     caller's Gfx_StringPositionSet value (160-112=48 -> screen 160)
+     *     — mirrored as the default.
+     * And
+     *   vx = -(longestLineWidth >> 1)          (text_draw.c:745-748)
+     * i.e. HORIZONTALLY CENTERED on the longest walked line's width
+     * (the g_MapMsg_Widths accumulation: widths[] per glyph + 6 per
+     * '_', text_draw.c:270-276 + :241-243). The old fixed (40,160)
+     * top-left form put msg 15's y 28 px high and msg 16's x at 40 vs
+     * the engine's ~105.                                                 */
+    int longestW = 0;
+    for (int i = 0; i < nlines; i++) {
+        int wpx = 0;
+        for (const char *p = lines[i]; *p; p++)
+            wpx += sh1_glyph_char_advance((unsigned char)*p);
+        if (wpx > longestW) longestW = wpx;
+    }
+    const int posX = 160 - (longestW >> 1);
+    int posY;                            /* text_draw.c:697-718, the    */
+    switch (posIdx) {                    /* center-relative vy + 112     */
+        case 0: posY = 112 - 92; break;
+        case 1: posY = 112 + 76 - (nlines - 1) * MAPMSG_LINE_PITCH; break;
+        case 2: posY = 112 - 60; break;
+        case 3: posY = 112 + 44 - (nlines - 1) * MAPMSG_LINE_PITCH; break;
+        case 4: posY = 112 + (MAPMSG_MAX_LINES - nlines) * 8 - 76; break;
+        default: posY = 160; break;    /* the caller's own vy (48+112) */
+    }
+    int budget = m->displayLength;
+    for (int i = 0; i < nlines; i++) {
+        /* this line's own budget-consuming glyph count — '_' is the 6px
+         * space: pen advance but NO consume (text_draw.c:241-243)     */
+        int lineGlyphs = 0;
+        for (const char *p = lines[i]; *p; p++)
+            if (*p != ' ' && *p != '\t' && *p != '_') lineGlyphs++;
+        int draw = budget < 0 ? 0 : budget;
+        if (lineGlyphs > 0 && draw > 0)
+            sh1_glyph_string_draw(lines[i], draw, color,
+                                  posX,
+                                  posY + i * MAPMSG_LINE_PITCH, 0);
+        budget -= lineGlyphs;
+        if (budget < 0 && draw <= 0) break;
+    }
+}
+
+/** Stop displaying (a disarm / a cutscene switch clears the singleton). */
+void sh1_mapmsg_clear(void) { g_mapMsg = NULL; }
+
+int  sh1_mapmsg_active(void) { return g_mapMsg && g_mapMsg->active; }

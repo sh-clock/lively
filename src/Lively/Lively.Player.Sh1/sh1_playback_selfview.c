@@ -1,0 +1,1248 @@
+/* ==================================================================== */
+/* PLAYBACK — the camdat.html preview loop, verbatim                      */
+/*                                                                        */
+/* frame():                                                              */
+/*   dt = Math.min(clock.getDelta(), 0.1)                                */
+/*   tickPlayback(dt):  if playing: t += dt*rate; if t >= T: t %= T      */
+/*   updateTrackCam(tr, playing ? dt : 0)  <- the turn filter            */
+/*   render()                                                            */
+/* ==================================================================== */
+typedef struct {
+    double t;            /* state.t (seconds inside the cycle; WRAPS at T) */
+    double sessionT;     /* v10: monotonic session seconds — the engine's
+                          * game clock analog (g_DeltaTime >= 0, never
+                          * wraps). The camtrack PHASE (t) wraps at T; the
+                          * SESSION time (shot times, --duration) must not:
+                          * v9's shot fast-forward loop keyed its terminator
+                          * on the wrapping phase (`tCur = P.t`), so any
+                          * --shot t>49.88 s never terminated (infinite
+                          * loop); live_done compared the phase to --duration
+                          * so runs longer than one cycle never ended. Both
+                          * now use sessionT. */
+    double speed;        /* state.rate */
+    int    paused;       /* !state.playing */
+    double fps;
+    TurnFilter turn;     /* the camera turn filter state */
+} Playback;
+
+/* ==================================================================== */
+/* W90b — the cutscene frame's engine side systems (the --cutscene path)  */
+/* ==================================================================== */
+/* the vcam cutscene API lives in sh1_vcam.c (included AFTER this file in
+ * the unity TU — the same forward-declaration discipline sh1_preview.c
+ * :57-59 uses for the vcam runtime) */
+void vcam_cutscene_boot(const int32_t camPosQ12[3]);
+int  vcam_cutscene_booted(void);
+int  vcam_cutscene_tick(const int32_t camTgtQ12[3], const int32_t watchTgtQ12[3],
+                        double dtSec, int warp, CamPose *outPose);
+
+/* W108: the cutscene-AUDIO lifecycle (sh1_main.c — a LATER unity TU,
+ * the same forward-declaration discipline as the vcam set above):
+ * the END edge restores the room's own program (the driver's exit law:
+ * Sd_SfxStop of the cutscene loops + SysState_Gameplay's map song —
+ * map0_s00_2.c:1176/:1249 stop Sfx_Unk1361 "past the cutscene"), and
+ * a rewound timer (a backward scrub) re-arms the program through the
+ * same EventState_Initialize form the fresh boot runs. */
+void sh1_cutscene_audio_end(void);
+void sh1_cutscene_audio_rearm(const char *dmsPath);
+
+/* the --cutscene-dynamics warp: armed at the boot (the map-load warp form
+ * of vcSetFirstCamWork + the drivers' first vcUserCamTarget(true) tick),
+ * spent on the FIRST dynamics tick — no spring-up from a stale position */
+static int s_cutDynWarp = 1;
+
+/* W96: the cutscene anim-script state (the SetState row evaluation above)
+ * — the active row index (-1 = none fired yet) + the one-shot map-ANM
+ * load latch. Reset by every arm (cutscene_arm_loaded -> the reset call). */
+static int s_cutAnimState = -1;
+static int s_cutMapAnmLoaded = 0;
+/* W108: the ended-edge latch for the audio lifecycle above — the tick
+ * fires the END restore ONCE (the border FadeOut's own state-stabilized
+ * guard pattern) and clears it when the timer rewinds (the re-arm). */
+static int s_csAudioEnded = 0;
+
+/* the arm's script reset: the fresh-session contract (a booted/re-armed
+ * cutscene replays its SetState rows from the timer's own start) */
+void sh1_cutscene_anim_script_reset(void) {
+    s_cutAnimState = -1;
+    s_cutMapAnmLoaded = 0;
+    s_csAudioEnded = 0;   /* W108: a fresh arm replays its own audio */
+    /* B3-F4: re-arm the --cutscene-dynamics warp too — the one-tick
+     * warp spent on the FIRST dynamics tick; a re-arm without this
+     * springed the new cutscene's camera up from the PREVIOUS session's
+     * stale position (exactly the defect the warp exists to prevent) */
+    s_cutDynWarp = 1;
+}
+
+/* the DMS cutscene light's userLight takeover: the boot resolution (CLI
+ * --userlight/--userlightrot > camdat light > GLB EXTRAs > the constants,
+ * sh1_main.c) is snapshotted before the LIGH/L_IN stream drives the
+ * carrier, and restored when the cutscene ends — the drivers' own light
+ * only lives while the DMS timer runs. */
+static struct {
+    int   armed;               /* the DMS light drove the carrier          */
+    int   mode;                /* the boot g_userLightMode                 */
+    float world[3];            /* the boot g_userLightWorld                */
+    float rot[3];              /* the boot g_userLightRot                  */
+    int   hasRot;              /* the boot g_userLightHasRot               */
+    int   line;                /* the boot g_userLightLine                 */
+} s_cutLightBoot = { 0, 0, { 0, 0, 0 }, { -15.0f, 0.0f, 0.0f }, 0, 0 };
+
+/* B4-F4: the boot-light restore, exported for the disarm/re-arm/restart
+ * sites in sh1_main.c — restores the snapshotted boot resolution and
+ * clears the armed flag (the DMS light only lives while the cutscene
+ * runs; the old restore keyed on `p->ended` alone, which never fired for
+ * the driver files before the B3-F1 end fix and never fired at all
+ * after a disarm) */
+void sh1_cutscene_light_restore(void) {
+    if (!s_cutLightBoot.armed) return;
+    s_cutLightBoot.armed = 0;
+    g_userLightMode   = s_cutLightBoot.mode;
+    g_userLightHasRot = s_cutLightBoot.hasRot;
+    g_userLightLine   = s_cutLightBoot.line;
+    for (int i = 0; i < 3; i++) {
+        g_userLightWorld[i] = s_cutLightBoot.world[i];
+        g_userLightRot[i]   = s_cutLightBoot.rot[i];
+    }
+}
+
+/** One cutscene frame's light: sample the DMS LIGH/L_IN pair and drive the
+ *  6-DOF user light exactly like the map drivers (map7_s01_2.c:450-454):
+ *  position <- the LIGH entry (the NULL-bone world-light mode, the engine
+ *  mode 1); aim <- the VERBATIM -ratan2/ratan2 pair in the same Q3.12
+ *  domain func_8003F4DC consumes (the "Q12-angle Custom-branch aim" —
+ *  the angle-distinction beam, sh_light_dir_from_rot). The engine frame is
+ *  Y-down Q12 meters; the userLight carrier is glTF (x, -y, -z) meters
+ *  and degrees.
+ *
+ * W114 (TASK-2): the per-driver LIGH WINDOW table — the decomp sweep of
+ * EVERY map-overlay driver that takes over the cutscene light (every
+ * Dms_CharacterTransformGet(&g_SysWork.lightPosition, ..., "LIGHT") site
+ * across the src/maps tree — 17 sites, NURSE2's twin overlays counted
+ * once): each driver writes the light ONLY inside its own case block's
+ * timer window, and the LIGH-carrying DMS files whose drivers NEVER
+ * sample the light must NOT arm at all (the old whole-window default
+ * armed them for the whole playback). 26 rip DMS files carry a LIGH
+ * entry; 18 of them have a driver that writes the light — the windows
+ * below, verbatim rows; the other 8 (NURSE1, KITCHEN1, LOOKAR, ENDAA,
+ * ENDBA, ENDBB, ENDAB, ENDC) never arm (their drivers set only
+ * lightIntensity constants, never lightPosition from the DMS — e.g.
+ * LOOKAR's func_800E558C, map6_s04_2.c:3254+, only lightIntensity). */
+typedef struct {
+    int lo, hi;             /* ONE verbatim window (timer rows) */
+} Sh1CutLightRange;
+typedef struct {
+    const char *dms;
+    Sh1CutLightRange win[3];
+    int nWin;               /* 1..3 driver phases */
+} Sh1CutLightWin;
+#define SH1_CUTLIGH_HI_INF 0x7FFFFFFF   /* the driver guard has no upper bound */
+static const Sh1CutLightWin s_cutLightWins[] = {
+    /* NURSE2 (the Lisa death cutscene, BOTH overlays):
+     * case 5 rows 60..76 (map7_s01_2.c:449 Event_CutsceneTimerAdvance
+     * (Q12(10), Q12(60), Q12(76)) + the LIGHT/L_INT writes :450-454);
+     * the twin map7_s02_2.c:585-601 (case 5 the same window).  Case 6
+     * (row 77) restores: LensFlare_LensFlareEnable + Game_Flashlight-
+     * AttribsSet + lightIntensity Q12(0.8) (map7_s01_2.c:457-463). */
+    { "NURSE2", { { 60, 76 } }, 1 },
+    /* AQRM: phase 2's tail only — map4_s01_2.c:1097-1103's write block
+     * gated `if (g_SysWork.sysStateSteps[0] >= 21)`; case 21 sets
+     * g_Cutscene_Timer3 = Q12(217.0f) (:1013) and steps 25/26 run rows
+     * 217..259 (:1034/:1038).  Phase 1 (func_800D2F74, rows 0..93) and
+     * steps < 21 keep the driver's FIXED light (:1009-1010/:1074 the
+     * Math_Vector3Set/Math_SetSVectorFast forms), never the DMS LIGH. */
+    { "AQRM", { { 217, 259 } }, 1 },
+    /* PARK: three driver phases over the one DMS — phase 1
+     * func_800E1D50 rows 0..19 (case 0 sets timer Q12(0.0f) :1947,
+     * case 2 advance 0->19 :1981, the guard `g_Cutscene_Timer >=
+     * Q12(0.0f)` :2001-2013); phase 2 func_800E219C rows 21..95 (case 0
+     * sets timer Q12(21.0f) :2035, case 2 rows 21..68 :2049, case 4
+     * 69..80 :2058, case 7 81..95 :2072 — the whole phase rides the
+     * same `>= Q12(0.0f)` guard :2119-2141, so the light drives through
+     * row 95, the phase's fade-out tail included; the default sets
+     * NO_VALUE :2080); phase 3 MapEvent_CutsceneCybilDeath rows 96..195
+     * (case 0 sets timer Q12(96.0f) :2320, case 4 96..131 :2345, case 7
+     * 131..195 :2371; the guard is the STRICT `g_Cutscene_Timer >
+     * Q12(96.0f)` :2402-2424 — the writes run from row 96.0x, so the
+     * integer-floor window is 96, one frame past the case-0 boot).  Each
+     * phase's default case restores the intensity (1.0, :2287/:2396). */
+    { "PARK", { { 0, 19 }, { 21, 95 }, { 96, 195 } }, 3 },
+    /* the whole-timeline drivers — the engine's own guard is
+     * `g_Cutscene_Timer >= Q12(0.0f)` (no upper bound; the write runs
+     * every driver tick until the driver returns):
+     *   HIDDEN1 map7_s02_2.c:2064-2080 (arm :1841-1846, 0.6)
+     *   HALLWAY map7_s02_2.c:2236-2253 (arm :2131-2135, 0.8)
+     *   DWSTWY  map3_s02_2.c:376-392 (its own D_800D1FEC timer; arm
+     *          :323-327, 0.7)
+     *   AQSH1   map4_s01_2.c:654-668 (the whole g_Cutscene_Timer0 span)
+     *   HSPTL5  map4_s04_2.c:654-670
+     *   POOL1   map5_s02_2.c:832-850 (MapEvent_KaufmannBarFightCutscene)
+     *   GARAGE1 map5_s03_2.c:590-606
+     *   SIP     map6_s01_2.c:588-602 (the LIGHT/L_INT writes are NOT
+     *          flag-gated — only the SIBYL/DARIA chara transforms are)
+     *   AMUSE2/AMUSE2B map6_s04_2.c:3204-3217 (func_800E3EF4, both
+     *          files' own runs) */
+    { "HIDDEN1", { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "HALLWAY", { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "DWSTWY",  { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "AQSH1",   { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "HSPTL5",  { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "POOL1",   { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "GARAGE1", { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "SIP",     { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "AMUSE2",  { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "AMUSE2B", { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    /* AMUSE1: the whole timeline past the boot frame — the guard is
+     * `if (g_Cutscene_Timer > Q12(0.0f))` (map6_s04_2.c:2700-2715;
+     * case 0 sets timer 0 :2463, case 2 advances 0->24 :2492 — the
+     * writes run from row 0.0x, so the integer-floor window is 0, one
+     * frame past the boot tick itself). */
+    { "AMUSE1",  { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    /* the FINALE chain: LAST12 -> LAST3 -> LAST4 -> LAST5 ride ONE
+     * shared per-frame updater — Map_CutsceneObjectsUpdate
+     * (map7_s03_3.c:5187-5250, the single guard `g_Cutscene_Timer >=
+     * Q12(0.0f)`, the light sampled from the ACTIVE DMS via
+     * D_800ED230[D_800F4806]) called at the driver tail (:5525 by
+     * func_800E3390, the chain driver that boots LAST12 :5307 then
+     * LAST3 :5390, LAST4 :5398, LAST5 :5435).  The light drives for the
+     * whole timeline of every chain leg. */
+    { "LAST12",  { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "LAST3",   { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "LAST4",   { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "LAST5",   { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+};
+
+/* the window table lookup: the DMS's upper-cased base name.  NULL = the
+ * file's driver NEVER writes the DMS light (NURSE1, KITCHEN1, LOOKAR,
+ * ENDAA, ENDBA, ENDBB, ENDAB, ENDC — the decomp sweep found no LIGHT
+ * write in their drivers) — never arm. */
+static void cutlight_base_name(const char *path, char *out, size_t cap)
+{
+    out[0] = 0;
+    if (!path) return;
+    const char *slash = strrchr(path, '/');
+#ifdef _WIN32
+    { const char *bs = strrchr(path, '\\');
+      if (bs && (!slash || bs > slash)) slash = bs; }
+#endif
+    const char *b = slash ? slash + 1 : path;
+    size_t n = 0;
+    while (b[n] && b[n] != '.' && n < cap - 1) {
+        out[n] = (char)toupper((unsigned char)b[n]);
+        n++;
+    }
+    out[n] = 0;
+}
+static const Sh1CutLightWin *cutlight_win_for(const char *dmsPath)
+{
+    if (!dmsPath || !dmsPath[0]) return NULL;
+    char base[64];
+    cutlight_base_name(dmsPath, base, sizeof(base));
+    for (int i = 0; i < (int)(sizeof(s_cutLightWins) /
+                               sizeof(s_cutLightWins[0])); i++)
+        if (!strcmp(base, s_cutLightWins[i].dms))
+            return &s_cutLightWins[i];
+    return NULL;
+}
+
+/* W114: the light trace — the FOGPOC_LIGHTTRACE harness (the FOGPOC_
+ * CUTTRACE precedent): the arm / window-exit / restore transitions and
+ * the never-armed verdicts, one line each (the per-tick spam would be
+ * thousands of lines; the transitions are the test surface). */
+static int cutlight_trace_on(void) {
+    const char *e = getenv("FOGPOC_LIGHTTRACE");
+    return e && e[0] && e[0] != '0';
+}
+
+static void sh1_cutscene_light_tick(Sh1DmsPlayer *p)
+{
+    int32_t lp[3], lr[3], li[3], aim[3];
+    int have = sh1_dms_light_sample(p, lp, lr, li);
+    const Sh1CutLightWin *w = cutlight_win_for(p->dms.path);
+    int tmu = (int)(p->timerQ12 >> 12);
+    int inWin = 0;
+    for (int i = 0; w && i < w->nWin; i++)
+        if (tmu >= w->win[i].lo && tmu <= w->win[i].hi) { inWin = 1; break; }
+    static const Sh1DmsPlayer *lastNever = NULL;   /* the trace's once-note */
+    if (cutlight_trace_on() && !w && p != lastNever) {
+        lastNever = p;
+        printf("[light] %s: never armed — the driver never samples the "
+               "DMS light (the decomp sweep: no LIGHT write in its "
+               "case blocks)\n", p->dms.path);
+    }
+    /* A2-F2: the scripted beam must STOP driving at `ended` — the
+     * old unconditional (have & 1) kept the LIGH carrier pinned
+     * forever after the driver returned (26 lit corpus files); the
+     * engine's drivers stop writing the light when the driver returns
+     * and WorldEnv_Update resumes. */
+    if ((have & 1) && !p->ended && inWin) {
+        if (!s_cutLightBoot.armed) {
+            s_cutLightBoot.armed  = 1;
+            s_cutLightBoot.mode    = g_userLightMode;
+            s_cutLightBoot.hasRot  = g_userLightHasRot;
+            s_cutLightBoot.line    = g_userLightLine;
+            for (int i = 0; i < 3; i++) {
+                s_cutLightBoot.world[i] = g_userLightWorld[i];
+                s_cutLightBoot.rot[i]   = g_userLightRot[i];
+            }
+            if (cutlight_trace_on())
+                printf("[light] %s row %d: armed — the LIGH/L_IN pair "
+                       "drives the light (the driver's own window)\n",
+                       p->dms.path, tmu);
+        }
+        /* the engine's NULL-bone-coord path (Gfx_FlashlightPositionUpdate
+         * coord1==NULL, bodyprog_80055028.c:244-275): the raw world pose  */
+        g_userLightMode = 1;
+        g_userLightLine = 0;
+        g_userLightWorld[0] = (float)lp[0] / 4096.0f;
+        g_userLightWorld[1] = (float)-lp[1] / 4096.0f;
+        g_userLightWorld[2] = (float)-lp[2] / 4096.0f;
+        if (have & 2) {
+            sh1_dms_light_aim(lp, li, aim);
+            g_userLightHasRot  = 1;
+            /* W113 (R7 fix A): the driver WRITES lightRotation here (the
+             * effects.c:211-219 class) — an AUTHORED aim, not the GLB
+             * default; without clearing the flag the beam fell back to
+             * the fixed SH_LIGHT_DIR_CAM_Q12 -15 deg constant and every
+             * per-vertex light computed below the engine's <8 cliff =
+             * the pitch-black NURSE2 frame class. */
+            sh1_user_light_rot_glb_default_set(0);
+            g_userLightRot[0] = (float)aim[0] * 360.0f / 4096.0f;
+            g_userLightRot[1] = (float)aim[1] * 360.0f / 4096.0f;
+            g_userLightRot[2] = 0.0f;   /* lightRotation.vz = 0 (the driver form) */
+        }
+    } else if (s_cutLightBoot.armed && (p->ended || (w && !inWin))) {
+        /* the cutscene is over OR the driver's own window exited (the
+         * row-77 Game_FlashlightAttribsSet class, map7_s01_2.c:461):
+         * restore the boot resolution (the same restore the disarm/
+         * re-arm sites call via the exported sh1_cutscene_light_restore).
+         * W114: a driver that never writes the light (w == NULL) never
+         * arms, so it never takes this branch either — the boot light
+         * simply stands for the whole cutscene, exactly the engine's
+         * own law (WorldEnv_Update keeps the room light). */
+        if (cutlight_trace_on())
+            printf("[light] %s row %d: window exit — the boot light "
+                   "restored (%s)\n", p->dms.path, tmu,
+                   p->ended ? "ended" : "the driver's own restore row");
+        sh1_cutscene_light_restore();
+    }
+}
+
+/* one playback frame: advances time + turn filter, returns the camera.
+ * W80: the ovr is now MUTABLE — a --cutscene boot refreshes the override's
+ * eye/target/fovDeg from the DMS player every tick (the DMS camera rides
+ * the same override path; no other consumer changes). */
+static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
+                             float modelDiag, CamOverrideFixed *ovr) {
+    if (dt > 0.1) dt = 0.1;                 /* Math.min(clock.getDelta(), 0.1) */
+    if (dt < 0) dt = 0;
+    double T = camtrack_cycle_duration(tr);
+    if (!P->paused && dt > 0) {
+        P->t += dt * P->speed;
+        P->sessionT += dt * P->speed;   /* v10: monotonic — never wraps */
+        if (isfinite(T) && T > 0) {
+            /* v40 audit (B-B1): camtrack.html tickPlayback (:7315-7317)
+             * — `once` tracks STOP at the end pose and the player holds
+             * (setPlaying(false)); only loop/pingPong wrap. The old code
+             * wrapped `once` unconditionally, so every finite once-track
+             * replayed in an endless loop in the engine/wallpaper while
+             * the editor previewed a single pass — the format doc:
+             * "loopMode: loop wraps, pingPong mirrors at ends, once
+             * stops at end". Held at T, cam_phase01(once, u>=1) = 1 —
+             * the end pose, exactly the editor's hold. */
+            if (tr && tr->loopMode == LOOP_ONCE) {
+                if (P->t >= T) P->t = T;      /* once: stop at the end */
+            } else if (P->t >= T) {
+                P->t = fmod(P->t, T);          /* tickPlayback wrap     */
+            }
+        }
+        if (P->t < 0) P->t = 0;
+    }
+    if (ovr && ovr->useFixed) {
+        /* W80 — the DMS cutscene camera (--cutscene): the timer advances on
+         * the same session tick the track clock uses (paused/scrub holds it,
+         * exactly like a paused cutscene driver's Event_WaitTimer steps),
+         * then the override targets are refreshed BEFORE the static branch
+         * reads them. Every camera consumer (env light, snow, R2, the HUD)
+         * keeps reading ovr->eye/target/fovDeg — the DMS camera is just a
+         * per-tick-updating override. The apply is PURE, so it also runs at
+         * dt=0 (the boot frame / a held pose = the DMS sample at timer 0).
+         *
+         * W90b — the cutscene frame grew the engine's own per-frame side
+         * systems (the map driver's whole tick, not just the camera read):
+         * the CutsceneBorder + ScreenFade state machines (Screen_Cutscene-
+         * CameraStateUpdate game_sys_states.c:142 + Screen_FadeUpdate
+         * game_main.c:210 — one advance per game frame), the DMS cutscene
+         * LIGHT (the LIGH/L_IN entries -> the 6-DOF user light, the
+         * map7_s01_2.c:450-454 driver form), and the --cutscene-dynamics
+         * velocity path (the cam_mv_prm_user/deflt_watch_mv_prm system,
+         * warp on the first tick only — see sh1_vcam.c's W90b block).   */
+        if (ovr->cut) {
+            if (!P->paused && dt > 0) sh1_dms_player_step(ovr->cut, dt);
+            /* W106: the cutscene-audio program rides the SAME timeline
+             * (the driver SFX rows' `at`/`stopAt` seconds = the
+             * g_Cutscene_Timer Q12 frames / 4096 — the map event state
+             * machine's own gates, e.g. HSPTL6's door Sfx_DoorOpen0 at
+             * timer Q12(81.0f), map7_s00_2.c:255). Paused ticks pass
+             * the SAME timer (idempotent — the fired latch holds). */
+            sh1_audio_cutscene_tick((double)ovr->cut->timerQ12 / 4096.0);
+            /* W96: the ported driver's anim-state script (the SetState
+             * rows, sh1_dms.c's Sh1DmsDriver) — edge-triggered like the
+             * event steps themselves: the LAST row whose atQ12 <= timer
+             * is the ACTIVE state; the status write fires only on a
+             * CHANGE (the machinery's own blend-in continues undisturbed
+             * while the state holds — Model_AnimStatusSet writes the
+             * status only). A backward scrub re-fires the earlier row
+             * (the driver's own step-wise re-run). The map ANM loads
+             * lazily HERE: the boot arms the cutscene BEFORE the --chara
+             * block creates the player instance (sh1_main.c:3956
+             * precedes the anmCharaCount loop).
+             * W102: the SAME law drives the TABLE files' anim rows (the
+             * 40 non-OPEN drivers — sh1_dms_driver_anim_state/status/
+             * map_anm's table branch; the one-tick-later firing: the row
+             * latches the tick the timer crosses its atQ12, exactly
+             * when the engine's case body would run). The UNRESOLVED
+             * rows (status -1) never become the active row — the
+             * engine's no-row-matching law writes NOTHING, the
+             * previous status stands (sh1_dms.c's anim_state filter). */
+            {
+                int st = sh1_dms_driver_anim_state(ovr->cut, ovr->cut->timerQ12);
+                if (st >= 0 && st != s_cutAnimState) {
+                    int status = sh1_dms_driver_anim_status(ovr->cut, st);
+                    if (getenv("FOGPOC_CUTTRACE"))
+                        printf("[cuttrace] anim row %d fires at timer=%0.2f -> "
+                               "status %d\n",
+                               st, (double)ovr->cut->timerQ12 / 4096.0, status);
+                    if (status >= 76 && !s_cutMapAnmLoaded) {
+                        /* map-table row: the headerless map ANM must sit
+                         * beside the DMS (the rip's ANIM folder holds
+                         * both) or in the standard input dirs */
+                        int baseKf = 0;
+                        const char *mn = sh1_dms_driver_map_anm(ovr->cut, &baseKf);
+                        if (mn) {
+                            char cand[600];
+                            /* W113: the GLB-ONLY source FIRST — the player's
+                             * map ANM bytes from the CHARA GLB's own
+                             * extras.chara.mapAnims[] embed (the owner's law:
+                             * the room GLBs and the character GLBs are the
+                             * only files that need to be produced). The
+                             * 3-dir file probe is the legacy fallback,
+                             * deduped (dirs[0]==dirs[1] whenever the DMS
+                             * sits under input/anim — the old double
+                             * "not usable" spam class). */
+                            int ok = sh1_anm_player_map_load_glb(mn, baseKf);
+                            if (!ok) {
+                                const char *dp = ovr->cut->dms.path;
+                                char dir[512];
+                                snprintf(dir, sizeof(dir), "%s", dp && dp[0] ? dp : ".");
+                                char *slash = strrchr(dir, '/');
+#ifdef _WIN32
+                                { char *bs = strrchr(dir, '\\'); if (bs && (!slash || bs > slash)) slash = bs; }
+#endif
+                                if (slash) *slash = 0; else snprintf(dir, sizeof(dir), ".");
+                                const char *dirs[3] = { dir, "input/anim", "input" };
+                                for (int d = 0; d < 3 && !ok; d++) {
+                                    if (d > 0 && !strcmp(dirs[d], dirs[0])) continue;
+                                    snprintf(cand, sizeof(cand), "%s/%s", dirs[d], mn);
+                                    if (sh1_anm_player_map_load(cand, baseKf)) ok = 1;
+                                }
+                            }
+                            s_cutMapAnmLoaded = ok;
+                            if (!ok)
+                                printf("[cutscene] map ANM %s not found — "
+                                       "the map-status write is SKIPPED "
+                                       "(the player keeps the previous "
+                                       "row's anim; the row is latched, "
+                                       "not retried)\n", mn);
+                        }
+                    }
+                    if (status < 76 || s_cutMapAnmLoaded) {
+                        sh1_anm_player_set_status(status);
+                        s_cutAnimState = st;
+                    } else {
+                        s_cutAnimState = st;   /* the row is skipped, not retried */
+                    }
+                }
+            }
+            if (!P->paused && dt > 0) {
+                /* B3-F6: TRUNCATE like the engine's own g_DeltaTime
+                 * (game_main.c:292 `Q12_MULT(526, 1063) >> 12` = 136
+                 * @ 1/30) — the old +0.5 rounding made this tick 137
+                 * while the DMS/ANM ticks of the SAME frame ran 136
+                 * (two different values of one delta in one frame) */
+                int32_t dtQ12 = (int32_t)(dt * 4096.0);
+                sh1_cutscene_border_tick(dtQ12);
+                sh1_screen_fade_tick(dtQ12, 0);   /* Fs_QueueGetLength() = 0: nothing loads in the PoC */
+            }
+            /* the cutscene END: the drivers' default-step pattern — the
+             * letterbox fades out (CutsceneBorder_FadeOutStart, map3_s02_2.c:365
+             * / map0_s00_2.c:217's ScreenBorders form) once the timer clamps
+             * at the last segment end. The state-stabilized guard fires it
+             * ONCE (a re-trigger would re-arm FadeOutStart and pin the
+             * shade at full every tick).
+             * W108: the AUDIO side rides the SAME ended edge — the engine's
+             * cutscene-exit law stops the driver's own SFX loops (the
+             * 1361 loop "stopped past the cutscene", map0_s00_2.c:1176
+             * func_800DBE00 / :1249 WorldObjectsUpdate) + returns the map's
+             * own song (SysState_Gameplay). The old form left Track3 + the
+             * 1361 sounding FOREVER at the last frame — the owner's
+             * "two related audio tracks together / many audio tracks
+             * playing at once" family. A backward scrub (the ended flag
+             * clears, sh1_dms_scrub's own re-derive) re-arms the program
+             * through the replay's EventState_Initialize form. */
+            if (ovr->cut->ended) {
+                if (!s_csAudioEnded) {
+                    s_csAudioEnded = 1;
+                    sh1_cutscene_audio_end();
+                }
+                int bs = sh1_cutscene_border_state();
+                if (bs == CutsceneBorderState_FadeInStart  ||
+                    bs == CutsceneBorderState_FadingIn     ||
+                    bs == CutsceneBorderState_ForceShow    ||
+                    bs == CutsceneBorderState_Shown)
+                    sh1_cutscene_event_fade_cmd(1, 0, 2 /*ScreenBorders*/, 0);
+            } else if (s_csAudioEnded) {
+                s_csAudioEnded = 0;
+                sh1_cutscene_audio_rearm(ovr->cut->dms.path);
+            }
+            sh1_cutscene_light_tick(ovr->cut);
+            if (ovr->cutDynamics) {
+                /* W90b --cutscene-dynamics: the camera rides the engine's
+                 * scripted-camera velocity system (vcUserCamTarget/
+                 * vcUserWatchTarget -> vcExecCamera), NOT the hard-glued
+                 * apply. The DMS targets are already in the ENGINE frame
+                 * (Q12, y-down) — the vcam runs natively there. */
+                int32_t camTgt[3], watchTgt[3];
+                int32_t proj = dms_camera_targets_get(camTgt, watchTgt,
+                                                      ovr->cut->timerQ12,
+                                                      &ovr->cut->dms);
+                if (!vcam_cutscene_booted())
+                    vcam_cutscene_boot(camTgt);
+                CamPose cp;
+                memset(&cp, 0, sizeof(cp));
+                if (!vcam_cutscene_tick(camTgt, watchTgt,
+                                        (!P->paused && dt > 0) ? dt : 0.0,
+                                        s_cutDynWarp, &cp)) {
+                    /* never reached (booted above); keep the pure fallback */
+                    sh1_dms_player_apply(ovr->cut, ovr);
+                } else {
+                    s_cutDynWarp = 0;   /* warp on the FIRST tick only */
+                    /* the drivers' vcChangeProjectionValue(Dms_CameraTargetsGet):
+                     * projDist -> the PoC fov (2*atan(112/proj), the 224-line
+                     * progressive half-height) */
+                    cp.fovDeg = (proj > 0)
+                        ? (float)(2.0 * atan(112.0 / (double)proj) * 180.0 / M_PI)
+                        : 53.1301f;
+                    ovr->eye = cp.pos;
+                    ovr->target = cp.ev.lookAt;
+                    ovr->fovDeg = cp.fovDeg;
+                    /* B3-F3: the actor/anim tick must run on the dynamics
+                     * path too — the early `return cp` used to skip
+                     * sh1_chara_tick entirely (Harry froze at the boot
+                     * pose while the camera flew the track; the engine's
+                     * own frame order runs Dms_CharacterTransformGet/
+                     * the chara update regardless of the camera mode,
+                     * map0_s00_2.c:226-233) */
+                    sh1_chara_tick((!P->paused && dt > 0) ? dt : 0.0,
+                                   ovr->cut);
+                    return cp;
+                }
+            }
+            sh1_dms_player_apply(ovr->cut, ovr);
+        }
+        /* W94-F2: the cutscene CHARA tick - the same session tick the DMS
+         * timer steps on (after it: the chara's Dms_CharacterTransformGet
+         * reads the stepped timer, exactly the driver order map0_s00_2.c:
+         * 216->229); the ANM advances with the same g_DeltaTime grid
+         * (136 @ 1/30, 273 on the 2-tick stall frames), and the bone
+         * write also runs at dt=0 (the anim ALWAYS runs - the Creeper
+         * discipline creeper.c:24-31; the t=0 boot frame must render the
+         * kf-0 pose). Paused = dt 0 (the scrub hold, like the DMS timer).
+         * The TRS source: the DMS entry when paired, else the room's
+         * charaSpawn / --chara-pos. */
+        sh1_chara_tick((!P->paused && dt > 0) ? dt : 0.0,
+                       ovr->cut ? ovr->cut : NULL);
+        /* fixed debug camera: the POSE bypasses the track, but the SESSION
+         * CLOCK still advances (v6 fix). The engine runs Gfx_EffectsUpdate
+         * (the flashlight ramp) and the particle system on the GAME CLOCK
+         * regardless of where the camera pose comes from; v5 froze P->t
+         * here, which (a) hung the --shot fast-forward loop forever under
+         * --cam and (b) froze the env/snow simulation at its boot state
+         * (the flashlight never ramped up with a fixed camera).           */
+        CamPose cp;
+        memset(&cp, 0, sizeof(cp));
+        cp.pos = ovr->eye;
+        /* V51 C-F1: the engine's own chain (was the float quat_from_lookat) */
+        cp.q = clk_engine_lookat_quat(ovr->eye, ovr->target);
+        cp.fovDeg = ovr->fovDeg;
+        v3 X, Y, Z;
+        quat_axes(cp.q, &X, &Y, &Z);
+        cp.forward = v3_scale(Z, -1.0f);
+        return cp;
+    }
+    /* W94-F2: the chara tick on the non-fixed track path too (the
+     * standalone --chara render with a camtrack camera) */
+    sh1_chara_tick((!P->paused && dt > 0) ? dt : 0.0, NULL);
+    return cam_update_track(&P->turn, tr, P->t, (!P->paused && dt > 0) ? dt : 0.0,
+                            modelDiag);
+}
+
+/* ==================================================================== */
+/* v23: THE ENGINE SELF_VIEW SYSTEM — the "R2 camera view"               */
+/*                                                                      */
+/* The engine's first-person "look around from Harry's perspective":     */
+/* the VIEW button (settings_reset.c config 0: .view = L2; the user's    */
+/* "R2" — the PoC exposes the binding as a configurable key) held with   */
+/* the options-screen "Extra View Mode: Self_View" ON enters             */
+/* VC_MV_SELF_VIEW (vcRetCurCamMvType 0x80081428). Everything below is   */
+/* the verbatim engine pipeline in the engine's own fixed point          */
+/* (Q19.12 lengths, Q3.12 angles 4096=360deg, g_DeltaTime=136):          */
+/*                                                                      */
+/*  - vcMakeIdealCamPosByHeadPos 0x800839CC (extraViewMode branch):      */
+/*      cam = head + 0.18m @ (eyeYaw+140deg), y = head_y + 0.07 (y-down) */
+/*  - vcSetFlagsByCamMvType: SELF_VIEW sets VC_WARP_CAM_F|CAM_TGT_F      */
+/*      EVERY tick -> the camera is HARD-GLUED to the ideal position     */
+/*      (the vcRenewalCamData velocity model never runs in self view);   */
+/*      WARP_WATCH_F on the entry edge only. On release the engine sets  */
+/*      NO warp flag (vcSetFlagsByCamMvType, vc_main.c:759-788) — the    */
+/*      camera carries through the road-camera velocity model. The PoC   */
+/*      implements the SNAP (the vcReturnPreAutoCamWork(true) WARP form, */
+/*      see the RELEASE comment in r2view_tick); the glide-back          */
+/*      machinery below (R2_TGT_R/R2_CAM_* + R2View.returning) is DEAD,  */
+/*      never wired (V45 E-7).                                           */
+/*  - vcMakeFarWatchTgtPos 0x800832B4: target 10m (VC_AREA_WIDE town)    */
+/*      ahead of the body at eyeYaw, y = root + 0.8m (root = top-1.7m).  */
+/*  - vcRetSelfViewEffectRate 0x800818D4: Q8(16)=4096 full; falloff      */
+/*      0.5m..1.2m cam-to-head, 2m..4m enemy (no enemies in the PoC).    */
+/*  - vcMixSelfViewEffectToWatchTgtPos 0x80082DF8 — THE RESTRICTED PAN:  */
+/*      vertical_angle = atan2(-dy, xz) clamped +/-70deg; Idle-branch    */
+/*      yaw correction |d|>4deg -> sign*(((|d|-4deg)>>3)+4deg) (dead     */
+/*      zone + 1/8 slope: an 82deg head sweep compresses to ~14deg of    */
+/*      view pan — the authentic "look around SLIGHTLY"); pitch:         */
+/*      headPitch - 8deg + vertical/2; FINAL pitch clamp +/-80deg.       */
+/*      [Interpretation note, documented: the engine's LookAround anim   */
+/*      branch adds +30deg to compensate that anim's -25deg-mean head    */
+/*      sweep; the PoC's input head is zero-mean at rest, so the plain-   */
+/*      standing IDLE branch is used — no double compensation. All       */
+/*      constants verbatim.]                                             */
+/*  - HEAD PAN BOUNDS from the ripped HB_BASE.ANM (DATA, not invented):  */
+/*      HarryAnim_LookAround kf 248..320 head sweep = yaw [-81.81deg,    */
+/*      +18.86deg] (magnitude bound 82deg), pitch [-7.7deg, +7.7deg]     */
+/*      (scripts/anm_head_bounds.py). Input beyond the bound CLAMPS.     */
+/*  - Input pan rate: g_VBlanks * V_BLANKS_MULT(11) = 22 q3_12/tick      */
+/*      (~58deg/s) — the engine's own held-button camera-angle pan       */
+/*      (vcSetRefPosAndSysRef2CamParam, vc_util.c:216).                  */
+/*  - View-angle interpolation: vwRetNewAngSpdToTargetAng on             */
+/*      self_view_watch_mv_prm {accel_x 1.68, accel_y 3.08, max 0.44,    */
+/*      1.4} blended from deflt_watch_mv_prm {1.2, 2.2, 0.22, 0.7} by    */
+/*      the effect rate (vcGetUseWatchAndCamMvParam 0x80084A34).         */
+/*  - vcSetDataToVwSystem 0x80085884 + vcCamMatNoise 0x80085A7C: the     */
+/*      handheld wobble — vy: w2 [cos(40deg/s)+cos(-160deg/s)]/2,        */
+/*      vx: w4 [cos(50deg/s)+cos(80deg/s)]/2 on vcSelfViewTimer (the     */
+/*      angle terms are implemented verbatim; the engine's six w12       */
+/*      matrix-element terms are applied to the camera right/up basis    */
+/*      rows and carried into the SUBMITTED basis (V46 K1-F3): both     */
+/*      noised rows survive the Gram-Schmidt re-orthonormalization      */
+/*      and reach the pose via the Shepperd basis->quat conversion      */
+/*      (the pure-shear part is beneath the GTE snap at 320x224).       */
+/*  - extraViewCtrl Normal/Reverse (savegame.h:100): Normal = self view  */
+/*      while the button is held; Reverse = self view unless held.       */
+/*  - Vc_IsInSelfViewRestrictedZone 0x8008150C: THR x[201.8,230.0]       */
+/*      z[-92,-68] disables the view (map-override hook structured per   */
+/*      the engine's map switch; the PoC room IS THR).                   */
+/*                                                                      */
+/* While ACTIVE the rendered pose replaces the camtrack pose (the track  */
+/* camera is the "body"/Harry anchor); the env light + snow follow the   */
+/* self-view camera exactly like the engine (the light anchors to the    */
+/* active camera). The non-active path is bit-identical to v22.          */
+/* ==================================================================== */
+
+/* engine fixed-point helpers (Q19.12 length, Q3.12 angle: 4096=360deg) */
+#define R2_Q12(x)     ((int32_t)llround((double)(x) * 4096.0))
+#define R2_ANG(deg)   ((int32_t)llround((double)(deg) / 360.0 * 4096.0))
+#define R2_MUL(a, b)  ((int32_t)(((int64_t)(a) * (int64_t)(b)) >> 12))
+#define R2_ANGNORM(a) ((int32_t)((int32_t)(((uint32_t)((int32_t)(a))) << 20) >> 20))  /* (a<<20)>>20 signed-wrap; the signed <<20 is UB (w62-B F1) — the unsigned-shift idiom keeps the exact bit pattern */
+
+/* engine constants (every value is the truncated fixed-point the engine
+ * compiles to — Q12(x) = (s32)(x*4096), Q12_ANGLE(deg) = (s32)(deg/360*4096)) */
+#define R2_DT_Q12          136    /* g_DeltaTime @ interval 2: vCount 526 hblanks
+                                     * H_BLANKS_Q12_TO_SEC_SCALE(1063) >> 12
+                                     * (game_main.c:289, H_BLANKS_PER_TICK=263) */
+#define R2_HEAD_DIST       737    /* Q12_ANGLE(64.8f): 0.18m head offset       */
+#define R2_HEAD_ANG        1592   /* Q12_ANGLE(140.0f): extraViewMode ON       */
+#define R2_HEAD_Y          286    /* Q12(0.07f): below-head y-down            */
+#define R2_TOP_Y           6963   /* Q12(1.7f): hero_top offset (vc_util.c:129) */
+#define R2_WATCH_Y         3276   /* Q12(0.8f): far-watch above root           */
+#define R2_FAR_WIDE        40960  /* Q12(10.0f): VC_AREA_WIDE town             */
+#define R2_FAR_SMALL       22528  /* Q12(5.5f): VC_AREA_SMALL                  */
+#define R2_FAR_TINY        11468  /* Q12(2.8f): VC_AREA_TINY                   */
+#define R2_EFF_MAX         4096   /* Q8(16.0f) == Q12(1.0): full effect rate   */
+#define R2_EFF_OTHER       1433   /* Q8(5.6f): through-door partial rate       */
+#define R2_DIST_FULL       2048   /* Q12(0.5f): full-rate cam-to-head dist     */
+#define R2_DIST_ZERO       4915   /* Q12(1.2f): zero-rate cam-to-head dist     */
+#define R2_NEAR_FULL       16384  /* Q12(4.0m): full-rate enemy dist           */
+#define R2_NEAR_ZERO       8192   /* Q12(2.0m): zero-rate enemy dist           */
+#define R2_YAW_DEAD        45     /* Q12_ANGLE(4.0f): idle dead zone           */
+#define R2_PITCH_IDLE     91      /* Q12_ANGLE(8.0f): idle pitch offset        */
+#define R2_VANG_CLAMP     796     /* Q12_ANGLE(70.0f): vertical clamp —
+                                     * (s32)(70/360*4096) = (s32)796.44 = 796
+                                     * (v43 E18-6: was 797, llround — the
+                                     * engine truncates; 1 q3_12 = 0.088deg) */
+#define R2_PITCH_CLAMP    910     /* Q12_ANGLE(80.0f): final pitch clamp       */
+#define R2_PAN_RATE       22      /* g_VBlanks(2) * V_BLANKS_MULT(11)/tick     */
+/* DEAD (V45 E-7): the release glide-back machinery (cam_mv_prm_user
+ * {accel 10/3, max 6/2} + R2_TGT_R arrival radius) — zero uses; the
+ * release implements the snap (see r2view_tick's RELEASE comment).
+ * Engine constants kept for documentation only.                        */
+#define R2_TGT_R          410     /* Q12(0.1f): chase arrival radius           */
+#define R2_CAM_ACCEL_XZ   40960   /* Q12(10.0f) cam_mv_prm_user.accel_xz       */
+#define R2_CAM_ACCEL_Y    12288   /* Q12(3.0f)  .accel_y                      */
+#define R2_CAM_MAX_XZ     24576   /* Q12(6.0f)  .max_spd_xz                   */
+#define R2_CAM_MAX_Y      8192    /* Q12(2.0f)  .max_spd_y                    */
+#define R2_CAM_DEC_XZ     16384   /* accel_xz*0.4 (Q12)                       */
+#define R2_CAM_DEC_Y      12288   /* accel_y*1.0 (Q12)                        */
+#define R2_CAM_DEC_SIDE   49152   /* Q12(12.0f) deceleration side accel       */
+/* head-pan bounds from HB_BASE.ANM (HarryAnim_LookAround kf 248..320) */
+#define R2_HEAD_YAW_MAX   932     /* 81.81deg -> 932 q3_12 (data magnitude)   */
+#define R2_HEAD_PITCH_MAX 88      /* 7.7deg   -> 88 q3_12                     */
+/* self_view_watch_mv_prm / deflt_watch_mv_prm (vc_main.c:31-44) */
+#define R2_WA_X_SV        6881    /* Q12(1.68) ang_accel_x */
+#define R2_WA_Y_SV        12615   /* Q12(3.08) ang_accel_y */
+#define R2_WS_X_SV        1802    /* Q12(0.44) max_ang_spd_x */
+#define R2_WS_Y_SV        5734    /* Q12(1.4)  max_ang_spd_y */
+#define R2_WA_X_D         4915    /* Q12(1.2)  */
+#define R2_WA_Y_D         9011    /* Q12(2.2)  */
+#define R2_WS_X_D         901     /* Q12(0.22) */
+#define R2_WS_Y_D         2867    /* Q12(0.7)  */
+/* vcAdjCamOfsAngByOfsAngSpd deceleration multipliers (vc_main.c:2858-2860) */
+#define R2_WDEC_X(a)      R2_MUL((a), 32768)   /* ang_accel_x*8.0  */
+#define R2_WDEC_Y(a)      R2_MUL((a), 12288)   /* ang_accel_y*3.0  */
+
+/* engine ratan2: the libkmath integer atan2 returns q3_12 on the 4096
+ * circle; this port computes atan2f on the Q12 inputs and truncates to
+ * the same grid (sub-unit difference; downstream consumers are the
+ * rate-limited smooth trackers, so it washes out — same boundary policy
+ * the PoC uses everywhere while keeping ALL internal arithmetic fixed)  */
+static int32_t r2_ratan2(int32_t y, int32_t x) {
+    if (x == 0 && y == 0) return 0;
+    double a = atan2((double)y, (double)x);
+    int32_t r = (int32_t)(a / (M_PI * 2.0) * 4096.0);
+    /* SIGNED normalization to [-2048, 2047] (Q12_ANGLE_NORM_S) — the
+     * unsigned 0..4095 wrap would corrupt every downstream comparison
+     * (clamps, dead zones) and the additive angle arithmetic          */
+    return R2_ANGNORM(r);
+}
+
+/* vcCamMatNoise 0x80085A7C: (cos(spd1*t) + cos(spd2*t))/2 * weight.
+ * v43 (E18-3): FP_RADIAN semantics corrected — fixed_point.h:510-512 is
+ *   (s32)((wrap(rad) * (FP_PI/PI)) * ((rad<0 || rad>=PI) ? 1.0f : 2.0f))
+ * with FP_PI = 0x5000/2 = 10240: angles in [0,pi) are DOUBLED and
+ * negatives wrap to 2*PI-|rad| (x1) — NOT the linear rad*20480/(2*PI) the
+ * old comment claimed (self-demonstrating: FP_RADIAN(PI/2)==FP_RADIAN(PI)
+ * == 10240). t = vcSelfViewTimer in Q12 SECONDS.                        */
+static int32_t r2_cam_mat_noise(int32_t noise_w, int32_t ang_spd1,
+                                int32_t ang_spd2, int32_t tQ12) {
+    /* v43 (E18-2): the engine is Math_Cos + Math_Cos (vc_main.c:2938) —
+     * the first term was sin, a 90-deg phase shift (sin x = cos(x-1024)
+     * on the 4096 circle) of every channel's first oscillator.         */
+    int32_t n = sh_math_cos(R2_MUL(ang_spd1, tQ12)) +
+                sh_math_cos(R2_MUL(ang_spd2, tQ12));
+    n >>= 1;
+    return R2_MUL(noise_w, n);
+}
+/* the engine's exact noise speeds (vcSetDataToVwSystem vc_main.c:2910-2920,
+ * FP_RADIAN args — every value re-derived in float32 through the real
+ * fixed_point.h:510 macro: [0,PI) doubled, negatives wrapped, (s32) trunc) */
+#define R2_NS1_VX  5688   /* FP_RADIAN((PI/18)*5)   50deg, doubled  */
+#define R2_NS2_VX  9102   /* FP_RADIAN((PI/9)*4)    80deg, doubled  */
+#define R2_NS1_VY  4551   /* FP_RADIAN((PI/9)*2)    40deg, doubled  */
+#define R2_NS2_VY  11377  /* FP_RADIAN((PI/9)*-8) -160deg, wrapped  */
+#define R2_NS_M00  7964   /* FP_RADIAN((PI/18)*7)   70deg, doubled  */
+#define R2_NS_M01  10240  /* FP_RADIAN(PI)          180deg          */
+#define R2_NS_M02  6826   /* FP_RADIAN(PI/3)         60deg, doubled */
+#define R2_NS_M10  5688   /* FP_RADIAN((PI/18)*5)   50deg, doubled  */
+#define R2_NS_M11  4551   /* FP_RADIAN((PI/9)*2)    40deg, doubled  */
+#define R2_NS_M12  7395   /* FP_RADIAN((PI/36)*13)  65deg, doubled  */
+#define R2_NS_M1X  10808  /* FP_RADIAN((PI/18)*-17)-170deg, wrapped */
+
+/* the R2 (self) view state — engine VC_WORK subset + input model */
+typedef struct {
+    int featureOn;      /* "Extra View Mode: Self_View" (HUD Y / --r2view) */
+    int viewCtrl;       /* extraViewCtrl: 0 Normal (while held), 1 Reverse */
+    int held;           /* view-button held THIS tick (VC_PRS_F_VIEW_F)    */
+    int prevHeld;       /* held LAST tick (VC_OLD_PRS_F_VIEW_F)            */
+    int inL, inR, inU, inD;   /* pan-key states (the "D-pad")             */
+    int active;         /* currently in SELF_VIEW                          */
+    int returning;      /* DEAD (V45 E-7): never set to 1 — no glide-back
+                         * is implemented; the release is the snap
+                         * (r2view_tick's RELEASE comment).             */
+    /* head-look input (the "head bone" offsets driven by the pan keys)   */
+    int32_t headYaw;    /* q3_12, + = right of body forward, clamped +/-932 */
+    int32_t headPitch;  /* q3_12, + = up, clamped +/-88                     */
+    /* self-view camera state (engine fixed point, Q12 meters)            */
+    int32_t camPos[3], camTgt[3], camVelo[3];
+    int32_t watchTgt[3];
+    int32_t viewYaw, viewPitch;      /* current view angles (q3_12)        */
+    int32_t viewSpdY, viewSpdX;      /* vwRetNewAngSpdToTargetAng speeds   */
+    int32_t selfViewTimer;           /* vcSelfViewTimer, Q12 seconds       */
+    int32_t mvSpd;                   /* chara_mv_spd (Q12 m/s) — anchor    */
+    int32_t prevHead[3];             /* last tick's head pos (Q12), for    */
+    int hasPrevHead;                 /*   the per-tick displacement speed  */
+    int32_t effRate;                 /* last effect rate (HUD/debug)       */
+    int32_t farDist;                 /* active far-watch distance (HUD)    */
+    int restricted;                  /* in the THR self-view restricted zone */
+    char viewKey;                    /* the view-button key (default V)    */
+} R2View;
+
+static void r2view_reset(R2View *V) {
+    memset(V, 0, sizeof(*V));
+    V->featureOn = 1;          /* the feature the user asked to see        */
+    V->viewCtrl = 0;           /* Normal (self view while held)            */
+    V->viewKey = 'V';
+    V->farDist = R2_FAR_WIDE;
+}
+
+/* the engine Idle-branch yaw correction (vcMixSelfViewEffectToWatchTgtPos,
+ * ANIM_STATUS(HarryAnim_Idle) case): dead zone 4deg, then 1/8 slope      */
+static int32_t r2_idle_yaw_correct(int32_t delta) {
+    int32_t absd = delta < 0 ? -delta : delta;
+    int32_t corrected;
+    if (absd > R2_YAW_DEAD) {
+        corrected = ((absd - R2_YAW_DEAD) >> 3) + R2_YAW_DEAD;
+        if (delta < 0) corrected = -corrected;
+    } else {
+        corrected = delta;
+    }
+    return corrected;
+}
+
+/* vwRetNewVelocityToTargetVal 0x8004914C (verbatim fixed point).
+ * v43 (E18-1): the deceleration cap is MIN(spd_lim, new_spd) on the
+ * positive branch / MAX(-spd_lim, new_spd) on the negative — the engine
+ * keeps new_spd only when spd_lim >= new_spd (vw_calc.c:151-168); the
+ * old inverted comparison made it a floor (MAX) and could exceed
+ * max_spd since spd_lim = dec*|diff| is unbounded.                       */
+static int32_t r2_vel_to_target(int32_t now_spd, int32_t pos, int32_t tgt,
+                                int32_t accel, int32_t max_spd,
+                                int32_t dec_lim_spd) {
+    int32_t pos_diff = tgt - pos;
+    int32_t new_spd;
+    if (pos_diff >= 0)
+        new_spd = now_spd + R2_MUL(accel, R2_DT_Q12);
+    else
+        new_spd = now_spd - R2_MUL(accel, R2_DT_Q12);
+    if (new_spd > max_spd) new_spd = max_spd;
+    if (new_spd < -max_spd) new_spd = -max_spd;
+    int32_t abs_diff = pos_diff < 0 ? -pos_diff : pos_diff;
+    int32_t spd_lim = R2_MUL(dec_lim_spd, abs_diff);
+    if (pos_diff >= 0) {
+        int32_t r = spd_lim; if (r >= new_spd) r = new_spd; /* min(spd_lim,new) */
+        new_spd = r;
+    } else {
+        int32_t r = -spd_lim; if (r < new_spd) r = new_spd; /* max(-spd_lim,new) */
+        new_spd = r;
+    }
+    return new_spd;
+}
+
+/* vwRetNewAngSpdToTargetAng 0x80049464 (angle-space wrapper) */
+static int32_t r2_ang_spd_to_target(int32_t now_spd, int32_t now_ang,
+                                    int32_t tgt_ang, int32_t accel,
+                                    int32_t max_spd, int32_t dec_lim_spd) {
+    return r2_vel_to_target(now_spd, 0, R2_ANGNORM(tgt_ang - now_ang),
+                            accel, max_spd, dec_lim_spd);
+}
+
+/* Vc_IsInSelfViewRestrictedZone 0x8008150C — the THR branch (this room) */
+static int r2_in_restricted_zone(const v3 *eye) {
+    /* engine Q19.12 world coords, x [201.8, 230.0], z [-92, -68];
+     * the PoC track eye is glTF y-up meters — the room's engine->glTF
+     * transform is identity on x but NEGATED on z (v10ipd2gltf flips z,
+     * not x), so the zone test applies on eye x and the NEGATED eye z. */
+    int32_t x = R2_Q12((double)eye->x), z = R2_Q12((double)-eye->z); /* engine z = -glTF z (ipd2gltf.py:6921-6923; cf. curPosZ :13408) */
+    /* v43 (E18-7): the engine's Q12 = TO_FIXED TRUNCATES — (s32)(x*4096),
+     * fixed_point.h:30-31; Q12(201.8f) = (s32)(201.80000305*4096 =
+     * 826572.8125) = 826572. The old R2_Q12(201.8) llround gave 826573 —
+     * the zone edge 1 q3_12 (0.24 mm) narrower than the engine. The other
+     * three edges (230/-92/-68) are exact under both.
+     * (GATE resolution: main's V44 D-1 z-negation KEPT — the PR predated
+     * it; only the x-min truncation is taken from the PR.)             */
+    return x >= (int32_t)(201.8 * 4096.0) && x <= R2_Q12(230.0) &&
+           z >= R2_Q12(-92.0) && z <= R2_Q12(-68.0);
+}
+
+/* one engine tick of the self-view system. body = the track pose this
+ * tick (the "Harry" anchor: pos = head, forward = body facing).         */
+static void r2view_tick(R2View *V, const CamPose *body) {
+    /* v43 (E18-5): the anchor's chara_mv_spd (engine vcSetSubjChara passes
+     * the PLAYER's moveSpeed, vc_util.c:144-147; the PoC anchor is the
+     * track pose): the per-tick Q12 displacement rescaled to m/s, tracked
+     * EVERY tick so the speed is current when the view engages.
+     * V46 (B6-F3): one r2view tick advances the ENGINE clock by
+     * g_DeltaTime = 136 Q12 (R2_DT_Q12; game_main.c:292, 526*1063>>12),
+     * i.e. 4096/136 = 30.1176 ticks/s, NOT 30 — the m/s implied by a
+     * per-tick displacement is dist*4096/136 (the same form the vcam
+     * runtime already uses, sh1_vcam.c:2058 `dist*4096/g_vc_delta_time`);
+     * the old `dist*30` read the speed 0.39% low whenever the anchor
+     * moved (the vcGetUseWatchAndCamMvParam yaw-accel add, vc_main.c:
+     * 2550-2553, ported at the R2_WA_Y blend below).                   */
+    {
+        int32_t hx = R2_Q12((double)body->pos.x),
+                hy = R2_Q12((double)body->pos.y),
+                hz = R2_Q12((double)body->pos.z);
+        if (V->hasPrevHead) {
+            int64_t dx = hx - V->prevHead[0];
+            int64_t dy = hy - V->prevHead[1];
+            int64_t dz = hz - V->prevHead[2];
+            int32_t dist = (int32_t)llround(sqrt((double)dx * dx +
+                                                 (double)dy * dy +
+                                                 (double)dz * dz));
+            V->mvSpd = (int32_t)((int64_t)dist * 4096 / R2_DT_Q12);
+        }
+        V->prevHead[0] = hx; V->prevHead[1] = hy; V->prevHead[2] = hz;
+        V->hasPrevHead = 1;
+    }
+    /* --- button edge + mode selection (vcPreSetDataInVC_WORK +
+     * vcRetCurCamMvType): SELF_VIEW when (extraViewCtrl && !held) ||
+     * (!extraViewCtrl && held), gated by extraViewMode + the zone       */
+    V->restricted = r2_in_restricted_zone(&body->pos);
+    int want = V->featureOn && !V->restricted &&
+               (V->viewCtrl ? !V->held : V->held);
+    /* V46 (K1-F4): the engine's WARP_WATCH arm is a BUTTON-edge test
+     * (VC_PRS_F_VIEW_F vs VC_OLD_PRS_F_VIEW_F, vc_main.c:763-786, the
+     * flags maintained every tick by vcPreSetDataInVC_WORK :802-821).
+     * A zone exit or featureOn flicker while the button stays engaged
+     * does NOT re-arm the entry snap — the engine keeps integrating
+     * ofs_cam_ang through the rate limiter (vc_main.c:2627-2631).    */
+    int btnPrevEngaged = V->viewCtrl ? !V->prevHeld : V->prevHeld;
+    int edge = want && !btnPrevEngaged;
+    V->active = want;
+    if (!want && V->returning) V->returning = 0;
+    /* RELEASE = vcReturnPreAutoCamWork(true) (vc_main.c:254): the engine's
+     * exit-from-view WARP — VC_WARP_CAM_F|VC_WARP_WATCH_F|VC_WARP_CAM_TGT_F
+     * snap back to the auto camera (used by the user-camera maps, e.g.
+     * map6_s02_2.c:75). The plain-road alternative (chase glide) has no PoC
+     * equivalent: the authoritative track pose replaces the road-chase
+     * ideal, and the engine's own deceleration model (dec 4.0*m, tgt_r
+     * 0.1m) caps the closing speed BELOW a 1.7 m/s moving target inside
+     * ~0.53m — the 0.1m arrival radius is unreachable; the snap is the
+     * engine-verbatim release.                                         */
+    if (!want) {
+        /* while disengaged the head input relaxes to center at the same
+         * engine pan rate — the Anim_BlendLinear return of the head bone
+         * when the view ends (the blend's Q12(50 kf/s) is near-instant;
+         * the input model uses the held-button rate uniformly)          */
+        if (V->headYaw > 0) {
+            V->headYaw -= R2_PAN_RATE;
+            if (V->headYaw < 0) V->headYaw = 0;
+        } else if (V->headYaw < 0) {
+            V->headYaw += R2_PAN_RATE;
+            if (V->headYaw > 0) V->headYaw = 0;
+        }
+        if (V->headPitch > 0) {
+            V->headPitch -= R2_PAN_RATE;
+            if (V->headPitch < 0) V->headPitch = 0;
+        } else if (V->headPitch < 0) {
+            V->headPitch += R2_PAN_RATE;
+            if (V->headPitch > 0) V->headPitch = 0;
+        }
+        V->prevHeld = V->held;
+        return;                          /* track pose (the auto camera)   */
+    }
+
+    /* --- the head-look INPUT: pan keys drive the head yaw/pitch target
+     * at the engine's held-button rate (22 q3_12/tick), clamped to the
+     * HB_BASE.ANM LookAround bounds; released keys re-center at the
+     * same rate (the engine's anim blend returns the head)              */
+    {
+        int32_t dy = 0, dp = 0;
+        /* V45 K1-F1: the engine's headYaw lives in the y-DOWN frame and
+         * the PoC view basis (below, :643-648) is y-up — the pan keys
+         * must compensate the mirror: the engine's RIGHT pad = +vy pans
+         * screen-RIGHT (vwAngleToVector); feeding +dy into the y-up view
+         * pans screen-LEFT (numerically proven: dot(dF,+yaw,screenRight)
+         * < 0 for every yaw; --r2shot +pan renders shift RIGHT = camera
+         * turning left). Swap: inL -> +dy, inR -> -dy. Pitch is correct
+         * (no mirror in x). */
+        if (V->inL) dy += R2_PAN_RATE;
+        if (V->inR) dy -= R2_PAN_RATE;
+        if (V->inU) dp += R2_PAN_RATE;
+        if (V->inD) dp -= R2_PAN_RATE;
+        V->headYaw += dy;
+        V->headPitch += dp;
+        if (V->headYaw > R2_HEAD_YAW_MAX)   V->headYaw = R2_HEAD_YAW_MAX;
+        if (V->headYaw < -R2_HEAD_YAW_MAX)  V->headYaw = -R2_HEAD_YAW_MAX;
+        if (V->headPitch > R2_HEAD_PITCH_MAX)  V->headPitch = R2_HEAD_PITCH_MAX;
+        if (V->headPitch < -R2_HEAD_PITCH_MAX) V->headPitch = -R2_HEAD_PITCH_MAX;
+    }
+
+    /* --- the body anchor in engine fixed point (Q12 meters, y-up kept
+     * as the PoC's world — the engine's y-down is mapped at the formula
+     * boundaries, documented per use)                                   */
+    int32_t head[3] = { R2_Q12((double)body->pos.x),
+                        R2_Q12((double)body->pos.y),
+                        R2_Q12((double)body->pos.z) };
+    /* eyeYaw: engine ratan2(x, z) of the body forward                    */
+    int32_t eyeYaw = r2_ratan2(R2_Q12((double)body->forward.x),
+                               R2_Q12((double)body->forward.z));
+
+    if (V->active) {
+        /* vcSelfViewTimer += g_DeltaTime (only while in self view)      */
+        V->selfViewTimer += R2_DT_Q12;
+
+        /* --- ideal camera position (vcMakeIdealCamPosByHeadPos,
+         * extraViewMode ON branch; engine y-down +0.07 -> y-up -0.07).
+         * v48 (A22-F3): the ENTRY tick takes the WARP_WATCH branch —
+         * vcSetFlagsByCamMvType sets VC_WARP_WATCH_F on the press edge
+         * (vc_main.c:769-786, extraViewMode-gated) alongside the every-
+         * tick VC_WARP_CAM_F|VC_WARP_CAM_TGT_F (:761), and the ideal
+         * builder's FIRST branch is
+         *   if (w_p->flags & VC_WARP_WATCH_F) {
+         *       ideal_pos->vx = w_p->chara_pos.vx;   root xz
+         *       ideal_pos->vy = w_p->chara_top_y;    top height
+         *       ideal_pos->vz = w_p->chara_pos.vz;
+         *       return;  }                 (vc_main.c:1929-1935)
+         * the character ROOT xz at the TOP height (top = root + 1.7m:
+         * hero_top_y = position.vy + Q12(-1.7f), vc_util.c:132) — NO
+         * 0.18m head offset, NO 140deg, NO 0.07 y. WARP_CAM/CAM_TGT then
+         * glue camPos/camTgt to it for this tick (vcRenewalCamData,
+         * vc_main.c:2565-2572), so the entry-tick watch pipeline
+         * (vcMixSelfViewEffectToWatchTgtPos reads cam_pos, vc_main.c:
+         * 1509-1511) and the WARP_WATCH angle snap below all run from
+         * this first-person-at-the-top position; the flag clears at the
+         * end of the tick (vc_main.c:360) and the camera moves to
+         * head+0.18m@140deg from tick 2. In this PoC's camera-stands-in-
+         * for-player model the anchor IS the head/top and the root xz
+         * equals the anchor xz (the farWatch mapping below models
+         * chara_pos.xz == head.xz), so the warp position is the anchor
+         * itself.                                                        */
+        int32_t camAng = eyeYaw + R2_HEAD_ANG;
+        int32_t ideal[3];
+        if (edge) {
+            ideal[0] = head[0];
+            ideal[1] = head[1];
+            ideal[2] = head[2];
+        } else {
+            ideal[0] = head[0] + R2_MUL(sh_math_sin(camAng), R2_HEAD_DIST);
+            ideal[2] = head[2] + R2_MUL(sh_math_cos(camAng), R2_HEAD_DIST);
+            ideal[1] = head[1] - R2_HEAD_Y;
+        }
+
+        /* SELF_VIEW sets WARP_CAM/CAM_TGT every tick: hard glue         */
+        V->camPos[0] = V->camTgt[0] = ideal[0];
+        V->camPos[1] = V->camTgt[1] = ideal[1];
+        V->camPos[2] = V->camTgt[2] = ideal[2];
+        V->camVelo[0] = V->camVelo[1] = V->camVelo[2] = 0;
+
+        /* --- far-watch target (vcMakeFarWatchTgtPos, VC_AREA_WIDE):
+         * root = head - 1.7m (y-up; engine top offset), target y =
+         * root + 0.8m = head - 0.9m                                     */
+        V->farDist = R2_FAR_WIDE;      /* the town road area size        */
+        int32_t farWatch[3];   /* not 'far' — MinGW's windows.h defines it */
+        farWatch[0] = head[0] + R2_MUL(sh_math_sin(eyeYaw), V->farDist);
+        farWatch[2] = head[2] + R2_MUL(sh_math_cos(eyeYaw), V->farDist);
+        farWatch[1] = head[1] - (R2_TOP_Y - R2_WATCH_Y);
+
+        /* --- effect rate (vcRetSelfViewEffectRate): Q8(16) full, the
+         * 0.5..1.2m cam-to-head falloff (no enemies -> mul 1.0)         */
+        {
+            int64_t dx = V->camPos[0] - head[0];
+            int64_t dyv = V->camPos[1] - head[1];
+            int64_t dz = V->camPos[2] - head[2];
+            int32_t dist = (int32_t)llround(sqrt((double)dx * dx +
+                                                 (double)dyv * dyv +
+                                                 (double)dz * dz));
+            int32_t max_rate;
+            if (dist >= R2_DIST_ZERO)        max_rate = 0;
+            else if (dist >= R2_DIST_FULL)   max_rate = (int32_t)(
+                ((int64_t)R2_EFF_MAX * (int64_t)((int32_t)R2_DIST_ZERO - dist)) /
+                (int64_t)(R2_DIST_ZERO - R2_DIST_FULL));
+            else                             max_rate = R2_EFF_MAX;
+            V->effRate = max_rate < R2_EFF_MAX ? max_rate : R2_EFF_MAX;
+        }
+
+        /* --- the restricted pan pipeline (vcMixSelfViewEffectToWatchTgtPos
+         * Idle branch — the plain-standing town behavior)               */
+        int32_t delta_x = farWatch[0] - V->camPos[0];
+        int32_t delta_y = farWatch[1] - V->camPos[1];
+        int32_t delta_z = farWatch[2] - V->camPos[2];
+        int32_t dist = (int32_t)llround(sqrt((double)delta_x * delta_x +
+                                             (double)delta_y * delta_y +
+                                             (double)delta_z * delta_z));
+        int32_t xz = (int32_t)llround(sqrt((double)delta_x * delta_x +
+                                           (double)delta_z * delta_z));
+        /* vertical angle toward the far target, clamp +/-70deg (y-up:
+         * positive = target above -> engine -delta_y maps to +delta_y)  */
+        int32_t vang = r2_ratan2(delta_y, xz);
+        if (vang > R2_VANG_CLAMP)  vang = R2_VANG_CLAMP;
+        if (vang < -R2_VANG_CLAMP) vang = -R2_VANG_CLAMP;
+
+        /* yaw: body + corrected head delta (dead zone + 1/8 slope)      */
+        int32_t camVy = eyeYaw + r2_idle_yaw_correct(V->headYaw);
+        /* pitch: headPitch - 8deg + vertical/2, clamp +/-80deg          */
+        int32_t camVx = V->headPitch - R2_PITCH_IDLE + (vang >> 1);
+        if (camVx > R2_PITCH_CLAMP)  camVx = R2_PITCH_CLAMP;
+        if (camVx < -R2_PITCH_CLAMP) camVx = -R2_PITCH_CLAMP;
+
+        /* new target along the corrected direction at the far dist      */
+        int32_t nnew[3];
+        nnew[0] = V->camPos[0] + R2_MUL(sh_math_cos(camVx),
+                                        R2_MUL(dist, sh_math_sin(camVy)));
+        nnew[2] = V->camPos[2] + R2_MUL(sh_math_cos(camVx),
+                                        R2_MUL(dist, sh_math_cos(camVy)));
+        nnew[1] = V->camPos[1] + R2_MUL(dist, sh_math_sin(camVx));
+
+        /* watch_tgt = mix(far -> new, effect rate); at the full rate
+         * (the 0.18m camera is always < 0.5m from the head) this is
+         * exactly `new` — the pan-direction target                      */
+        V->watchTgt[0] = farWatch[0] + R2_MUL(nnew[0] - farWatch[0], V->effRate);
+        V->watchTgt[1] = farWatch[1] + R2_MUL(nnew[1] - farWatch[1], V->effRate);
+        V->watchTgt[2] = farWatch[2] + R2_MUL(nnew[2] - farWatch[2], V->effRate);
+
+        /* --- view-angle target = direction to the watch target         */
+        int32_t tgtYaw = r2_ratan2(V->watchTgt[0] - V->camPos[0],
+                                   V->watchTgt[2] - V->camPos[2]);
+        int32_t wxz = (int32_t)llround(
+            sqrt((double)(V->watchTgt[0] - V->camPos[0]) *
+                 (V->watchTgt[0] - V->camPos[0]) +
+                 (double)(V->watchTgt[2] - V->camPos[2]) *
+                 (V->watchTgt[2] - V->camPos[2])));
+        int32_t tgtPitch = r2_ratan2(V->watchTgt[1] - V->camPos[1], wxz);
+
+        /* entry edge: WARP_WATCH — the view snaps to the target         */
+        if (edge) {
+            V->viewYaw = tgtYaw;
+            V->viewPitch = tgtPitch;
+            V->viewSpdY = V->viewSpdX = 0;
+        }
+
+        /* --- the engine angle dynamics (vcAdjCamOfsAngByOfsAngSpd with
+         * the effect-rate-blended watch params)                         */
+        int32_t waX = R2_WA_X_D + R2_MUL(R2_WA_X_SV - R2_WA_X_D, V->effRate);
+        int32_t waY = R2_WA_Y_D + R2_MUL(R2_WA_Y_SV - R2_WA_Y_D, V->effRate);
+        /* v43 (E18-5): the engine's chara_mv_spd yaw-accel add
+         * (vcGetUseWatchAndCamMvParam, vc_main.c:2550-53), applied AFTER
+         * the blend exactly like the engine:
+         *   add = clamp(Q12_MULT_PRECISE(mv_spd, Q12_ANGLE(360)),
+         *               Q12_ANGLE(0), Q12_ANGLE(720))
+         * Q12_ANGLE(360)=4096 -> the multiply is the identity on the Q12
+         * speed; the clamp bounds it to [0, 8192]. The yaw deceleration
+         * (ang_accel_y*3.0, R2_WDEC_Y) derives from the POST-add value
+         * (vcAdjCamOfsAngByOfsAngSpd reads vcWatchMvPrmSt).               */
+        {
+            int32_t addAngAccelY = R2_MUL(V->mvSpd, fx_q12_angle(360.0f));
+            if (addAngAccelY < 0) addAngAccelY = 0;                       /* Q12_ANGLE(0)   */
+            if (addAngAccelY > fx_q12_angle(720.0f))
+                addAngAccelY = fx_q12_angle(720.0f);
+            waY += addAngAccelY;
+        }
+        int32_t wsX = R2_WS_X_D + R2_MUL(R2_WS_X_SV - R2_WS_X_D, V->effRate);
+        int32_t wsY = R2_WS_Y_D + R2_MUL(R2_WS_Y_SV - R2_WS_Y_D, V->effRate);
+        V->viewSpdY = r2_ang_spd_to_target(V->viewSpdY, V->viewYaw, tgtYaw,
+                                           waY, wsY, R2_WDEC_Y(waY));
+        V->viewSpdX = r2_ang_spd_to_target(V->viewSpdX, V->viewPitch, tgtPitch,
+                                           waX, wsX, R2_WDEC_X(waX));
+        V->viewYaw = R2_ANGNORM(V->viewYaw + R2_MUL(V->viewSpdY, R2_DT_Q12));
+        V->viewPitch = R2_ANGNORM(V->viewPitch + R2_MUL(V->viewSpdX, R2_DT_Q12));
+    }
+    V->prevHeld = V->held;
+}
+
+/* build the render pose for the active/returning self-view state:
+ * the engine noise (angle terms verbatim + the w12 basis-row terms)
+ * applied on the view angles/basis, then the look-at quaternion        */
+static CamPose r2view_pose(const R2View *V, const CamPose *body) {
+    CamPose cp = *body;                  /* keep fov + ev                 */
+    int32_t t = V->selfViewTimer;
+    /* angle noise: vy w2, vx w4 (vcSetDataToVwSystem) — applied while in
+     * self view only (the returning camera uses the clean auto matrix)  */
+    int32_t nVy = V->active ? r2_cam_mat_noise(2, R2_NS1_VY, R2_NS2_VY, t) : 0;
+    int32_t nVx = V->active ? r2_cam_mat_noise(4, R2_NS1_VX, R2_NS2_VX, t) : 0;
+    int32_t yaw = R2_ANGNORM(V->viewYaw + nVy);
+    int32_t pitch = R2_ANGNORM(V->viewPitch + nVx);
+
+    /* view basis (engine vwAngleToVector convention mapped to y-up):
+     * F = (cos(vx)sin(vy), sin(vx), cos(vx)cos(vy)) — positive pitch up */
+    double f[3] = {
+        (double)R2_MUL(sh_math_cos(pitch), sh_math_sin(yaw)) / 4096.0,
+        (double)sh_math_sin(pitch) / 4096.0,
+        (double)R2_MUL(sh_math_cos(pitch), sh_math_cos(yaw)) / 4096.0 };
+    double up0[3] = { 0.0, 1.0, 0.0 };
+    if (pitch > 1024 || pitch < -1024) { /* near poles: engine SVECTOR up */
+        up0[0] = (double)sh_math_sin(yaw) / 4096.0;
+        up0[2] = (double)sh_math_cos(yaw) / 4096.0;
+        up0[1] = 0.0;
+    }
+    double right[3] = {
+        f[1] * up0[2] - f[2] * up0[1],
+        f[2] * up0[0] - f[0] * up0[2],
+        f[0] * up0[1] - f[1] * up0[0] };
+    double rl = sqrt(right[0] * right[0] + right[1] * right[1] +
+                     right[2] * right[2]);
+    if (rl > 1e-12) {
+        right[0] /= rl; right[1] /= rl; right[2] /= rl;
+    }
+    double up[3] = {
+        right[1] * f[2] - right[2] * f[1],
+        right[2] * f[0] - right[0] * f[2],
+        right[0] * f[1] - right[1] * f[0] };
+
+    /* the w12 matrix-element noise terms (vcSetDataToVwSystem rows 0/1)
+     * applied to the right/up basis rows before orthonormalization —
+     * the rotational content is preserved, the pure-shear part is
+     * sub-GTE-pixel at 320x224 (documented approximation)              */
+    if (V->active) {
+        /* v43 (E18-3): the m-row argument PAIRS corrected to the engine's
+         * vcSetDataToVwSystem call sites (vc_main.c:2915-2920):
+         * m00=(70deg,180deg) m01=(60deg,-160deg) m02=(60deg,80deg)
+         * m10=(50deg,50deg)  m11=(180deg,40deg)  m12=(65deg,-170deg)  */
+        int32_t m00 = r2_cam_mat_noise(12, R2_NS_M00, R2_NS_M01, t);
+        int32_t m01 = r2_cam_mat_noise(12, R2_NS_M02, R2_NS2_VY, t);
+        int32_t m02 = r2_cam_mat_noise(12, R2_NS_M02, R2_NS2_VX, t);
+        int32_t m10 = r2_cam_mat_noise(12, R2_NS_M10, R2_NS_M10, t);
+        int32_t m11 = r2_cam_mat_noise(12, R2_NS_M01, R2_NS1_VY, t);
+        int32_t m12 = r2_cam_mat_noise(12, R2_NS_M12, R2_NS_M1X, t);
+        right[0] += (double)m00 / 4096.0;
+        right[1] += (double)m01 / 4096.0;
+        right[2] += (double)m02 / 4096.0;
+        up[0]    += (double)m10 / 4096.0;
+        up[1]    += (double)m11 / 4096.0;
+        up[2]    += (double)m12 / 4096.0;
+        /* re-orthonormalize (Gram-Schmidt from F) — keep BOTH noised
+         * rows (V46 K1-F3: the old code recomputed up = right x f,
+         * wiping the m10..m12 additions before anything consumed them) */
+        rl = sqrt(right[0] * right[0] + right[1] * right[1] +
+                  right[2] * right[2]);
+        if (rl > 1e-12) { right[0] /= rl; right[1] /= rl; right[2] /= rl; }
+        double dr = right[0]*f[0] + right[1]*f[1] + right[2]*f[2];
+        right[0] -= dr * f[0]; right[1] -= dr * f[1]; right[2] -= dr * f[2];
+        rl = sqrt(right[0] * right[0] + right[1] * right[1] +
+                  right[2] * right[2]);
+        if (rl > 1e-12) { right[0] /= rl; right[1] /= rl; right[2] /= rl; }
+        double du = up[0]*f[0] + up[1]*f[1] + up[2]*f[2];
+        up[0] -= du * f[0]; up[1] -= du * f[1]; up[2] -= du * f[2];
+        double du2 = up[0]*right[0] + up[1]*right[1] + up[2]*right[2];
+        up[0] -= du2 * right[0]; up[1] -= du2 * right[1]; up[2] -= du2 * right[2];
+        double ul = sqrt(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+        if (ul > 1e-12) { up[0] /= ul; up[1] /= ul; up[2] /= ul; }
+    }
+
+    /* position + the model quaternion from the NOISED basis              */
+    cp.pos.x = (float)((double)V->camPos[0] / 4096.0);
+    cp.pos.y = (float)((double)V->camPos[1] / 4096.0);
+    cp.pos.z = (float)((double)V->camPos[2] / 4096.0);
+    /* V46 (K1-F3): the model quaternion from the NOISED basis — the
+     * engine submits cam_mat*noise_mat as the view matrix (vc_main.c:
+     * 2921-2926); the noised right/up/f rows carry the m-terms'
+     * rotational content into the render (the pure-shear part is
+     * dropped — sub-GTE-pixel at 12/4096 per element). */
+    cp.q = quat_from_basis(
+        (v3){ (float)right[0], (float)right[1], (float)right[2] },
+        (v3){ (float)up[0],    (float)up[1],    (float)up[2] },
+        (v3){ (float)-f[0],    (float)-f[1],    (float)-f[2] });
+    v3 X, Y, Z;
+    quat_axes(cp.q, &X, &Y, &Z);
+    cp.forward = v3_scale(Z, -1.0f);
+    return cp;
+}
+

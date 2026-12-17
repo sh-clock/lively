@@ -1,0 +1,313 @@
+name: sh1-app-ci
+
+on:
+  push:
+    branches: [core-separation, sh1-port]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write   # the build publishes the app ZIP as RELEASE ASSETS
+
+concurrency:
+  group: sh1-app-ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ipc16-gate:
+    # S19 finisher: the Type-16 "Restore default" round-trip on the LINUX
+    # LP_POSIX_STUB build of the seam (zig cc -DLIVELY_PLAYER; the stub
+    # never ships — the Windows exe is the release artifact). Proves the
+    # full panel contract: handshake -> scene switch -> fog off -> pristine
+    # re-copy -> {"Type":16} -> revert (2nd scene switched + defaults
+    # reloaded) -> suspend/resume -> clean exit.
+    runs-on: ubuntu-latest
+    # w62-E m3: bound a hang — the serialized release queue waits on this job
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Zig
+        run: |
+          curl -sfL https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz -o zig.tar.xz
+          tar xf zig.tar.xz
+          mv zig-linux-x86_64-0.13.0 zig
+          echo "$PWD/zig" >> $GITHUB_PATH
+      - name: IPC16 round-trip gate (Type-16 restore-default)
+        run: |
+          python3 tools/sh1_ipc16_test.py
+
+  build:
+    needs: ipc16-gate   # a red Type-16 gate must BLOCK the release upload
+    runs-on: windows-latest
+    # w62-E m3: no timeout = the 6h default; two dotnet publishes + the
+    # gate renders hang the serialized main queue if anything wedges
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Setup Zig (the player cross-toolchain)
+        run: |
+          curl -sfL https://ziglang.org/download/0.13.0/zig-windows-x86_64-0.13.0.zip -o zig.zip
+          Expand-Archive -Path zig.zip -DestinationPath "$env:RUNNER_TEMP" -Force
+          $zig = Get-ChildItem "$env:RUNNER_TEMP" -Recurse -Filter zig.exe | Select-Object -First 1
+          $zigDir = Split-Path $zig.FullName
+          Add-Content $env:GITHUB_PATH $zigDir
+          echo "zig staged at: $zigDir"
+
+      - name: "Workflow YAML sanity check (S19 fix5 class)"
+        shell: pwsh
+        run: |
+          pip install pyyaml --quiet
+          python tools/sh1_yaml_check.py
+          if ($LASTEXITCODE -ne 0) { throw "YAML CHECK FAILED" }
+
+      # ---- W114 THE FACTORY FEED: the shipped GLBs come from the PoC's ----
+      # CI-built full-corpus release asset (sh1-glbs-full-<tag>.zip attached
+      # to PoC releases) instead of the committed prebuilt bundle. The
+      # PoC repo is PUBLIC, so the feed reads it ANONYMOUSLY by default;
+      # the POC_PAT secret is an OPTIONAL accelerator/fallback (never
+      # required). The committed GLBs stay the FALLBACK: the step skips
+      # GRACEFULLY when no release carries the asset yet or the public
+      # read is rate-limited — never a build failure. (W114 primary: the
+      # PAT cannot be set via the API — its fine-grained scopes lack the
+      # Actions-secrets permission — and the repos are public anyway.)
+      - name: "Factory feed: fresh GLBs from the PoC release (W114)"
+        env:
+          POC_PAT: ${{ secrets.POC_PAT }}
+        shell: pwsh
+        run: |
+          # W114 primary: the PUBLIC read first — no secret needed. The
+          # release listing and the asset download of a public repo are
+          # anonymous operations; POC_PAT (if present) only rides the
+          # headers for a higher rate limit / private-turned case.
+          $auth = $null
+          if (-not [string]::IsNullOrWhiteSpace($env:POC_PAT)) {
+            $auth = "Bearer $env:POC_PAT"
+            Write-Host "factory feed: using POC_PAT (the optional accelerator)"
+          } else {
+            Write-Host "factory feed: no POC_PAT secret — reading the PUBLIC sh-clock/PoC releases anonymously"
+          }
+          function GhHdr([string]$accept) {
+            $h = @{ Accept = $accept; "X-GitHub-Api-Version" = "2022-11-28"; "User-Agent" = "sh1-twin-ci" }
+            if ($auth) { $h["Authorization"] = $auth }
+            return $h
+          }
+          $ErrorActionPreference = 'Stop'
+          $tmp = Join-Path $env:RUNNER_TEMP "sh1_factory_feed"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          try {
+            # W116: the corpus lives on the PoC's glbc-<fp> TOOLCHAIN-CACHE
+            # release (regenerated only when the converters change; the
+            # per-version releases no longer attach the 957MB corpus zip).
+            # Prefer the newest glbc- release carrying the asset; fall back
+            # to any release carrying it (the pre-W116 per-version assets).
+            $rels = Invoke-RestMethod `
+              -Uri "https://api.github.com/repos/sh-clock/PoC/releases?per_page=100" `
+              -Headers (GhHdr "application/vnd.github+json")
+            $asset = $null
+            $cacheRels = @($rels | Where-Object { "$($_.tag_name)" -like "glbc-*" })
+            $otherRels = @($rels | Where-Object { -not ("$($_.tag_name)" -like "glbc-*") })
+            foreach ($group in @($cacheRels, $otherRels)) {
+              foreach ($r in $group) {
+                $a = $r.assets | Where-Object { $_.name -like "sh1-glbs-full-*.zip" } |
+                     Select-Object -First 1
+                if ($a) { $asset = $a; Write-Host "factory feed: release $($r.tag_name) carries $($a.name)"; break }
+              }
+              if ($asset) { break }
+            }
+            if (-not $asset) {
+              Write-Host "==================================================================="
+              Write-Host "FACTORY FEED FALLBACK: no sh1-glbs-full-<tag>.zip asset on any"
+              Write-Host "recent PoC release yet — the committed prebuilt GLBs ship."
+              Write-Host "==================================================================="
+              exit 0
+            }
+            $zip = Join-Path $tmp $asset.name
+            Invoke-RestMethod -Uri $asset.url -Headers (GhHdr "application/octet-stream") `
+              -OutFile $zip
+            if (-not (Test-Path $zip)) { throw "asset download produced no file" }
+            $set = Join-Path $tmp "set"
+            Expand-Archive -Path $zip -DestinationPath $set -Force
+            # select Lively's own subset: every GLB the wallpaper bundle ships
+            # (the 61 room GLBs + the ERFFFE glass room + the 4 chara GLBs) —
+            # matched by basename anywhere in the fresh set; a GLB the fresh
+            # set lacks keeps its committed bytes with a loud note.
+            $bundleDir = "bundle/wallpapers/sh1-wallpaper/sh1"
+            $fresh = Get-ChildItem $set -Recurse -Filter "*.glb"
+            $refreshed = 0; $stale = 0
+            foreach ($old in Get-ChildItem $bundleDir -Filter "*.glb") {
+              $new = $fresh | Where-Object { $_.Name -eq $old.Name } | Select-Object -First 1
+              if ($new) { Copy-Item $new.FullName $old.FullName -Force; $refreshed++ }
+              else { Write-Host "FACTORY FEED NOTE: $($old.Name) not in the fresh set — committed bytes ship"; $stale++ }
+            }
+            Write-Host "factory feed: $refreshed GLBs refreshed from $($asset.name), $stale kept committed"
+            # repack the shipped zip from the refreshed source dir (the E-7
+            # rule: the zip mirrors the bundle dir; non-GLB entries pass
+            # through untouched) + the freshness check.
+            python scripts/w70_zip_update.py bundle/wallpapers/2.zip $bundleDir --sync-root bundle/wallpapers/sh1-wallpaper --in-place
+            if ($LASTEXITCODE -ne 0) { throw "w70_zip_update (in-place) FAILED" }
+            python scripts/w70_zip_update.py bundle/wallpapers/2.zip $bundleDir --sync-root bundle/wallpapers/sh1-wallpaper --check
+            if ($LASTEXITCODE -ne 0) { throw "E-7 freshness check FAILED" }
+          } catch {
+            Write-Host "==================================================================="
+            Write-Host "FACTORY FEED FALLBACK (download/extract failed): $($_.Exception.Message)"
+            Write-Host "The committed prebuilt GLBs ship this build."
+            Write-Host "==================================================================="
+            exit 0
+          }
+
+      - name: "Nested-props restore gate (S19 panel-schema fix)"
+        shell: pwsh
+        run: |
+          $env:CC = 'zig cc -target x86_64-windows-gnu'
+          python tools/sh1_nested_props_test.py
+          if ($LASTEXITCODE -ne 0) { throw "NESTED PROPS TEST FAILED" }
+
+      - name: "Type-16 restore-default logic gate (the lp_reload_props_live harness)"
+        shell: pwsh
+        run: |
+          $env:CC = 'zig cc -target x86_64-windows-gnu'
+          python tools/sh1_type16_logic_test.py
+          if ($LASTEXITCODE -ne 0) { throw "TYPE16 LOGIC TEST FAILED" }
+
+      - name: "TIM viewer gate (S19 tim-file needs no camdat/GLB)"
+        shell: pwsh
+        run: |
+          zig cc -target x86_64-windows-gnu -O2 -o fog_gate.exe src/Lively/Lively.Player.Sh1/fog_poc.c -luser32 -lgdi32
+          python tools/sh1_tim_fixture.py
+          ./fog_gate.exe --tim-file sh1_fixture.TIM --out tim_out
+          if ($LASTEXITCODE -ne 0) { throw "TIM VIEWER FAILED" }
+          $png = Get-ChildItem 'tim_out/*.png'
+          if (-not $png) { throw "TIM PNG MISSING" }
+
+      - name: Build the SH1 native player (the LIVELY_PLAYER seam)
+        run: |
+          zig cc -target x86_64-windows-gnu -O2 -std=c99 -DLIVELY_PLAYER `
+            -o Lively.Player.Sh1.exe `
+            src/Lively/Lively.Player.Sh1/fog_poc.c -luser32 -lgdi32
+          if ($LASTEXITCODE -ne 0) { throw "zig cc (player) FAILED" }  # w62-E m6: the trailing 'zig version' masked a failed build (pwsh steps go green on the LAST exit code)
+          if (!(Test-Path Lively.Player.Sh1.exe)) { throw "player exe missing" }
+          Get-Item Lively.Player.Sh1.exe | Select-Object Length
+
+      - name: Build the Lively app core (with the sh1 integration)
+        run: |
+          dotnet publish src/Lively/Lively/Lively.csproj -c Release `
+            -p:EnableWindowsTargeting=true -p:Platform=x64 -p:SelfContained=true `
+            -p:RuntimeIdentifier=win-x64 `
+            -o publish --nologo -v q
+          if (!(Test-Path publish/Lively.exe)) { throw "Lively.exe missing" }
+
+      - name: Build the Lively UI (plugins\UI — the process the core launches on startup)
+        run: |
+          dotnet publish src/Lively/Lively.UI.WinUI/Lively.UI.WinUI.csproj -c Release `
+            -p:EnableWindowsTargeting=true -p:Platform=x64 -p:SelfContained=true `
+            -p:RuntimeIdentifier=win-x64 `
+            -o publish/plugins/UI --nologo -v q
+          if (!(Test-Path "publish/plugins/UI/Lively.UI.WinUI.exe")) { throw "UI exe missing" }
+
+      - name: Build the Watchdog (net472; Plugins\Watchdog\Lively.Watchdog — no extension)
+        run: |
+          # Reference assemblies so net472 builds without the Windows SDK targeting pack
+          dotnet build src/Lively/Lively.Utility.Watchdog/Lively.Utility.Watchdog.csproj `
+            -c Release -p:EnableWindowsTargeting=true --nologo -v q
+          New-Item -ItemType Directory -Force -Path publish/Plugins/Watchdog | Out-Null
+          Copy-Item src/Lively/Lively.Utility.Watchdog/bin/Release/Lively.Utility.Watchdog.exe `
+            publish/Plugins/Watchdog/Lively.Watchdog
+          if (!(Test-Path "publish/Plugins/Watchdog/Lively.Watchdog")) { throw "Watchdog missing" }
+
+      - name: Stage the SH1 player + bundle
+        run: |
+          New-Item -ItemType Directory -Force -Path publish/plugins/sh1 | Out-Null
+          Copy-Item Lively.Player.Sh1.exe publish/plugins/sh1/
+          New-Item -ItemType Directory -Force -Path publish/bundle/wallpapers | Out-Null
+          Copy-Item bundle/wallpapers/2.zip publish/bundle/wallpapers/
+
+      - name: Layout completeness audit (the v1.0.0 bug class)
+        run: |
+          python tools/sh1_layout_audit.py publish
+          if ($LASTEXITCODE -ne 0) { throw "LAYOUT AUDIT FAILED" }
+
+      - name: Real-user IPC test (the app's own contract against the player exe)
+        shell: pwsh
+        run: |
+          python -m pip install --quiet pillow
+          python tools/sh1_ipc_test.py
+          if ($LASTEXITCODE -ne 0) { throw "IPC TEST FAILED" }
+
+      - name: "Type-16 restore-default IPC test (the panel button, end-to-end)"
+        shell: pwsh
+        run: |
+          python tools/sh1_type16_ipc_test.py
+          if ($LASTEXITCODE -ne 0) { throw "TYPE16 IPC TEST FAILED" }
+
+      - name: Regression gates (the engine renders + moves + the water flows)
+        shell: pwsh
+        run: |
+          # w62-E m4: this step needs Pillow itself — it previously relied on
+          # the Real-user IPC step's install (a hidden cross-step dependency)
+          python -m pip install --quiet pillow
+          zig cc -target x86_64-windows-gnu -O2 -std=c99 `
+            -o fog_gate.exe src/Lively/Lively.Player.Sh1/fog_poc.c -luser32 -lgdi32
+          if ($LASTEXITCODE -ne 0) { throw "zig cc (gate binary) FAILED" }  # w62-E m6
+          ./fog_gate.exe --glb bundle/wallpapers/sh1-wallpaper/sh1/THRF9FD.glb `
+              --camdat bundle/wallpapers/sh1-wallpaper/sh1/camdat.json `
+              --input bundle/wallpapers/sh1-wallpaper/sh1 `
+              --night --flashlight --benchmark 60 --fps 30 `
+              --save-final wp_a.png
+          ./fog_gate.exe --glb bundle/wallpapers/sh1-wallpaper/sh1/SU0203.glb `
+              --camdat bundle/wallpapers/sh1-wallpaper/sh1/camdat.json `
+              --input bundle/wallpapers/sh1-wallpaper/sh1 `
+              --shot t=1.5,file=s1.png --shot t=2.5,file=s2.png
+          ./fog_gate.exe --glb bundle/wallpapers/sh1-wallpaper/sh1/SUFFFE.glb `
+              --camdat bundle/wallpapers/sh1-wallpaper/sh1/camdat.json `
+              --input bundle/wallpapers/sh1-wallpaper/sh1 `
+              --shot t=6,file=w1.png --shot t=6.2,file=w2.png
+          python tools/sh1_gates.py bundle/wallpapers/sh1-wallpaper
+          if ($LASTEXITCODE -ne 0) { throw "GATES FAILED" }
+
+      - name: Package the app ZIP
+        run: |
+          Compress-Archive -Path publish/* -DestinationPath "lively-sh1-$env:GITHUB_REF_NAME.zip" -Force
+          Get-Item "lively-sh1-$env:GITHUB_REF_NAME.zip" | Select-Object Length
+
+      - name: Upload release asset (tag pushes)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: lively-sh1-*.zip
+
+  # ---- release hygiene (W111): keep the newest 3 releases only (the W111
+  # sweep of the 7-release pile; tags remain in git).
+  release-hygiene:
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Prune old releases (keep newest 3)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          KEEP=3
+          gh api --paginate "/repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | [.id, .tag_name] | @tsv' | sort -n > /tmp/rel.tsv
+          mapfile -t rows < /tmp/rel.tsv
+          total=${#rows[@]}
+          echo "releases: $total (keep newest $KEEP)"
+          if [ "$total" -le "$KEEP" ]; then echo "nothing to prune"; exit 0; fi
+          for r in "${rows[@]:0:$((total-KEEP))}"; do
+            id=$(cut -f1 <<<"$r"); tag=$(cut -f2 <<<"$r")
+            echo "pruning $tag (id $id)"
+            gh api -X DELETE "/repos/${GITHUB_REPOSITORY}/releases/$id"
+          done
+          echo "kept newest $KEEP of $total"
