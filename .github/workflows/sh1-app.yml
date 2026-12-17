@@ -37,6 +37,17 @@ jobs:
         run: |
           python3 tools/sh1_ipc16_test.py
 
+      - name: W115 audio-carry gate (chara.voices from the GLB EXTRAs)
+        # The W115 wallpaper treatment ported to THIS twin: the corpus
+        # scan reads the staged chara GLBs beside the booted room GLB
+        # (sh1_main_glb_dir()), the 4698 line fires from the LAST5
+        # program, and the A/B dump proves the embedded voice DECODES
+        # (the delta peak == the payload's own peak x the row's gain,
+        # exactly — the serial-input law).  Uses the same LP_POSIX_STUB
+        # build the ipc16 gate above drives (zig is already on PATH).
+        run: |
+          python3 tools/sh1_audio_carry_test.py
+
   build:
     needs: ipc16-gate   # a red Type-16 gate must BLOCK the release upload
     runs-on: windows-latest
