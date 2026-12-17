@@ -103,14 +103,24 @@ jobs:
           $tmp = Join-Path $env:RUNNER_TEMP "sh1_factory_feed"
           New-Item -ItemType Directory -Force -Path $tmp | Out-Null
           try {
+            # W116: the corpus lives on the PoC's glbc-<fp> TOOLCHAIN-CACHE
+            # release (regenerated only when the converters change; the
+            # per-version releases no longer attach the 957MB corpus zip).
+            # Prefer the newest glbc- release carrying the asset; fall back
+            # to any release carrying it (the pre-W116 per-version assets).
             $rels = Invoke-RestMethod `
-              -Uri "https://api.github.com/repos/sh-clock/PoC/releases?per_page=20" `
+              -Uri "https://api.github.com/repos/sh-clock/PoC/releases?per_page=100" `
               -Headers (GhHdr "application/vnd.github+json")
             $asset = $null
-            foreach ($r in $rels) {
-              $a = $r.assets | Where-Object { $_.name -like "sh1-glbs-full-*.zip" } |
-                   Select-Object -First 1
-              if ($a) { $asset = $a; Write-Host "factory feed: release $($r.tag_name) carries $($a.name)"; break }
+            $cacheRels = @($rels | Where-Object { "$($_.tag_name)" -like "glbc-*" })
+            $otherRels = @($rels | Where-Object { -not ("$($_.tag_name)" -like "glbc-*") })
+            foreach ($group in @($cacheRels, $otherRels)) {
+              foreach ($r in $group) {
+                $a = $r.assets | Where-Object { $_.name -like "sh1-glbs-full-*.zip" } |
+                     Select-Object -First 1
+                if ($a) { $asset = $a; Write-Host "factory feed: release $($r.tag_name) carries $($a.name)"; break }
+              }
+              if ($asset) { break }
             }
             if (-not $asset) {
               Write-Host "==================================================================="
