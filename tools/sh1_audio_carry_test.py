@@ -6,12 +6,14 @@ sh1_audio.c byte-carry (the W114 speaker-staging corpus scan +
 SH1_AUDIO_MAX_XA 32 + WO_NBUF 16 + the waveOut starvation hunk), the
 sh1_main_glb_dir() graft (the booted-GLB dir = the bundle's own sh1\\ dir
 — the third search dir the --cutscene auto-actor already probes), and the
-speaker GLBs staged into the shipped bundle — the W118 naming law at the
-W119 staged refresh (the glbc-3e560bf09152 factory release): AR/COC/HERO/
-SRL refreshed + BAR/BLISA/LISA/SIBYL/TAR staged + MAR.glb the Incubator-
-fold host, never staged before — SIBYL.glb carries the folded EndingCybil
-rows (the 4698 line among them); the corpus's 39 voiceline rows, all 39
-with payloads, across the 10 staged chara GLBs).
+speaker GLBs staged into the shipped bundle — the W118 ILM-stem naming
+law (the corpus's 38-GLB set; SIBYL.glb carries the folded EndingCybil
+rows, MAR.glb the Incubator fold) staged by the W120-E1b factory feed
+(tools/sh1_factory_feed.py — the newest glbc- corpus release, FULL SYNC:
+the 10 chara speakers + the 61 camdat rooms; no committed GLBs remain
+in git — the feed is the only source); the corpus's 39 voiceline rows,
+all 39 with payloads, across the 10 staged chara GLBs (the factory
+HERO — the 129 MB GH001 build — included).
 
 THE GATE (adapted from the PoC's tools/tests/chara_voices_test.py — the
 reference implementation — onto the twin's OWN shipped artifacts):
@@ -162,34 +164,51 @@ ok(rc, "the plain (non-LP) build compiles (the chatter form)",
 
 print("== 1. the registration (chara.voices from the GLB EXTRAs) ==")
 glbs = sorted(f for f in os.listdir(BUNDLE) if f.endswith(".glb"))
+# the W118 ILM-stem naming law (the corpus's 38-chara-GLB set): these 10
+# chara GLBs — the speakers the corpus scan proves, MAR.glb the Incubator
+# fold host, SIBYL.glb the EndingCybil fold host — beside the 61 rooms.
+# W120-E1b: NOTHING here is committed — tools/sh1_factory_feed.py stages
+# this exact set at CI from the newest glbc- corpus release (and locally
+# via the same one-command fetch); the feed is the only source.
 staged = ["AR.glb", "BAR.glb", "BLISA.glb", "COC.glb", "HERO.glb",
           "LISA.glb", "MAR.glb", "SIBYL.glb", "SRL.glb", "TAR.glb"]
-# the W118 naming law: no retired names staged — EndingCybil's rows folded
-# into SIBYL.glb, Incubator's into MAR.glb; 10 chara GLBs beside the 61
-# rooms (the W119 refresh stages all of them from the fresh corpus).
+RETIRED = ["DummyDoctor.glb", "EndingCybil.glb", "EndingDahlia.glb",
+           "EndingKaufmann.glb", "Incubator.glb"]
 for s in staged:
     ok(os.path.isfile(os.path.join(BUNDLE, s)),
        f"the speaker GLB {s} is staged in the shipped bundle")
+# the staged set must BE the law exactly (the W120-E1b feed-staged set at
+# CI): the derived chara set (staged *.glb minus the camdat rooms) equals
+# the 10-name law, and NONE of the five retired made-up names is staged —
+# the full-sync feed removes any such relic automatically, so a violation
+# here means the feed did not run or drifted from the manifest law.
+cam_rooms = {m["file"] for m in json.load(
+    open(os.path.join(BUNDLE, "camdat.json")))["models"]}
+derived = set(glbs) - cam_rooms
+ok(derived == set(staged),
+   "the staged chara set IS the 10-name ILM-stem law exactly ("
+   "the feed-staged set)", f"derived: {sorted(derived)}")
+for r in RETIRED:
+    ok(r not in derived,
+       f"the retired made-up name {r} is NOT staged (the W118 fold law)")
 nrows = 0
 for s in staged:
     j = glb_json(os.path.join(BUNDLE, s))
     nrows += len(j["scenes"][0]["extras"]["chara"].get("voices", []))
-# W119: the seed-HERO feed law. The factory HERO.glb (129.4 MB, 12 voice
-# rows) exceeds GitHub's hard 100 MB blob limit — the committed seed
-# HERO.glb (41 MB, 6 rows) is what THIS checkout sees; the CI build
-# job's factory-feed step (sh1-app.yml, the glbc- release download)
-# refreshes HERO by basename before the release artifact is packaged —
-# the SHIPPED corpus carries all 39. The gate accepts both states and
-# proves the delta is exactly the seed HERO's.
+# W120-E1b: the committed seed-HERO law is RETIRED — no prebuilt GLBs
+# remain in git, so the staged HERO.glb is ALWAYS the factory build (the
+# 129.4 MB, 12-row GH001 one that exceeds GitHub's 100 MB blob limit —
+# exactly why it rides the feed and never a git blob; the shipped zip is
+# built by the feed at CI time). 39 rows exact across the 10 speakers.
 hero_path = os.path.join(BUNDLE, "HERO.glb")
 hero_size = os.path.getsize(hero_path) if os.path.exists(hero_path) else 0
-hero_seed = hero_size < 100 * 1024 * 1024
-expect = 33 if hero_seed else 39
+expect = 39
 ok(nrows == expect,
    "the staged chara corpus carries the full voiceline rows "
-   f"({expect}: {'the seed-HERO feed law — the factory feed refreshes HERO at build time (GH001: the 129 MB factory HERO exceeds the 100 MB blob limit)' if hero_seed else 'the factory set'})",
+   f"({expect}: the factory HERO from the glb-factory feed — the W120-E1b "
+   "law: the feed is the only source, the seed-HERO state is gone)",
    f"{nrows} rows across {len(staged)} chara GLBs "
-   f"(HERO.glb {hero_size // (1024 * 1024)} MB)")
+   f"(HERO.glb {hero_size / (1024 * 1024):.1f} MB)")
 
 wavA = os.path.join(work, "A.wav")
 rcA, logA = boot(plain_bin, os.path.join(BUNDLE, ROOM + ".glb"), wavA)
