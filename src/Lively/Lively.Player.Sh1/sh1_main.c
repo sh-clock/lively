@@ -6903,6 +6903,37 @@ int main(int argc, char **argv) {
             cutscene_xa_voices_register(anmCharaGlbs[k]);
         if (sh1_audio_cutscene_active())
             sh1_audio_cutscene_xa_resolve();
+        /* W119: the BOOT-TIME player map-ANM load — GameFs_PlayerMapAnim
+         * (player_control.c:8290-8304): the map's ANM is read into
+         * FS_BUFFER_4 at EVERY map boot/overlay transition, BEFORE any
+         * cutscene runs. The engine's cutscene ANM swap (NURSE1's
+         * Fs_QueueStartRead(FILE_ANIM_HBM7_SLS_ANM, FS_BUFFER_4),
+         * map7_s01_2.c:235) PARTIALLY overwrites that boot block — the
+         * tail (kfs past the new file's end) is RETAINED, and NURSE1's
+         * own states 51/72 (kfs 954-978) read the RETAINED HB_M7S01
+         * bytes. Without this boot load the cutscene's 210-kf block
+         * would be the ONLY block and those states would clamp at its
+         * last kf (the wrong-pose class). The map's default ANM name
+         * derives from the booted room's env.overlay ("MAP7_S01" ->
+         * "HB_M7S01.ANM" — the FILE_ANIM_HB_M0S00_ANM + mapIdx law);
+         * the bytes come from the PLAYER chara GLB's own
+         * extras.chara.mapAnims[] embed (the owner's GLB-alone law). */
+        if (sc.sh1x.envOverlay[0] &&
+            strncmp(sc.sh1x.envOverlay, "MAP", 3) == 0 &&
+            strlen(sc.sh1x.envOverlay) >= 8) {
+            /* MAP7_S01 -> HB_M7S01.ANM: the overlay's map digit + the
+             * sub-stage, the FILE_ANIM_HB_M0S00_ANM + mapIdx naming law
+             * (the underscore between the digit and S## drops). */
+            char sub[16];
+            int j = 0;
+            for (const char *p = sc.sh1x.envOverlay + 3;
+                 *p && j < 15; p++)
+                if (*p != '_') sub[j++] = *p;
+            sub[j] = 0;
+            char mapAnm[32];
+            snprintf(mapAnm, sizeof(mapAnm), "HB_M%s.ANM", sub);
+            sh1_anm_player_map_load_glb(mapAnm, 676);
+        }
     }
     printf("GLB %s: %d draw items, %d verts, %d indices, %d textures, bounds "
            "(%.1f..%.1f, %.1f..%.1f, %.1f..%.1f) diag %.2f m\n",
