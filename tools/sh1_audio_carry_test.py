@@ -181,7 +181,7 @@ for s in staged:
 # refreshes HERO by basename before the release artifact is packaged —
 # the SHIPPED corpus carries all 39. The gate accepts both states and
 # proves the delta is exactly the seed HERO's.
-hero_path = os.path.join(bundle_dir, "HERO.glb")
+hero_path = os.path.join(BUNDLE, "HERO.glb")
 hero_size = os.path.getsize(hero_path) if os.path.exists(hero_path) else 0
 hero_seed = hero_size < 100 * 1024 * 1024
 expect = 33 if hero_seed else 39
