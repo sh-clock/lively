@@ -272,7 +272,15 @@ static void fire_spawn(Fire *F, int idx, int arg1) {
 
     p->vy    = fire_s16(c->field_14 +
                         FIRE_FP_FROM((uint16_t)p->age2 * c->field_16, 12));
-    p->flags = (uint8_t)(fire_gen(F, 0, 1) + (fire_gen(F, 0, 2) * 2));
+    /* W117: sequence the two draws explicitly — the engine's
+     * Rng_GenerateUInt(0,1) + (Rng_GenerateInt(0,2) * 2) evaluates
+     * left-to-right on MIPS GCC (fire.c:153); the shared C expression
+     * leaves the order unspecified, so a right-to-left compiler would
+     * swap the stream. Keep the engine's left-to-right order on every
+     * compiler. */
+    { int fb0 = fire_gen(F, 0, 1);
+      int fb1 = fire_gen(F, 0, 2);
+      p->flags = (uint8_t)(fb0 + fb1 * 2); }
 }
 
 /* ---- sharedFunc_800CAAD0_1_s05 — the emitter start, 1:1 -------------- */

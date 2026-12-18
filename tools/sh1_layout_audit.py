@@ -58,8 +58,7 @@ if os.path.isfile(bundle):
     # W95-C1 (the picker regen): the bundle inventory since W94-G2 is 61
     # room GLBs (60 camdat scenes + ERFFFE, which is CLI/boot-reachable
     # while its camdat models[] entry is authored — W95-R4 Area 3) + the
-    # 4 chara GLBs (HERO/AR/COC/SRL — the W94-F2 --chara cutscene set,
-    # CLI assets, never scenes) = 65. The g_lp_scenes /
+    # chara GLBs (CLI assets, never scenes). The g_lp_scenes /
     # LivelyProperties.json dropdown lists EXACTLY the 61 rooms (W95-C1:
     # the 44-room list lagged the bundle by 17 rooms — DR01FE the water
     # room and ERFFFE among them; the twin's IPC validates scene names
@@ -68,11 +67,42 @@ if os.path.isfile(bundle):
     # freshness check below independently enforces zip == source dir, so
     # this count is the FULL bundle inventory, not just the camdat
     # registry.
+    # W118 (the naming law), landed by the W119 carry: the chara set is
+    # NO LONGER a fixed 4 — the retired-name EndingCybil.glb/Incubator.glb
+    # fold into SIBYL.glb/MAR.glb (the CI factory feed stages those at
+    # build time), and the cutscene-chara wave staged BAR/BLISA/LISA/TAR
+    # beside HERO/AR/COC/SRL: 72 GLBs were staged pre-carry (61 rooms +
+    # 9 chara + the 2 retired names; the carry git-rm's the last two,
+    # leaving 70). Deriving the chara set from the STAGED set is trivial
+    # and keeps this audit honest as the set grows (MAR.glb one day):
+    # chara = staged *.glb minus the camdat models (rooms). Do that when
+    # the repo checkout is present (the E-7 source dir below); pin the
+    # W118 vintage as the fallback for a repo-less publish-dir audit.
     EXPECTED_SCENES = 61
-    CHARA_GLBS = {"AR.glb", "COC.glb", "HERO.glb", "SRL.glb"}
-    EXPECTED_GLBS = EXPECTED_SCENES + len(CHARA_GLBS)
+    CHARA_GLBS_FALLBACK = {"AR.glb", "BAR.glb", "BLISA.glb", "COC.glb",
+                           "HERO.glb", "LISA.glb", "SIBYL.glb", "SRL.glb",
+                           "TAR.glb"}
+    # the repo's staged bundle dir — the E-7 source of truth AND the W118
+    # chara-derivation root (hoisted: both checks read it)
+    src_root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "bundle", "wallpapers", "sh1-wallpaper")
     with zipfile.ZipFile(bundle) as z:
         names = set(z.namelist())
+        # camdat models[] hoisted above the GLB count check — the W118
+        # chara derivation reads them first (guarded: the missing-entry
+        # check below still fires when the zip lacks camdat.json)
+        if "sh1-wallpaper/sh1/camdat.json" in names:
+            cam = json.loads(z.read("sh1-wallpaper/sh1/camdat.json"))
+            model_files = {m["file"] for m in cam["models"]}
+        else:
+            model_files = set()
+        staged_dir = os.path.join(src_root, "sh1")
+        if os.path.isdir(staged_dir):
+            staged = {f for f in os.listdir(staged_dir) if f.endswith(".glb")}
+            CHARA_GLBS = staged - model_files
+        else:
+            CHARA_GLBS = set(CHARA_GLBS_FALLBACK)
+        EXPECTED_GLBS = EXPECTED_SCENES + len(CHARA_GLBS)
         if "sh1-wallpaper/LivelyInfo.json" not in names:
             missing.append(("2.zip:sh1-wallpaper/LivelyInfo.json",
                             "the wallpaper entry — zip packed wrong"))
@@ -106,8 +136,8 @@ if os.path.isfile(bundle):
         # dead dropdown row), and every GLB must be reachable: a camdat
         # scene OR a mapLink neighbor referenced from some bundled GLB's
         # extras (an orphan GLB is dead weight — the pre-W62 DR01FE state).
-        cam = json.loads(z.read("sh1-wallpaper/sh1/camdat.json"))
-        model_files = {m["file"] for m in cam["models"]}
+        # (cam/models[] hoisted above the GLB count check — the W118 chara
+        # derivation reads them first.)
         bundled = {n.rsplit("/", 1)[-1] for n in glbs}
         dead_rows = model_files - bundled
         if dead_rows:
@@ -150,8 +180,6 @@ if os.path.isfile(bundle):
         # bundle/wallpapers/sh1-wallpaper/ without a repack (exactly the E-3
         # camdat regression class) would still release green. Byte-compare every
         # sh1-wallpaper/ entry against the repo's source dir.
-        src_root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                "bundle", "wallpapers", "sh1-wallpaper")
         if os.path.isdir(src_root):
             import hashlib
             stale, absent = [], []

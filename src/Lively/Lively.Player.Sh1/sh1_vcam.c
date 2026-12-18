@@ -241,11 +241,6 @@ static int32_t vc_ret_3d_length(int32_t x, int32_t y, int32_t z) {
     return (int32_t)vc_sqrt0((uint32_t)x * (uint32_t)x + (uint32_t)y * (uint32_t)y +
                              (uint32_t)z * (uint32_t)z) << shift;
 }
-/* Math_Vector2MagCalc (math.h:174) */
-static int32_t vc_vector2_mag(int32_t x, int32_t z) {
-    return (int32_t)vc_sqrt0((uint32_t)x * (uint32_t)x + (uint32_t)z * (uint32_t)z);
-}
-
 /* ---- the engine globals the camera reads (game.h / screen/data.h) ----- */
 /* g_DeltaTime — W103-C: the engine's own law is VARIABLE with the frame
  * load (game_main.c:287-293):
@@ -1946,7 +1941,13 @@ static void vc_make_new_base_cam_ang(VcSVec *new_base_ang, int32_t cam_mv_type, 
     } else if (cam_mv_type != VC_MV_SETTLE) {
         new_base_ang->vx = 0; new_base_ang->vy = 0; new_base_ang->vz = 0;
     } else {
-        int32_t angle     = vc_ratan2(-deltaY, vc_vector2_mag(deltaX, deltaZ));
+        /* W117: vc_main.c:2684 uses vwRet3DLength(deltaX, Q12(0.0f),
+         * deltaZ) — the SHIFT-SCALED magnitude (Math_MagnitudeShiftGet),
+         * not the direct 2D form (the sibling call at :2267 is ported
+         * with vc_ret_3d_length; this site kept the plain 2D mag). The
+         * two agree only below the first shift threshold — Q12(4.0) on
+         * the Q12 operand = 64 m in the Q8 domain here. */
+        int32_t angle     = vc_ratan2(-deltaY, vc_ret_3d_length(deltaX, VC_Q12F(0.0f), deltaZ));
         int32_t temp_v0   = vc_ratan2(deltaX, deltaZ);
         int32_t temp_v1   = VC_Q12_ANGLE_FROM_Q8(w_p->cur_near_road.road_p->fix_ang_x);
         int32_t temp_a0_2 = VC_Q12_ANGLE_FROM_Q8(w_p->cur_near_road.road_p->fix_ang_y);

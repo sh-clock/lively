@@ -363,6 +363,22 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
         ev.pos.x = tr->center.x + tr->radiusX * (float)cos(rad);
         ev.pos.y = tr->center.y;
         ev.pos.z = tr->center.z + tr->radiusZ * (float)sin(rad);
+        /* W117: the bounded pingPong RETURN leg — cam_angle_at reflects
+         * the sweep on odd k (max->min), so the travel direction flips
+         * and the tangent must flip with it (the same `returning` law
+         * every other track type carries; the Help contract states it:
+         * "reversed on the pingPong return leg, same rule as path").
+         * A free (unbounded) circle never reverses. */
+        double tdir = dir;
+        if (bounded && tr->loopMode == LOOP_PINGPONG) {
+            double a0c = tr->startAngleDeg;
+            if (a0c < (double)tr->arcMinDeg) a0c = tr->arcMinDeg;
+            if (a0c > (double)tr->arcMaxDeg) a0c = tr->arcMaxDeg;
+            double xw = (a0c + dir * w * time) - (double)tr->arcMinDeg;
+            double spanw = (double)tr->arcMaxDeg - (double)tr->arcMinDeg;
+            double uw = spanw > 0 ? xw / spanw : 0;
+            if (fmod(fmod(uw, 2.0) + 2.0, 2.0) >= 1.0) tdir = -dir;
+        }
         if (tr->lookMode == LOOK_CENTER) {
             ev.lookAt = tr->center;                /* lookMode 'center' */
             ev.hasLookAt = 1;
@@ -370,18 +386,18 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
             ev.lookAt = tr->lookAt;
             ev.hasLookAt = 1;
         } else if (tr->lookMode == LOOK_PATH || tr->lookMode == LOOK_LAZY) {
-            /* tangent look: [dir*-radiusX*sin, 0, dir*radiusZ*cos] normalized */
+            /* tangent look: [tdir*-radiusX*sin, 0, tdir*radiusZ*cos] normalized */
             double tx = -(double)tr->radiusX * sin(rad), tz = (double)tr->radiusZ * cos(rad);
             double Ll = sqrt(tx * tx + tz * tz);
             if (Ll < 1e-9) Ll = 1;
-            v3 tan = { (float)(dir * tx / Ll), 0, (float)(dir * tz / Ll) };
+            v3 tan = { (float)(tdir * tx / Ll), 0, (float)(tdir * tz / Ll) };
             ev.lookAt = v3_add(ev.pos, tan);
             ev.hasLookAt = 1;
         } else if (tr->lookMode == LOOK_NORMAL) {
             double tx = -(double)tr->radiusX * sin(rad), tz = (double)tr->radiusZ * cos(rad);
             double Ll = sqrt(tx * tx + tz * tz);
             if (Ll < 1e-9) Ll = 1;
-            v3 tan = { (float)(dir * tx / Ll), 0, (float)(dir * tz / Ll) };
+            v3 tan = { (float)(tdir * tx / Ll), 0, (float)(tdir * tz / Ll) };
             ev.lookAt = v3_add(ev.pos, cam_normal_from_tangent(tan, tr->normalDirection));
             ev.hasLookAt = 1;
         } else {

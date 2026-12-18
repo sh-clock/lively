@@ -2465,6 +2465,29 @@ static int sh1x_drool_fx_collect(const Renderer *R, const CamPose *cam,
     return nPost;
 }
 
+/* W117 — the cutscene NPC MODEL-CLEAR item gate: does this item's vertex
+ * slice belong to a chara instance the cutscene's driver has model-cleared
+ * (the engine's Chara_ModelCharaIdClear + the npc_main.c draw skip — see
+ * the sh1_dms_npc_model_cleared law note)? The item -> instance link is the
+ * skin vert slice (the anm merge writes each instance's skinned verts at
+ * its sceneVertBase; an item whose [vbase, vbase+vcount) overlaps the
+ * instance's slice IS that chara's skin — the same test the QD diag uses).
+ * Returns 1 = skip the item's draw (the engine's record-level `continue`). */
+static int sh1_cutscene_npc_cleared(const DrawItem *it) {
+    if (!g_cutPlayer.dms.buf || it->vcount <= 0) return 0;
+    for (int ci = 0; ci < g_anmInstCount; ci++) {
+        int lo = g_anmInsts[ci].sceneVertBase;
+        int hi = lo + g_anmInsts[ci].c->vertCount;
+        if (it->vbase >= hi || it->vbase + it->vcount <= lo)
+            continue;                 /* not this chara's skin slice */
+        int di = g_anmInsts[ci].dmsIdx;
+        if (di < 0 || di >= g_cutPlayer.dms.charaCount) return 0;
+        return sh1_dms_npc_model_cleared(
+            &g_cutPlayer, g_cutPlayer.dms.charas[di].name);
+    }
+    return 0;
+}
+
 static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
     const Scene *sc = R->sc;
     if (g_lightDump && R->env) {
@@ -3911,10 +3934,34 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
         }
     }
     int nMeshOtfDrop = 0;   /* V45 B2-F1: the guard's drop counter (below) */
+    /* TEMP W117 DIAG: per-quad dump for merged-chara items (FOGPOC_BLISA_TRACE) */
+    static int s_quadDiagOn = -1;
+    if (s_quadDiagOn < 0) s_quadDiagOn = getenv("FOGPOC_QUADDIAG") ? 1 : 0;
     for (int i = 0; i < nItems; i++) {
         if (R->dbgItem >= 0 && i != R->dbgItem) continue;
         if (sh1xItemMask && !sh1xItemMask[i]) continue;   /* v24 window  */
         const DrawItem *it = &sc->item[i];
+        /* W117 — the cutscene's NPC MODEL-CLEAR law (NURSE2 case 8,
+         * map7_s01_2.c:474: Chara_ModelCharaIdClear(&NPC_CHARA(0), 0, 0)
+         * — spawn.c:128-142 sets model.charaId = Chara_None; the draw law
+         * is npc_main.c:251-260's `charaId == Chara_None -> continue`
+         * skipping the whole record incl. the :362-365 WorldGfx_CharaDraw
+         * — the same loop runs during the cutscene, game_sys_states.c:182-
+         * 183). The chara this item skin-belongs to (its vert slice maps
+         * to the chara instance) is skipped when the driver's own case
+         * boundary has passed (sh1_dms_npc_model_cleared — the timer's
+         * first tick PAST Q12(100.0), the door-slam tick). */
+        if (sh1_cutscene_npc_cleared(it))
+            continue;
+        int dbgQ = 0;
+        if (s_quadDiagOn) {
+            for (int ci = 0; ci < g_anmInstCount && !dbgQ; ci++) {
+                int lo = g_anmInsts[ci].sceneVertBase;
+                int hi = lo + g_anmInsts[ci].c->vertCount;
+                if (it->vbase < hi && it->vbase + it->vcount > lo) dbgQ = 1;
+            }
+            if (!dbgQ && strstr(it->name, "BLISA")) dbgQ = 1;
+        }
         if (getenv("FOGPOC_ITDBG"))
             fprintf(stderr, "ITDBG i=%d name=%s mat=%d ic=%d vc=%d anim=%d modelT=(%.2f,%.2f,%.2f)\n",
                     i, it->name, it->matIdx, it->icount, it->vcount, it->animIdx,
@@ -3939,6 +3986,10 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
             int bad = 0;
             for (int q = 0; q < nv; q++)
                 if (vi[q] >= (uint32_t)it->vcount) { bad = 1; break; }
+            long dbgN1 = 0, dbgN2 = 0; int dbgMz = 0;
+            static int s_nc = -1;
+            if (s_nc < 0) { const char *e = getenv("FOGPOC_QNC"); s_nc = e ? atoi(e) : 0; }
+            int skipCull = (s_nc == 1 && dbgQ);   /* EXP1: no nclip cull for her */
             /* v16 — engine gte_NormalClip backface cull (MESH quads only;
              * MASK/billboard quads are never nclip-culled by the engine).
              * The GTE NCLIP is the signed double area of (XY0,XY1,XY2) in
@@ -3959,7 +4010,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
              * (For the degenerate triangle pack v3:=v2: D==B -> the second
              * cross is 0 -> cull iff the first cross >= 0 — matching the
              * plain front-face rule.)                          */
-            if (!bad && ams != 1) {
+            if (!bad && ams != 1 && !skipCull) {
                 const RVert *VA = xv + it->vbase + vi[0];
                 const RVert *VB = xv + it->vbase + vi[1];
                 const RVert *VC = xv + it->vbase + vi[2];
@@ -4026,9 +4077,11 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                                         (VB->sx - VD->sx) * (VC->sy - VD->sy));
                         }
                         if (n2 >= 0) bad = 1;   /* engine: quad skipped */
+                        dbgN1 = n1; dbgN2 = n2;
                     }
-
+                    else dbgN1 = n1;
                 }
+
             }
             int bucket = -1;
             if (!bad) {
@@ -4152,32 +4205,22 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                          * engine's `OTZ <= 0 -> skip'). */
                         if (q8 > mz) mz = q8;
                     }
+                    dbgMz = mz;
                     if (mz > 0 && mz <= farCullQ8) {    /* engine: <=0 skip; >field_1C skip */
                         if (mz < 32) mz = 32;           /* engine: <=32 -> 32 */
                         if (sc->mat[it->matIdx].waterLive) {
-                            /* V44 (the VIN water-CLUT research): the MIZ
-                             * water-floor models are field_B=0x10 ->
-                             * func_80059D50(1) -> func_80059E34(1), whose
-                             * addPrim target is the FIXED org[640] tag
-                             * (bodyprog_80056D8C.c:1455) — NOT the depth
-                             * bucket: the quads ride one fixed far overlay
-                             * slot (occluded by nearer geometry, added over
-                             * everything beyond it; the ring's OPAQUE pair
-                             * + the glint at 641 (lens_flare.c:678; spD0
-                             * = &ot[641], :718) and the ring's SEMI pair
-                             * at 639 (spD4, :719, AddPrim'd :812-815)
-                             * bracket it exactly like the engine). */
                             bucket = 640;
                         } else {
-                            /* v16: the per-model OT section base — the engine's
-                             * addPrim target is org[func_800571D0(field_B_1) +
-                             * ((OTZ >> otShift) >> 2)] (func_80057090 hands
-                             * Gfx_MeshDraw the base-offset tag pointer)        */
                             bucket = it->otBase + (mz >> 3);/* base + (Q8>>1)>>2, otShift 1 */
                         }
                     }
                 }
             }
+            if (dbgQ)
+                fprintf(stderr, "[QD] i=%d '%s' k=%d vi=(%u,%u,%u,%u) bad=%d "
+                        "n1=%ld n2=%ld mz=%d far=%d otBase=%d bucket=%d\n",
+                        i, it->name, k, vi[0], vi[1], vi[2], vi[3], bad,
+                        dbgN1, dbgN2, dbgMz, farCullQ8, it->otBase, bucket);
             if (bucket >= 0) {
                 /* V45 B2-F1 (AUDIT_V45_B2.md F1; VERIFY_V45_V1.md finding
                  * 1): THE capacity guard this write was missing — it was
@@ -4320,6 +4363,15 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
          * 0x0000 hole rule and write no depth (the engine STP prim pair). */
         const DrawItem *it = &sc->item[post[bi].item];
         const MaterialInfo *m = &sc->mat[it->matIdx];
+        if (getenv("FOGPOC_RASDBG") && strstr(it->name, "BLISA")) {
+            static int rc = 0;
+            if (rc < 400)
+                fprintf(stderr, "RASDBG[%d] item=%d '%s' mat=%d texIdx=%d texCount=%d bucket=%d ntri=%d\n",
+                        rc++, post[bi].item, it->name, it->matIdx, m->texIdx,
+                        sc->texCount, post[bi].bucket, post[bi].ntri);
+        }
+        /* TEMP EXP2: per-tri dump for BLISA quads */
+        int dbgTri = getenv("FOGPOC_TRIDBG") && strstr(it->name, "BLISA");
         if (m->texIdx < 0 || m->texIdx >= sc->texCount) continue;
         const TexInfo *t = &sc->tex[m->texIdx];
         if (t->w <= 0) continue;
@@ -4402,6 +4454,30 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
             if (ia >= (uint32_t)it->vcount || ib >= (uint32_t)it->vcount ||
                 ic >= (uint32_t)it->vcount) continue;
             RVert *a = xv + it->vbase + ia, *b = xv + it->vbase + ib, *c = xv + it->vbase + ic;
+            if (getenv("FOGPOC_COVDBG")) {
+                float x0 = fminf(a->sx, fminf(b->sx, c->sx));
+                float x1 = fmaxf(a->sx, fmaxf(b->sx, c->sx));
+                float y0 = fminf(a->sy, fminf(b->sy, c->sy));
+                float y1 = fmaxf(a->sy, fmaxf(b->sy, c->sy));
+                if (x1 >= 158 && x0 <= 189 && y1 >= 57 && y0 <= 162) {
+                    static int cc = 0;
+                    if (cc < 600)
+                        fprintf(stderr, "COVDBG[%d] bi=%d item=%d '%s' bucket=%d "
+                                "box=(%.0f..%.0f, %.0f..%.0f) z=(%.2f,%.2f,%.2f)\n",
+                                cc++, bi, post[bi].item, it->name, post[bi].bucket,
+                                x0, x1, y0, y1, a->z, b->z, c->z);
+                }
+            }
+            if (dbgTri) {
+                static int tc = 0;
+                if (tc < 400)
+                    fprintf(stderr, "TRIDBG[%d] item=%d k=%d i=(%u,%u,%u) "
+                            "xy=(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) z=(%.2f,%.2f,%.2f) "
+                            "uv=(%.3f,%.3f)(%.3f,%.3f)(%.3f,%.3f)\n",
+                            tc++, post[bi].item, k, ia, ib, ic,
+                            a->sx, a->sy, b->sx, b->sy, c->sx, c->sy,
+                            a->z, b->z, c->z, a->u, a->v, b->u, b->v, c->u, c->v);
+            }
             /* w77 — THE PS1 HAS NO NEAR PLANE. In ps1 mode a triangle is
              * submitted with whatever SXY its corners carry: a behind-camera
              * corner sits at the PushSXY saturation edge with SZ3 = 0

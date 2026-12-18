@@ -61,7 +61,7 @@ static int write_presented_png(const char *path, const Frame *src) {
     return ok;
 }
 
-static int write_frame_png(const char *path, const Frame *fb) {
+static int write_frame_png_field(const char *path, const Frame *fb) {
     if (g_interlace) {
         int field = frame_interlace_blit(fb);
         char base[1024];
@@ -114,6 +114,26 @@ static int write_frame_png(const char *path, const Frame *fb) {
     if (g_presentW <= 0 || g_presentH <= 0)
         return write_png_rgb(path, fb->rgb, fb->w, fb->h);
     return write_presented_png(path, fb);   /* W78 */
+}
+
+/* W114 primary (AU1's audit trap): a STILL snapshot under --interlace must
+ * carry the DETERMINISTIC pair + weave — one call drew ONE field (the first
+ * pass is always odd) and the `_480i.png` weave (written on an even pass)
+ * was unreachable from every single-shot path (--shot/--r2shot/--save-final
+ * /the S key/the self-tests), while the callers' "wrote <path>.png" message
+ * named a file that was never written. THE FIX: a still gets BOTH passes
+ * from the SAME raster — the odd field, then the even field (the emulator's
+ * static-screen 480i form: both fields of one frame; the weave completes
+ * the full 448-row image). A LIVE sequence is untouched (the realtime
+ * blit path drives the parity itself; only the snapshot calls land here). */
+static int write_frame_png(const char *path, const Frame *fb) {
+    if (!g_interlace)
+        return write_frame_png_field(path, fb);
+    if (!write_frame_png_field(path, fb)) return 0;   /* the odd pass   */
+    if (!write_frame_png_field(path, fb)) return 0;   /* even + weave   */
+    printf("interlace still: wrote the field pair + weave (%s_{odd,even,480i}"
+           ".png)\n", path);
+    return 1;
 }
 
 /* the 32bpp presentation for the window backend that cannot stretch (the
@@ -200,13 +220,14 @@ static int g_cutPrevPoseValid = 0;
 /* path + the browser enumeration read it at the LiveApp init)            */
 static char g_cutGlbDir[512] = ".";
 
-/* W115 (the PoC carry, the wallpaper twin's own graft): the accessor the  */
-/* audio corpus scan rides (sh1_audio.c's cs_xa_corpus_scan) — the SAME     */
-/* third search dir the --cutscene auto-actor probes (the dirs[] law).    */
-/* On THIS twin the chara GLBs sit BESIDE the booted room GLB in the       */
-/* wallpaper bundle's sh1\ staging (the app passes --wallpaper-path <dir>  */
-/* and the seam boots <dir>\sh1\<SCENE>.glb with the input dir <dir>; no   */
-/* CWD-relative "glbs_chara" can ever resolve there).                     */
+/* W115: the accessor the audio corpus scan rides (sh1_audio.c's         */
+/* cs_xa_corpus_scan) — the SAME third search dir the --cutscene          */
+/* auto-actor probes (sh1_main.c:4972's dirs[]).  The chara GLBs sit     */
+/* BESIDE the booted room GLB on the ANDROID twin (the flat assets/sh1   */
+/* staging — the JNI passes --input <filesDir>/sh1 but never chdir's,    */
+/* so a CWD-relative "glbs_chara" probe can never resolve on-device;     */
+/* the booted GLB's own dir is the only portable truth).  Returns NULL   */
+/* for the untouched "." default so the scan's dir list stays lean.      */
 const char *sh1_main_glb_dir(void) {
     return (g_cutGlbDir[0] && strcmp(g_cutGlbDir, ".")) ? g_cutGlbDir : NULL;
 }
@@ -1718,7 +1739,14 @@ static int run_window_win32(LiveApp *A, int winW, int winH) {
         double t0 = now_sec();
         double dt = t0 - prev;
         prev = t0;
-        sh1_bgm_tick(dt);   /* W99-G: the KDT BGM event clock (the frame delta) */
+        /* W112-H: the BGM event clock HOLDS on pause — the cutscene
+         * clock holds (playback_step at dt=0) and the Android twin
+         * freezes the BGM on pause too (Sh1AudioPlayer.java:505); the
+         * old raw-wall-dt form let the song outrun the held cutscene
+         * (a growing song-vs-voiceline skew, total under a long pause).
+         * The device top-up below KEEPS running (the queue must not
+         * drain — the unpause pop class). */
+        if (!A->play.paused) sh1_bgm_tick(dt);   /* W99-G: the KDT BGM event clock */
         sh1_audio_tick();   /* W104-A: the device top-up on the Windows path */
         /* v20: whole-tick 30 Hz lockstep (see live_advance) — the camera,
          * light pose and snow advance together on the engine tick grid,
@@ -2090,7 +2118,14 @@ static int run_window_sdl(LiveApp *A, int winW, int winH) {
         double t0 = now_sec();
         double dt = t0 - prev;
         prev = t0;
-        sh1_bgm_tick(dt);   /* W99-G: the KDT BGM event clock (the frame delta) */
+        /* W112-H: the BGM event clock HOLDS on pause — the cutscene
+         * clock holds (playback_step at dt=0) and the Android twin
+         * freezes the BGM on pause too (Sh1AudioPlayer.java:505); the
+         * old raw-wall-dt form let the song outrun the held cutscene
+         * (a growing song-vs-voiceline skew, total under a long pause).
+         * The device top-up below KEEPS running (the queue must not
+         * drain — the unpause pop class). */
+        if (!A->play.paused) sh1_bgm_tick(dt);   /* W99-G: the KDT BGM event clock */
         /* v20: whole-tick 30 Hz lockstep — same as the Win32 loop above */
         CamPose cp = live_advance(A, dt);
         if (live_done(A)) break;
@@ -2339,7 +2374,14 @@ static int run_window_x11(LiveApp *A) {
         double t0 = now_sec();
         double dt = t0 - prev;
         prev = t0;
-        sh1_bgm_tick(dt);   /* W99-G: the KDT BGM event clock (the frame delta) */
+        /* W112-H: the BGM event clock HOLDS on pause — the cutscene
+         * clock holds (playback_step at dt=0) and the Android twin
+         * freezes the BGM on pause too (Sh1AudioPlayer.java:505); the
+         * old raw-wall-dt form let the song outrun the held cutscene
+         * (a growing song-vs-voiceline skew, total under a long pause).
+         * The device top-up below KEEPS running (the queue must not
+         * drain — the unpause pop class). */
+        if (!A->play.paused) sh1_bgm_tick(dt);   /* W99-G: the KDT BGM event clock */
         sh1_audio_tick();   /* W105: the device top-up on the X11 path — the
                             * W104-audit finding: bgm_tick without the device
                             * top-up starves the queue on the no-SDL2 loop */
@@ -6639,6 +6681,17 @@ int main(int argc, char **argv) {
             if (sh1_cutscene_name_resolve(cutModeBuf, sizeof(cutModeBuf),
                                          cutModeName, g_cutGlbDir)) {
                 cutPath = cutModeBuf;   /* the SAME boot block arms it    */
+            } else if (sh1_dms_glb_has(cutModeName)) {
+                /* W114 primary (the W114-R2 REMAINS item): the disk probe
+                 * missed but a staged ROOM GLB carries the embed — hand
+                 * the bare NAME to the boot block; sh1_dms_load's GLB-first
+                 * route (the room half of the GLB-only law) serves the
+                 * payload with NO loose DMS on disk. */
+                snprintf(cutModeBuf, sizeof(cutModeBuf), "%s", cutModeName);
+                cutPath = cutModeBuf;
+                printf("cutscene-mode: %s not on disk — serving from the "
+                       "ROOM GLB embed (scenes[0].extras.SH1X.cutscenes)\n",
+                       cutModeName);
             } else {
                 /* the graceful no-op: the room renders without a cutscene
                  * (the Z key's own not-found contract) — exit 0          */
@@ -6864,10 +6917,38 @@ int main(int argc, char **argv) {
         free(glbPathOwned);    /* W72: the owned GLB path */
         return 1;
     }
-    /* v33.8: an auto-discovered camdat whose MATCHED model is exactly the
-     * booted GLB is AUTHORED for this room (the v33 camdatAuto guard dates
-     * from the forced-THR-default boot, where the camdat's env could not
-     * match the street) — its env applies like a --camdat run. */
+    /* v33.8 / W114-AU1 (demanded again): the auto-discovered camdat's MODEL
+     * LAW. The MATCHED model (exactly the booted GLB) is AUTHORED for this
+     * room — its env applies like a --camdat run (v33.8; the v33 camdatAuto
+     * guard dates from the forced-THR-default boot, where the camdat's env
+     * could not match the street) and its track flies. --no-camdat-env
+     * keeps the env off, the track still flies (W59's track-only contract —
+     * the launcher's plain-default; the user still selects other envs
+     * live). A NON-matching model → the camdat is REFUSED ENTIRELY (never
+     * fly a camera track authored for another world), then the W114-AU1 fix
+     * order: (a) cutscene mode — the DMS camera track owns the view; (b)
+     * the GLB's own SH1X.cameras — boot fixcam 0 (the room's own first
+     * camera); (c) neither — a LOUD actionable message + the best-effort
+     * static view (the room from its map center — NOT a black void, NOT
+     * the wrong world).
+     * The engine's own camera law (the decomp citations):
+     *   - the camera data belongs to the BOOTED map overlay — vcInitCamera
+     *     hands the camera system the room's OWN table (vcInitVCSystem(
+     *     map_overlay_ptr->cameraPaths), decomp src/bodyprog/view/vc_util.c
+     *     :25) and every map header embeds its own per-map table
+     *     (`.cameraPaths = { #include "camera_paths.h" }`, decomp
+     *     src/maps/map7_s01/header.c:189-190 — the 43-table census). No
+     *     engine path flies ANOTHER room's camera data in this room.
+     *   - the cutscene camera ownership: the drivers' form
+     *     Dms_CameraTargetsGet(&g_Cutscene_CameraPositionTarget, ...) +
+     *     vcUserCamTarget(&g_Cutscene_CameraPositionTarget, NULL, true)
+     *     (decomp src/maps/map5_s03/map5_s03_2.c:594-595) —
+     *     vcUserCamTarget sets VC_USER_CAM_F (decomp src/bodyprog/view/
+     *     vc_main.c:200-203) and vcExecCamera then SKIPS the auto renewal
+     *     (decomp vc_main.c:337-340 `if (!(vcWork.flags & VC_USER_CAM_F))
+     *     vcAutoRenewalCamTgtPos(...)`) — the cutscene's user target owns
+     *     the camera for the whole cutscene.                                */
+    int camdatRefused = 0;    /* W114-AU1: the wrong-world refusal armed */
     if (camdatAuto) {
         const char *mb = strrchr(cd.modelFile, '/');
         #ifdef _WIN32
@@ -6879,10 +6960,108 @@ int main(int argc, char **argv) {
         { const char *bs2 = strrchr(glbPath, '\\'); if (bs2 && (!gb || bs2 > gb)) gb = bs2; }
         #endif
         gb = gb ? gb + 1 : glbPath;
-        if (mb && gb && !strcmp(mb, gb) && !camdatEnvOff) camdatAuto = 0;
-        /* W59: --no-camdat-env keeps the auto camdat at track-only even
-         * when it matches the booted room (the launcher's plain-default
-         * contract; the user still selects other envs live). */
+        const int camdatMatch = (mb[0] != '\0' && !strcmp(mb, gb));
+        if (camdatMatch && !camdatEnvOff)
+            camdatAuto = 0;      /* matched: the env applies (v33.8) */
+        if (!camdatMatch) {
+            /* W114-AU1 (the owner's own boot log trap, demanded again): the
+             * auto camdat is authored for ANOTHER room — REFUSED entirely.
+             * camdat_refuse replaces the loaded wrong-world model with ONE
+             * synthetic FIXED track holding the best-effort fallback view,
+             * so no authored per-track data (the v50 fixCam, the W89-f
+             * lensFlare, the v31 weatherTarget, the --vcam Harry boot pose)
+             * and no model-level block (the v2 env, the legacy flags, the
+             * T7 light) from the other world reaches any consumer. */
+            camdatRefused = 1;
+            const Sh1x *sx = &sc.sh1x;
+            /* the best-effort static view — the room FROM its map center:
+             * the eye at the map center at the engine's own camera height
+             * over the floor plane (HEIGHT Q12(1.7), the vcSetCameraUseWarp
+             * camera-height constant, decomp vc_util.c:35-36), looking
+             * along the room's LONG axis at the far wall's center, at the
+             * PS1-exact game fov 53.1301 (2*atan(112/224)). A PoC-side
+             * best-effort (the engine has no such path — a room with no
+             * camera table entry has no camera to boot; the guarantee is
+             * the PoC's own: the room visible, never the wrong world,
+             * never a void). */
+            v3 ctr = v3_scale(v3_add(sc.bounds.bmin, sc.bounds.bmax), 0.5f);
+            float spanX = sc.bounds.bmax.x - sc.bounds.bmin.x;
+            float spanZ = sc.bounds.bmax.z - sc.bounds.bmin.z;
+            v3 eye = { ctr.x, sc.bounds.bmin.y + 1.7f, ctr.z };
+            v3 tgt = (spanX >= spanZ)
+                ? (v3){ sc.bounds.bmax.x, sc.bounds.bmin.y + 1.2f, ctr.z }
+                : (v3){ ctr.x, sc.bounds.bmin.y + 1.2f, sc.bounds.bmax.z };
+            camdat_refuse(&cd, eye, tgt, 53.1301f);
+            if (ovr.cut) {
+                /* (a) cutscene mode (--cutscene/--cutscene-mode): the DMS
+                 * camera track owns the view. The armed override
+                 * (cutscene_arm_loaded set ovr->useFixed=1 + ovr->cut)
+                 * refreshes eye/target/fovDeg from Dms_CameraTargetsGet
+                 * every tick (playback_step's W80 branch), so the refused
+                 * placeholder can NEVER fight the cutscene camera — the
+                 * same law as the engine's VC_USER_CAM_F. */
+                printf("note: the auto-discovered camdat is authored for "
+                       "%s, not %s — REFUSED (a camera track authored for "
+                       "another world is never flown); the CUTSCENE camera "
+                       "owns the view (the driver's Dms_CameraTargetsGet -> "
+                       "vcUserCamTarget form, map5_s03_2.c:594-595; "
+                       "VC_USER_CAM_F: vcExecCamera skips the auto renewal, "
+                       "vc_main.c:337-340)\n", mb, gb);
+            } else if (sx->camFixCount > 0 && fixCamIdx < 0 && !vcamOn &&
+                       !ovr.useFixed) {
+                /* (b) the GLB's own SH1X.cameras: boot fixcam 0 — the
+                 * room's own first camera (the game boots a camera from the
+                 * BOOTED room's own table, never another room's data). */
+                const Sh1xCam *fc = &sx->camFixed[0];
+                ovr.useFixed = 1;
+                ovr.eye.x = fc->eye[0];   ovr.eye.y = fc->eye[1];
+                ovr.eye.z = fc->eye[2];
+                ovr.target.x = fc->watch[0]; ovr.target.y = fc->watch[1];
+                ovr.target.z = fc->watch[2];
+                ovr.fovDeg = fc->fovDeg;
+                fixcamLensFlare = fc->lensFlareIdx; /* W76: the zone's flare */
+                printf("WARNING: the auto-discovered camdat is authored for "
+                       "%s, not %s — REFUSED: the camera track is NOT flown "
+                       "(the booted room's own camera table owns the view: "
+                       "vcInitCamera -> vcInitVCSystem(map_overlay_ptr->"
+                       "cameraPaths), vc_util.c:25)\n", mb, gb);
+                printf("auto-fixcam: booting the room's own camera 0 "
+                       "(eye %.3f,%.3f,%.3f watch %.3f,%.3f,%.3f fov %.4f)%s"
+                       " — pass --camdat FILE to fly a proper track, or "
+                       "--fixcam N to pick another room camera\n",
+                       fc->eye[0], fc->eye[1], fc->eye[2],
+                       fc->watch[0], fc->watch[1], fc->watch[2], fc->fovDeg,
+                       fc->isolated ? " [isolated zone]" : "");
+            } else if (!vcamOn && !ovr.useFixed) {
+                /* (c) neither: a LOUD actionable message + the best-effort
+                 * static view (the room from its map center). */
+                ovr.useFixed = 1;
+                ovr.eye = eye;
+                ovr.target = tgt;
+                ovr.fovDeg = 53.1301f;
+                printf("WARNING: the auto-discovered camdat is authored for "
+                       "%s, not %s — REFUSED: the camera track is NOT flown "
+                       "(the booted room's own camera table owns the view: "
+                       "vcInitCamera -> vcInitVCSystem(map_overlay_ptr->"
+                       "cameraPaths), vc_util.c:25); this GLB has %d room "
+                       "camera(s)\n", mb, gb, sx->camFixCount);
+                printf("fallback view: the room's map center (eye %.3f,"
+                       "%.3f,%.3f watch %.3f,%.3f,%.3f fov 53.1301) — the "
+                       "best-effort static view, NOT the wrong world's "
+                       "track — pass --camdat FILE (one authored for this "
+                       "GLB), --fixcam N or --input DIR to boot a real "
+                       "camera\n",
+                       eye.x, eye.y, eye.z, tgt.x, tgt.y, tgt.z);
+            } else {
+                /* the user's own camera intent stands (--vcam: the game
+                 * road-camera runtime; --cam/--fixcam: the fixed override
+                 * booted above) — the refusal is the whole story. */
+                printf("WARNING: the auto-discovered camdat is authored for "
+                       "%s, not %s — REFUSED: the camera track is NOT flown; "
+                       "your %s camera owns the view\n", mb, gb,
+                       vcamOn ? "--vcam" : "--cam/--fixcam");
+            }
+        }
     }
     /* W73 (audit F1): mirror the boot-path camdat rules for the live
      * scene-switch / "camdat" property paths (run_window_lively). The
@@ -7054,8 +7233,16 @@ int main(int argc, char **argv) {
                farCharaSet ? ", a forced far chara in the enemy scan" : "",
                doorRailWalkMps ? ", walking on from the door" : "");
     }
-    /* v13: report the v2 env object when present */
-    if (cd.hasEnv) {
+    /* v13: report the v2 env object when present.
+     * W114-AU1: a REFUSED camdat reports the refusal instead — the wrong
+     * world's model/flags/env never print as if they were live (the refusal
+     * note above already said what was refused and why; the track report
+     * below then names the placeholder honestly). */
+    if (camdatRefused) {
+        printf("camdat %s: REFUSED (model %s is not this GLB) — the refusal "
+               "placeholder track holds the fallback view\n",
+               camdatPath, cd.modelFile);
+    } else if (cd.hasEnv) {
         printf("camdat %s: model %s (fogon=%d nighton=%d flashlighton=%d)\n"
                "  v2 env: pair {%d,%d} weatherTarget %d bootWeather %d lensFlare %d "
                "flashlight %d psx %d dither %d particles %d engine %d animsDemo %d\n",
