@@ -4,6 +4,9 @@ on:
   push:
     branches: [core-separation, sh1-port]
     tags: ['v*']
+  pull_request:      # W120: PRs run the gates too (the wallpaper twin's
+                     # law) — a factory-feed change must prove itself green
+                     # BEFORE the primary merges it
   workflow_dispatch:
 
 permissions:
