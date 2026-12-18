@@ -23,9 +23,22 @@ Fork of [Lively Wallpaper](https://github.com/lively-community/lively) (GPL-3.0)
 
 ## CI
 
-`.github/workflows/sh1-app.yml` (windows-latest): zig cc builds the native player, dotnet builds the app, the bundle + player are staged, three regression gates run (render non-blank, SU0203 motion, SUFFFE waterfall), and tag pushes publish a release. **W114-T1 THE FACTORY FEED** (before any bundle-consuming step): when `secrets.POC_PAT` is set, the build downloads the PoC's CI-built full-corpus release asset `sh1-glbs-full-<tag>.zip` (auth `Bearer POC_PAT` — the private repo), selects the wallpaper's own subset by basename (every `bundle/.../sh1/*.glb` — the 61 rooms + ERFFFE + the 4 chara GLBs; a GLB missing from the fresh set keeps its committed bytes with a loud note), refreshes the bundle source dir, and repacks `2.zip` via `scripts/w70_zip_update.py --sync-root --in-place` + the E-7 freshness check. When the secret is absent, no release carries the asset yet, or the download fails: a LOUD fallback note + the committed prebuilt GLBs ship (never a build failure — the gate steps are threshold-based, robust to the fresh set).
+`.github/workflows/sh1-app.yml` (windows-latest): zig cc builds the native player, dotnet builds the app, the bundle + player are staged, three regression gates run (render non-blank, SU0203 motion, SUFFFE waterfall), and tag pushes publish a release. **W120-E1b THE FACTORY FEED (the owner's law: all models DYNAMICALLY built + CACHED through the glb factory system, never prebuilt bytes in git)** — before any bundle-consuming step in BOTH jobs, `tools/sh1_factory_feed.py` downloads the newest PoC `glbc-<fp>` toolchain-cache release asset `sh1-glbs-full-<fp>.zip` (the PoC keeps the newest 2; the read is anonymous — the PoC repo is public — with `secrets.POC_PAT` an optional rate-limit accelerator), verifies the zip's CRC + the corpus composition law (493 room + 38 chara GLBs, the W118 ILM-stem naming law), then FULL-SYNC stages the wallpaper's own subset (the 61 committed-camdat rooms + the 10 chara speakers): every wanted GLB is copied in and every OTHER `*.glb` in the bundle dir is REMOVED (retired made-up names can never linger — and MAR.glb, which the old overwrite-only W114 feed could never stage, is staged by law). The feed then BUILDS `2.zip` from the staged source dir (E-7: the zip mirrors the bundle dir; `scripts/w70_zip_update.py --check --sync-root` re-proves it with an independent reader) and re-proves the git laws every run: zero tracked `*.glb`/`*.zip` bytes and zero blobs over GitHub's 100 MB limit (the GH001 class — the 129 MB factory HERO and the ~300 MB shipped zip ride the feed/release asset, never a git blob). The committed prebuilt GLBs (71) + the 53.6 MB `2.zip` seed were PURGED at W120-E1b: a missing/broken feed is a LOUD HARD ERROR — there are no fallback bytes anywhere, by design. Release hygiene keeps the newest 2 releases (the app zips carry the ~300 MB feed-built bundle).
 
 ## Verify locally
+
+The one-command fetch (the same feed CI runs — stages the bundle's GLBs from
+the newest glbc- corpus release and builds `2.zip`):
+
+```
+python3 tools/sh1_factory_feed.py          # or --no-zip to stage only
+```
+
+(The gates — `tools/sh1_ipc16_test.py`, `tools/sh1_audio_carry_test.py`,
+the regression trio — boot the staged source dir; no committed GLBs exist,
+so run the feed first. `POC_PAT=<token>` in the environment is optional.)
+
+Then the build proper:
 
 ```
 zig cc -target x86_64-windows-gnu -O2 -std=c99 -DLIVELY_PLAYER \

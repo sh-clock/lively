@@ -27,6 +27,19 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: "W120-E1b factory feed: full-sync the corpus before the gates"
+        # The gates below boot the shipped bundle (SU0203/THRF9FE, the
+        # ER03FD+LAST5 audio-carry boot) — since the W120-E1b purge the
+        # bundle carries NO committed GLBs, so the corpus must be staged
+        # from the glb factory feed BEFORE any gate runs. --no-zip: this
+        # job boots the SOURCE DIR, never the shipped zip. A missing feed
+        # is a LOUD hard error — there are no fallback bytes anywhere.
+        env:
+          POC_PAT: ${{ secrets.POC_PAT }}
+        run: |
+          python3 tools/sh1_factory_feed.py --no-zip
+
       - name: Setup Zig
         run: |
           curl -sfL https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz -o zig.tar.xz
@@ -79,100 +92,36 @@ jobs:
           python tools/sh1_yaml_check.py
           if ($LASTEXITCODE -ne 0) { throw "YAML CHECK FAILED" }
 
-      # ---- W114 THE FACTORY FEED: the shipped GLBs come from the PoC's ----
-      # CI-built full-corpus release asset (sh1-glbs-full-<tag>.zip attached
-      # to PoC releases) instead of the committed prebuilt bundle. The
-      # PoC repo is PUBLIC, so the feed reads it ANONYMOUSLY by default;
-      # the POC_PAT secret is an OPTIONAL accelerator/fallback (never
-      # required). The committed GLBs stay the FALLBACK: the step skips
-      # GRACEFULLY when no release carries the asset yet or the public
-      # read is rate-limited — never a build failure. (W114 primary: the
-      # PAT cannot be set via the API — its fine-grained scopes lack the
-      # Actions-secrets permission — and the repos are public anyway.)
-      - name: "Factory feed: fresh GLBs from the PoC release (W114)"
+      # ---- W120-E1b THE FACTORY FEED (the owner's law: all models ----
+      # DYNAMICALLY built + CACHED through the glb factory system, never
+      # prebuilt bytes in git). The committed 71 GLBs + the 53.6 MB 2.zip
+      # seed are PURGED from this tree; the newest PoC glbc-<fp> toolchain-
+      # cache release (asset sh1-glbs-full-<fp>.zip, the twins' contract
+      # naming; the PoC keeps the newest 2) is downloaded at build time,
+      # CRC-verified, composition-verified (493 room + 38 chara GLBs — the
+      # W118 ILM-stem naming law), then FULL-SYNC staged: the wanted set
+      # (61 camdat rooms + the 10 chara speakers) is copied in and every
+      # OTHER *.glb in the bundle dir is REMOVED — retired-name relics
+      # can never linger, and MAR.glb (never staged by the old overwrite-
+      # only feed) is staged by law. The feed then BUILDS 2.zip from the
+      # staged source dir (E-7) and re-proves the git laws (no tracked
+      # GLB/zip bytes, no blob over the 100 MB limit). The PoC repo is
+      # PUBLIC: the read is anonymous by default; POC_PAT is an optional
+      # rate-limit accelerator, never required. NO GRACEFUL FALLBACK:
+      # there are no committed bytes to fall back to — a missing/broken
+      # feed fails the build LOUDLY (by design, the owner's law).
+      - name: "Factory feed (W120-E1b): full-sync stage + build 2.zip"
         env:
           POC_PAT: ${{ secrets.POC_PAT }}
         shell: pwsh
         run: |
-          # W114 primary: the PUBLIC read first — no secret needed. The
-          # release listing and the asset download of a public repo are
-          # anonymous operations; POC_PAT (if present) only rides the
-          # headers for a higher rate limit / private-turned case.
-          $auth = $null
-          if (-not [string]::IsNullOrWhiteSpace($env:POC_PAT)) {
-            $auth = "Bearer $env:POC_PAT"
-            Write-Host "factory feed: using POC_PAT (the optional accelerator)"
-          } else {
-            Write-Host "factory feed: no POC_PAT secret — reading the PUBLIC sh-clock/PoC releases anonymously"
-          }
-          function GhHdr([string]$accept) {
-            $h = @{ Accept = $accept; "X-GitHub-Api-Version" = "2022-11-28"; "User-Agent" = "sh1-twin-ci" }
-            if ($auth) { $h["Authorization"] = $auth }
-            return $h
-          }
-          $ErrorActionPreference = 'Stop'
-          $tmp = Join-Path $env:RUNNER_TEMP "sh1_factory_feed"
-          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-          try {
-            # W116: the corpus lives on the PoC's glbc-<fp> TOOLCHAIN-CACHE
-            # release (regenerated only when the converters change; the
-            # per-version releases no longer attach the 957MB corpus zip).
-            # Prefer the newest glbc- release carrying the asset; fall back
-            # to any release carrying it (the pre-W116 per-version assets).
-            $rels = Invoke-RestMethod `
-              -Uri "https://api.github.com/repos/sh-clock/PoC/releases?per_page=100" `
-              -Headers (GhHdr "application/vnd.github+json")
-            $asset = $null
-            $cacheRels = @($rels | Where-Object { "$($_.tag_name)" -like "glbc-*" })
-            $otherRels = @($rels | Where-Object { -not ("$($_.tag_name)" -like "glbc-*") })
-            foreach ($group in @($cacheRels, $otherRels)) {
-              foreach ($r in $group) {
-                $a = $r.assets | Where-Object { $_.name -like "sh1-glbs-full-*.zip" } |
-                     Select-Object -First 1
-                if ($a) { $asset = $a; Write-Host "factory feed: release $($r.tag_name) carries $($a.name)"; break }
-              }
-              if ($asset) { break }
-            }
-            if (-not $asset) {
-              Write-Host "==================================================================="
-              Write-Host "FACTORY FEED FALLBACK: no sh1-glbs-full-<tag>.zip asset on any"
-              Write-Host "recent PoC release yet — the committed prebuilt GLBs ship."
-              Write-Host "==================================================================="
-              exit 0
-            }
-            $zip = Join-Path $tmp $asset.name
-            Invoke-RestMethod -Uri $asset.url -Headers (GhHdr "application/octet-stream") `
-              -OutFile $zip
-            if (-not (Test-Path $zip)) { throw "asset download produced no file" }
-            $set = Join-Path $tmp "set"
-            Expand-Archive -Path $zip -DestinationPath $set -Force
-            # select Lively's own subset: every GLB the wallpaper bundle ships
-            # (the 61 room GLBs + the ERFFFE glass room + the 4 chara GLBs) —
-            # matched by basename anywhere in the fresh set; a GLB the fresh
-            # set lacks keeps its committed bytes with a loud note.
-            $bundleDir = "bundle/wallpapers/sh1-wallpaper/sh1"
-            $fresh = Get-ChildItem $set -Recurse -Filter "*.glb"
-            $refreshed = 0; $stale = 0
-            foreach ($old in Get-ChildItem $bundleDir -Filter "*.glb") {
-              $new = $fresh | Where-Object { $_.Name -eq $old.Name } | Select-Object -First 1
-              if ($new) { Copy-Item $new.FullName $old.FullName -Force; $refreshed++ }
-              else { Write-Host "FACTORY FEED NOTE: $($old.Name) not in the fresh set — committed bytes ship"; $stale++ }
-            }
-            Write-Host "factory feed: $refreshed GLBs refreshed from $($asset.name), $stale kept committed"
-            # repack the shipped zip from the refreshed source dir (the E-7
-            # rule: the zip mirrors the bundle dir; non-GLB entries pass
-            # through untouched) + the freshness check.
-            python scripts/w70_zip_update.py bundle/wallpapers/2.zip $bundleDir --sync-root bundle/wallpapers/sh1-wallpaper --in-place
-            if ($LASTEXITCODE -ne 0) { throw "w70_zip_update (in-place) FAILED" }
-            python scripts/w70_zip_update.py bundle/wallpapers/2.zip $bundleDir --sync-root bundle/wallpapers/sh1-wallpaper --check
-            if ($LASTEXITCODE -ne 0) { throw "E-7 freshness check FAILED" }
-          } catch {
-            Write-Host "==================================================================="
-            Write-Host "FACTORY FEED FALLBACK (download/extract failed): $($_.Exception.Message)"
-            Write-Host "The committed prebuilt GLBs ship this build."
-            Write-Host "==================================================================="
-            exit 0
-          }
+          python tools/sh1_factory_feed.py
+          if ($LASTEXITCODE -ne 0) { throw "FACTORY FEED FAILED (no fallback bytes exist — the glb-factory corpus is the only source)" }
+          # the independent E-7 freshness check (w70_zip_update's own
+          # reader, not the feed tool's): the shipped zip == the staged
+          # source dir, byte for byte.
+          python scripts/w70_zip_update.py bundle/wallpapers/2.zip bundle/wallpapers/sh1-wallpaper/sh1 --sync-root bundle/wallpapers/sh1-wallpaper --check
+          if ($LASTEXITCODE -ne 0) { throw "E-7 freshness check FAILED" }
 
       - name: "Nested-props restore gate (S19 panel-schema fix)"
         shell: pwsh
@@ -296,20 +245,22 @@ jobs:
           generate_release_notes: true
           files: lively-sh1-*.zip
 
-  # ---- release hygiene (W111): keep the newest 3 releases only (the W111
-  # sweep of the 7-release pile; tags remain in git).
+  # ---- release hygiene (W111): keep the newest releases only (the W111
+  # sweep of the 7-release pile; tags remain in git). W120-E1b: keep the
+  # newest 2 — each app zip carries the ~300 MB feed-built bundle, and the
+  # free tier's storage discipline says low retention.
   release-hygiene:
     needs: build
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Prune old releases (keep newest 3)
+      - name: Prune old releases (keep newest 2)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          KEEP=3
+          KEEP=2
           gh api --paginate "/repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
             --jq '.[] | [.id, .tag_name] | @tsv' | sort -n > /tmp/rel.tsv
           mapfile -t rows < /tmp/rel.tsv
