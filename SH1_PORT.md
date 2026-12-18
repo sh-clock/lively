@@ -23,11 +23,21 @@ Fork of [Lively Wallpaper](https://github.com/lively-community/lively) (GPL-3.0)
 
 ## CI
 
-`.github/workflows/sh1-app.yml` (windows-latest): zig cc builds the native player, dotnet builds the app, the bundle + player are staged, three regression gates run (render non-blank, SU0203 motion, SUFFFE waterfall), and tag pushes publish a release. **W114-T1 THE FACTORY FEED** (before any bundle-consuming step): when `secrets.POC_PAT` is set, the build downloads the PoC's CI-built full-corpus release asset `sh1-glbs-full-<tag>.zip` (auth `Bearer POC_PAT` — the private repo), selects the wallpaper's own subset by basename (every `bundle/.../sh1/*.glb` — the 61 rooms + ERFFFE + the 4 chara GLBs; a GLB missing from the fresh set keeps its committed bytes with a loud note), refreshes the bundle source dir, and repacks `2.zip` via `scripts/w70_zip_update.py --sync-root --in-place` + the E-7 freshness check. When the secret is absent, no release carries the asset yet, or the download fails: a LOUD fallback note + the committed prebuilt GLBs ship (never a build failure — the gate steps are threshold-based, robust to the fresh set).
+`.github/workflows/sh1-app.yml` (windows-latest): zig cc builds the native player, dotnet builds the app, the bundle + player are staged, three regression gates run (render non-blank, SU0203 motion, SUFFFE waterfall), and tag pushes publish a release. **W120 THE FACTORY FEED (the dynamic-builds law — supersedes W114-T1)**: NO prebuilt GLBs and NO 2.zip seed are committed anymore (the owner's verdict: every model — HERO.glb and all rooms/chara — is DYNAMICALLY built and CACHED by the PoC's glb factory, never stored prebuilt in this git). `scripts/w120_fetch_glbs.py` (stdlib Python, runs on the Linux gate job and the Windows build job) resolves the NEWEST `glbc-<fp>` release of sh-clock/PoC carrying `sh1-glbs-full-<fp>.zip` (the W116 toolchain-cache law; anonymous public read, POC_PAT an optional accelerator), downloads it, and stages the manifest-exact corpus (the 71 names in `scripts/sh1_glb_manifest.txt` — the curated shape) into `bundle/wallpapers/sh1-wallpaper/sh1`. The no-feed / missing-name paths are HARD ERRORS (the W114 graceful fallbacks are GONE — nothing prebuilt exists to fall back to). The shipped `2.zip` is then BUILT at CI time from the staged source dir via `scripts/w70_zip_update.py --sync-root --create` + the E-7 `--check`; the app ZIP's name carries the corpus fingerprint (`lively-sh1-<ref>-glbc<fp>.zip` — this twin's release channel is tag-driven, so the corpus provenance rides the artifact name). The corpus zip download is a release-asset read of a public repo (free-tier safe).
 
 ## Verify locally
 
+The GLB corpus is NOT in git (the W120 dynamic-builds law) — one command
+stages it from the factory feed first (public repo, no token needed), then
+the bundle zip builds from the staged dir:
+
 ```
+python3 scripts/w120_fetch_glbs.py     # stages the 71-GLB corpus into
+                                        # bundle/wallpapers/sh1-wallpaper/sh1
+                                        # from the newest glbc- release
+python3 scripts/w70_zip_update.py bundle/wallpapers/2.zip \
+    bundle/wallpapers/sh1-wallpaper/sh1 \
+    --sync-root bundle/wallpapers/sh1-wallpaper --create
 zig cc -target x86_64-windows-gnu -O2 -std=c99 -DLIVELY_PLAYER \
     -o Lively.Player.Sh1.exe src/Lively/Lively.Player.Sh1/fog_poc.c -luser32 -lgdi32
 dotnet build src/Lively/Lively/Lively.csproj -p:EnableWindowsTargeting=true

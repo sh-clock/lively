@@ -26,6 +26,12 @@ usage:
   python scripts/w70_zip_update.py SRC.zip LOOSE_GLB_DIR --check
       (--check: no writes — verify the zip's .glb entries already equal the
        loose dir's files byte-for-byte; exit 1 on any drift)
+  python scripts/w70_zip_update.py OUT.zip LOOSE_DIR --sync-root DIR --create
+      (--create, W120: no committed 2.zip seed exists anymore — the shipped
+       zip is BUILT at CI time. Builds OUT.zip fresh from the sync-root dir
+       (every file under DIR as sh1-wallpaper/<rel>, the E-7 rule, deflate,
+       1980 timestamps) and OVERWRITES it; hard error when DIR is not the
+       sh1-wallpaper source dir. Follow with --check to prove E-7.)
   python scripts/w70_zip_update.py SRC.zip LOOSE_DIR --sync-root DIR [-o OUT.zip]
   python scripts/w70_zip_update.py SRC.zip LOOSE_DIR --sync-root DIR --check
       (--sync-root DIR: DIR is the sh1-wallpaper source dir itself — every
@@ -103,7 +109,32 @@ def main():
                     help="sync EVERY file under DIR into the zip under the "
                          "sh1-wallpaper/ prefix (the E-7 rule: zip == the "
                          "source bundle dir, not just the GLBs)")
+    ap.add_argument("--create", action="store_true",
+                    help="W120: BUILD the zip fresh from the sync-root when "
+                         "no committed seed exists (overwrites OUT.zip)")
     args = ap.parse_args()
+
+    if args.create:
+        # W120 (the dynamic-builds law): the 2.zip seed is no longer
+        # committed — the shipped bundle zip is BUILT from the source dir
+        # at CI time. Refuses a sync-root that is not the sh1-wallpaper
+        # dir itself (the entry names are hardcoded sh1-wallpaper/<rel>;
+        # pointing at the parent silently doubles the tree).
+        if not args.sync_root:
+            sys.exit("error: --create needs --sync-root DIR (the "
+                     "sh1-wallpaper source dir)")
+        root = os.path.abspath(args.sync_root)
+        src = collect_src(root)
+        out = args.out or args.src_zip
+        entries = []
+        for name, full in sorted(src.items()):
+            ni = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            ni.compress_type = zipfile.ZIP_DEFLATED
+            with open(full, "rb") as f:
+                entries.append((ni, f.read()))
+        write_zip(entries, out)
+        print(f"{len(entries)} entries created from {root} -> {out}")
+        return
 
     if args.check and args.sync_root:
         # E-7 check (no writes) — the same rule --sync-root syncs: every
