@@ -6,9 +6,12 @@ sh1_audio.c byte-carry (the W114 speaker-staging corpus scan +
 SH1_AUDIO_MAX_XA 32 + WO_NBUF 16 + the waveOut starvation hunk), the
 sh1_main_glb_dir() graft (the booted-GLB dir = the bundle's own sh1\\ dir
 — the third search dir the --cutscene auto-actor already probes), and the
-speaker GLBs staged into the shipped bundle (AR/COC/HERO/SRL refreshed +
-BAR/BLISA/EndingCybil/Incubator/LISA/SIBYL/TAR staged; the corpus's 18
-voiceline rows, 17 payloads — HERO 4658 is the one data-only line).
+speaker GLBs staged into the shipped bundle — the W118 naming law at the
+W119 staged refresh (the glbc-3e560bf09152 factory release): AR/COC/HERO/
+SRL refreshed + BAR/BLISA/LISA/SIBYL/TAR staged + MAR.glb the Incubator-
+fold host, never staged before — SIBYL.glb carries the folded EndingCybil
+rows (the 4698 line among them); the corpus's 39 voiceline rows, all 39
+with payloads, across the 10 staged chara GLBs).
 
 THE GATE (adapted from the PoC's tools/tests/chara_voices_test.py — the
 reference implementation — onto the twin's OWN shipped artifacts):
@@ -21,8 +24,9 @@ reference implementation — onto the twin's OWN shipped artifacts):
      the EndingCybil line) fires at the engine's own cutscene time.
   3. THE DECODE (the A/B law) — two LIVELY_PLAYER builds (the seam —
      the CI's own zig cc line) dump the cutscene; the ONLY difference
-     between the boot WITH EndingCybil.glb and the boot WITHOUT it is
-     the 4698 line itself: silent outside one contiguous ~10.25 s
+     between the boot WITH SIBYL.glb (the EndingCybil fold) and the
+     boot WITHOUT it is the 4698 line itself: silent outside one
+     contiguous ~10.25 s
      window, and the delta peak equals the payload's own (L+R)/2 peak
      scaled by 84/128 EXACTLY (the W111 serial-input law, no
      interpolator — the distortion family).
@@ -55,7 +59,8 @@ CC = os.environ.get("CC", "cc")
 # the LAST5 program (ER03FD's own audio.cutscenes.LAST5.events[]):
 # sfxId 4698 (EndingCybil, Sfx_XaAudio602 — map7_s03_3.c:6878's
 # func_800E62CC case-36 site) fires at DMS t=69; the payload (10.25 s)
-# lives in the staged EndingCybil.glb extras.chara.voices[].  The dump
+# lives in the staged SIBYL.glb extras.chara.voices[] (the W118 naming
+# law — SIBYL.glb carries the folded EndingCybil rows).  The dump
 # clock walks the DMS's own event-step timeline (not wall time — the
 # PoC's own dump law; the line lands at the DMS clock's own placement,
 # exactly as the PoC reference does), so the window is MEASURED, and
@@ -157,9 +162,11 @@ ok(rc, "the plain (non-LP) build compiles (the chatter form)",
 
 print("== 1. the registration (chara.voices from the GLB EXTRAs) ==")
 glbs = sorted(f for f in os.listdir(BUNDLE) if f.endswith(".glb"))
-staged = ["AR.glb", "BAR.glb", "BLISA.glb", "COC.glb", "EndingCybil.glb",
-          "HERO.glb", "Incubator.glb", "LISA.glb", "SIBYL.glb",
-          "SRL.glb", "TAR.glb"]
+staged = ["AR.glb", "BAR.glb", "BLISA.glb", "COC.glb", "HERO.glb",
+          "LISA.glb", "MAR.glb", "SIBYL.glb", "SRL.glb", "TAR.glb"]
+# the W118 naming law: no retired names staged — EndingCybil's rows folded
+# into SIBYL.glb, Incubator's into MAR.glb; 10 chara GLBs beside the 61
+# rooms (the W119 refresh stages all of them from the fresh corpus).
 for s in staged:
     ok(os.path.isfile(os.path.join(BUNDLE, s)),
        f"the speaker GLB {s} is staged in the shipped bundle")
@@ -167,7 +174,7 @@ nrows = 0
 for s in staged:
     j = glb_json(os.path.join(BUNDLE, s))
     nrows += len(j["scenes"][0]["extras"]["chara"].get("voices", []))
-ok(nrows == 18, "the staged chara corpus carries the 18 voiceline rows",
+ok(nrows == 39, "the staged chara corpus carries the 39 voiceline rows",
    f"{nrows} rows across {len(staged)} chara GLBs")
 
 wavA = os.path.join(work, "A.wav")
@@ -181,8 +188,8 @@ ok(len(reg) >= 15,
    f"{len(reg)} registered lines")
 for ln in reg:
     print("     " + ln)
-ok(any(f"sfxId {SFX} " in ln and "EndingCybil.glb" in ln for ln in reg),
-   f"the {SFX} payload registered from EndingCybil.glb")
+ok(any(f"sfxId {SFX} " in ln and "SIBYL.glb" in ln for ln in reg),
+   f"the {SFX} payload registered from SIBYL.glb (the EndingCybil fold)")
 ok(f"[audio] cutscene XA sfxId {SFX} fires at t={FIRE_T}" in logA,
    f"the {SFX} row fires at the engine's own cutscene time t={FIRE_T}")
 
@@ -200,15 +207,15 @@ mono_pk = payload_mono_peak(payload_glbs, SFX)
 ok(mono_pk and mono_pk > 1000, "the 4698 payload decodes (its wav44 peak)",
    f"payload mono peak {mono_pk}")
 
-# the A/B: without EndingCybil.glb the 4698 row is data-only — the dump
-# B is IDENTICAL except the line itself.  (The corpus file is moved away
-# and restored in the finally block below.)
-off = os.path.join(BUNDLE, "EndingCybil.glb.testoff")
+# the A/B: without SIBYL.glb (the W118 EndingCybil-fold host) the 4698
+# row is data-only — the dump B is IDENTICAL except the line itself.
+# (The corpus file is moved away and restored in the finally block below.)
+off = os.path.join(BUNDLE, "SIBYL.glb.testoff")
 wavB = os.path.join(work, "B.wav")
 try:
-    os.rename(os.path.join(BUNDLE, "EndingCybil.glb"), off)
+    os.rename(os.path.join(BUNDLE, "SIBYL.glb"), off)
     rcB, logB = boot(plain_bin, os.path.join(BUNDLE, ROOM + ".glb"), wavB)
-    ok(rcB == 0, "the no-EndingCybil control boot (rc=0)")
+    ok(rcB == 0, "the no-SIBYL control boot (rc=0)")
     ok(f"fires at t={FIRE_T}" not in logB,
        "the control boot's row is data-only (nothing fires)")
     ok("no chara-GLB voice payload staged" in logB,
@@ -258,7 +265,7 @@ try:
        "the two boots are byte-identical outside the line window")
 finally:
     if os.path.exists(off):
-        os.rename(off, os.path.join(BUNDLE, "EndingCybil.glb"))
+        os.rename(off, os.path.join(BUNDLE, "SIBYL.glb"))
 
 print()
 print(f"W115 AUDIO CARRY: {'PASS' if fails == 0 else f'{fails} FAIL'}")
