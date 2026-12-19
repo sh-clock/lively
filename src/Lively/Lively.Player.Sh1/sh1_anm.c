@@ -812,21 +812,16 @@ static const AnmInfo NPC_LISA_ANIM_INFOS[] = {
     { anm_play_loop,    ANIM_STATUS(17, 1), 0, ANM_NO_VALUE,
       ANM_Q12(5.0f),   603,          618 },
 };
-/* the registry: the chara name (the GLB extras' scene name) -> the
- * table. More of the cutscene roster drops in row-for-row (the census
- * carries KAU.ANM/AR.ANM/DOC.ANM; LISA is now carried (W119: the
- * NURSE1 driver's NPC rows write Lisa's cutscene states); SIBYL/
- * DARIA's headers carry the commented tables but their ANMs are not
- * in the staged census). */
-static const struct {
-    const char   *chara;
-    const AnmInfo *infos;
-    int           count;
-} ANM_CHARA_NPC_INFOS[] = {
-    { "BloodyLisa", NPC_BLOODY_LISA_ANIM_INFOS, 4 },
-    { "Lisa",      NPC_LISA_ANIM_INFOS,        36 },
-    { NULL, NULL, 0 }
-};
+/* W124-A5/F1: the registry — EVERY staged cutscene chara's own anim-info
+ * table (the generated sh1_anm_npc_infos.h: the same chara_anim_infos.json
+ * rows the ripper consumes; the A5 audit's finding — the old 2-entry
+ * registry left every other staged NPC on the synthetic PlayLoop default
+ * = the owner's "the models play their default animations in sequence"
+ * symptom).  BloodyLisa/Lisa keep the W119 hand tables (the row-0
+ * linkStatus corrections); Kaufmann/Cybil/Dahlia/Parasite/GhostChild-
+ * Alessa/Incubator/... all register through the generated tables. */
+#include "sh1_anm_npc_infos.h"
+#define ANM_CHARA_NPC_INFOS ANM_CHARA_NPC_INFOS_ALL
 
 /* the chara's own NPC table (NULL = the synthetic PlayLoop class) */
 static const AnmInfo *sh1_anm_npc_table(const char *charaName, int *countOut) {
