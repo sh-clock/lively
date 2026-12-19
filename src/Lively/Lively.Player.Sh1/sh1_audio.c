@@ -1969,6 +1969,78 @@ void sh1_audio_cutscene_disarm(void) {
 int sh1_audio_cutscene_active(void) { return g_csArmed; }
 int sh1_audio_cutscene_song(void)   { return g_csBgm; }
 
+/* ==================================================================== */
+/* W122: THE DIALOGUE XA FIRING — the driver walk's Event_DisplayMapMsg- */
+/* WithAudio law (events_util.c:564-576): on EACH message Finish the    */
+/* next audioCmds[idx++] fires (SD_Call -> Sd_XaAudioPlayTaskAdd,       */
+/* sd_call.c:828-844) and the engine's page-advance path stops the prior */
+/* line first (map_msg.c:236 `if (VoiceDialog) SD_Call(19)` — 19 = the  */
+/* XA stop task, the W106 'SD_Call(19) exit' law). The payload lives in */
+/* the SPEAKER chara GLB's extras (the owner's embed law); the corpus   */
+/* scan registers them; this fire binds ONE pool voice per sfxId (the   */
+/* cached re-fire: the engine re-issues the task per call, the pool      */
+/* slot re-keys-on — counter=0 + playing=1, the cs_fire_row law).        */
+/* ==================================================================== */
+static struct { int sfxId; int voiceIdx; } g_dlgBind[SH1_AUDIO_MAX_XA];
+static int  g_dlgBindCount = 0;
+void sh1_audio_dialogue_xa_stop(void);   /* the forward (the fire calls it) */
+
+int sh1_audio_dialogue_xa_fire(int sfxId) {
+    if (g_disabled || sfxId <= 0) return -1;
+    cs_xa_corpus_scan();                       /* the payloads (idempotent) */
+    /* THE XA EXCLUSIVITY LAW: the engine's CD-XA channel is ONE stream —
+     * a new Sd_XaAudioPlayTaskAdd REPLACES the playing line (the drive
+     * filter re-targets; the old task's stream ends — sd_call.c:828-860,
+     * the XaLoadState_Initialize re-issue). The engine ALSO issues the
+     * explicit SD_Call(19) stop at each page advance (map_msg.c:236).
+     * Without the stop, the fire's key-on overlaps the prior line and
+     * the summed voices saturate the DAC (the owner's "heavily
+     * distorted" family: the clipping at full scale)               */
+    sh1_audio_dialogue_xa_stop();
+    int vi = -1;
+    for (int i = 0; i < g_dlgBindCount; i++)
+        if (g_dlgBind[i].sfxId == sfxId) { vi = g_dlgBind[i].voiceIdx; break; }
+    if (vi < 0 || vi >= g_voiceCount) {
+        /* a fresh bind (or a pool reset between arms re-binds)         */
+        vi = xa_pool_bind(sfxId);
+        if (vi < 0) {
+            printf("[audio] dialogue XA sfxId %d: no payload staged — "
+                   "data-only\n", sfxId);
+            return -1;
+        }
+        if (g_dlgBindCount < SH1_AUDIO_MAX_XA) {
+            g_dlgBind[g_dlgBindCount].sfxId = sfxId;
+            g_dlgBind[g_dlgBindCount].voiceIdx = vi;
+            g_dlgBindCount++;
+        }
+    }
+    Sh1AudioVoice *v = &g_voices[vi];
+    v->counter = 0;                            /* the SPU key-on reset */
+    v->playing = 1;                             /* (spu.cpp:975)         */
+    sh1_adsr_key_on(&v->adsr);                  /* Attack from 0 (:986) */
+    g_active = 1;
+    printf("[audio] dialogue XA fires: sfxId %d (%.2f s line, gain %.3f)\n",
+           sfxId, (double)v->frames / (double)v->rate, (double)v->gain);
+    return vi;
+}
+
+/* the page-advance STOP — SD_Call(19) (map_msg.c:236/:178): the XA stop
+ * task releases the CURRENT dialogue line before the next fires        */
+void sh1_audio_dialogue_xa_stop(void) {
+    for (int i = 0; i < g_dlgBindCount; i++) {
+        int vi = g_dlgBind[i].voiceIdx;
+        if (vi < 0 || vi >= g_voiceCount) continue;
+        Sh1AudioVoice *v = &g_voices[vi];
+        if (!v->playing) continue;
+        if (v->adsr.on && v->adsr.phase != SH1_ADSR_OFF) {
+            sh1_adsr_key_off(&v->adsr);
+            if (v->adsr.phase == SH1_ADSR_OFF) v->playing = 0;
+        } else {
+            v->playing = 0;
+        }
+    }
+}
+
 void sh1_audio_cutscene_tick(double t) {
     if (!g_csArmed) return;
     for (int i = 0; i < g_bedCount && i < SH1_AUDIO_MAX_BED; i++) {

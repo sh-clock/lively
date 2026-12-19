@@ -703,6 +703,53 @@ static int dms_character_transform_get(int32_t posQ12[3], int32_t rotQ12[3],
  * player; the player carries a const pointer to it) */
 typedef struct Sh1DmsDriver Sh1DmsDriver;
 
+/* ==================================================================== */
+/* W122-A4: THE DRIVER-SEMANTICS WALK — the full state-machine data       */
+/* (the W122 pinned schema, emitted by tools/glb_dms_embed.py from       */
+/* tools/driver_semantics.json — the gen_driver_semantics.py decomp      */
+/* sweep). The walk replays the engine's own switch(sysStateSteps[0])     */
+/* semantics: message-gated states (Event_DisplayMapMsgWithAudio's      */
+/* SelectEntry0 advance + the audioCmds firing on each Finish —          */
+/* events_util.c:564-576), the per-step timer laws with the VERBATIM    */
+/* bools (Event_CutsceneTimerAdvance.h:17-43), the Event_WaitTimer      */
+/* gates (events_util.c:87-95), the fade gates (events_util.c:215-291    */
+/* — the Wait branch advances the MAIN step when incSubStep=FALSE),     */
+/* the crossfade gates (bgm_utils.c:24-58's sub-machine case 3), the    */
+/* immediate fall-throughs (SysWork_StateStepIncrement(0)) and the END  */
+/* markers (SysWork_StateStepReset -> NO_VALUE -> the default clause,   */
+/* game.h:506-514).                                                      */
+/* ==================================================================== */
+#define SH1_DMS_SEM_MSGS   64
+#define SH1_DMS_SEM_STATES 128
+#define SH1_DMS_SEM_SPAWNS 48
+#define SH1_DMS_SEM_WAITS  32
+#define SH1_DMS_SEM_SFX    64
+#define SH1_DMS_SEM_TIMERS 128
+#define SH1_DMS_SEM_FADES  48
+#define SH1_DMS_SEM_STEPS  160
+#define SH1_DMS_SEM_PAGES  8
+#define SH1_DMS_SEM_PAGECH 640
+
+typedef struct {
+    int  step;
+    int  msgIdx;                     /* the mapmsg index                  */
+    int  audioCmds[24];              /* the BIN array's u16 sfxIds        */
+    int  nAudio;
+    char pages[SH1_DMS_SEM_PAGES][SH1_DMS_SEM_PAGECH]; /* the full page run */
+    int  nPages;
+    int  plain;                      /* the audio-less gate               */
+} Sh1DmsSemMsg;
+
+typedef struct { int step; char target[12]; int state; } Sh1DmsSemState;
+typedef struct { int step; char chara[24]; int kind; } Sh1DmsSemSpawn;
+typedef struct { int step; double seconds; } Sh1DmsSemWait;
+typedef struct { int step; int sfxId; } Sh1DmsSemSfx;
+typedef struct {
+    int step; int32_t fromQ12, rateQ12, capQ12; int clamp, autoAdv;
+} Sh1DmsSemTimer;
+typedef struct { int step; int fadeOut; double timestepF; } Sh1DmsSemFade;
+
+
 typedef struct Sh1DmsPlayer {
     Sh1Dms   dms;
     int32_t  timerQ12;      /* g_Cutscene_Timer (playback frames, Q19.12) */
@@ -754,6 +801,37 @@ typedef struct Sh1DmsPlayer {
     int            lawRow;
     int            npcAnimRow;
     int32_t        lastTimerQ12;
+    /* W122-A4: the driver-semantics walk state — the semantics data is
+     * loaded at the attach (sh1_dms_glb_tab_load reads the W122 pinned
+     * fields); semN > 0 arms the WALK (the old timer-row walk stands as
+     * the no-semantics fallback). The walk's own state: semStep = the
+     * engine's sysStateSteps[0]; semEntered[] = the per-step one-shot
+     * entry latch (the engine's case body runs every tick but the
+     * SetState/spawn/sfx writes are stateStep==0-gated — model.h:146-150);
+     * semMsgIdx = the ACTIVE message's msgIdx (-1 = none — the message
+     * persists across case changes like the engine's own statics);
+     * semAudioIdx = the audioCmds cursor (the driver's D_800E2C64);
+     * semWaitAcc/semFadeAcc/semCrossAcc = the per-gate accumulators
+     * (reset at every step change — the engine's sysStateStepData[1]). */
+    Sh1DmsSemMsg    semMsgs[SH1_DMS_SEM_MSGS];
+    Sh1DmsSemState  semStates[SH1_DMS_SEM_STATES];
+    Sh1DmsSemSpawn  semSpawns[SH1_DMS_SEM_SPAWNS];
+    Sh1DmsSemWait   semWaits[SH1_DMS_SEM_WAITS];
+    Sh1DmsSemSfx    semSfx[SH1_DMS_SEM_SFX];
+    Sh1DmsSemTimer  semTimers[SH1_DMS_SEM_TIMERS];
+    Sh1DmsSemFade   semFades[SH1_DMS_SEM_FADES];
+    int             semStepInc[SH1_DMS_SEM_STEPS];
+    int             semStepReset[SH1_DMS_SEM_STEPS];
+    int             semCross[SH1_DMS_SEM_STEPS];
+    int             semMaxStep;
+    int             semMsgsN, semStatesN, semSpawnsN, semWaitsN;
+    int             semSfxN, semTimersN, semFadesN;
+    int             semStepIncN, semStepResetN, semCrossN;
+    int             semStep;
+    unsigned char   semEntered[SH1_DMS_SEM_STEPS];
+    int             semMsgIdx;
+    int             semAudioIdx;
+    double          semWaitAcc, semFadeAcc, semCrossAcc, semHoldAcc;
 } Sh1DmsPlayer;
 
 /* the singleton --cutscene player (sh1_main.c boots it; the LiveApp copies
@@ -791,6 +869,14 @@ static void sh1_dms_player_init(Sh1DmsPlayer *p, double rate) {
     p->lawRow = 0;
     p->npcAnimRow = -1;
     p->lastTimerQ12 = 0;
+    /* W122-A4: the semantics-walk state (the DATA itself is the attach's —
+     * sh1_dms_driver_attach reloads it per arm; this init only resets the
+     * WALK cursors) */
+    p->semStep = 0;
+    memset(p->semEntered, 0, sizeof(p->semEntered));
+    p->semMsgIdx = -1;
+    p->semAudioIdx = 0;
+    p->semWaitAcc = p->semFadeAcc = p->semCrossAcc = p->semHoldAcc = 0.0;
     sh1_mapmsg_clear();
     p->rateQ12 = (int32_t)(rate * (double)(1 << DMS_Q12_SHIFT));
     if (p->rateQ12 < 1) p->rateQ12 = 1;    /* 0 would freeze the cutscene */
@@ -1041,6 +1127,251 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                        "law (W114-R2; the compiled table is the fallback)\n",
                        name, nRows, nAnim,
                        p->glbMapAnmName[0] ? ", mapAnm" : "");
+                /* W122-A4: the DRIVER-SEMANTICS fields (the walk data):
+                 * msgs/charaStates/spawns/waits/sfxCalls/timerSteps/
+                 * stepInc/fades/crossfades/stepReset + the message page
+                 * lists. Deduped by full-row content (the dual-overlay
+                 * files — e.g. NURSE1@MAP7_S01/S02 — carry identical
+                 * rows; a content-equal duplicate is dropped, a distinct
+                 * row at the same step is kept). Bounded copies, refusal
+                 * = the old timer-row walk stands (the no-semantics
+                 * fallback) — a hostile chunk cannot overflow. */
+                p->semMsgsN = p->semStatesN = p->semSpawnsN = 0;
+                p->semWaitsN = p->semSfxN = p->semTimersN = 0;
+                p->semFadesN = p->semStepIncN = p->semStepResetN = 0;
+                p->semCrossN = 0;
+                p->semMaxStep = 0;
+                const JValue *msgsJ = jarr(drv, "msgs");
+                int nMsgs = jcount(msgsJ);
+                for (int i = 0; i < nMsgs; i++) {
+                    const JValue *mv = jat(msgsJ, i);
+                    if (!mv || mv->type != JV_OBJ) continue;
+                    int step = jint(mv, "step", 0);
+                    int idx  = jint(mv, "msgIdx", -1);
+                    /* the dedupe: an equal (step,msgIdx) with equal cmds */
+                    int dup = 0;
+                    for (int e = 0; e < p->semMsgsN && !dup; e++)
+                        if (p->semMsgs[e].step == step &&
+                            p->semMsgs[e].msgIdx == idx &&
+                            p->semMsgs[e].nAudio ==
+                                jcount(jarr(mv, "audioCmds")))
+                            dup = 1;
+                    if (dup) continue;
+                    if (p->semMsgsN >= SH1_DMS_SEM_MSGS) break;
+                    Sh1DmsSemMsg *m = &p->semMsgs[p->semMsgsN++];
+                    memset(m, 0, sizeof(*m));
+                    m->step = step;
+                    m->msgIdx = idx;
+                    m->plain = jint(mv, "plain", 0) != 0;
+                    const JValue *cmds = jarr(mv, "audioCmds");
+                    int nc = jcount(cmds);
+                    if (nc > 24) nc = 24;
+                    for (int c = 0; c < nc; c++) {
+                        const JValue *e = jat(cmds, c);
+                        m->audioCmds[c] = (e && e->type == JV_NUM)
+                                          ? (int)e->num : 0;
+                    }
+                    m->nAudio = nc;
+                    const JValue *pages = jarr(mv, "pages");
+                    int np = jcount(pages);
+                    if (np > SH1_DMS_SEM_PAGES) np = SH1_DMS_SEM_PAGES;
+                    for (int g = 0; g < np; g++) {
+                        const JValue *pv = jat(pages, g);
+                        const char *s = (pv && pv->type == JV_STR)
+                                        ? pv->str : NULL;
+                        if (!s) s = "";
+                        snprintf(m->pages[g], SH1_DMS_SEM_PAGECH, "%s", s);
+                    }
+                    m->nPages = np;
+                }
+                const JValue *csJ = jarr(drv, "charaStates");
+                for (int i = 0; i < jcount(csJ); i++) {
+                    const JValue *cv = jat(csJ, i);
+                    if (!cv || cv->type != JV_OBJ) continue;
+                    if (p->semStatesN >= SH1_DMS_SEM_STATES) break;
+                    int step = jint(cv, "step", 0);
+                    int dup = 0;
+                    for (int e = 0; e < p->semStatesN && !dup; e++)
+                        if (p->semStates[e].step == step &&
+                            p->semStates[e].state == jint(cv, "state", 0) &&
+                            !strcmp(p->semStates[e].target,
+                                    jstr(cv, "target", "")))
+                            dup = 1;
+                    if (dup) continue;
+                    Sh1DmsSemState *s = &p->semStates[p->semStatesN++];
+                    memset(s, 0, sizeof(*s));
+                    s->step = step;
+                    s->state = jint(cv, "state", 0);
+                    const char *t = jstr(cv, "target", "PLAYER");
+                    snprintf(s->target, sizeof(s->target), "%s", t);
+                }
+                const JValue *spJ = jarr(drv, "spawns");
+                for (int i = 0; i < jcount(spJ); i++) {
+                    const JValue *sv = jat(spJ, i);
+                    if (!sv || sv->type != JV_OBJ) continue;
+                    if (p->semSpawnsN >= SH1_DMS_SEM_SPAWNS) break;
+                    int step = jint(sv, "step", 0);
+                    const char *ch = jstr(sv, "chara", "");
+                    int dup = 0;
+                    for (int e = 0; e < p->semSpawnsN && !dup; e++)
+                        if (p->semSpawns[e].step == step &&
+                            !strcmp(p->semSpawns[e].chara, ch))
+                            dup = 1;
+                    if (dup) continue;
+                    Sh1DmsSemSpawn *s = &p->semSpawns[p->semSpawnsN++];
+                    memset(s, 0, sizeof(*s));
+                    s->step = step;
+                    snprintf(s->chara, sizeof(s->chara), "%s", ch);
+                    s->kind = !strcmp(jstr(sv, "kind", "spawn"), "load");
+                }
+                const JValue *waJ = jarr(drv, "waits");
+                for (int i = 0; i < jcount(waJ); i++) {
+                    const JValue *wv = jat(waJ, i);
+                    if (!wv || wv->type != JV_OBJ) continue;
+                    if (p->semWaitsN >= SH1_DMS_SEM_WAITS) break;
+                    int step = jint(wv, "step", 0);
+                    double secs = jnum(wv, "secondsF", 0.0);
+                    if (secs <= 0.0) {
+                        int q = jint(wv, "seconds", 0);
+                        secs = (double)q / 4096.0;
+                    }
+                    int dup = 0;
+                    for (int e = 0; e < p->semWaitsN && !dup; e++)
+                        if (p->semWaits[e].step == step &&
+                            p->semWaits[e].seconds == secs) dup = 1;
+                    if (dup) continue;
+                    Sh1DmsSemWait *s = &p->semWaits[p->semWaitsN++];
+                    s->step = step;
+                    s->seconds = secs;
+                }
+                const JValue *sfJ = jarr(drv, "sfxCalls");
+                for (int i = 0; i < jcount(sfJ); i++) {
+                    const JValue *fv = jat(sfJ, i);
+                    if (!fv || fv->type != JV_OBJ) continue;
+                    if (p->semSfxN >= SH1_DMS_SEM_SFX) break;
+                    int step = jint(fv, "step", 0);
+                    int id = jint(fv, "sfxId", 0);
+                    int dup = 0;
+                    for (int e = 0; e < p->semSfxN && !dup; e++)
+                        if (p->semSfx[e].step == step &&
+                            p->semSfx[e].sfxId == id) dup = 1;
+                    if (dup) continue;
+                    Sh1DmsSemSfx *s = &p->semSfx[p->semSfxN++];
+                    s->step = step;
+                    s->sfxId = id;
+                }
+                const JValue *tmJ = jarr(drv, "timerSteps");
+                for (int i = 0; i < jcount(tmJ); i++) {
+                    const JValue *tv = jat(tmJ, i);
+                    if (!tv || tv->type != JV_OBJ) continue;
+                    if (p->semTimersN >= SH1_DMS_SEM_TIMERS) break;
+                    int step = jint(tv, "step", 0);
+                    int32_t from = (int32_t)jint(tv, "fromQ12", 0);
+                    int32_t rate = (int32_t)jint(tv, "rateQ12", 0);
+                    int32_t cap  = (int32_t)jint(tv, "capQ12", -1);
+                    int clamp = jintb(tv, "clampToEnd", 0);
+                    int autoA = jintb(tv, "autoAdvance", 0);
+                    int dup = 0;
+                    for (int e = 0; e < p->semTimersN && !dup; e++) {
+                        const Sh1DmsSemTimer *t = &p->semTimers[e];
+                        if (t->step == step && t->fromQ12 == from &&
+                            t->rateQ12 == rate && t->capQ12 == cap &&
+                            t->clamp == clamp && t->autoAdv == autoA) dup = 1;
+                    }
+                    if (dup) continue;
+                    Sh1DmsSemTimer *t = &p->semTimers[p->semTimersN++];
+                    t->step = step;
+                    t->fromQ12 = from; t->rateQ12 = rate; t->capQ12 = cap;
+                    t->clamp = clamp;  t->autoAdv = autoA;
+                }
+                const JValue *fdJ = jarr(drv, "fades");
+                for (int i = 0; i < jcount(fdJ); i++) {
+                    const JValue *fv = jat(fdJ, i);
+                    if (!fv || fv->type != JV_OBJ) continue;
+                    if (p->semFadesN >= SH1_DMS_SEM_FADES) break;
+                    int step = jint(fv, "step", 0);
+                    int out = jintb(fv, "fadeOut", 0);
+                    double ts = jnum(fv, "fadeTimestepF", 1.0);
+                    int dup = 0;
+                    for (int e = 0; e < p->semFadesN && !dup; e++)
+                        if (p->semFades[e].step == step &&
+                            p->semFades[e].fadeOut == out &&
+                            p->semFades[e].timestepF == ts) dup = 1;
+                    if (dup) continue;
+                    Sh1DmsSemFade *f = &p->semFades[p->semFadesN++];
+                    f->step = step; f->fadeOut = out; f->timestepF = ts;
+                }
+                /* the int lists: unique-sorted (both overlays emit the
+                 * same values; the ORDER is irrelevant — a membership
+                 * test per step) */
+                const JValue *incJ = jarr(drv, "stepInc");
+                for (int i = 0; i < jcount(incJ); i++) {
+                    const JValue *ev = jat(incJ, i); int v = (ev && ev->type == JV_NUM) ? (int)ev->num : 0;
+                    int dup = 0;
+                    for (int e = 0; e < p->semStepIncN && !dup; e++)
+                        if (p->semStepInc[e] == v) dup = 1;
+                    if (!dup && p->semStepIncN < SH1_DMS_SEM_STEPS)
+                        p->semStepInc[p->semStepIncN++] = v;
+                }
+                const JValue *rstJ = jarr(drv, "stepReset");
+                for (int i = 0; i < jcount(rstJ); i++) {
+                    const JValue *ev = jat(rstJ, i); int v = (ev && ev->type == JV_NUM) ? (int)ev->num : 0;
+                    int dup = 0;
+                    for (int e = 0; e < p->semStepResetN && !dup; e++)
+                        if (p->semStepReset[e] == v) dup = 1;
+                    if (!dup && p->semStepResetN < SH1_DMS_SEM_STEPS)
+                        p->semStepReset[p->semStepResetN++] = v;
+                }
+                const JValue *crJ = jarr(drv, "crossfades");
+                for (int i = 0; i < jcount(crJ); i++) {
+                    const JValue *ev = jat(crJ, i); int v = (ev && ev->type == JV_NUM) ? (int)ev->num : 0;
+                    int dup = 0;
+                    for (int e = 0; e < p->semCrossN && !dup; e++)
+                        if (p->semCross[e] == v) dup = 1;
+                    if (!dup && p->semCrossN < SH1_DMS_SEM_STEPS)
+                        p->semCross[p->semCrossN++] = v;
+                }
+                /* the walk's step bound: the MAX step over EVERY row kind
+                 * (the msgs alone stop at the last message — the trailing
+                 * steps 13..24 run past it; the stepReset list is the real
+                 * END) */
+                p->semMaxStep = 0;
+                for (int i = 0; i < p->semMsgsN; i++)
+                    if (p->semMsgs[i].step > p->semMaxStep)
+                        p->semMaxStep = p->semMsgs[i].step;
+                for (int i = 0; i < p->semStatesN; i++)
+                    if (p->semStates[i].step > p->semMaxStep)
+                        p->semMaxStep = p->semStates[i].step;
+                for (int i = 0; i < p->semSpawnsN; i++)
+                    if (p->semSpawns[i].step > p->semMaxStep)
+                        p->semMaxStep = p->semSpawns[i].step;
+                for (int i = 0; i < p->semWaitsN; i++)
+                    if (p->semWaits[i].step > p->semMaxStep)
+                        p->semMaxStep = p->semWaits[i].step;
+                for (int i = 0; i < p->semSfxN; i++)
+                    if (p->semSfx[i].step > p->semMaxStep)
+                        p->semMaxStep = p->semSfx[i].step;
+                for (int i = 0; i < p->semTimersN; i++)
+                    if (p->semTimers[i].step > p->semMaxStep)
+                        p->semMaxStep = p->semTimers[i].step;
+                for (int i = 0; i < p->semFadesN; i++)
+                    if (p->semFades[i].step > p->semMaxStep)
+                        p->semMaxStep = p->semFades[i].step;
+                for (int i = 0; i < p->semStepIncN; i++)
+                    if (p->semStepInc[i] > p->semMaxStep)
+                        p->semMaxStep = p->semStepInc[i];
+                for (int i = 0; i < p->semStepResetN; i++)
+                    if (p->semStepReset[i] > p->semMaxStep)
+                        p->semMaxStep = p->semStepReset[i];
+                if (p->semMsgsN > 0 || p->semTimersN > 0 ||
+                    p->semStatesN > 0)
+                    printf("[cutscene] driver SEMANTICS armed (W122 walk: "
+                           "%d msgs, %d charaStates, %d timer steps, %d "
+                           "stepInc, %d waits, %d fades, %d spawns, %d "
+                           "sfxCalls, %d END markers)\n",
+                           p->semMsgsN, p->semStatesN, p->semTimersN,
+                           p->semStepIncN, p->semWaitsN, p->semFadesN,
+                           p->semSpawnsN, p->semSfxN, p->semStepResetN);
             } else {
                 free(rows);
                 free(anims);
@@ -1416,6 +1747,310 @@ static const struct {
 /* sh1_anm.c's NPC twin of the player status write (the unity build's
  * include order — sh1_dms.c precedes sh1_anm.c — needs the prototype) */
 extern void sh1_anm_npc_set_status(const char *charaName, int packedStatus);
+extern void sh1_anm_player_set_status(int packedStatus);
+/* W122-A4: the dialogue XA fire/stop (sh1_audio.c — the unity order puts
+ * sh1_audio.c before sh1_dms.c, so the externs resolve) */
+extern int  sh1_audio_dialogue_xa_fire(int sfxId);
+extern void sh1_audio_dialogue_xa_stop(void);
+
+/* ==================================================================== */
+/* W122-A4: THE DRIVER-SEMANTICS WALK — the engine's switch replay.       */
+/* One tick: the ENTRY one-shots (the charaStates/spawns/sfxCalls at the */
+/* step — the engine's stateStep==0 gate, model.h:146-150), the         */
+/* immediate fall-throughs (stepInc), then the per-tick gates in the     */
+/* engine's own case-body order (msg -> timer -> wait -> fade ->         */
+/* crossfade); whichever completes advances the step (ONE advance per    */
+/* tick + the fall-through chain — the engine can double-advance on     */
+/* exact-collision ticks; the single-advance form is the deterministic */
+/* observed law).                                                        */
+/* ==================================================================== */
+static const Sh1DmsSemMsg *sem_msg_at(const Sh1DmsPlayer *p, int step) {
+    for (int i = 0; i < p->semMsgsN; i++)
+        if (p->semMsgs[i].step == step) return &p->semMsgs[i];
+    return NULL;
+}
+static const Sh1DmsSemTimer *sem_timer_at(const Sh1DmsPlayer *p, int step) {
+    for (int i = 0; i < p->semTimersN; i++)
+        if (p->semTimers[i].step == step) return &p->semTimers[i];
+    return NULL;
+}
+static const Sh1DmsSemWait *sem_wait_at(const Sh1DmsPlayer *p, int step) {
+    for (int i = 0; i < p->semWaitsN; i++)
+        if (p->semWaits[i].step == step) return &p->semWaits[i];
+    return NULL;
+}
+static const Sh1DmsSemFade *sem_fade_at(const Sh1DmsPlayer *p, int step) {
+    for (int i = 0; i < p->semFadesN; i++)
+        if (p->semFades[i].step == step) return &p->semFades[i];
+    return NULL;
+}
+static int sem_in_list(const int *list, int n, int v) {
+    for (int i = 0; i < n; i++) if (list[i] == v) return 1;
+    return 0;
+}
+
+/* the step's one-shot rows — fired ONCE per step visit (the entered
+ * latch); the scrub-back re-arms (a replay re-fires, the PoC's viewer
+ * semantics — the engine is linear) */
+static void sem_enter_step(Sh1DmsPlayer *p) {
+    int step = p->semStep;
+    if (step < 0 || step >= SH1_DMS_SEM_STEPS) return;
+    if (p->semEntered[step]) return;
+    p->semEntered[step] = 1;
+    for (int i = 0; i < p->semStatesN; i++) {
+        const Sh1DmsSemState *s = &p->semStates[i];
+        if (s->step != step) continue;
+        /* the engine's write: Chara_AnimStateSet (chara_util.c:58-66) —
+         * the CONTROL state + model.stateStep = 0 (the one-shot gate).
+         * The PLAYER's anim status rides the timer-driven anims[] rows
+         * (the resolved statuses at the same wall moments — the old
+         * path's law); the NPC's rides the timer-driven NPC rows (the
+         * W119 conversions). The RAW control state does NOT index the
+         * npcAnimInfos rows directly (Lisa's 5/17/18 -> packed 3/29/31
+         * via her controller, lisa.c) — firing it raw would select the
+         * WRONG anim row, so the walk records the event only (the full
+         * npc-controller port is the W123 follow-up). */
+        printf("[cutscene] step %d: %s SetState %d (Chara_AnimStateSet, "
+               "chara_util.c:58-66 — the anim row via the controller)\n",
+               step, s->target, s->state);
+    }
+    for (int i = 0; i < p->semSpawnsN; i++) {
+        const Sh1DmsSemSpawn *s = &p->semSpawns[i];
+        if (s->step != step) continue;
+        printf("[cutscene] step %d: Chara_%s %s (the auto-actor's roster "
+               "covers the DMS names; the model swap needs the runtime "
+               "scene merge — the W123 follow-up)\n",
+               step, s->kind ? "Load" : "Spawn", s->chara);
+    }
+    for (int i = 0; i < p->semSfxN; i++) {
+        const Sh1DmsSemSfx *s = &p->semSfx[i];
+        if (s->step != step) continue;
+        printf("[cutscene] step %d: SD_Call(%d)\n", step, s->sfxId);
+        if (s->sfxId == 19) sh1_audio_dialogue_xa_stop();
+        else if (s->sfxId >= 4096) sh1_audio_dialogue_xa_fire(s->sfxId);
+    }
+}
+
+/* the END — the default clause (the stepReset markers + the past-the-
+ * last-step walk + the sfxCall-19 exit) */
+static void sem_end(Sh1DmsPlayer *p) {
+    if (p->ended) return;
+    p->ended = 1;
+    sh1_audio_dialogue_xa_stop();
+    printf("[cutscene] driver walk: the DEFAULT clause — the cutscene "
+           "END (step %d)\n", p->semStep);
+}
+
+static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
+    int guard = 0;
+    while (guard++ < 64) {
+        int step = p->semStep;
+        {
+            static int s_stepTraceOn = -1;
+            if (s_stepTraceOn < 0)
+                s_stepTraceOn = getenv("FOGPOC_STEPTRACE") ? 1 : 0;
+            if (s_stepTraceOn)
+                fprintf(stderr, "[steptrace] step=%d timer=%0.2f msgIdx=%d "
+                        "audioIdx=%d\n", step,
+                        (double)p->timerQ12 / 4096.0, p->semMsgIdx,
+                        p->semAudioIdx);
+        }
+        /* the terminal forms: the stepReset marker (SysWork_StateStep-
+         * Reset -> NO_VALUE -> default, game.h:506-514) or the walk
+         * past the last known step (the honest bound) */
+        if (step < 0 || step > p->semMaxStep ||
+            (p->semStepResetN > 0 &&
+             sem_in_list(p->semStepReset, p->semStepResetN, step))) {
+            sem_end(p);
+            return;
+        }
+        sem_enter_step(p);
+        /* the immediate fall-through (SysWork_StateStepIncrement(0) —
+         * the case ends with the increment; the NEXT case's body runs
+         * within the same tick) */
+        if (sem_in_list(p->semStepInc, p->semStepIncN, step)) {
+            p->semStep = step + 1;
+            continue;
+        }
+        /* the gates — the engine's case-body order                       */
+        /* (a) the MESSAGE (Event_DisplayMapMsgWithAudio — events_util.c:
+         * 564-576): the display blocks the step; each Finish fires the
+         * next audioCmd; SelectEntry0 advances */
+        const Sh1DmsSemMsg *m = sem_msg_at(p, step);
+        if (m && m->nPages > 0) {
+            if (p->semMsgIdx != m->msgIdx) {
+                /* the INIT — Gfx_MapMsg_Draw's first call returns Finish
+                 * (map_msg.c:96-120) -> the FIRST audioCmd fires         */
+                p->semMsgIdx = m->msgIdx;
+                sh1_mapmsg_start(&p->msg, m->pages[0]);
+                if (m->nPages > 1) {
+                    /* the V54 chain — the successor pages as a POINTER
+                     * list (the pages are 2-D storage, NOT a pointer
+                     * array: marshal them) */
+                    const char *chain[SH1_DMS_SEM_PAGES - 1];
+                    for (int g = 1; g < m->nPages; g++)
+                        chain[g - 1] = m->pages[g];
+                    sh1_mapmsg_set_chain(&p->msg, chain, m->nPages - 1);
+                }
+                if (m->nAudio > 0 && p->semAudioIdx < m->nAudio) {
+                    sh1_audio_dialogue_xa_fire(m->audioCmds[p->semAudioIdx++]);
+                }
+                printf("[cutscene] msg %d starts at step %d (%d page(s), "
+                       "%d line(s) left)\n", m->msgIdx, step, m->nPages,
+                       m->nAudio - (p->semAudioIdx - 1 > 0 ?
+                                   p->semAudioIdx - 1 : 0));
+                return;   /* the engine's init tick displays nothing else
+                           * (the same-tick start+tick lead — A2-F5) */
+            }
+            int prevChain = p->msg.chainIdx;
+            int fin = sh1_mapmsg_tick(&p->msg, dt);
+            if (p->msg.chainIdx > prevChain) {
+                /* a PAGE advanced (map_msg.c:229-283): SD_Call(19) stops
+                 * the line + the Finish return fires the NEXT audioCmd   */
+                sh1_audio_dialogue_xa_stop();
+                if (m->nAudio > 0 && p->semAudioIdx < m->nAudio) {
+                    sh1_audio_dialogue_xa_fire(m->audioCmds[p->semAudioIdx++]);
+                }
+            }
+            if (fin) {
+                /* SelectEntry0 — the message ENDS; the step advances    */
+                sh1_audio_dialogue_xa_stop();
+                p->semMsgIdx = -1;
+                p->semStep = step + 1;
+                p->semWaitAcc = p->semFadeAcc = p->semHoldAcc = 0.0;
+                continue;
+            }
+            /* the message still displaying: the step HOLDS (the case's
+             * other gates run concurrently in the engine — the timer
+             * advances WITH the message; the WAIT can also fire)        */
+        }
+        /* (b) the TIMER (Event_CutsceneTimerAdvance — the VERBATIM law,
+         * Event_CutsceneTimerAdvance.h:17-43) */
+        const Sh1DmsSemTimer *t = sem_timer_at(p, step);
+        if (t) {
+            if (getenv("FOGPOC_TIMDBG"))
+                fprintf(stderr, "[timdbg] step %d: timer %0.2f row(from %d "
+                        "rate %d cap %d clamp %d auto %d)\n", step,
+                        (double)p->timerQ12 / 4096.0, t->fromQ12,
+                        t->rateQ12, t->capQ12, t->clamp, t->autoAdv);
+            if (p->timerQ12 < t->fromQ12) {
+                p->timerQ12 = t->fromQ12;   /* the clamp-up: no advance  */
+            } else {
+                p->timerQ12 += DMS_Q12_MULT_PRECISE(DMS_DT_Q12(dt),
+                                                    t->rateQ12);
+                if (p->timerQ12 > t->capQ12) {
+                    if (t->clamp) p->timerQ12 = t->capQ12;
+                    if (t->autoAdv) {
+                        p->semStep = step + 1;
+                        p->semWaitAcc = p->semFadeAcc = p->semHoldAcc = 0.0;
+                        continue;
+                    }
+                }
+            }
+        }
+        /* (b2) the CAPPED-NON-AUTO TIMER fallback — the engine's own
+         * await-anim gates (Event_CharaAnimPlayToEnd — events_util.c:
+         * 110-128: the step advances when the chara's anim playback
+         * reaches End; LAST3's case 10/13 form: PlayToEnd + a non-auto
+         * timer row): the extraction does not yet carry the await-anim
+         * rows (the W123 follow-up). When the ONLY gate at the step is a
+         * non-auto timer row that has CAPPED (timer == cap, held) and no
+         * message/wait/fade can still fire, advance after the nominal
+         * hold — the walk never stalls. */
+        if (t && !t->autoAdv && p->timerQ12 >= t->capQ12) {
+            int otherGate = 0;
+            if (sem_msg_at(p, step) || sem_wait_at(p, step) ||
+                sem_fade_at(p, step))
+                otherGate = 1;
+            if (!otherGate) {
+                p->semHoldAcc += dt;
+                if (p->semHoldAcc >= 1.0) {
+                    p->semHoldAcc = 0.0;
+                    p->semStep = step + 1;
+                    continue;
+                }
+            }
+        }
+        /* (c) the WAIT (Event_WaitTimer — events_util.c:87-95: the
+         * accumulator + the strict > test; incSubStep=FALSE advances the
+         * MAIN step) */
+        const Sh1DmsSemWait *w = sem_wait_at(p, step);
+        if (w) {
+            p->semWaitAcc += dt;
+            if (p->semWaitAcc > w->seconds) {
+                p->semStep = step + 1;
+                p->semWaitAcc = 0.0; p->semFadeAcc = p->semHoldAcc = 0.0;
+                continue;
+            }
+        }
+        /* (d) the FADE (Event_ScreenFadeCmd — events_util.c:215-291: the
+         * Wait branch advances the MAIN step at the fade's completion;
+         * the fadeTimestep is the fade's own duration — the Q12(0.0)
+         * form is instant) */
+        const Sh1DmsSemFade *f = sem_fade_at(p, step);
+        if (f) {
+            p->semFadeAcc += dt;
+            if (p->semFadeAcc >= f->timestepF) {
+                p->semStep = step + 1;
+                p->semWaitAcc = 0.0; p->semFadeAcc = p->semHoldAcc = 0.0;
+                continue;
+            }
+        }
+        /* (e) the CROSSFADE (Bgm_CrossfadeToTrack — bgm_utils.c:24-58:
+         * the sub-machine's case 3 advances the MAIN step; the practical
+         * duration is the crossfade — the documented approximation) */
+        if (sem_in_list(p->semCross, p->semCrossN, step)) {
+            p->semCrossAcc += dt;
+            if (p->semCrossAcc >= 1.0) {
+                p->semStep = step + 1;
+                p->semWaitAcc = p->semFadeAcc = p->semCrossAcc = p->semHoldAcc = 0.0;
+                continue;
+            }
+        }
+        /* (f) the ROWLESS step — no gate of any extracted kind: the
+         * engine's own bespoke condition (CAFE's case 12 `if (timer ==
+         * Q12(48.0f) && D_800DE251 == 2) StateStepSet(0, 13)` — a
+         * conditional jump on an UN-EXTRACTED flag) advances it; the
+         * extraction carries no row for it (the W123 follow-up: the
+         * conditional-set + the shared-body row attribution — the CAFE
+         * 11/12/13 shared timer row currently attributes to 13 only).
+         * The documented fallback: a nominal 1.0 s hold then the
+         * advance — the walk never stalls (the old form held forever:
+         * CAFE/LAST3's rowsless steps froze the timeline and the XA
+         * rows past them never fired). */
+        {
+            int anyRow = 0;
+            for (int i = 0; i < p->semMsgsN && !anyRow; i++)
+                if (p->semMsgs[i].step == step) anyRow = 1;
+            for (int i = 0; i < p->semTimersN && !anyRow; i++)
+                if (p->semTimers[i].step == step) anyRow = 1;
+            for (int i = 0; i < p->semWaitsN && !anyRow; i++)
+                if (p->semWaits[i].step == step) anyRow = 1;
+            for (int i = 0; i < p->semFadesN && !anyRow; i++)
+                if (p->semFades[i].step == step) anyRow = 1;
+            for (int i = 0; i < p->semStatesN && !anyRow; i++)
+                if (p->semStates[i].step == step) anyRow = 1;
+            for (int i = 0; i < p->semSpawnsN && !anyRow; i++)
+                if (p->semSpawns[i].step == step) anyRow = 1;
+            for (int i = 0; i < p->semSfxN && !anyRow; i++)
+                if (p->semSfx[i].step == step) anyRow = 1;
+            if (!anyRow && !sem_in_list(p->semCross, p->semCrossN, step)) {
+                p->semHoldAcc += dt;
+                if (p->semHoldAcc >= 1.0) {
+                    p->semHoldAcc = 0.0;
+                    p->semStep = step + 1;
+                    continue;
+                }
+            }
+        }
+        /* no gate completed this tick — the step HOLDS (the engine's
+         * steady state: the case runs its per-tick effects)            */
+        return;
+    }
+    /* the guard: a >64-step chain in one tick (a hostile embed) — treat
+     * as the end (the honest bound) */
+    sem_end(p);
+}
 
 /* one game tick (dt seconds — 1/30 in lockstep; 0 = hold, the paused/scrub
  * path): the engine's own accumulation + the MIN(timer, end) clamp. */
@@ -1448,7 +2083,25 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
     int32_t rate = p->rateQ12, cap = end;
     int32_t dEnd = end;    /* the END the `ended` flag keys on          */
     int      tabWalk = 0;   /* the W101 table schedule owns the timer */
-    if (p->driver) {
+    /* W122-A4: THE DRIVER-SEMANTICS WALK — when the embed carries the
+     * W122 fields (msgs/charaStates/timerSteps/...), the walk OWNS the
+     * step machine + the timer + the `ended` flag (the engine's own
+     * switch replay, message-gated — the audioCmds dialogue fires on each
+     * message Finish). The anim-status rows (the map-ANM writes — the
+     * timer-driven anims[] + the NPC rows) keep firing below UNCHANGED
+     * (their own timer-driven law: the statuses resolve at the same wall
+     * moments the walk's timer law reaches). The old timer-row walks
+     * (the compiled driver / the GLB rows / the generated tables) stand
+     * down — they are the no-semantics fallback. */
+    int semWalk = (p->semMsgsN > 0 || p->semTimersN > 0 ||
+                   p->semStatesN > 0);
+    if (semWalk) {
+        sh1_dms_sem_walk(p, dt);
+        /* the DMS-timeline hard clamp (the totalFrames-1 law) still
+         * applies — the engine's own final-index bound              */
+        if (p->timerQ12 > end) p->timerQ12 = end;
+        if (p->timerQ12 < 0) p->timerQ12 = 0;
+    } else if (p->driver) {
         /* W96/B3-F2: the ported event-step rate schedule — the driver's
          * own PER-STEP law (map0_s00_2.c:142 `MIN(timer + dt*Q12(10.0),
          * Q12(22.0))`, :154 cap 26.0, :162-177 cap 72.0): the row is
@@ -1517,8 +2170,10 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
     }
     /* W101: the runtime rate ladder's SCALE on the active law (the old
      * rateQ12 ladder write was a silent no-op under any attached driver
-     * or table — the row rate overrode it every tick; A1-F3/A2-F3) */
-    if (!tabWalk) {
+     * or table — the row rate overrode it every tick; A1-F3/A2-F3).
+     * W122-A4: under the semantics walk the timer advanced INSIDE the
+     * walk (the per-step verbatim law) — this block stands down. */
+    if (!tabWalk && !semWalk) {
         rate = DMS_Q12_MULT_PRECISE(rate, p->rateScaleQ12);
         p->timerQ12 += DMS_Q12_MULT_PRECISE(dtQ12, rate);
         if (p->timerQ12 >= cap) p->timerQ12 = cap;
@@ -1569,8 +2224,11 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
      * timer law above is UNCHANGED by it (the engine's states 7-10 all
      * run the same MIN(timer + dt*4, 72) line — the rate rows are the
      * exact timer law; the sub-machine only gates the terminal
-     * release + the message windows). dt > 0 (checked at entry). */
-    if (p->driver && p->driver->msgState7) {
+     * release + the message windows). dt > 0 (checked at entry).
+     * W122-A4: under the semantics walk the sub-machine STANDS DOWN —
+     * the walk replays the same message-gated states from the embed's
+     * own rows (the no-semantics fallback keeps this compiled form). */
+    if (!semWalk && p->driver && p->driver->msgState7) {
         const Sh1DmsDriver *dr = p->driver;
         if (getenv("FOGPOC_CUTTRACE"))
             fprintf(stderr, "[cuttrace] t=%0.3f timer=%0.2f phase=%d wait=%0.2f "
@@ -1668,8 +2326,13 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
         }
     } else {
         /* the no-sub-machine drivers (and the single-rate fallback):
-         * the W98/B3-F1 law — `ended` at the driver's final cap */
-        if (p->timerQ12 >= dEnd) p->ended = 1;
+         * the W98/B3-F1 law — `ended` at the driver's final cap.
+         * W122-A4: under the semantics walk the END is the WALK's own
+         * (the default clause at the stepReset marker) — this old
+         * timer-cap latch fired at the DMS-timeline end (157) while the
+         * message-gated steps were still running, suppressing the walk's
+         * own sem_end latch/print. */
+        if (!semWalk && p->timerQ12 >= dEnd) p->ended = 1;
     }
 }
 
