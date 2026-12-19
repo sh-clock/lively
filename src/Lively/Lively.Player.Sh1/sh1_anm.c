@@ -1088,6 +1088,16 @@ static const struct { const char *chara; const char *stem; } ANM_CHARA_STEMS[] =
  * unreachable (HALLWAY.DMS's ALES was silently skipped). Returns NULL
  * when the DMS name has no map entry or the chara has no staged stem
  * (the light/helper names, the unripped charas — Lisa, Cybil...). */
+/* W123/E1: the DMS roster name -> the CHARA name (the mixed-case form
+ * the AnmChara registry keys on) — the walk's charaStates resolution
+ * (target NPCn -> roster[1+n] -> this -> the npc-state map). */
+const char *sh1_anm_dms_chara_name(const char *dmsName) {
+    for (int t = 0; ANM_DMS_NAMES[t].dms; t++)
+        if (!strncmp(dmsName, ANM_DMS_NAMES[t].dms, 4))
+            return ANM_DMS_NAMES[t].chara;
+    return NULL;
+}
+
 const char *sh1_anm_dms_glb_stem(const char *dmsName) {
     for (int t = 0; ANM_DMS_NAMES[t].dms; t++)
         if (!strncmp(dmsName, ANM_DMS_NAMES[t].dms, 4))

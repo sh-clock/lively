@@ -307,7 +307,7 @@ void sh1_cutscene_audio_rearm(const char *dmsPath) {
         return;
     }
     const JValue *aud = sh1_audio_node(g.json);
-    int armed = sh1_audio_cutscene_arm(aud, dmsPath);
+    int armed = sh1_audio_cutscene_arm(aud, g.json, dmsPath);
     glb_close(&g);
     if (armed)
         printf("[audio] cutscene program re-armed: %s (the replay's own "
@@ -544,7 +544,7 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
         Glb g;
         if (glb_open(&g, g_audioRoomGlb)) {
             const JValue *aud = sh1_audio_node(g.json);
-            int armed = sh1_audio_cutscene_arm(aud, dmsPath);
+            int armed = sh1_audio_cutscene_arm(aud, g.json, dmsPath);
             glb_close(&g);
             if (armed)
                 printf("[audio] cutscene program armed: %s "
