@@ -1839,7 +1839,8 @@ void sh1_audio_cutscene_xa_resolve(void) {
                    g_csXa[i].sfxId, g_csXa[i].at);
 }
 
-int sh1_audio_cutscene_arm(const JValue *aud, const char *csName) {
+int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
+                            const char *csName) {
     if (g_disabled || !aud || aud->type != JV_OBJ) return 0;
     const JValue *cs = jget(aud, "cutscenes");
     if (!cs || cs->type != JV_OBJ) return 0;
@@ -1932,6 +1933,99 @@ int sh1_audio_cutscene_arm(const JValue *aud, const char *csName) {
     sh1_bgm_parse(node);
     sh1_bgm_start();
     g_csBgm = sh1_bgm_playing() != 0;
+    /* W123 (THE DOUBLE-FIRE LAW): the driver's SD_Call XA sites have
+     * ONE authority — the W122 driver-semantics walk (sh1_dms.c's
+     * sem walk: msgs[].audioCmds fire on each message Finish +
+     * sfxCalls[] at their steps).  These W110 events[] rows are the
+     * SAME sites' flat-timer approximation (the ripper's
+     * gen_cutscene_audio.py driver sweep extracts them from the same
+     * decomp driver functions the walk replays).  Arming BOTH
+     * double-fires every covered line — two pool voices carrying the
+     * same payload sum to 2x the waveform and saturate the DAC
+     * (measured live: NURSE1's 4664 fired via the walk AND its
+     * events[] row at t=97 — the mix clipped +-32768 for 201 samples
+     * over t=37..41, the owner's "heavily distorted voices").  A row
+     * whose sfxId the walk covers (msgs[].audioCmds or sfxCalls[])
+     * is the same site's duplicate — suppressed.  An UNCOVERED row
+     * (a follow-on map-event fn's site, outside the driver corpus)
+     * keeps firing — the walk does not replay those functions.  A
+     * pre-W122 embed without semantics keeps every row (back-compat).*/
+    int semCov[SH1_AUDIO_MAX_XA];   /* the walk's covered sfxIds      */
+    int semCovN = 0;
+    if (rootJson && rootJson->type == JV_OBJ) {
+        const JValue *scenes = jarr(rootJson, "scenes");
+        const JValue *sceneDef = jat(scenes, jint(rootJson, "scene", 0));
+        const JValue *ex = sceneDef ? jget(sceneDef, "extras") : NULL;
+        const JValue *sh = ex ? jget(ex, "SH1X") : NULL;
+        const JValue *csTree = sh ? jget(sh, "cutscenes") : NULL;
+        const JValue *dnode = NULL;
+        if (csTree && csTree->type == JV_OBJ) {
+            dnode = jget(csTree, want);           /* the exact key */
+            if (!dnode && want[0]) {              /* the @-suffix twin */
+                for (int k = 0; k < csTree->count && !dnode; k++) {
+                    const JValue *kv = csTree->items[k];
+                    if (kv && kv->type == JV_OBJ && kv->key && kv->key[0]
+                        && !strncmp(kv->key, want, strlen(want))
+                        && kv->key[strlen(want)] == '@')
+                        dnode = kv;
+                }
+            }
+        }
+        const JValue *drv = dnode ? jget(dnode, "driver") : NULL;
+        if (drv && drv->type == JV_OBJ) {
+            /* W123-b: THE WALK-ARMED GATE — the suppression is lawful
+             * ONLY when the walk ACTUALLY arms for this cutscene.
+             * sh1_dms_glb_tab_load REFUSES the driver block when its
+             * rows[] is empty (the not-yet-extracted files:
+             * HIDDEN1/KITCHEN1/LAST12 — the same refusal law the
+             * compiled fallback names) — a refused block leaves the
+             * legacy rows the ONLY firing surface (KITCHEN1's 4731:
+             * the arm-only suppression would have deleted the line
+             * outright — the missing-dialogue family). The walk arms
+             * iff rows[] is in [1,1024] AND any of msgs/timerSteps/
+             * charaStates is present (the sem-armed condition,
+             * sh1_dms.c: the `semMsgsN>0 || semTimersN>0 ||
+             * semStatesN>0` law). */
+            int nRows = jcount(jarr(drv, "rows"));
+            int semAny = jcount(jarr(drv, "msgs")) > 0 ||
+                         jcount(jarr(drv, "timerSteps")) > 0 ||
+                         jcount(jarr(drv, "charaStates")) > 0;
+            int walkArmed = (nRows >= 1 && nRows <= 1024) && semAny;
+            if (!walkArmed) {
+                /* the walk stands down — collect NOTHING; the legacy
+                 * rows keep firing (KITCHEN1's 4731 rides the events[]
+                 * row alone) */
+                drv = NULL;
+            }
+        }
+        if (drv && drv->type == JV_OBJ) {
+            const JValue *msgsJ = jarr(drv, "msgs");
+            for (int i = 0; i < jcount(msgsJ); i++) {
+                const JValue *mv = jat(msgsJ, i);
+                const JValue *cmds = jarr(mv, "audioCmds");
+                for (int c = 0; c < jcount(cmds); c++) {
+                    /* the audioCmds elements are raw u16 numbers — the
+                     * same accessor law sh1_dms.c's sem parse uses */
+                    const JValue *e = jat(cmds, c);
+                    int id = (e && e->type == JV_NUM) ? (int)e->num : 0;
+                    if (id <= 0 || semCovN >= SH1_AUDIO_MAX_XA) continue;
+                    int dup = 0;
+                    for (int t = 0; t < semCovN; t++)
+                        if (semCov[t] == id) dup = 1;
+                    if (!dup) semCov[semCovN++] = id;
+                }
+            }
+            const JValue *sfJ = jarr(drv, "sfxCalls");
+            for (int i = 0; i < jcount(sfJ); i++) {
+                int id = jint(jat(sfJ, i), "sfxId", 0);
+                if (id <= 0 || semCovN >= SH1_AUDIO_MAX_XA) continue;
+                int dup = 0;
+                for (int t = 0; t < semCovN; t++)
+                    if (semCov[t] == id) dup = 1;
+                if (!dup) semCov[semCovN++] = id;
+            }
+        }
+    }
     /* W110: the XA VOICELINE events (the ripper's data-only rows — the
      * driver's own SD_Call(Sfx_XaAudio*) sites with their DMS-timeline
      * `at` times): {kind:"xa", at, sfxId}.  The payload rides in the
@@ -1947,9 +2041,19 @@ int sh1_audio_cutscene_arm(const JValue *aud, const char *csName) {
             if (!ev || ev->type != JV_OBJ) continue;
             const char *kind = jstr(ev, "kind", "");
             if (!kind || strcmp(kind, "xa")) continue;
+            int id = jint(ev, "sfxId", 0);
+            int covered = 0;
+            for (int t = 0; t < semCovN; t++)
+                if (semCov[t] == id) covered = 1;
+            if (covered) {
+                printf("[audio] cutscene XA row sfxId %d suppressed (the "
+                       "W122 walk fires it — the driver's own site, not "
+                       "double-fired)\n", id);
+                continue;
+            }
             Sh1CsXaRow *r = &g_csXa[g_csXaCount++];
             r->at = jnum(ev, "at", 0.0);
-            r->sfxId = jint(ev, "sfxId", 0);
+            r->sfxId = id;
             r->voiceIdx = -1;
             r->fired = 0;
         }

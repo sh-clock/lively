@@ -698,6 +698,8 @@ static int dms_character_transform_get(int32_t posQ12[3], int32_t rotQ12[3],
  * table row types Sh1DmsTabRow/Sh1DmsTabAnim); the table's own W101/W102
  * documentation block sits at its original site further below. */
 #include "sh1_dms_dr_tab.h"
+/* W123/E1: the generated NPC SetState->anim map (gen_npc_state_map.py) */
+#include "sh1_npc_state_map.h"
 
 /* W96: forward — the driver script type (defined below, after the
  * player; the player carries a const pointer to it) */
@@ -1747,6 +1749,7 @@ static const struct {
 /* sh1_anm.c's NPC twin of the player status write (the unity build's
  * include order — sh1_dms.c precedes sh1_anm.c — needs the prototype) */
 extern void sh1_anm_npc_set_status(const char *charaName, int packedStatus);
+extern const char *sh1_anm_dms_chara_name(const char *dmsName);
 extern void sh1_anm_player_set_status(int packedStatus);
 /* W122-A4: the dialogue XA fire/stop (sh1_audio.c — the unity order puts
  * sh1_audio.c before sh1_dms.c, so the externs resolve) */
@@ -1804,15 +1807,67 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
          * the CONTROL state + model.stateStep = 0 (the one-shot gate).
          * The PLAYER's anim status rides the timer-driven anims[] rows
          * (the resolved statuses at the same wall moments — the old
-         * path's law); the NPC's rides the timer-driven NPC rows (the
-         * W119 conversions). The RAW control state does NOT index the
-         * npcAnimInfos rows directly (Lisa's 5/17/18 -> packed 3/29/31
-         * via her controller, lisa.c) — firing it raw would select the
-         * WRONG anim row, so the walk records the event only (the full
-         * npc-controller port is the W123 follow-up). */
-        printf("[cutscene] step %d: %s SetState %d (Chara_AnimStateSet, "
-               "chara_util.c:58-66 — the anim row via the controller)\n",
-               step, s->target, s->state);
+         * path's law). The NPC's is the W123/E1 PORT: the target NPCn
+         * resolves to the DMS roster's own NON-PLAYER actor (the
+         * auto-actor's own order law), the roster name to the chara
+         * name (ANM_DMS_NAMES), the chara's OWN controller maps the
+         * control state to the anim (k_npcStateMap — the decomp sweep:
+         * Lisa 5/17/18 -> 3/29/31 via lisa.c, BloodyLisa 6 -> 2...) —
+         * the packed ANIM_STATUS write (M*2+active, anim.h:50-51)
+         * through sh1_anm_npc_set_status (the same surface the W119
+         * tables drove, now data-driven for EVERY staged NPC). A chara
+         * without a map row (the enemy controllers' control-fn tables —
+         * air_screamer/ghost_doctor/...) stays the honest print-only
+         * no-map (the wave-2 follow-up). */
+        if (strncmp(s->target, "NPC", 3) == 0) {
+            int slot = atoi(s->target + 3);
+            char roster[17][5];
+            int n = sh1_dms_chara_roster(p, roster, 16);
+            /* the roster's OWN order is the DMS file's entry order — the
+             * PLAYER's entry (the HERO row, ANM_DMS_NAMES' "Harry") can
+             * sit anywhere in it; NPC_CHARA(n) is the n-th NON-player
+             * actor (the engine's own chara slots: the player is chara 0
+             * and the DMS roster's other entries fill the NPC slots in
+             * order — the auto-actor's own load order). */
+            const char *charaName = NULL;
+            int npcSeen = -1;
+            for (int r = 0; r < n && npcSeen < slot; r++) {
+                const char *c = sh1_anm_dms_chara_name(roster[r]);
+                if (!c || strcmp(c, "Harry") == 0)
+                    continue;         /* the player's own entry */
+                npcSeen++;
+                if (npcSeen == slot)
+                    charaName = c;
+            }
+            int mapped = -1;
+            const char *cite = NULL;
+            if (charaName)
+                for (int t = 0; t < K_NPC_STATE_MAP_N; t++)
+                    if (!strcmp(k_npcStateMap[t].chara, charaName) &&
+                        k_npcStateMap[t].control == s->state) {
+                        mapped = k_npcStateMap[t].status;
+                        cite = k_npcStateMap[t].cite;
+                        break;
+                    }
+            printf("[cutscene] step %d: %s SetState %d (Chara_AnimStateSet,"
+                   " chara_util.c:58-66 — %s%s%s)\n", step, s->target,
+                   s->state,
+                   mapped >= 0 ? "the controller map fires below [" :
+                   (charaName ? "NO controller map row (the honest "
+                    "no-map — the enemy controllers' law is the wave-2 "
+                    "follow-up)" : "the NPC slot has no staged actor"),
+                   cite ? cite : "", mapped >= 0 ? "]" : "");
+            if (mapped >= 0)
+                sh1_anm_npc_set_status(charaName, mapped);
+            else if (charaName)
+                fprintf(stderr, "[cutscene] step %d: %s (%s) SetState %d: "
+                        "no k_npcStateMap row — the print-only law\n",
+                        step, s->target, charaName, s->state);
+        } else {
+            printf("[cutscene] step %d: %s SetState %d (Chara_AnimStateSet,"
+                   " chara_util.c:58-66 — the anim row via the controller)\n",
+                   step, s->target, s->state);
+        }
     }
     for (int i = 0; i < p->semSpawnsN; i++) {
         const Sh1DmsSemSpawn *s = &p->semSpawns[i];
@@ -2097,9 +2152,16 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
                    p->semStatesN > 0);
     if (semWalk) {
         sh1_dms_sem_walk(p, dt);
-        /* the DMS-timeline hard clamp (the totalFrames-1 law) still
-         * applies — the engine's own final-index bound              */
-        if (p->timerQ12 > end) p->timerQ12 = end;
+        /* W123/E1-b: NO totalFrames clamp under the semantics walk —
+         * the engine's timer law (Event_CutsceneTimerAdvance.h) has NO
+         * DMS-length bound: the driver's own (startTime, endTime) rows
+         * own the timeline and the DMS camera playback is INDEPENDENT
+         * (a short-camera DMS — PARK's 19 frames vs its driver's 100+
+         * timer units — must not kill the walk: the W122 form clamped
+         * the timer at totalFrames-1 and the walk never left step 0,
+         * the charaStates/sfxCalls at the later steps never fired).
+         * The walk's own timerSteps + the stepReset END own the bound;
+         * the negative clamp stands. */
         if (p->timerQ12 < 0) p->timerQ12 = 0;
     } else if (p->driver) {
         /* W96/B3-F2: the ported event-step rate schedule — the driver's
@@ -2187,8 +2249,14 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
      * — Model_AnimStatusSet's own one-shot stateStep==0 guard, model.h:
      * 146-150). A backward timer (the viewer's scrub) re-arms the
      * latch so a replay re-fires the earlier row (the engine is linear
-     * — no scrub; the PoC viewer's documented semantics). */
-    {
+     * — no scrub; the PoC viewer's documented semantics).
+     * W123/E1: under the semantics walk this table STANDS DOWN — the
+     * walk fires the charaStates through the controller map (the SAME
+     * statuses, the same one-shot law); both firing would double-write
+     * the same status (harmless today, but the walk is the sole
+     * authority — the same law as the audio's double-fire fix). The
+     * table remains the NO-SEMANTICS fallback (the pre-W122 embeds). */
+    if (!semWalk) {
         char base[64];
         dms_base_name(p->dms.path, base, sizeof(base));
         const Sh1DmsNpcSetState *npcRows = NULL;
