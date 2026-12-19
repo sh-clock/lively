@@ -704,6 +704,13 @@ typedef struct {
     int envIsDark;                  /* idx1 Spot && idx0 != idx1: the game's
                                      * dark-room flashlight-ON signature    */
     char envSrc[80];
+    /* W119: the RAW overlay name (env.overlay, e.g. "MAP7_S01") — the
+     * boot-time PLAYER map-ANM load derives the map's default ANM
+     * from it (GameFs_PlayerMapAnimLoad, player_control.c:8290-8304:
+     * the map ANM is read into FS_BUFFER_4 at EVERY map boot BEFORE
+     * any cutscene — the cutscene's HBM7_SLS-style partial overwrite
+     * lands on it; empty = no overlay field). */
+    char envOverlay[40];
     TvPaint tvp;                     /* v36: the tvPaint EXTRAs (map4_s03)  */
     /* v37: SH1X.waterFloor — the ROOM's first fullPage texture slot's CLUT
      * row 0 (16 entries, raw 15-bit). V44 (the VIN water-CLUT research):
@@ -902,15 +909,32 @@ static void sh_watertex_default(void) {
 }
 
 /* standard base64 decode (RFC 4648) — the waterTex EXTRAs carry the
- * 8192-byte 4bpp sheet base64-encoded (the compact verbatim form). */
+ * 8192-byte 4bpp sheet base64-encoded (the compact verbatim form).
+ * W111 (perf): the per-char 64-way LINEAR alphabet scan (the GLBs carry
+ * megabytes of rawTex/audio/ANM base64 per boot, ~64 compares/input char
+ * — the #1 self-time entry of the profile) is replaced by a 256-entry
+ * reverse LUT built ONCE from the same alphabet table. The mapping
+ * char->value is identical by construction (the alphabet's 64 chars are
+ * unique; every other char — including 'A'..'Z' vs 'a'..'z' case look-
+ * alikes and every byte >= 0x80 — maps to -1 = "skip", exactly the old
+ * scan's miss), so the emitted bytes are bit-identical for every input
+ * (the '= break', the group emission, the outMax bound checks and the
+ * 2/3-char tails are the original code, untouched). */
 static int sh_b64_decode(const char *s, unsigned char *out, int outMax) {
     static const char tbl[64] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static signed char lut[256];
+    static int lutInit = 0;
+    if (!lutInit) {
+        memset(lut, -1, sizeof(lut));
+        for (int k = 0; k < 64; k++)
+            lut[(unsigned char)tbl[k]] = (signed char)k;
+        lutInit = 1;
+    }
     int vals[4], nv = 0, n = 0;
     for (const char *p = s; *p; p++) {
         if (*p == '=') break;      /* padding: the pending vals process below */
-        int v = -1;
-        for (int k = 0; k < 64; k++) if (tbl[k] == *p) { v = k; break; }
+        int v = lut[(unsigned char)*p];
         if (v < 0) continue;          /* whitespace/unknown skipped        */
         vals[nv++] = v;
         if (nv == 4) {
@@ -1153,6 +1177,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
              * their verbatim s_MapOverlayHdr_5C init (sh1_fire.c). */
             {
                 const char *ov = jstr(envarr, "overlay", "");
+                snprintf(sx->envOverlay, sizeof(sx->envOverlay), "%s", ov);
                 sx->fireOverlay = !strcmp(ov, "MAP1_S05") ? 0 :
                                   !strcmp(ov, "MAP3_S05") ? 1 :
                                   !strcmp(ov, "MAP4_S01") ? 2 : -1;
@@ -1812,6 +1837,13 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                     w->y = (int)(jnum(s, "y", w->y / 4096.0) * 4096.0);
                     w->z = (int)(jnum(s, "z", w->z / 4096.0) * 4096.0);
                     w->len = (int)(jnum(s, "len", w->len / 4096.0) * 4096.0);
+                    /* W119 (the A5/B-B9 class): an authored 0 len reaches
+                     * sh_rng_next() % wfSeg[i].len at sh1_tvnoise.c:338
+                     * (the water.c:31 'Rng_Rand16() % field_28[i]' port —
+                     * the engine's field_28 is never 0 in real data) ->
+                     * SIGFPE, the whole-app crash. The same clamp class
+                     * as tileLen below and wfSegCount at the count. */
+                    if (w->len < 1) w->len = 1;
                     w->horiz = jintb(s, "horizontal", w->horiz);
                     w->heading = (int)(jnum(s, "heading",
                                             w->heading * 360.0 / 4096.0)

@@ -59,6 +59,11 @@
 
 #include "sh1_glyph.h"
 
+/* W117: the booted-GLB dir accessor (sh1_main.c — the same extern the
+ * audio corpus scan rides, sh1_audio.c:425).  NULL means the CWD (the
+ * bare-filename boot: the dir part of "ER04FD.glb" is "."). */
+extern const char *sh1_main_glb_dir(void);
+
 /* ==================================================================== */
 /* THE PORTED ENGINE TABLES                                              */
 /* ==================================================================== */
@@ -164,6 +169,53 @@ static uint8_t *glyph_read_file(const char *path, long *lenOut) {
 }
 
 /* ==================================================================== */
+/* W117: the FONT16.TIM PATH LAW — the rip-dir probe order.               */
+/*                                                                        */
+/* THE BUG (the owner's log): "glyph16 input/anim/FONT16.TIM: cannot read  */
+/* file" printed 3x before the load succeeds — sh1_main.c's probe loop   */
+/* (:490-506) probed the PoC-repo layouts (input/anim, input, .) before   */
+/* the booted-GLB dir, so a RIP-layout boot (the GLB beside glbs_chara/, */
+/* the TIM assets under <glbdir>/TIM/) logged 3 failures before the      */
+/* 4th probe hit.  THE LAW (the disc layout, file_table.USA.inc:8):       */
+/* FONT16.TIM is 1ST/FONT16.TIM — the ripper's TIM staging carries it as  */
+/* <glbdir>/TIM/FONT16.TIM (the rip's own TIM/ dir law) or beside the    */
+/* GLB itself.  THE FIX: the loader resolves the path INTERNALLY — the    */
+/* rip-dir law FIRST (the booted GLB's TIM/, the GLB's own dir, the       */
+/* 1ST/ disc law, the CWD-relative rip staging), the caller's own path    */
+/* and the legacy PoC-repo layouts last — so ONE call resolves and ONE    */
+/* clean line prints.  The failure line is latched once per process      */
+/* (the sh1_main loop may call up to 4x; the owner's log counted 3).     */
+/* ==================================================================== */
+static int glyph_tim_find(const char *given, char *out, size_t outSz) {
+    /* the booted GLB dir — "." (the CWD) when the accessor says NULL    */
+    const char *glbDir = sh1_main_glb_dir();
+    if (!glbDir || !glbDir[0]) glbDir = ".";
+    const char *cands[9];
+    int n = 0;
+    static char timDir[600], baseDir[600], fstDir[600];
+    snprintf(timDir, sizeof timDir, "%s/TIM", glbDir);   /* the rip law  */
+    snprintf(baseDir, sizeof baseDir, "%s", glbDir);
+    snprintf(fstDir, sizeof fstDir, "%s/1ST", glbDir);   /* the disc law
+                                 * (1ST/FONT16.TIM, file_table.USA.inc:8) */
+    cands[n++] = timDir;      /* <glbdir>/TIM/  — the rip's TIM staging    */
+    cands[n++] = baseDir;     /* <glbdir>/     — beside the booted GLB    */
+    cands[n++] = fstDir;      /* <glbdir>/1ST/ — the disc file's own dir  */
+    cands[n++] = "TIM";      /* TIM/ relative to the working dir (rip)   */
+    cands[n++] = "1ST";      /* 1ST/ relative to the working dir (disc) */
+    if (given && given[0]) cands[n++] = given;  /* the caller's own probe */
+    cands[n++] = "input/anim";   /* the legacy PoC repo layouts — the    */
+    cands[n++] = "input";
+    cands[n++] = ".";
+    for (int i = 0; i < n; i++) {
+        snprintf(out, outSz, "%s/FONT16.TIM", cands[i]);
+        struct stat st;
+        if (stat(out, &st) == 0 && S_ISREG(st.st_mode))
+            return 1;      /* the first readable candidate wins            */
+    }
+    return 0;
+}
+
+/* ==================================================================== */
 /* THE TIM LOADER — a real 4bpp/CLUT parse of FONT16.TIM                 */
 /* ==================================================================== */
 /* Mirrors the game's own load path: ReadTIM reads ONE clut block + ONE
@@ -179,35 +231,56 @@ static uint8_t *glyph_read_file(const char *path, long *lenOut) {
  * the game atlas by decoding 'A','S','\\','^' as ASCII art). */
 int sh1_glyph_font16_load(const char *timPath)
 {
+    char resolved[600];
     long len = 0;
-    uint8_t *d = glyph_read_file(timPath, &len);
+    uint8_t *d;
     uint32_t magic, flag, blen, plen;
     uint16_t cx, cy, cw, ch, px, py, pw, ph;
     size_t p;
 
-    if (!d) {
-        fprintf(stderr, "glyph16 %s: cannot read file\n", timPath);
+    /* W117: resolve the path through the rip-dir law FIRST (see
+     * glyph_tim_find's banner) — one call, one clean log line. */
+    if (!glyph_tim_find(timPath, resolved, sizeof resolved)) {
+        static int s_failReported = 0;   /* once per process (the sh1_main
+         * probe loop may call up to 4x — the owner's log counted 3      */
+        if (!s_failReported) {
+            s_failReported = 1;
+            fprintf(stderr, "glyph16: FONT16.TIM not found (probed the rip "
+                    "law <glbdir>/TIM|<glbdir>|<glbdir>/1ST|TIM|1ST, then "
+                    "%s, input/anim, input, .)\n", timPath ? timPath : "-");
+        }
         return 1;
     }
+    d = glyph_read_file(resolved, &len);
+    if (!d) {
+        static int s_failReported2 = 0;
+        if (!s_failReported2) {
+            s_failReported2 = 1;
+            fprintf(stderr, "glyph16: FONT16.TIM unreadable at %s\n", resolved);
+        }
+        return 1;
+    }
+    /* the ONE clean success line — the resolved path + the file size    */
+    printf("glyph16: FONT16.TIM loaded from %s (%ld bytes)\n", resolved, len);
     if (len < 8) {
-        fprintf(stderr, "glyph16 %s: truncated header (%ld bytes)\n", timPath, len);
+        fprintf(stderr, "glyph16 %s: truncated header (%ld bytes)\n", resolved, len);
         free(d);
         return 1;
     }
     memcpy(&magic, d, 4);
     memcpy(&flag, d + 4, 4);
     if (magic != 0x10u) { /* the TIM magic (sh1_tim_viewer.c:14) */
-        fprintf(stderr, "glyph16 %s: bad TIM magic %08x\n", timPath, magic);
+        fprintf(stderr, "glyph16 %s: bad TIM magic %08x\n", resolved, magic);
         free(d);
         return 1;
     }
     if ((flag & 3u) != 0u) { /* must be PMODE=0: 4bpp (flag 0x8, the file's own) */
-        fprintf(stderr, "glyph16 %s: not a 4bpp TIM (flag %08x)\n", timPath, flag);
+        fprintf(stderr, "glyph16 %s: not a 4bpp TIM (flag %08x)\n", resolved, flag);
         free(d);
         return 1;
     }
     if ((flag & 8u) == 0u) { /* must carry a CLUT block */
-        fprintf(stderr, "glyph16 %s: no CLUT block (flag %08x)\n", timPath, flag);
+        fprintf(stderr, "glyph16 %s: no CLUT block (flag %08x)\n", resolved, flag);
         free(d);
         return 1;
     }
@@ -215,7 +288,7 @@ int sh1_glyph_font16_load(const char *timPath)
     /* --- the CLUT block: [bnum][dx,dy][w,h][w*h u16 entries] --- */
     p = 8;
     if ((size_t)len < p + 12) {
-        fprintf(stderr, "glyph16 %s: truncated CLUT block header\n", timPath);
+        fprintf(stderr, "glyph16 %s: truncated CLUT block header\n", resolved);
         free(d);
         return 1;
     }
@@ -225,12 +298,12 @@ int sh1_glyph_font16_load(const char *timPath)
     if ((uint64_t)blen < 12ull + 2ull * cw * ch ||
         (uint64_t)p + blen > (uint64_t)len) {
         fprintf(stderr, "glyph16 %s: CLUT block (%u bytes) exceeds file (%ld)\n",
-                timPath, blen, len);
+                resolved, blen, len);
         free(d);
         return 1;
     }
     if ((int)cw * (int)ch < 16) { /* the 4bpp font needs 16 entries */
-        fprintf(stderr, "glyph16 %s: CLUT too small (%ux%u)\n", timPath,
+        fprintf(stderr, "glyph16 %s: CLUT too small (%ux%u)\n", resolved,
                 (unsigned)cw, (unsigned)ch);
         free(d);
         return 1;
@@ -247,7 +320,7 @@ int sh1_glyph_font16_load(const char *timPath)
      * (idx/21)|16, v 0xF0..0xFF (text_draw.c:280-283/:300). */
     p += blen;
     if ((size_t)len < p + 12) {
-        fprintf(stderr, "glyph16 %s: truncated pixel block header\n", timPath);
+        fprintf(stderr, "glyph16 %s: truncated pixel block header\n", resolved);
         free(d);
         return 1;
     }
@@ -258,7 +331,7 @@ int sh1_glyph_font16_load(const char *timPath)
         /* the atlas must cover 4 pages x 256 texels x 16 rows */
         fprintf(stderr, "glyph16 %s: pixel block %ux%u is not a FONT16 atlas "
                         "(need %d x %d texels)\n",
-                timPath, (unsigned)(pw * 4), (unsigned)ph,
+                resolved, (unsigned)(pw * 4), (unsigned)ph,
                 4 * FONT_12X16_PAGE_TEXELS,
                 FONT_12X16_SIZE_Y);
         free(d);
@@ -266,7 +339,7 @@ int sh1_glyph_font16_load(const char *timPath)
     }
     if ((uint64_t)p + 12 + 2ull * pw * FONT_12X16_SIZE_Y > (uint64_t)len) {
         fprintf(stderr, "glyph16 %s: pixel block (%ux%u) exceeds file (%ld)\n",
-                timPath, (unsigned)pw, (unsigned)ph, len);
+                resolved, (unsigned)pw, (unsigned)ph, len);
         free(d);
         return 1;
     }

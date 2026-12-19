@@ -113,6 +113,14 @@ typedef struct Sh1MapMsg {
     int         audioType;   /* g_MapMsg_AudioType (0 = None)           */
     int         displayLength; /* the rollout glyph budget              */
     int         rolloutDone;  /* the prior tick's walk completed        */
+    int         posIdx;       /* W117: g_MapMsg_ActiveLine.positionIdx —
+                               * 1 at Gfx_MapMsg_Reset (text_draw.c:992-
+                               * 997, called ONLY at init — map_msg.c:93,
+                               * NOT on the V54 chain advance); a ~L
+                               * write persists across chained messages
+                               * (a ~J-less, ~L-less successor INHERITS
+                               * the predecessor's anchor; the old per-
+                               * walk reset-to-1 diverged)              */
     int         active;       /* isMsgStringSet                          */
     int         finished;     /* the FINISH latch                        */
     int         endForm;      /* V54: how the LAST walk ended — 0 = ~E
@@ -151,10 +159,14 @@ static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
                        int *posIdxOut)
 {
     int nlines = 0, glyphs = 0, color = MAPMSG_COLOR_WHITE;
-    /* the engine's armed default: Gfx_MapMsg_Reset sets
-     * g_MapMsg_ActiveLine.positionIdx = 1 (text_draw.c:992-997); the
-     * widths pass re-reads ~L per compute (text_draw.c:539-541) */
-    int posIdx = 1;
+    /* W117: the engine's g_MapMsg_ActiveLine.positionIdx is STATE —
+     * 1 only at Gfx_MapMsg_Reset (the INIT case, map_msg.c:93 /
+     * text_draw.c:992-997; the V54 chain advance never resets it); the
+     * widths pass re-reads ~L per compute (text_draw.c:539-541) and a
+     * write persists until the next INIT. Start from the state and
+     * store back (the old per-walk reset-to-1 dropped a chained
+     * successor's inherited anchor). */
+    int posIdx = m->posIdx;
     char *out = linebuf[0];
     size_t cap = MAPMSG_LINE_MAX - 1;
     linebuf[0][0] = 0;
@@ -163,26 +175,29 @@ static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
     m->endForm = 0;           /* V54: set to 1 if the walk ends at '\0'    */
     while (*s) {
         unsigned char c = (unsigned char)*s;
-        if (c == '\t' || c == ' ' || c == '\n') {
-            s++;                              /* W102 A7-F3: the widths   */
-            continue;                        /* pass IGNORES ' ', '\t', */
-        }                                     /* AND '\n' (text_draw.c:   */
-                                              /* 505-512 "Ignore tabs,    */
-                                              /* newlines, and spaces" —  */
-                                              /* no line split, no width,*/
-                                              /* no budget; a '\n' only  */
-                                              /* breaks a line as the     */
-                                              /* '~N' ARG CHAR, eaten by  */
-                                              /* the ~N case's s += 3).   */
-                                              /* The DRAW pass would take */
-                                              /* a stray '\n' as a glyph  */
-                                              /* (its switch has no case  */
-                                              /* — :749-760 — the engine  */
-                                              /* quirk: idx = '\n'-'\'' = */
-                                              /* -29, a garbage atlas     */
-                                              /* sprite); we follow the   */
-                                              /* WIDTHS law — the layout  */
-                                              /* derives from it.         */
+        if (c == '\t' || c == ' ') {
+            s++;                              /* the free skips — the      */
+            continue;                        /* DRAW pass's own skip set  */
+        }                                     /* (text_draw.c:757-760:    */
+                                              /* ' '/'\t' only).          */
+        if (c == '\n') {
+            /* W119 (the budget-pass audit): the BUDGET derives from the
+             * DRAW pass (Gfx_MapMsg_StringDraw 0x8004AF18, the NTSC #
+             * else branch), whose switch has NO '\n' case — a raw '\n'
+             * falls to default: displayLength-- (text_draw.c:896). The
+             * old W102 A7-F3 walk followed the WIDTHS pass's skip set
+             * (text_draw.c:505-512 "Ignore tabs, newlines, and spaces")
+             * for the budget too — the wrong pass: the rollout latched
+             * ONE TICK EARLY for every message carrying a raw '\n'
+             * (the shipped corpus carries them widely — map_msgs.inc
+             * #18/#21/#25/#26/#30...). The engine also DRAWS a garbage
+             * atlas sprite for it (idx = '\n'-'\\'' = -29); we consume
+             * the budget but draw nothing — the layout stays the widths
+             * law (no line split, no width). */
+            glyphs++;
+            s++;
+            continue;
+        }
         if (c == '_') {                        /* the message space: the    */
             if ((size_t)(out - linebuf[nlines]) < cap) *out++ = '_';
             s++;                              /* glyph module advances the */
@@ -284,6 +299,7 @@ done:
     if (!*s) m->endForm = 1;
     if (glyphCountOut) *glyphCountOut = glyphs;
     if (colorIdOut)    *colorIdOut = color;
+    m->posIdx = posIdx;          /* the ~L writes persist (W117)      */
     if (posIdxOut)     *posIdxOut = posIdx;
     return nlines + 1;
 }
@@ -310,6 +326,7 @@ void sh1_mapmsg_start(Sh1MapMsg *m, const char *text)
     m->endForm = 0;
     m->chainN = 0;
     m->chainIdx = 0;
+    m->posIdx = 1;           /* Gfx_MapMsg_Reset's positionIdx = 1     */
     g_mapMsg = m;
 }
 
@@ -351,6 +368,14 @@ int sh1_mapmsg_tick(Sh1MapMsg *m, double dt)
         if (m->timerQ12 < 0) m->timerQ12 = 0;
     }
 
+    /* W117: the engine's curRolloutState = rolloutState read happens at
+     * the TICK HEAD (map_msg.c:165), BEFORE this tick's draw sets
+     * rolloutState = NO_VALUE (:294-300) — the finish/chain check below
+     * consumes the PREVIOUS tick's completion state, one tick after the
+     * budget survived the last glyph. The old same-tick form fired the
+     * finish on the completing tick itself. */
+    const int rolloutDonePrev = m->rolloutDone;
+
     /* the walk: one shared re-parse per tick (the engine's StringDraw is
      * per-tick too — it re-reads the string every call)               */
     char lines[MAPMSG_MAX_LINES][MAPMSG_LINE_MAX];
@@ -367,13 +392,20 @@ int sh1_mapmsg_tick(Sh1MapMsg *m, double dt)
      * so the ~E/'\0' returnCode (-> rolloutState = NO_VALUE) fires only
      * when the budget survives the LAST glyph with a unit to spare.
      * The old >= form latched one budget unit (1/15 s) early.           */
-    if (m->displayLength > glyphs) m->rolloutDone = 1;
+    if (m->displayLength > glyphs) m->rolloutDone = 1;   /* rolloutState = NO_VALUE */
     (void)nlines; (void)color;
 
     /* the FINISH (map_msg.c:163-184): rolloutState == NO_VALUE (set by
      * the PREVIOUS tick — the latch above), maxIdx == NO_VALUE == the
      * selection, and the ~J timer counted down to zero                */
-    if (m->rolloutDone && m->audioType != 0 && m->timerQ12 <= 0) {
+    /* W117: the engine's gate is mapMsgTimer == Q12(0.0f) (map_msg.c:179,
+     * :230) — the decrement CLAMPs at 0 (:161-164, `CLAMP(mapMsgTimer,
+     * Q12(0.0f), INT_MAX)` after the -= while > 0), so an ARMED timer
+     * reaches exactly 0 and stays; the NO_VALUE (-1) a V54 chain leaves
+     * on a ~J-less successor NEVER satisfies == 0 — the engine displays
+     * it forever (its own quirk). The old <= 0 form treated NO_VALUE as
+     * expired and finished/chained after the rollout. */
+    if (rolloutDonePrev && m->audioType != 0 && m->timerQ12 == 0) {
         /* V54: the '\0' (Terminate) CHAIN — map_msg.c:229-283. The walk's
          * end form discriminates: the ~E form (menuSelection NO_VALUE)
          * takes the curMenuSelection == curRolloutState branch (:174)
@@ -396,7 +428,9 @@ int sh1_mapmsg_tick(Sh1MapMsg *m, double dt)
             m->text = m->chain[m->chainIdx++];
             m->timerQ12  = MAPMSG_NO_VALUE;
             m->displayLength = 0;
-            m->rolloutDone   = 0;
+            m->rolloutDone   = 0;  /* rolloutState = 0 (map_msg.c:269) —
+                                    * the successor's head-latch reads it
+                                    * (the engine's same-tick reset)     */
             return 0;              /* MapMsgState_Finish (-1): no advance */
         }
         m->finished = 1;                       /* FINISH_MAP_MSG          */

@@ -10,7 +10,24 @@
  *                          frames, loop:{start,end,sustain}, wav(b64),
  *                          vagBytes(b64) } ] } ],
  *     events: [ ... data-only (W95: no WAV) ... ],
- *     vab: the bank identity }
+ *     vab: the bank identity + the W118 RAW PAYLOAD: vabBytes(b64) —
+ *          the byte-exact .VAB the engine loads for the room's overlay
+ *          (the whole SFX bank; the closest-to-the-original PS1 form,
+ *          the anmRaw precedent's audio twin) }
+ *
+ * W118 — THE VAB PAYLOAD LAW (the GLB-alone contract, sh1_anm.c:845+/
+ * :1067-1081 anmRaw precedent): the player retains the GLB's OWN
+ * embedded vabBytes as the room's SFX bank of record (validated: the
+ * pVAB/pBAV magic, the VabHdr ps/ts/vs/mvol/fsize, the size-table
+ * closure sum(size[1..vs])*8 == fsize - vh — the ripper's own _VabBank
+ * law, ipd2gltf.py:3087-3145). The staged DISK file (input/SND/<name>
+ * .VAB, input/, the booted GLB's dir) is a FALLBACK, never a
+ * requirement — the embed always wins. The bank is exposed for the
+ * SFX path (sh1_audio_vab_bytes): a player that wants any of the
+ * map's other SFX (the "some sound effects are missing" class — every
+ * sfxId resolves inside the bank, sfxId-1280 -> g_Vab_InfoTable,
+ * sd_dat.c:815) decodes its VAG the same DuckStation way the wav was
+ * made. FOGPOC_VABDUMP=1 prints the retained bank's law.
  *
  * PLAYBACK DEFAULT: the bed rows with bootPlay == true; a
  * weatherDependent row plays only while the runtime weather includes
@@ -398,6 +415,159 @@ static double g_masterVol = 1.0; /* W107: the HOST volume surface (0..100
 static char g_vabName[24];
 static int g_reverbDepth = -1;
 
+/* W118: the RAW VAB PAYLOAD — the GLB's own embedded SFX bank (the
+ * anmRaw precedent's audio twin; the whole .VAB the engine loads for
+ * the room's overlay). The retained bytes are the bank of record for
+ * the SFX path; the header fields mirror the metadata block. */
+static unsigned char *g_vabRaw = NULL;   /* malloc'd .VAB bytes          */
+static int g_vabRawSize = 0;              /* == vab.fileSize (fsize)     */
+static int g_vabPs = 0, g_vabTs = 0, g_vabVs = 0, g_vabMvol = 0,
+           g_vabFsize = 0;
+static int g_vabFromGlb = 0;              /* 1 = the embed, 0 = disk     */
+
+static void vab_payload_free(void) {
+    free(g_vabRaw);
+    g_vabRaw = NULL;
+    g_vabRawSize = 0;
+    g_vabPs = g_vabTs = g_vabVs = g_vabMvol = g_vabFsize = 0;
+    g_vabFromGlb = 0;
+}
+
+/* the booted-GLB dir accessor (sh1_main.c; the W115 corpus-scan
+ * precedent — declared here so the W118 disk fallback below can probe
+ * the GLB's own directory, the sh1_anm.c:1852 candidate law) */
+const char *sh1_main_glb_dir(void);
+
+/* the _VabBank header law (ipd2gltf.py:3095-3145): the pVAB/pBAV
+ * magic, VabHdr ps@0x12 ts@0x14 vs@0x16 mvol@0x18, fsize@0x0C, and
+ * the size-table closure sum(size[1..vs])*8 == fsize - (0xA20 +
+ * ps*0x200) — the ripper's own validity gate. Takes ownership of raw
+ * on success (frees on failure). */
+static int vab_bank_parse(unsigned char *raw, int n) {
+    if (n < 0x20) { free(raw); return 0; }
+    if (memcmp(raw, "pVAB", 4) != 0 && memcmp(raw, "pBAV", 4) != 0) {
+        free(raw);
+        return 0;
+    }
+    int fsize = raw[0x0C] | (raw[0x0D] << 8) | (raw[0x0E] << 16) |
+                ((int)raw[0x0F] << 24);
+    int ps = raw[0x12] | (raw[0x13] << 8);
+    int ts = raw[0x14] | (raw[0x15] << 8);
+    int vs = raw[0x16] | (raw[0x17] << 8);
+    int mvol = raw[0x18];
+    int vh = 0xA20 + ps * 0x200;              /* smf_snd.c:558 */
+    if (fsize <= 0 || fsize > n || vs < 1 || vs > 255 || ps < 0 ||
+        ps > 127 || vh > n) { free(raw); return 0; }
+    /* the size table: u16[256] at 0x820 + ps*0x200 (== vh - 0x200);
+     * the closure law (smf_snd.c:1428-33 — the ripper's own gate,
+     * ipd2gltf.py:3140-3145): sum(size[1..vs])*8 == fsize - vh */
+    const unsigned char *sz = raw + 0x820 + ps * 0x200;
+    long long body = 0;
+    for (int i = 1; i <= vs; i++)
+        body += (long long)(sz[i * 2] | (sz[i * 2 + 1] << 8)) * 8;
+    if (body != (long long)fsize - vh) { free(raw); return 0; }
+    g_vabRaw = raw;
+    g_vabRawSize = n;
+    g_vabPs = ps; g_vabTs = ts; g_vabVs = vs;
+    g_vabMvol = mvol; g_vabFsize = fsize;
+    return 1;
+}
+
+/* W118: load the room's SFX bank — the GLB's OWN embedded vabBytes
+ * first (the GLB-alone law, the anmRaw precedent: the embed IS the
+ * payload of record), the staged disk file as the FALLBACK (input/SND,
+ * input/, the booted GLB's dir — the sh1_anm.c:1852 candidate law;
+ * never a requirement: absent everywhere = a note, the room still
+ * plays its bed through the pre-decoded WAV payloads). */
+static void vab_payload_load(const JValue *aud) {
+    vab_payload_free();
+    const JValue *vab = jget(aud, "vab");
+    if (vab) {
+        const char *b64 = jstr(vab, "vabBytes", "");
+        if (b64 && b64[0]) {
+            int need = (int)(strlen(b64) * 3 / 4) + 4;
+            unsigned char *raw = (unsigned char *)malloc((size_t)need);
+            if (raw) {
+                int nb = sh_b64_decode(b64, raw, need);
+                if (nb > 0 && vab_bank_parse(raw, nb)) {
+                    g_vabFromGlb = 1;
+                    return;     /* the embed wins — no disk probe at all */
+                }
+                free(raw);
+                fprintf(stderr, "sh1_audio: vab.vabBytes invalid (magic/"
+                                "header/closure) — the bank not retained\n");
+            }
+        }
+    }
+    /* the disk fallback (only when the GLB carried no payload) */
+    if (!g_vabName[0]) return;
+    char name[32];
+    snprintf(name, sizeof(name), "%s", g_vabName);
+    if (!strchr(name, '.')) strncat(name, ".VAB", sizeof(name) - strlen(name) - 1);
+    const char *dir0 = sh1_main_glb_dir();
+    const char *cands[3] = { "input/SND", "input", dir0 };
+    for (int pc = 0; pc < 3 && !g_vabRaw; pc++) {
+        if (!cands[pc] || !cands[pc][0]) continue;
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/%s", cands[pc], name);
+        long len = 0;
+        unsigned char *buf = read_whole_file(path, &len);
+        if (!buf) continue;
+        /* the engine's own file-size law: the bank is the first fsize
+         * bytes (g_AudioData[task-160].fileSize — the disc image pads
+         * past it); vab_bank_parse validates the closure either way */
+        int fsz = (int)len;
+        int hdr_fsz = buf[0x0C] | (buf[0x0D] << 8) | (buf[0x0E] << 16) |
+                      ((int)buf[0x0F] << 24);
+        if (hdr_fsz > 0 && hdr_fsz <= fsz) fsz = hdr_fsz;
+        unsigned char *raw = (unsigned char *)malloc((size_t)fsz);
+        if (raw) {
+            memcpy(raw, buf, (size_t)fsz);
+            if (!vab_bank_parse(raw, fsz)) raw = NULL;   /* freed inside */
+        }
+        free(buf);
+        if (g_vabRaw) printf("[audio] vab %s: the bank from the DISK "
+                             "fallback %s (the GLB carried no vabBytes — "
+                             "the anmRaw candidate law)\n", g_vabName, path);
+    }
+}
+
+/* W118: the FOGPOC_VABDUMP harness (the FOGPOC_BGMDUMP precedent,
+ * sh1_bgm.c): print the retained bank's own law + the first VAG's
+ * address proof — the payload-recognition evidence. */
+static void vab_payload_dump(void) {
+    const char *e = getenv("FOGPOC_VABDUMP");
+    if (!e || !e[0]) return;
+    if (!g_vabRaw) {
+        printf("[vab] dump: no bank retained (%s) — the GLB carried no "
+               "vabBytes and no disk file was staged\n",
+               g_vabName[0] ? g_vabName : "-");
+        return;
+    }
+    int vh = 0xA20 + g_vabPs * 0x200;
+    const unsigned char *sz = g_vabRaw + 0x820 + g_vabPs * 0x200;
+    int vag0 = sz[2] | (sz[3] << 8);        /* the size table's first entry */
+    long long off0 = (long long)vag0 * 8;    /* VAG 1 address (from vh) */
+    printf("[vab] dump: %s %d B (%s) ps=%d ts=%d vs=%d mvol=%d fsize=%d "
+           "vh=0x%X closure=OK size[1]=%d (VAG1 @ vh+%lld) — the %s law "
+           "(magic %c%c%c%c)\n",
+           g_vabName, g_vabRawSize, g_vabFromGlb ? "GLB embed" : "disk",
+           g_vabPs, g_vabTs, g_vabVs, g_vabMvol, g_vabFsize, vh, vag0,
+           off0, "sum(size[1..vs])*8 == fsize - vh (smf_snd.c:1428-33)",
+           g_vabRaw[0], g_vabRaw[1], g_vabRaw[2], g_vabRaw[3]);
+}
+
+/* W118: the SFX-bank accessors — the retained raw .VAB for the SFX path
+ * (a player resolves any sfxId inside it: sfxId-1280 -> g_Vab_InfoTable
+ * -> the program/tone; the decode is the same DuckStation law the wav
+ * was made with). NULL/0 when the room carries no bank. */
+const unsigned char *sh1_audio_vab_bytes(int *sizeOut) {
+    if (sizeOut) *sizeOut = g_vabRaw ? g_vabRawSize : 0;
+    return g_vabRaw;
+}
+int sh1_audio_vab_from_glb(void) { return g_vabFromGlb; }
+
+
 /* the dynamic SDL audio device (the run_window_sdl contract)          */
 static void *g_sdlso = NULL;
 static unsigned int g_audiodev = 0;
@@ -413,9 +583,16 @@ static const char *g_backend = "none";   /* W104: sdl2 | waveOut | none */
 #define SYS_DLSYM(h, n) (void *)GetProcAddress((HMODULE)(h), n)
 #else
 #include <dlfcn.h>
+#include <dirent.h>    /* W114 (TASK-1): the chara-GLB corpus scan    */
 #define SYS_DLOPEN(n) dlopen(n, RTLD_NOW | RTLD_LOCAL)
 #define SYS_DLSYM(h, n) dlsym((h), (n))
 #endif
+
+/* W115: the booted-GLB dir accessor (sh1_main.c — the auto-actor's own
+ * third search dir): the audio corpus scan probes the chara GLBs BESIDE
+ * the booted room GLB when the CWD has no glbs_chara/ (the Android twin's
+ * flat assets staging; the desktop zip layout is unaffected). */
+const char *sh1_main_glb_dir(void);
 
 /* ------------------------------------------------------------------ */
 /* the WAV payload parse (RIFF PCM16 mono + the smpl loop chunk)       */
@@ -506,6 +683,77 @@ void sh1_audio_beep_start(double seconds);
 /* string, which jnum turns into the 1.0 default — both consumers      */
 /* correct).                                                            */
 /* ==================================================================== */
+/* W118: the RAW vagBytes decode — the DuckStation SPU::Voice::          */
+/* DecodeBlock port (the bgm_adpcm_block twin, sh1_bgm.c:318-352; the   */
+/* ripper's own _vadpcm_decode_block, ipd2gltf.py:3053-3084) + the SPU  */
+/* loop-point scan (the _VabBank.decode_vag law, ipd2gltf.py:3160-     */
+/* 3187: flag 0x04 = loop start, 0x01 = loop end (jump after this      */
+/* block), 0x02 = the sustain-loop end). The RAW payload's own player  */
+/* path: a voice whose wav is absent still plays from the byte-exact   */
+/* game data — the "closest to the original" law's playback proof.    */
+/* ==================================================================== */
+static void vag_adpcm_block(const unsigned char *blk, int *s1p, int *s2p,
+                            short *out28) {
+    int shift = blk[0] & 0x0F;
+    int fidx = (blk[0] >> 4) & 0x07;
+    if (shift > 12) shift = 9;   /* spu.h:191-197 */
+    if (fidx > 4) fidx = 4;      /* spu.h:191-197 */
+    static const int fp[5] = {0, 60, 115, 98, 122};
+    static const int fn[5] = {0, 0, -52, -55, -60};
+    int s1 = *s1p, s2 = *s2p;
+    for (int i = 0; i < 14; i++) {
+        unsigned char b = blk[2 + i];
+        for (int lo = 0; lo < 2; lo++) {   /* the LOW nibble first */
+            int nib = lo ? (b >> 4) : (b & 0x0F);
+            int sample = (nib < 8 ? (nib << 12) : (nib << 12) - 0x10000) >> shift;
+            unsigned u = (unsigned)(sample + ((s1 * fp[fidx]) >> 6) +
+                                    ((s2 * fn[fidx]) >> 6));
+            int s32 = (u & 0x80000000u)
+                    ? (int)(u - 0x80000000u) - 2147483647 - 1
+                    : (int)u;
+            if (s32 < -32768) s32 = -32768;
+            else if (s32 > 32767) s32 = 32767;
+            out28[i * 2 + lo] = (short)s32;
+            s2 = s1;
+            s1 = s32;
+        }
+    }
+    *s1p = s1;
+    *s2p = s2;
+}
+
+/* decode a RAW 4-bit SPU-ADPCM VAG block stream into v->pcm + the SPU
+ * loop points (rate/frames from the stream; the caller applies the
+ * voice's own sampleRate/pitch). Returns 1 on success. */
+static int vag_bytes_decode(const unsigned char *raw, int nb,
+                            Sh1AudioVoice *v) {
+    if (nb <= 0 || (nb & 15)) return 0;    /* 16 B/block, whole blocks */
+    int nBlocks = nb / 16;
+    int frames = nBlocks * 28;
+    short *pcm = (short *)malloc((size_t)frames * sizeof(short));
+    if (!pcm) return 0;
+    int s1 = 0, s2 = 0, ls = -1, le = -1, leFlags = 0;
+    for (int bi = 0; bi < nBlocks; bi++) {
+        const unsigned char *blk = raw + bi * 16;
+        unsigned f = blk[1];
+        if (f & 0x04) ls = bi;      /* loop start: the repeat address */
+        if (f & 0x01) { le = bi; leFlags = (int)f; }
+        vag_adpcm_block(blk, &s1, &s2, pcm + bi * 28);
+    }
+    v->pcm = pcm;
+    v->frames = frames;
+    v->rate = 44100;                 /* the caller re-pins the emitted rate */
+    v->loopStart = ls >= 0 ? 28 * ls : -1;
+    v->loopEnd = le >= 0 ? 28 * (le + 1) : -1;
+    v->looping = (leFlags & 0x02) ? 1 : 0;
+    /* the malformed-loop guard (the wav_parse one-shot law, :147-149) */
+    if (v->looping && (v->loopStart < 0 || v->loopEnd > frames ||
+                       v->loopStart >= v->loopEnd))
+        v->looping = 0;
+    return 1;
+}
+
+/* ==================================================================== */
 static int bed_rows_parse(const JValue *bed) {
     int nBed = jcount(bed);
     if (nBed > SH1_AUDIO_MAX_BED) nBed = SH1_AUDIO_MAX_BED;
@@ -535,18 +783,43 @@ static int bed_rows_parse(const JValue *bed) {
             const JValue *vj = jat(vs, k);
             if (!vj || vj->type != JV_OBJ) continue;
             const char *b64 = jstr(vj, "wav", "");
-            if (!b64 || !b64[0]) continue;
-            int need = (int)(strlen(b64) * 3 / 4) + 4;
+            /* W118: the RAW payload's own path — a voice whose wav is
+             * absent (or a raw-only emission) still plays from its
+             * byte-exact vagBytes (the DuckStation decode above, the
+             * same law the ripper's wav was made with). The wav stays
+             * the primary payload when present. */
+            const char *vb64 = jstr(vj, "vagBytes", "");
+            if ((!b64 || !b64[0]) && (!vb64 || !vb64[0])) continue;
+            const char *use64 = (b64 && b64[0]) ? b64 : vb64;
+            int need = (int)(strlen(use64) * 3 / 4) + 4;
             unsigned char *raw = (unsigned char *)malloc((size_t)need);
             if (!raw) continue;
-            int nb = sh_b64_decode(b64, raw, need);
+            int nb = sh_b64_decode(use64, raw, need);
             Sh1AudioVoice *v = &g_voices[g_voiceCount];
             memset(v, 0, sizeof(*v));
             v->gain = (float)jnum(vj, "gain", 1.0);
-            if (nb > 0 && wav_parse(raw, nb, v)) {
-                /* W106: the row's own volume multiplier (Sd_SfxPlay's Q8
-                 * vol arg — sd_call.c:427-431: targetVol -=
-                 * (targetVol*vol)/255; a fraction on our linear gain) */
+            int ok = 0;
+            if (use64 == b64)
+                ok = (nb > 0 && wav_parse(raw, nb, v));
+            else
+                ok = (nb > 0 && vag_bytes_decode(raw, nb, v));
+            if (ok) {
+                /* the vagBytes path re-pins the emitted sample rate
+                 * (the ripper's rateLaw 44100*pitch/0x1000 — the wav
+                 * path carries it in the RIFF fmt chunk itself) */
+                if (use64 == vb64) {
+                    int sr = jint(vj, "sampleRate", 0);
+                    if (sr > 0) v->rate = sr;
+                }
+                /* W106: the row's own volume multiplier — the RESOLVED
+                 * fraction the ripper emits (gen_cutscene_audio.py:205-
+                 * 215): the direct Sd_SfxPlay family carries the
+                 * COMPLEMENT 1-volQ8/255 (sd_call.c:432-433's
+                 * targetVol -= (targetVol*vol)/255 applied at emit time),
+                 * the flags family the plain volQ8/255 (sfx.c:202's
+                 * ~adjVol double complement) — either way `volume` is
+                 * already the linear fraction applied here, NOT the raw
+                 * Q8 arg (applying the raw arg would invert the law). */
                 v->gain *= (float)jnum(row, "volume", 1.0);
                 /* W110: the SPU pitch register — the emitted Note2Pitch
                  * value (ipd2gltf.py:3394); a legacy/hostile block
@@ -716,6 +989,27 @@ static void adsr_selfcheck(void) {
     }
 }
 
+/* ==================================================================== */
+/* W117: the armed map-event machine's rows — the state variables live    */
+/* HERE (before sh1_audio_free, which disarms the machine with the pool); */
+/* the law table + the arm/tick port live in the W117 section below.      */
+/* ==================================================================== */
+typedef struct {
+    double at;
+    int sfxId;
+    int voiceIdx;    /* the pool slot, -1 = data-only */
+    int fired;
+} Sh1MeXaRow;
+static Sh1MeXaRow g_meXa[4];
+static int g_meXaCount = 0;
+static double g_meT = 0.0;        /* the machine clock, s */
+static int g_meArmed = 0;
+static char g_meName[48];
+
+/* the W117 map-event playback port (the section below) */
+static void mapevent_boot_arm(const JValue *json);
+static void mapevent_law_dump(void);
+
 int sh1_audio_parse(const JValue *json) {
     sh1_audio_free();
     { const char *e = getenv("FOGPOC_AUDIO");
@@ -728,6 +1022,12 @@ int sh1_audio_parse(const JValue *json) {
         snprintf(g_vabName, sizeof(g_vabName), "%s", vn);
         g_reverbDepth = jint(src, "reverbDepth", -1);
     }
+    /* W118: the room's SFX BANK — the GLB's own embedded vabBytes (the
+     * GLB-alone law; the whole .VAB the engine loads for this overlay,
+     * validated + retained for the SFX path) with the staged disk file
+     * as the fallback (never a requirement). */
+    vab_payload_load(aud);
+    vab_payload_dump();
     const JValue *bed = jarr(aud, "bed");
     /* W99-G: the KDT BGM rides the SAME parse (the w99-bgm-1 block of
      * the same audio dict — the event stream + the VAG payload table);
@@ -735,6 +1035,12 @@ int sh1_audio_parse(const JValue *json) {
     sh1_bgm_parse(aud);
     bed_rows_parse(bed);
     adsr_selfcheck();   /* W111: FOGPOC_ADSRDUMP — the envelope proof   */
+    /* W117: the map-event state-machine XA playback port — FOGPOC_MAPEVENT
+     * names the machine (the '!' suffix forces; FOGPOC_MAPEVENT_DUMP
+     * prints the law table).  Runs AFTER the bed parse (the machine rows
+     * fire on the machine clock through the same mix). */
+    mapevent_boot_arm(json);
+    mapevent_law_dump();
     return g_voiceCount;
 }
 
@@ -748,6 +1054,9 @@ void sh1_audio_free(void) {
     g_active = 0;
     g_vabName[0] = 0;
     g_reverbDepth = -1;
+    vab_payload_free();   /* W118: the retained SFX bank dies with the bed */
+    g_meArmed = 0;          /* W117: the machine dies with the pool */
+    g_meXaCount = 0;
     sh1_bgm_free();     /* W99-G: the BGM block frees with the bed */
 }
 
@@ -898,6 +1207,11 @@ static void cs_pool_reset(void) {
     g_voiceCount = 0;
     g_bedCount = 0;
     g_active = 0;
+    /* W117: the map-event machine dies with the pool (its bound voices
+     * are pool slots; the cutscene arm's reset replaces the program — the
+     * engine's own SysState switch kills the map-event machine too) */
+    g_meArmed = 0;
+    g_meXaCount = 0;
 }
 
 static void cs_fire_row(int i) {
@@ -924,9 +1238,14 @@ static void cs_fire_row(int i) {
 /*   922); the XA-ADPCM decode (SwanStation cd_xa.cpp:10-106, ported     */
 /*   verbatim in tools/xa_adpcm.py) + the 37800->44100 zigzag resample   */
 /*   (cdrom.cpp:2192-2237) produce the byte stream the drive hands the    */
-/*   SPU serial input; the volume = Sd_XaAudioPlay's default            */
-/*   volumeXaToSet 84 (sd_call.c:896) -> Sd_XaVolumeSet(84,84) (:900-    */
-/*   901) -> SdSetSerialVol (Q7: 84/128 = 0.65625 linear — :1170-1173). */
+/*   SPU serial input; the volume = the engine's FULL Q7 chain (the       */
+/*   W117 P2(a) fix): Sd_XaAudioPlay's default volumeXaToSet 84           */
+/*   (sd_call.c:896) -> Sd_XaVolumeSet(84,84) (:900-901) -> SdSetSerial-  */
+/*   Vol(0, Q7_MULT(84, globalVolumeXa), ...) (:1170-1172) with the boot  */
+/*   default globalVolumeXa = 127 (sd_call.c:317) = 83 -> the register    */
+/*   at 83<<8 (smf_snd.c:473-486) -> swanstation ApplyVolume (cd*vol)>>15  */
+/*   (spu.h:309) = 83/128 = 0.6484; the 53-family lands at 82/128 (TWO    */
+/*   mults: Sd_SeVolumeGet(84)=83 first, sd_call.c:883/:1175-1178).        */
 /* The chara GLB extras carry the dual raw+decoded payloads              */
 /* (payload.wav = the 37800 Hz stereo native decode; payload.wav44 = the  */
 /* 44100 Hz zigzag output-stage form the PLAYER consumes; payload.       */
@@ -936,7 +1255,21 @@ static void cs_fire_row(int i) {
 /* mono downmix of the stereo stream (the player-side mono collapse of  */
 /* the SPU's own left/right output sums).                                */
 /* ==================================================================== */
-#define SH1_AUDIO_MAX_XA 16
+/* W114 (TASK-1): the registry cap. The corpus's own voiceline set is
+ * 38 unique sfxIds after the W115-audit dialog additions (the original 18
+ * = HERO 6, BLISA 2, LISA 1, SIBYL 1, BAR 2, TAR 2, EndingCybil 2,
+ * Incubator 2; + the 20 map2_s01 dialog lines — tools/chara_voice_table.
+ * json's DARIA 14 + HERO 6 (the W115-audit re-verification moved msg 24
+ * "Stay back!" to Dahlia: the JPN 近づかないで！ feminine request form +
+ * the PLAYER anim-113 approach staging + the audio MFCC/F0 profile),
+ * g_Cutscene_MapMsgAudioCmds, map2_s01_2.c:171);
+ * the W110 cap of 16 predated the speaker-staging corpus scan below, the
+ * W115 cap of 32 predates the dialog corpus — 37 payloads register in
+ * one session (the pool voice is created per arm; the REGISTRY is
+ * session-scoped and idempotent by sfxId; the cap counts unique sfxIds,
+ * 38 rows / 37 payloads).
+ * ==================================================================== */
+#define SH1_AUDIO_MAX_XA 64
 
 typedef struct {
     int    sfxId;          /* the SD_Call task id (row & 0xFFF) */
@@ -1049,49 +1382,447 @@ int sh1_audio_xa_info(int i, int *sfxId, int *frames, int *rate) {
     return 1;
 }
 
-/* bind the pending cutscene events rows to the registered payloads (the
- * pool voice is created per arm — the registry survives arms; rows with
- * no payload stay data-only exactly like the ripper's contract) */
-static void cs_xa_resolve(void) {
-    for (int i = 0; i < g_csXaCount; i++) {
-        if (g_csXa[i].voiceIdx >= 0) continue;
-        int x = -1;
-        for (int k = 0; k < g_xaCount; k++)
-            if (g_xa[k].sfxId == g_csXa[i].sfxId) { x = k; break; }
-        if (x < 0) continue;
-        if (g_voiceCount >= SH1_AUDIO_VOICE_POOL) {
-            fprintf(stderr, "sh1_audio: voice pool full — cutscene XA row "
-                    "sfxId %d dropped\n", g_csXa[i].sfxId);
+/* ==================================================================== */
+/* W114 (TASK-1): the SPEAKER-STAGING corpus scan — the payload-gap fix.  */
+/*                                                                        */
+/* THE ENGINE'S OWN LAW: a cutscene driver stages the SPEAKER chara by   */
+/* its own hard-coded call, NOT through the DMS's chara roster —         */
+/* func_800E9260(Chara_Incubator, 1) in func_800E4714's block           */
+/* (map7_s03_3.c:5968's 4696 site), func_800E9260(Chara_EndingCybil, 5)  */
+/* (the ENDC driver's 4698 site, map7_s03_3.c:7104), func_800E9260(      */
+/* Chara_BloodyIncubator, 5) at the ENDAB scene head (the 4708 site,     */
+/* map7_s03_3.c:7330), Chara_Spawn(Chara_Cybil...) (the CAFE 4108 site, */
+/* map0_s01_events.c:40). The PoC's auto-actor law loads ONLY the DMS   */
+/* roster's own entries (LAST5 = HERO/MAR/DARI/LIGH/L_IN — no SIBYL for  */
+/* the EndingCybil speaker; LAST12/LAST3 stage MAR.glb, which carries    */
+/* NO voices; ENDAA's roster has no BAR), so five sites' payloads never  */
+/* registered and the rows sat data-only — the "most voicelines are      */
+/* missing" family. The AUDIO side now stages the payload itself: a      */
+/* one-time scan of the staged chara corpus (every .glb under            */
+/* glbs_chara — the owner's embed law: every line's WAV payload lives    */
+/* in the chara's own GLB extras) registers EVERY corpus voiceline; the  */
+/* resolve then binds by sfxId exactly as the staged path does. A user's */
+/* explicit --chara staging still wins (the register is idempotent,      */
+/* first-come).                                                          */
+/* ==================================================================== */
+static int s_xaCorpusScanned = 0;
+
+static void cs_xa_corpus_register(const char *path) {
+    Glb g;
+    if (!glb_open(&g, path)) return;
+    const JValue *scenes = jarr(g.json, "scenes");
+    const JValue *sceneDef = jat(scenes, jint(g.json, "scene", 0));
+    const JValue *chInfo = jget(jget(sceneDef, "extras"), "chara");
+    const JValue *voices = jarr(chInfo, "voices");
+    int n = jcount(voices);
+    for (int i = 0; i < n; i++) {
+        const JValue *v = jat(voices, i);
+        if (!v || v->type != JV_OBJ) continue;
+        const JValue *p = jget(v, "payload");
+        if (!p || p->type != JV_OBJ) continue;    /* the data-only line */
+        const char *b64 = jstr(p, "wav44", NULL);
+        if (!b64) b64 = jstr(p, "wav", NULL);
+        if (!b64 || !b64[0]) continue;
+        int sfxId = jint(v, "sfxId", 0);
+        if (sfxId <= 0) continue;
+        if (sh1_audio_xa_register(sfxId, b64))
+            printf("[audio] chara voiceline registered from %s: sfxId %d "
+                   "(%s, %s, %.1f s) [the corpus scan — the driver stages "
+                   "the speaker hard-coded; the DMS roster does not carry "
+                   "it]\n", path, sfxId, jstr(v, "sfxEnum", "?"),
+                   jstr(v, "speaker", "?"), jnum(v, "durationSec", 0.0));
+    }
+    glb_close(&g);
+}
+
+static void cs_xa_corpus_scan(void) {
+    if (s_xaCorpusScanned) return;
+    s_xaCorpusScanned = 1;
+    /* the staged chara corpus dir (the same first search dir the
+     * --cutscene auto-actor probes, sh1_main.c:4940).
+     * W115: + the BOOTED GLB's own dir (sh1_main_glb_dir()) — the
+     * auto-actor's own third dir (sh1_main.c:4972's dirs[] law).  On the
+     * ANDROID twin the chara GLBs sit BESIDE the booted room GLB (the
+     * flat assets staging; the JNI passes --input <filesDir>/sh1 but
+     * never chdir's, so a CWD-relative "glbs_chara" can never resolve
+     * on-device) — without this dir the speaker corpus scan finds
+     * nothing on-device and EVERY voiceline sits data-only (the
+     * "most voicelines missing" family).  Desktop boots: the booted
+     * GLB's dir is the repo/zip root — the same place glbs_chara
+     * already lives, a harmless duplicate probe. */
+    const char *dirs[3];
+    int nd = 0;
+    dirs[nd++] = "glbs_chara";
+    {
+        const char *boot = sh1_main_glb_dir();
+        if (boot) dirs[nd++] = boot;
+    }
+    for (int d = 0; d < nd; d++) {
+#ifndef _WIN32
+        DIR *dp = opendir(dirs[d]);
+        if (!dp) continue;
+        struct dirent *e;
+        while ((e = readdir(dp)) != NULL) {
+            size_t nl = strlen(e->d_name);
+            if (nl < 5 || strcmp(e->d_name + nl - 4, ".glb")) continue;
+            char cand[600];
+            snprintf(cand, sizeof(cand), "%s/%s", dirs[d], e->d_name);
+            cs_xa_corpus_register(cand);
+        }
+        closedir(dp);
+#else
+        char pat[600];
+        snprintf(pat, sizeof(pat), "%s/*.glb", dirs[d]);
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(pat, &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            char cand[600];
+            snprintf(cand, sizeof(cand), "%s/%s", dirs[d], fd.cFileName);
+            cs_xa_corpus_register(cand);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+#endif
+    }
+}
+
+/* ==================================================================== */
+/* W117-A: the shared XA pool binding — one law, two callers (the        */
+/* cutscene events rows + the map-event state-machine rows below).        */
+/* The engine's own XA volume law — the FULL chain, BOTH Q7 multi-       */
+/* plications (Sd_XaAudioPlayTaskAdd's XaLoadState_Initialize step,      */
+/* sd_call.c:867-898): the switch runs on xaAudioIdxCheck = sfx &        */
+/* 0xFFF — the TABLE INDEX (sd_call.c:830; SD_Call(4664) -> 568) —       */
+/* NOT the raw enum: 723/725 -> 50, 724 -> 40, the 53/56/596..606       */
+/* family -> Sd_SeVolumeGet(84) = Q7_MULT(84, globalVolumeSe) with the   */
+/* boot default globalVolumeSe = Q7(1.0)-1 = 127 (sd_call.c:315) -> 83,  */
+/* everything else -> 84.  Then Sd_XaVolumeSet(vol,vol) (:900-901) ->    */
+/* SdSetSerialVol(0, Q7_MULT(vol, globalVolumeXa), ...) with the boot    */
+/* default globalVolumeXa = Q7(1.0)-1 = 127 (sd_call.c:317) — the SECOND */
+/* multiplication the W117 audit's P2 found dropped (the PoC applied one */
+/* gain and ran every line 1-2 LSB hot): default 84 -> (84*127)>>7 =    */
+/* 83, the 53-family 83 -> (83*127)>>7 = 82 (TWO mults), 723/725 50 ->  */
+/* 49, 724 40 -> 39 (Q7_MULT = (a*b)>>7, fixed_point.h:168/85).  The     */
+/* Q7 serial volume lands in the SPU CD-volume register at voll<<8       */
+/* (SdSetSerialVol smf_snd.c:473-486) -> swanstation's ApplyVolume      */
+/* (cd*vol)>>15 (spu.h:309) = Q7/128 exactly — the gain below is the    */
+/* engine's own serial-input level, all branches.                        */
+/* Returns the pool voice index, or -1 (no registered payload / pool full */
+/* / alloc fail — the caller keeps the row data-only).                     */
+/* ==================================================================== */
+static int xa_pool_bind(int sfxId) {
+    int x = -1;
+    for (int k = 0; k < g_xaCount; k++)
+        if (g_xa[k].sfxId == sfxId) { x = k; break; }
+    if (x < 0) return -1;
+    if (g_voiceCount >= SH1_AUDIO_VOICE_POOL) {
+        fprintf(stderr, "sh1_audio: voice pool full — XA row sfxId %d "
+                "dropped\n", sfxId);
+        return -1;
+    }
+    Sh1AudioVoice *v = &g_voices[g_voiceCount];
+    memset(v, 0, sizeof(*v));
+    v->pcm = (short *)malloc((size_t)g_xa[x].frames * sizeof(short));
+    if (!v->pcm) return -1;
+    memcpy(v->pcm, g_xa[x].pcm, (size_t)g_xa[x].frames * sizeof(short));
+    v->frames = g_xa[x].frames;
+    v->rate = g_xa[x].rate;
+    {
+        int xaIdx = sfxId & 0xFFF;   /* sd_call.c:830 */
+        int volXa = 84;              /* the default branch                 */
+        switch (xaIdx) {
+        case 723: case 725: volXa = 50; break;
+        case 724:           volXa = 40; break;
+        case 53: case 56: case 596: case 597: case 598: case 600:
+        case 602: case 612: case 614: case 620: case 657: case 606:
+            volXa = (84 * 127) >> 7;   /* Sd_SeVolumeGet(84) = 83 (one mult) */
+            break;
+        default: break;
+        }
+        /* W117 (audit P2 #5): the SECOND Q7 multiplication — Sd_XaVolume-
+         * Set(vol,vol) (sd_call.c:900-901) -> SdSetSerialVol(0, Q7_MULT(vol,
+         * globalVolumeXa), ...) (:1170-1172) with the boot default global-
+         * VolumeXa = 127 (sd_call.c:317): default 84->83, the 53-family
+         * 83->82, 723/725 50->49, 724 40->39 — the serial-input volume
+         * the SPU actually applies (SdSetSerialVol's voll<<8 -> swan-
+         * station ApplyVolume (cd*vol)>>15, spu.h:309 = Q7/128).  The old
+         * form stopped at the first multiplication: every line ran 1-2
+         * LSB hot (the W117 audit's P2). */
+        int volSerial = (volXa * 127) >> 7;   /* Q7_MULT(volXa, 127)      */
+        v->gain = (float)volSerial / 128.0f;
+    }
+    /* W111: the SERIAL-INPUT law — the 44100 wav44 payload IS the CD-ROM
+     * output-stage stream: it sums per output frame straight into the mix
+     * (spu.cpp:1699-1707), bypassing the voice interpolator entirely. A
+     * native-rate payload (no wav44) has no serial stream and rides the
+     * Gaussian resample fallback. */
+    v->serialXa = (v->rate == 44100) ? 1 : 0;
+    int pitch = (int)(((long long)v->rate * 0x1000LL + 22050) / 44100);
+    if (pitch < 0) pitch = 0;
+    if (pitch > 0x3FFF) pitch = 0x3FFF;
+    v->pitch = (unsigned)pitch;
+    return g_voiceCount++;
+}
+
+/* ==================================================================== */
+/* W117: THE MAP-EVENT STATE-MACHINE XA VOICELINES — the 7 sites' port.    */
+/*                                                                        */
+/* THE W116 REMAINS: the phone/UFO/ghost state machines' SD_Call XA rows  */
+/* never fire — they live inside SysWork state-step machines the player    */
+/* did not port.  THE LAW (all citations read in the decomp today): the    */
+/* map overlay's MAP_EVENTS[] trigger row (TouchObbFacing/activation,     */
+/* or a Tick trigger gated on a requiredFlag) arms SysState_EventCallback  */
+/* -> the machine's case 0 runs on its first update tick; the SD_Call      */
+/* rows fire at their own case's step time (the accumulated Event_WaitTimer */
+/* cadence).  THE PORT: the room GLB's mapData.mapEvents[] rows carry the  */
+/* trigger law (eventFunc name + triggerType + activationType +            */
+/* mapPointIdx) — the arm matches the machine's eventFunc row in the       */
+/* BOOTED map's own table (the honest in-map law), the corpus scan has      */
+/* already registered every chara-GLB payload, and the machine's XA rows   */
+/* fire on the machine clock at the engine's own case times.  The          */
+/* FOGPOC_MAPEVENT gate names the machine to arm (a map-event playback     */
+/* port — the PoC has no player-examine loop to trip the trigger itself);  */
+/* a trailing '!' (e.g. "MapEvent_CutscenePhoneCall!") forces the arm      */
+/* WITHOUT the mapEvents row — the headless proof gate when the machine's  */
+/* map room GLB is not locally staged (the map membership is the overlay's  */
+/* law; the row's presence is asserted separately by the data-level test). */
+/*                                                                        */
+/* THE 7 SITES (the XA rows; the site table below carries the full law):  */
+/*   4149 + 4150 — the two school phone calls (MapEvent_CutscenePhoneCall) */
+/*   4152 — the second school phone machine (func_800DBB7C)               */
+/*   4661 + 4658 — the UFO ending chain (func_800D0500: Harry's line +     */
+/*                 the ending-credits song)                                */
+/*   4665 — the ghost-child world-object spawn (Map_WorldObjectsUpdate —   */
+/*          NO mapEvents row: the ripper-side gap, see the site table)     */
+/*   4699 — the Nowhere ghost event (func_800DBB34)                       */
+/*   (+ 4731's player-death twin — Player_LogicUpdate's own control state, */
+/*     outside the map-event law; the payload registers via the corpus    */
+/*     scan and fires when the player-control port exists — the documented */
+/*     REMAIN)                                                             */
+/* ==================================================================== */
+typedef struct {
+    const char *machine;     /* the eventFunc name (the mapData row law)  */
+    const char *overlay;     /* the map overlay the machine lives in       */
+    const char *trigger;     /* the firing condition (verbatim law)       */
+    const char *cite;       /* the SD_Call site citation                  */
+    int worldObject;        /* 1 = the world-object law (no eventFunc     */
+                             /* row — the ripper-side gap)                */
+    int nRows;
+    int sfxId[2];           /* the XA rows in fire order                  */
+    double at[2];           /* the machine-local fire time, s             */
+} Sh1MapEventXaSite;
+
+static const Sh1MapEventXaSite SH1_MAPEVENT_XA_SITES[] = {
+    /* the first school phone call: the machine's case 0 fires 4149 at the
+     * first update tick; case 14 fires 4150 after the pure WaitTimer sum
+     * 1.5+2.0+0.5+3.5 = 7.5 s (the engine's WaitPlayerStop/PathWaypoint
+     * walk segments add the player-dependent walk time — the documented
+     * divergence; the headless port fires the timer-law bound).  Trigger
+     * row: map1_s02/map_events.c row [26] (mapPoint 91, Exclusive). */
+    { "MapEvent_CutscenePhoneCall", "MAP1_S02",
+      "TouchObbFacing @ mapPoint 91, activation Exclusive "
+      "(map1_s02/map_events.c row [26], completeFlag EventFlag_98)",
+      "map1_s02.c:706 (case 0) + :800 (case 14)",
+      0, 2, { 4149, 4150 }, { 0.0, 7.5 } },
+    /* the second school phone machine (the "Cheryl's voice" alarm): the
+     * case-0 fire.  Trigger row: map1_s02/map_events.c row [20] (mapPoint
+     * 37, Button, completeFlag EventFlag_96). */
+    { "func_800DBB7C", "MAP1_S02",
+      "TouchObbFacing @ mapPoint 37, activation Button "
+      "(map1_s02/map_events.c row [20], completeFlag EventFlag_96)",
+      "map1_s02.c:938 (case 0)",
+      0, 1, { 4152, 0 }, { 0.0, 0.0 } },
+    /* the UFO ending chain: EventFlag_469 (the Channeling Stone roof      */
+    /* event) is the Tick trigger; case 6 fires 4661 after WaitTimer 5.0  */
+    /* (case 2) + 2.5 (case 5) = 7.5 s.  Case 17 fires 4658 (the ending    */
+    /* credits song) at 7.5 + 4661's own 938-tick (15.63 s) XA end — the   */
+    /* case-16 Sd_AudioStreamingCheck()==None gate (the machine's own     */
+    /* post-fire timers 1.0+6.5+1.8+4.2 = 13.5 s lose to the XA's own      */
+    /* 15.63 s; the None gate dominates at 23.13 s).                       */
+    { "func_800D0500", "MAP6_S02",
+      "Tick trigger, requiredFlag EventFlag_469 "
+      "(map6_s02/map_events.c row [10])",
+      "map6_s02_2.c:691 (case 6) + :773 (case 17)",
+      0, 2, { 4661, 4658 }, { 7.5, 23.13 } },
+    /* the ghost child: the WORLD-OBJECT law — no MAP_EVENTS row exists.   */
+    /* The child spawns at map7_s01_2.c:2236 (Chara_Spawn(Chara_          */
+    /* GhostChildAlessa) in MAP_CHUNK_CELL(-2,-1)); the SD_Call fires      */
+    /* when the player crosses x > Q12(-62.0f) toward the child at (-60).  */
+    /* The room GLB's mapData carries NO world-object table (the ripper-   */
+    /* side gap: initWorldObjects/updateWorldObjects are not embedded) —  */
+    /* the firing condition needs the runtime world-cell/player-position   */
+    /* law; REPORTED, not invented. */
+    { "Map_WorldObjectsUpdate", "MAP7_S01",
+      "the world-object spawn law: MAP_CHUNK_CELL(-2,-1); the SD_Call "
+      "fires when PLAYER_CHARA().position.vx > Q12(-62.0f) toward the "
+      "spawned child — NO mapEvents row (the mapData world-object gap)",
+      "map7_s01_2.c:2244 (Map_WorldObjectsUpdate)",
+      1, 1, { 4665, 0 }, { 0.0, 0.0 } },
+    /* the Nowhere ghost event (the second overlay's twin of the spawn     */
+    /* law as a real event callback): EventFlag_547 is the Tick trigger;  */
+    /* case 6 fires 4699 after WaitTimer 0.8 (case 3) + 3.0 (case 4).     */
+    { "func_800DBB34", "MAP7_S02",
+      "Tick trigger, requiredFlag EventFlag_547 + completeFlag "
+      "EventFlag_548 (map7_s02/map_events.c row [15])",
+      "map7_s02_2.c:957 (case 6)",
+      0, 1, { 4699, 0 }, { 3.8, 0.0 } },
+};
+#define SH1_MAPEVENT_XA_SITES_N \
+    ((int)(sizeof(SH1_MAPEVENT_XA_SITES) / sizeof(SH1_MAPEVENT_XA_SITES[0])))
+
+/* the armed machine's rows — the state block lives before
+ * sh1_audio_free (see the W117-B block above) */
+/* the mapData node of the booted room (the same tree the audio rides) */
+static const JValue *sh1_mapdata_node(const JValue *json) {
+    const JValue *scenes = jarr(json, "scenes");
+    const JValue *sceneDef = jat(scenes, jint(json, "scene", 0));
+    if (!sceneDef) return NULL;
+    const JValue *ex = jget(sceneDef, "extras");
+    if (!ex) return NULL;
+    const JValue *sh = jget(ex, "SH1X");
+    if (!sh || sh->type != JV_OBJ) return NULL;
+    return jget(sh, "mapData");
+}
+
+/* the machine's own mapEvents row (the mapData law — the honest in-map
+ * arm gate).  Returns 1 when a row's eventFunc matches the machine. */
+static int mapevent_row_exists(const JValue *mapData,
+                               const char *machine) {
+    if (!mapData || mapData->type != JV_OBJ) return 0;
+    const JValue *evs = jarr(mapData, "mapEvents");
+    int n = jcount(evs);
+    for (int i = 0; i < n; i++) {
+        const JValue *ev = jat(evs, i);
+        if (!ev || ev->type != JV_OBJ) continue;
+        const char *fn = jstr(ev, "eventFunc", NULL);
+        if (fn && !strcmp(fn, machine)) return 1;
+    }
+    return 0;
+}
+
+/* arm one machine's XA timeline (the state-machine playback port).  The
+ * corpus scan registers the payloads (the chara GLBs beside the boot); the
+ * rows bind pool voices and fire on the machine clock in mix_frame_at. */
+static void mapevent_arm(const Sh1MapEventXaSite *s, int forced,
+                         const JValue *mapData) {
+    cs_xa_corpus_scan();     /* the speaker payloads (idempotent)          */
+    g_meXaCount = 0;
+    g_meT = 0.0;
+    for (int i = 0; i < s->nRows && g_meXaCount < 4; i++) {
+        Sh1MeXaRow *r = &g_meXa[g_meXaCount++];
+        r->sfxId = s->sfxId[i];
+        r->at = s->at[i];
+        r->voiceIdx = xa_pool_bind(s->sfxId[i]);
+        r->fired = 0;
+        printf("[audio] map-event XA sfxId %d registered to fire at t=%.2f "
+               "(machine %s, %s)%s\n", r->sfxId, r->at, s->machine, s->cite,
+               r->voiceIdx < 0 ? " — no payload staged, data-only" : "");
+    }
+    snprintf(g_meName, sizeof g_meName, "%s", s->machine);
+    g_meArmed = 1;
+    g_active = 1;    /* the dump gate + the mix walk see the machine      */
+    printf("[audio] map-event machine %s armed (%s): %s%s\n",
+           s->machine, s->overlay, s->trigger,
+           forced ? " [FORCED arm — the mapEvents row not required; the "
+                   "headless proof gate (the machine's map is not locally "
+                   "staged)]" : " [the booted map's own mapEvents row]");
+    (void)mapData;
+}
+
+/* the boot-side arm: FOGPOC_MAPEVENT names the machine (a trailing '!'
+ * forces — see the section banner).  Runs at the room-audio parse (the
+ * mapData tree is live at that point).
+ * THE ONCE LAW: the engine's own trigger row is CONSUMED at its fire —
+ * the completeFlag latch (e.g. EventFlag_98, map1_s02/map_events.c row
+ * [26]) marks the event done and the machine never re-runs; a cutscene
+ * arm kills it (cs_pool_reset — the engine's SysState switch) and the
+ * disarm's room RESTORE re-parse must NOT resurrect it.  The arm is
+ * therefore once per process (the headless gate's own playback surface:
+ * one machine, one fire). */
+static void mapevent_boot_arm(const JValue *json) {
+    static int s_meArmedOnce = 0;
+    if (s_meArmedOnce) return;
+    const char *want = getenv("FOGPOC_MAPEVENT");
+    if (!want || !want[0]) return;
+    char name[64];
+    snprintf(name, sizeof name, "%s", want);
+    int forced = 0;
+    size_t nl = strlen(name);
+    if (nl && name[nl - 1] == '!') { name[nl - 1] = 0; forced = 1; }
+    for (int i = 0; i < SH1_MAPEVENT_XA_SITES_N; i++) {
+        const Sh1MapEventXaSite *s = &SH1_MAPEVENT_XA_SITES[i];
+        if (strcmp(s->machine, name)) continue;
+        s_meArmedOnce = 1;    /* the once law: one decision per process */
+        if (s->worldObject) {
+            /* the world-object law: no mapEvents row exists — the honest
+             * refusal (the ripper-side gap REPORTED, never invented data) */
+            printf("[audio] map-event machine %s: the WORLD-OBJECT law — "
+                   "the room GLB's mapData carries no world-object table "
+                   "(the ripper-side gap); the firing condition needs the "
+                   "runtime world-cell/player-position law.  Payload "
+                   "registered (the corpus scan); the fire needs the "
+                   "world-object port. [%s]\n", s->machine, s->cite);
             return;
         }
-        Sh1AudioVoice *v = &g_voices[g_voiceCount];
-        memset(v, 0, sizeof(*v));
-        v->pcm = (short *)malloc((size_t)g_xa[x].frames * sizeof(short));
-        if (!v->pcm) continue;
-        memcpy(v->pcm, g_xa[x].pcm, (size_t)g_xa[x].frames * sizeof(short));
-        v->frames = g_xa[x].frames;
-        v->rate = g_xa[x].rate;
-        /* the engine's own XA volume law: volumeXaToSet 84 in Q7
-         * (sd_call.c:896 -> Sd_XaVolumeSet(84,84) :900-901 -> the SPU
-         * serial-input volume, SdSetSerialVol :1170-1173) */
-        v->gain = 84.0f / 128.0f;
-        /* W111: the SERIAL-INPUT law — the 44100 wav44 payload IS the
-         * CD-ROM output-stage stream (the ripper's zigzag form): it sums
-         * per output frame straight into the mix (spu.cpp:1699-1707),
-         * bypassing the voice interpolator entirely (the old pitch
-         * 0x1000 "identity" premise was false — the Gaussian never is:
-         * DC gain 0.826 at ii=0). A native-rate payload (no wav44) has
-         * no serial stream and rides the Gaussian resample fallback. */
-        v->serialXa = (v->rate == 44100) ? 1 : 0;
-        int pitch = (int)(((long long)v->rate * 0x1000LL + 22050)
-                           / 44100);
-        if (pitch < 0) pitch = 0;
-        if (pitch > 0x3FFF) pitch = 0x3FFF;
-        v->pitch = (unsigned)pitch;
-        g_csXa[i].voiceIdx = g_voiceCount++;
+        const JValue *mapData = sh1_mapdata_node(json);
+        if (!forced && !mapevent_row_exists(mapData, s->machine)) {
+            printf("[audio] map-event machine %s: the booted map's "
+                   "mapEvents carries no %s row — the machine belongs to "
+                   "%s (the arm refused; use the trailing-'!' force only "
+                   "for the headless proof gate)\n",
+                   s->machine, s->machine, s->overlay);
+            return;
+        }
+        mapevent_arm(s, forced, mapData);
+        return;
+    }
+    fprintf(stderr, "[audio] FOGPOC_MAPEVENT: unknown machine '%s' (the "
+            "ported law table: %d sites)\n", name,
+            SH1_MAPEVENT_XA_SITES_N);
+    s_meArmedOnce = 1;    /* an unknown name reports once too */
+}
+
+/* the law-table dump — FOGPOC_MAPEVENT_DUMP=1 at the room-audio parse
+ * prints every site's full law (the data-level test surface; the rows
+ * never fire from this path). */
+static void mapevent_law_dump(void) {
+    const char *e = getenv("FOGPOC_MAPEVENT_DUMP");
+    if (!e || !e[0]) return;
+    for (int i = 0; i < SH1_MAPEVENT_XA_SITES_N; i++) {
+        const Sh1MapEventXaSite *s = &SH1_MAPEVENT_XA_SITES[i];
+        printf("[mapevent] site %d: machine %s overlay %s trigger \"%s\" "
+               "cite \"%s\"%s",
+               i + 1, s->machine, s->overlay, s->trigger, s->cite,
+               s->worldObject ? " [WORLD-OBJECT law - no mapEvents row]" : "");
+        for (int k = 0; k < s->nRows; k++)
+            printf(" sfxId %d at %.2f", s->sfxId[k], s->at[k]);
+        printf("\n");
+    }
+}
+
+
+static void cs_xa_resolve(void) {
+    /* W114 (TASK-1): a row with no staged payload pulls the corpus scan
+     * (the speaker-staging law above) BEFORE the bind loop — the scan is
+     * one-shot and idempotent, so an already-scanned corpus costs
+     * nothing and a genuinely-absent payload stays data-only (the
+     * ripper's data-only row contract) */
+    for (int i = 0; i < g_csXaCount; i++) {
+        int have = 0;
+        for (int k = 0; k < g_xaCount; k++)
+            if (g_xa[k].sfxId == g_csXa[i].sfxId) { have = 1; break; }
+        if (!have) { cs_xa_corpus_scan(); break; }
+    }
+    for (int i = 0; i < g_csXaCount; i++) {
+        if (g_csXa[i].voiceIdx >= 0) continue;
+        int vi = xa_pool_bind(g_csXa[i].sfxId);
+        if (vi < 0) continue;
+        g_csXa[i].voiceIdx = vi;
+        Sh1AudioVoice *v = &g_voices[vi];
         printf("[audio] cutscene XA sfxId %d bound (row %d): %d frames "
-               "@ %d Hz, pitch 0x%X, gain 84/128\n",
-               g_csXa[i].sfxId, i, v->frames, v->rate, v->pitch);
+               "@ %d Hz, pitch 0x%X, gain %.3f (Q7 serial %d/128)\n",
+               g_csXa[i].sfxId, i, v->frames, v->rate, v->pitch,
+               (double)v->gain, (int)((double)v->gain * 128.0 + 0.5));
     }
 }
 
@@ -1237,6 +1968,78 @@ void sh1_audio_cutscene_disarm(void) {
 
 int sh1_audio_cutscene_active(void) { return g_csArmed; }
 int sh1_audio_cutscene_song(void)   { return g_csBgm; }
+
+/* ==================================================================== */
+/* W122: THE DIALOGUE XA FIRING — the driver walk's Event_DisplayMapMsg- */
+/* WithAudio law (events_util.c:564-576): on EACH message Finish the    */
+/* next audioCmds[idx++] fires (SD_Call -> Sd_XaAudioPlayTaskAdd,       */
+/* sd_call.c:828-844) and the engine's page-advance path stops the prior */
+/* line first (map_msg.c:236 `if (VoiceDialog) SD_Call(19)` — 19 = the  */
+/* XA stop task, the W106 'SD_Call(19) exit' law). The payload lives in */
+/* the SPEAKER chara GLB's extras (the owner's embed law); the corpus   */
+/* scan registers them; this fire binds ONE pool voice per sfxId (the   */
+/* cached re-fire: the engine re-issues the task per call, the pool      */
+/* slot re-keys-on — counter=0 + playing=1, the cs_fire_row law).        */
+/* ==================================================================== */
+static struct { int sfxId; int voiceIdx; } g_dlgBind[SH1_AUDIO_MAX_XA];
+static int  g_dlgBindCount = 0;
+void sh1_audio_dialogue_xa_stop(void);   /* the forward (the fire calls it) */
+
+int sh1_audio_dialogue_xa_fire(int sfxId) {
+    if (g_disabled || sfxId <= 0) return -1;
+    cs_xa_corpus_scan();                       /* the payloads (idempotent) */
+    /* THE XA EXCLUSIVITY LAW: the engine's CD-XA channel is ONE stream —
+     * a new Sd_XaAudioPlayTaskAdd REPLACES the playing line (the drive
+     * filter re-targets; the old task's stream ends — sd_call.c:828-860,
+     * the XaLoadState_Initialize re-issue). The engine ALSO issues the
+     * explicit SD_Call(19) stop at each page advance (map_msg.c:236).
+     * Without the stop, the fire's key-on overlaps the prior line and
+     * the summed voices saturate the DAC (the owner's "heavily
+     * distorted" family: the clipping at full scale)               */
+    sh1_audio_dialogue_xa_stop();
+    int vi = -1;
+    for (int i = 0; i < g_dlgBindCount; i++)
+        if (g_dlgBind[i].sfxId == sfxId) { vi = g_dlgBind[i].voiceIdx; break; }
+    if (vi < 0 || vi >= g_voiceCount) {
+        /* a fresh bind (or a pool reset between arms re-binds)         */
+        vi = xa_pool_bind(sfxId);
+        if (vi < 0) {
+            printf("[audio] dialogue XA sfxId %d: no payload staged — "
+                   "data-only\n", sfxId);
+            return -1;
+        }
+        if (g_dlgBindCount < SH1_AUDIO_MAX_XA) {
+            g_dlgBind[g_dlgBindCount].sfxId = sfxId;
+            g_dlgBind[g_dlgBindCount].voiceIdx = vi;
+            g_dlgBindCount++;
+        }
+    }
+    Sh1AudioVoice *v = &g_voices[vi];
+    v->counter = 0;                            /* the SPU key-on reset */
+    v->playing = 1;                             /* (spu.cpp:975)         */
+    sh1_adsr_key_on(&v->adsr);                  /* Attack from 0 (:986) */
+    g_active = 1;
+    printf("[audio] dialogue XA fires: sfxId %d (%.2f s line, gain %.3f)\n",
+           sfxId, (double)v->frames / (double)v->rate, (double)v->gain);
+    return vi;
+}
+
+/* the page-advance STOP — SD_Call(19) (map_msg.c:236/:178): the XA stop
+ * task releases the CURRENT dialogue line before the next fires        */
+void sh1_audio_dialogue_xa_stop(void) {
+    for (int i = 0; i < g_dlgBindCount; i++) {
+        int vi = g_dlgBind[i].voiceIdx;
+        if (vi < 0 || vi >= g_voiceCount) continue;
+        Sh1AudioVoice *v = &g_voices[vi];
+        if (!v->playing) continue;
+        if (v->adsr.on && v->adsr.phase != SH1_ADSR_OFF) {
+            sh1_adsr_key_off(&v->adsr);
+            if (v->adsr.phase == SH1_ADSR_OFF) v->playing = 0;
+        } else {
+            v->playing = 0;
+        }
+    }
+}
 
 void sh1_audio_cutscene_tick(double t) {
     if (!g_csArmed) return;
@@ -1473,6 +2276,33 @@ static void mix_frame_at(short *out, int nOut) {
     if (!g_muted) {
         int *acc = g_mixAcc;
         memset(acc, 0, (size_t)nOut * sizeof(int));
+        /* W117: the MAP-EVENT machine clock — the state-machine playback
+         * port's own cadence (the engine's machine steps at the frame
+         * rate; the audio cadence is the PoC's single clock).  The rows
+         * fire at their case times BEFORE this chunk's walk, so the new
+         * voice contributes from this chunk (the same order the DMS
+         * timeline rows fire: the tick precedes the mix). */
+        if (g_meArmed) {
+            g_meT += (double)nOut / (double)g_audioRate;
+            for (int i = 0; i < g_meXaCount; i++) {
+                Sh1MeXaRow *r = &g_meXa[i];
+                if (r->fired || r->voiceIdx < 0
+                    || r->voiceIdx >= g_voiceCount)
+                    continue;
+                if (g_meT >= r->at) {
+                    Sh1AudioVoice *v = &g_voices[r->voiceIdx];
+                    v->counter = 0;   /* the SPU key-on reset */
+                    v->playing = 1;
+                    r->fired = 1;
+                    g_active = 1;
+                    printf("[audio] map-event XA sfxId %d fires at t=%.2f "
+                           "(machine %s; %.2f s line, gain %.3f)\n",
+                           r->sfxId, r->at, g_meName,
+                           (double)v->frames / (double)v->rate,
+                           (double)v->gain);
+                }
+            }
+        }
         int bedLive = 0;
         if (g_active) for (int i = 0; i < g_voiceCount; i++) {
             Sh1AudioVoice *v = &g_voices[i];
@@ -1555,7 +2385,7 @@ static void mix_frame_at(short *out, int nOut) {
          * active; the status line and the dump gate read the true state
          * (the cutscene timeline may re-fire rows independent of the
          * bed flag — the armed program keeps its own state).           */
-        if (g_active && !bedLive && !g_csArmed)
+        if (g_active && !bedLive && !g_csArmed && !g_meArmed)
             g_active = 0;
         /* W99-G: the KDT BGM rides the SAME frames (additive; its own
          * gate — a room with no bed still plays its BGM song)         */
@@ -1630,7 +2460,11 @@ static sdl_closedev_t p_CloseAudioDevice;
 /* 44.1 kHz). CALLBACK_NULL polling — no callbacks, no threads.        */
 /* ------------------------------------------------------------------ */
 #if defined(_WIN32)
-#define WO_NBUF 8
+/* W112-H: 16 (was 8) — the in-flight cushion (WO_NBUF-2 headers)
+ * rises 278 ms -> ~650 ms: a single mid-cutscene stall (the synchronous
+ * map-ANM/chara GLB load class) no longer runs the device dry into a
+ * pop; the ring stays a static array (16 x 4 KB = 64 KB, BSS). */
+#define WO_NBUF 16
 #define WO_FRAMES 2048
 static void *g_mmsys = NULL;         /* winmm.dll module handle            */
 static void *g_waveout = NULL;      /* the HWAVEOUT                       */
@@ -1805,14 +2639,26 @@ int sh1_audio_device_open(int rate) {
  * path needs no callback). The winmm path mirrors the law.           */
 void sh1_audio_tick(void) {
     if (g_audiodev && p_GetQueuedAudioSize && p_QueueAudio) {
+        /* W112-H (the starvation cliff): the old form queued at most ONE
+         * 2048-frame (46.4 ms) chunk per render frame — a hard
+         * production ceiling of 44100/2048 = 21.5 fps. Any sustained
+         * frame period above that (a slow box's software render + GDI
+         * present) drained the 150 ms queue to zero: 46 ms of voice,
+         * a gap, 46 ms… — the chopped/garbled "heavily distorted
+         * voices" the owner reported. The loop form refills the whole
+         * deficit in 2048-frame chunks (the mix_frame_at chunk cap —
+         * the W110 accumulator contract), so the production keeps up at
+         * ANY frame rate; the queue law (the 150 ms jitter cushion, the
+         * W104 comment) is unchanged. */
         unsigned have = p_GetQueuedAudioSize(g_audiodev);
         unsigned wantBytes = (unsigned)(g_audioRate * 2 * 0.15);
-        if (have < wantBytes) {
+        while (have + 4096 < wantBytes) {
             short buf[2048];
             int n = (int)((wantBytes - have) / 2);
             if (n > 2048) n = 2048;
             mix_frame_at(buf, n);
             p_QueueAudio(g_audiodev, buf, (unsigned)(n * 2));
+            have = p_GetQueuedAudioSize(g_audiodev);
         }
         return;
     }
@@ -1864,7 +2710,12 @@ int sh1_audio_dump(const char *path, float seconds) {
     /* W110: the CUTSCENE program is timeline-driven — its bed `at` rows
      * and XA voiceline rows fire on the DMS timer; a cutscene boot has
      * something to dump whenever the program is armed */
-    if (!g_active && !sh1_bgm_playing() && !g_csArmed) return 0;
+    /* W117: the MAP-EVENT machine program too — the state-machine rows
+     * fire on the machine clock; an armed machine has something to dump
+     * even when the room bed is idle (the bed_start above resets
+     * g_active; the machine rows carry the program). */
+    if (!g_active && !sh1_bgm_playing() && !g_csArmed && !g_meArmed)
+        return 0;
     int nOut = (int)((double)g_audioRate * (double)seconds);
     if (nOut <= 0) nOut = g_audioRate * 5;
     FILE *f = fopen(path, "wb");
@@ -1924,10 +2775,14 @@ void sh1_audio_status(char *out, int cap) {
         snprintf(out, (size_t)cap, "audio: disabled");
     else
         snprintf(out, (size_t)cap,
-                 "audio: %s bed rows=%d voices=%d playable=%d (vab %s, "
-                 "reverb %d, backend %s, vol %d%%)",
+                 "audio: %s bed rows=%d voices=%d playable=%d (vab %s"
+                 "%s%s, reverb %d, backend %s, vol %d%%)",
                  g_active ? "PLAYING" : "idle",
                  bed, g_voiceCount, playable,
-                 g_vabName[0] ? g_vabName : "-", g_reverbDepth, g_backend,
+                 g_vabName[0] ? g_vabName : "-",
+                 g_vabRaw ? " +" : "",
+                 g_vabRaw ? (g_vabFromGlb ? "rawBank(GLB)" : "rawBank(disk)")
+                          : "",
+                 g_reverbDepth, g_backend,
                  sh1_audio_master_volume_get());
 }

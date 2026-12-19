@@ -352,3 +352,13 @@ ASALocalRun/
 # twin carried the same class in d7ac22b) — GNU patch leaves <file>.orig when
 # hunks apply at an offset/with fuzz; never commit them
 *.orig
+
+# ---- W120-E1b: the factory feed stages the corpus into the bundle at ----
+# build time (tools/sh1_factory_feed.py fetches the newest PoC glbc-<fp>
+# corpus release, full-sync stages 61 rooms + 10 chara speakers, builds
+# 2.zip). The staged GLB bytes + the built zip NEVER enter git — the
+# owner's law: all models dynamically built + cached through the glb
+# factory system, never prebuilt blobs (the 129 MB factory HERO would
+# break GitHub's 100 MB blob limit). The feed re-proves this law in CI.
+bundle/wallpapers/2.zip
+bundle/wallpapers/sh1-wallpaper/sh1/*.glb

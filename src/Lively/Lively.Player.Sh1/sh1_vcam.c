@@ -105,13 +105,25 @@ static inline int32_t vc_q12_mult_precise(int32_t a, int32_t b) {
 static inline int32_t vc_mul_float_precise(int32_t a, float b, int32_t shift) {
     return vc_mul_fixed(a, (int32_t)((float)b * (float)(1 << shift)), shift);
 }
-/* DIV_FAST(a, b) (arithmetic.h:168): a >> log2(b) — FLOOR for odd negatives */
+/* DIV_FAST(a, b) (arithmetic.h:168-178): a >> log2(b) for the power-of-two
+ * divisor set {2,4,8,16,32,64,128,256}; any OTHER divisor (or 0) shifts by
+ * 0 — the identity (a >> 0 == a). The old port's default (a / b, and 0 for
+ * b == 0) was a C-division fallback, NOT the engine's shift-0 fallback: for
+ * every call site today b == 2 (a >> 1 either way — zero behavior change),
+ * but a future 16..256 call would have hit the trunc-vs-floor split (a/b
+ * rounds toward zero; a >> 4 floors for negative odd a) and b == 0 would
+ * have read 0 instead of the engine's a. Now verbatim. */
 static inline int32_t vc_div_fast(int32_t a, int32_t b) {
     switch (b) {
-    case 2: return a >> 1;
-    case 4: return a >> 2;
-    case 8: return a >> 3;
-    default: return b ? a / b : 0;
+    case 2:   return a >> 1;
+    case 4:   return a >> 2;
+    case 8:   return a >> 3;
+    case 16:  return a >> 4;
+    case 32:  return a >> 5;
+    case 64:  return a >> 6;
+    case 128: return a >> 7;
+    case 256: return a >> 8;
+    default:  return a;  /* arithmetic.h:178 — the 0-shift fallback */
     }
 }
 /* Q12_ANGLE_NORM_S (fixed_point.h:489): ((angle) << 20) >> 20 — the
@@ -241,11 +253,6 @@ static int32_t vc_ret_3d_length(int32_t x, int32_t y, int32_t z) {
     return (int32_t)vc_sqrt0((uint32_t)x * (uint32_t)x + (uint32_t)y * (uint32_t)y +
                              (uint32_t)z * (uint32_t)z) << shift;
 }
-/* Math_Vector2MagCalc (math.h:174) */
-static int32_t vc_vector2_mag(int32_t x, int32_t z) {
-    return (int32_t)vc_sqrt0((uint32_t)x * (uint32_t)x + (uint32_t)z * (uint32_t)z);
-}
-
 /* ---- the engine globals the camera reads (game.h / screen/data.h) ----- */
 /* g_DeltaTime — W103-C: the engine's own law is VARIABLE with the frame
  * load (game_main.c:287-293):
@@ -1946,7 +1953,13 @@ static void vc_make_new_base_cam_ang(VcSVec *new_base_ang, int32_t cam_mv_type, 
     } else if (cam_mv_type != VC_MV_SETTLE) {
         new_base_ang->vx = 0; new_base_ang->vy = 0; new_base_ang->vz = 0;
     } else {
-        int32_t angle     = vc_ratan2(-deltaY, vc_vector2_mag(deltaX, deltaZ));
+        /* W117: vc_main.c:2684 uses vwRet3DLength(deltaX, Q12(0.0f),
+         * deltaZ) — the SHIFT-SCALED magnitude (Math_MagnitudeShiftGet),
+         * not the direct 2D form (the sibling call at :2267 is ported
+         * with vc_ret_3d_length; this site kept the plain 2D mag). The
+         * two agree only below the first shift threshold — Q12(4.0) on
+         * the Q12 operand = 64 m in the Q8 domain here. */
+        int32_t angle     = vc_ratan2(-deltaY, vc_ret_3d_length(deltaX, VC_Q12F(0.0f), deltaZ));
         int32_t temp_v0   = vc_ratan2(deltaX, deltaZ);
         int32_t temp_v1   = VC_Q12_ANGLE_FROM_Q8(w_p->cur_near_road.road_p->fix_ang_x);
         int32_t temp_a0_2 = VC_Q12_ANGLE_FROM_Q8(w_p->cur_near_road.road_p->fix_ang_y);

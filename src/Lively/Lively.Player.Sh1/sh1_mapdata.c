@@ -1048,3 +1048,23 @@ static void sh1_mapdata_debug_draw(Frame *fb, const Renderer *R,
         hud_text(fb, 12, yy, line, 150, 150, 158);
     }
 }
+
+/* ==================================================================== */
+/* W115 (Content_Agent_r44_WorldObjects): the WORLDOBJ RUNTIME —         */
+/* the ADOO DOOR (the WorldObject_Door consumption, the NURSE2           */
+/* cutscene's ADOOR DMS track swinging the room's own DOOR_HID static    */
+/* rows) + the collision-trigger / map-event / speed-zone consumption   */
+/* (the Event_Update walk + the trigger-flags state machine + the zone   */
+/* verdict, all engine-verbatim and logged). The unity-TU carrier:       */
+/* this include lands at sh1_mapdata.c's tail — after every component    */
+/* the worldobj runtime reads (sh1_dms.c's g_cutPlayer + the DMS         */
+/* transform accessor, sh1_scene.c's Sh1xMapData + the sine LUT,         */
+/* sh1_lens_flare.c's fx_div_fast/fx_q12_angle, sh1_render.c's          */
+/* sh1x_rot_matrix_zxy_neg, sh1_anm.c's g_anmInsts — all visible at      */
+/* this position) and before sh1_vcam.c/sh1_main.c. The ONE frame entry  */
+/* (sh1_worldobj_frame_tick) is the REPORTED one-line call in            */
+/* sh1x_anims_draw_apply (sh1_render.c — right after the propAnim apply  */
+/* loop; see the W115 report for the exact line). The Makefile COMPONENTS */
+/* list carries the file (the dependency tracking).                      */
+/* ==================================================================== */
+#include "sh1_worldobj.c"

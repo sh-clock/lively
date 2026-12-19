@@ -27,6 +27,19 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: "W120-E1b factory feed: full-sync the corpus before the gates"
+        # The gates below boot the shipped bundle (SU0203/THRF9FE, the
+        # ER03FD+LAST5 audio-carry boot) — since the W120-E1b purge the
+        # bundle carries NO committed GLBs, so the corpus must be staged
+        # from the glb factory feed BEFORE any gate runs. --no-zip: this
+        # job boots the SOURCE DIR, never the shipped zip. A missing feed
+        # is a LOUD hard error — there are no fallback bytes anywhere.
+        env:
+          POC_PAT: ${{ secrets.POC_PAT }}
+        run: |
+          python3 tools/sh1_factory_feed.py --no-zip
+
       - name: Setup Zig
         run: |
           curl -sfL https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz -o zig.tar.xz
@@ -36,6 +49,17 @@ jobs:
       - name: IPC16 round-trip gate (Type-16 restore-default)
         run: |
           python3 tools/sh1_ipc16_test.py
+
+      - name: W115 audio-carry gate (chara.voices from the GLB EXTRAs)
+        # The W115 wallpaper treatment ported to THIS twin: the corpus
+        # scan reads the staged chara GLBs beside the booted room GLB
+        # (sh1_main_glb_dir()), the 4698 line fires from the LAST5
+        # program, and the A/B dump proves the embedded voice DECODES
+        # (the delta peak == the payload's own peak x the row's gain,
+        # exactly — the serial-input law).  Uses the same LP_POSIX_STUB
+        # build the ipc16 gate above drives (zig is already on PATH).
+        run: |
+          python3 tools/sh1_audio_carry_test.py
 
   build:
     needs: ipc16-gate   # a red Type-16 gate must BLOCK the release upload
@@ -67,6 +91,37 @@ jobs:
           pip install pyyaml --quiet
           python tools/sh1_yaml_check.py
           if ($LASTEXITCODE -ne 0) { throw "YAML CHECK FAILED" }
+
+      # ---- W120-E1b THE FACTORY FEED (the owner's law: all models ----
+      # DYNAMICALLY built + CACHED through the glb factory system, never
+      # prebuilt bytes in git). The committed 71 GLBs + the 53.6 MB 2.zip
+      # seed are PURGED from this tree; the newest PoC glbc-<fp> toolchain-
+      # cache release (asset sh1-glbs-full-<fp>.zip, the twins' contract
+      # naming; the PoC keeps the newest 2) is downloaded at build time,
+      # CRC-verified, composition-verified (493 room + 38 chara GLBs — the
+      # W118 ILM-stem naming law), then FULL-SYNC staged: the wanted set
+      # (61 camdat rooms + the 10 chara speakers) is copied in and every
+      # OTHER *.glb in the bundle dir is REMOVED — retired-name relics
+      # can never linger, and MAR.glb (never staged by the old overwrite-
+      # only feed) is staged by law. The feed then BUILDS 2.zip from the
+      # staged source dir (E-7) and re-proves the git laws (no tracked
+      # GLB/zip bytes, no blob over the 100 MB limit). The PoC repo is
+      # PUBLIC: the read is anonymous by default; POC_PAT is an optional
+      # rate-limit accelerator, never required. NO GRACEFUL FALLBACK:
+      # there are no committed bytes to fall back to — a missing/broken
+      # feed fails the build LOUDLY (by design, the owner's law).
+      - name: "Factory feed (W120-E1b): full-sync stage + build 2.zip"
+        env:
+          POC_PAT: ${{ secrets.POC_PAT }}
+        shell: pwsh
+        run: |
+          python tools/sh1_factory_feed.py
+          if ($LASTEXITCODE -ne 0) { throw "FACTORY FEED FAILED (no fallback bytes exist — the glb-factory corpus is the only source)" }
+          # the independent E-7 freshness check (w70_zip_update's own
+          # reader, not the feed tool's): the shipped zip == the staged
+          # source dir, byte for byte.
+          python scripts/w70_zip_update.py bundle/wallpapers/2.zip bundle/wallpapers/sh1-wallpaper/sh1 --sync-root bundle/wallpapers/sh1-wallpaper --check
+          if ($LASTEXITCODE -ne 0) { throw "E-7 freshness check FAILED" }
 
       - name: "Nested-props restore gate (S19 panel-schema fix)"
         shell: pwsh
@@ -190,20 +245,22 @@ jobs:
           generate_release_notes: true
           files: lively-sh1-*.zip
 
-  # ---- release hygiene (W111): keep the newest 3 releases only (the W111
-  # sweep of the 7-release pile; tags remain in git).
+  # ---- release hygiene (W111): keep the newest releases only (the W111
+  # sweep of the 7-release pile; tags remain in git). W120-E1b: keep the
+  # newest 2 — each app zip carries the ~300 MB feed-built bundle, and the
+  # free tier's storage discipline says low retention.
   release-hygiene:
     needs: build
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Prune old releases (keep newest 3)
+      - name: Prune old releases (keep newest 2)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          KEEP=3
+          KEEP=2
           gh api --paginate "/repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
             --jq '.[] | [.id, .tag_name] | @tsv' | sort -n > /tmp/rel.tsv
           mapfile -t rows < /tmp/rel.tsv

@@ -98,6 +98,7 @@ int  sh1_bgm_playing(void);
 /* the FOGPOC_BGMDUMP self-check (the last section) — called from
  * sh1_bgm_parse before its definition */
 static void bgm_selfcheck(void);
+static void bgm_all_off(void);   /* W2-D: the stop-fade tick lands it early */
 
 /* ==================================================================== */
 /* the constants                                                        */
@@ -206,6 +207,18 @@ static int g_bgmKeyOnSeq = 0;        /* the key-on ordinal               */
 static int g_bgmPlaying = 0;
 static int g_bgmDisabled = 0;        /* FOGPOC_AUDIO=0 (sh1_audio.c:30)   */
 static double g_bgmClock = 0.0;
+/* W2-D: the Sd_BgmStop fade — the engine's BGM stop is a TASK step that
+ * ramps volumeBgmToSet down by Q7(1/32) = 4/128 of full per 60 Hz update
+ * and only hard-stops (Sd_BgmStopStep: Sd_BgmVolumeSet(0,0) + SdSeqStop)
+ * when it reaches 0 (sd_call.c:739-754). The PoC cut the song instantly.
+ * g_bgmStopVol is the ABSOLUTE master volume (the volumeBgm domain, 0..1
+ * = 0..Q7(1.0)) the stop task drives while armed — the engine's own
+ * `volumeBgm = volumeBgmToSet` per update: the ramp starts from the
+ * CURRENT master (the default 40/128 = 0.3125 -> 10 updates = 0.167 s),
+ * NOT from full scale; the mixer uses it INSTEAD of the layer master
+ * while stopping. Rate: 4/128 per 60 Hz update = 1.875/s linear.       */
+static double g_bgmStopVol = 1.0;
+static int g_bgmStopping = 0;
 static int g_bgmCursor = 0;          /* the monotone event cursor        */
 static int g_bgmHaveLoop = 0;
 static double g_bgmLoopStartTime = -1.0, g_bgmLoopEndTime = -1.0;
@@ -214,7 +227,9 @@ static double g_bgmSession = 0.0;    /* the wall-clock session cap       */
 
 static int g_bgmMixRate = 44100;     /* the device rate — the engine opens
                                       * its audio device at 44100
-                                      * (sh1_main.c:1559)                 */
+                                      * (sh1_main.c:1687/1847/2299 — the
+                                      * old :1559 cite went stale when the
+                                      * live loops grew)                 */
 static char g_bgmKdt[24], g_bgmVab[24], g_bgmCmd[48];
 static int g_bgmTask;                    /* the SD task number (an int)    */
 static int g_bgmDivision, g_bgmTracks;
@@ -509,6 +524,20 @@ static void bgm_fire(const BgmEvent *ev) {
 
 void sh1_bgm_tick(double dt) {
     if (!g_bgmPlaying || g_bgmDisabled) return;
+    /* W2-D: the Sd_BgmStop fade step — volumeBgmToSet -= Q7(1/32) per
+     * 60 Hz task update (sd_call.c:741-745) in the ABSOLUTE 0..1 master
+     * domain (4/128 per update = 1.875/s); the hard stop at <= 0
+     * (Sd_BgmStopStep, sd_call.c:747-753). dt-based so the audio-callback
+     * cadence and the frame loops land the same rate.                  */
+    if (g_bgmStopping) {
+        g_bgmStopVol -= dt * 1.875;
+        if (g_bgmStopVol <= 0.0) {
+            g_bgmStopping = 0;
+            g_bgmPlaying = 0;
+            bgm_all_off();
+            return;
+        }
+    }
     g_bgmClock += dt;
     g_bgmSession += dt;
     if (g_bgmSession >= BGM_SESSION_CAP) {   /* the viewer session cap */
@@ -589,17 +618,47 @@ void sh1_bgm_start(void) {
     g_bgmSession = 0.0;
     g_bgmLoops = 0;
     /* W109: the fresh-boot layer state — Bgm_LayerGlobalVariablesMute
-     * (bgm_update.c:74-82; the song-change case Sd_BgmControl:62-66)
-     * zeroes every layer volume before the fade-in; the targets are
+     * (events/bgm_update.c:54-63; the song-change case Sd_BgmControl
+     * song_control.c:68-70) zeroes every layer volume before the
+     * fade-in; the targets are
      * the parsed fresh-boot layer flags. Each sh1_bgm_start is a fresh
      * session (the arm / the room restore) — the fade runs from 0.   */
     for (int s = 0; s < BGM_LAYER_SLOTS; s++) g_bgmLayerVol[s] = 0.0;
+    /* W2-D: a new song flushes any in-flight stop fade — the engine's
+     * song change waits for the fade to complete before Sd_BgmSet
+     * (song_control.c:68-73); the PoC's start silences the old voices
+     * (bgm_all_off above) and starts the fresh session immediately —
+     * the same end state on the PoC's own clock domain.               */
+    g_bgmStopping = 0;
     g_bgmPlaying = 1;
 }
 
 void sh1_bgm_stop(void) {
-    g_bgmPlaying = 0;
-    bgm_all_off();
+    if (!g_bgmPlaying || g_bgmDisabled) {
+        /* nothing sounding (or audio off): the hard form, exactly the
+         * pre-W2-D behavior — the engine's task has nothing to fade   */
+        g_bgmPlaying = 0;
+        g_bgmStopping = 0;
+        bgm_all_off();
+        return;
+    }
+    /* the engine's fade-out (sd_call.c:739-754): Sd_BgmStop decrements
+     * volumeBgmToSet — the ABSOLUTE master — by Q7(1/32) per task update
+     * and only calls Sd_BgmStopStep (vol 0 + SdSeqStop) at <= 0. Arm the
+     * ramp from the CURRENT master (the engine's own value); a master
+     * already at 0 hard-stops this same update (the engine's <= 0 branch).
+ * A repeated stop while stopping keeps the in-flight ramp (the task
+     * re-runs the same step).                                            */
+    if (!g_bgmStopping) {
+        g_bgmStopVol = bgm_master_factor();
+        if (g_bgmStopVol <= 0.0) {
+            g_bgmStopping = 0;
+            g_bgmPlaying = 0;
+            bgm_all_off();
+            return;
+        }
+        g_bgmStopping = 1;
+    }
 }
 
 int sh1_bgm_playing(void) { return g_bgmPlaying; }
@@ -624,7 +683,10 @@ void sh1_bgm_mix(int *acc, int nOut) {
      * evaluated per mix call so the fade tracks the clock live (the
      * engine re-runs Bgm_LayersUpdate per frame and the SEQ's CC7
      * updates apply to the sounding voices). */
-    double master = bgm_master_factor();
+    /* W2-D: while the stop task is armed it OWNS the master (the engine's
+     * volumeBgm = volumeBgmToSet per update) — the ramping absolute volume
+     * replaces the layer master until the hard stop.                  */
+    double master = g_bgmStopping ? g_bgmStopVol : bgm_master_factor();
     for (int i = 0; i < BGM_MAX_VOICES; i++) {
         BgmLiveVoice *v = &g_bgmVoice[i];
         if (!v->inUse || !v->playing || !v->pcm || !v->pcm->pcm) continue;
@@ -805,8 +867,24 @@ int sh1_bgm_parse(const JValue *aud) {
     }
     g_bgmEvents = (BgmEvent *)malloc((size_t)n * sizeof(BgmEvent));
     if (!g_bgmEvents) return 0;
-    g_bgmEventVoices = nVoices > 0 ?
-        (BgmEventVoice *)malloc((size_t)nVoices * sizeof(BgmEventVoice)) : NULL;
+    /* the voices array needs its own OOM gate (the hostile-GLB reject-not-
+     * crash law — the event array 2 lines up has one; pass 2 writes through
+     * &g_bgmEventVoices[nextVoice++] at :896 when nVoices > 0, a NULL
+     * there would crash instead of dropping the song). On failure the
+     * half-built song is torn back down and the parse reports empty
+     * (return 0 — the caller's no-song path, the same contract as the
+     * events-array gate). */
+    if (nVoices > 0) {
+        g_bgmEventVoices =
+            (BgmEventVoice *)malloc((size_t)nVoices * sizeof(BgmEventVoice));
+        if (!g_bgmEventVoices) {
+            free(g_bgmEvents);
+            g_bgmEvents = NULL;
+            return 0;
+        }
+    } else {
+        g_bgmEventVoices = NULL;
+    }
 
     /* pass 2: fill, in file order (sorted below — the dump's first 3
      * capture the file order)                                            */

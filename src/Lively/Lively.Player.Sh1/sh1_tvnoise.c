@@ -461,9 +461,18 @@ static void sh1x_waterfall_tick(Sh1x *sx, const CamPose *cam,
                 a->wfAlong[q] += temp_s4;              /* water.c:180  */
             } else {
                 /* water.c:328-340 — the vertical fall (map1_s03's drain
-                 * cutscene; 1337 = the engine's per-tick g_GravitySpeed
-                 * raw — the prior session's documented value)          */
-                a->wfVyAcc[q] += (1337 * a->wfVy[q]) >> 7;
+                 * cutscene). W117: the engine's g_GravitySpeed is
+                 * Q12_MULT(vCount, 10419) (game_main.c:294) — 1337 at
+                 * vCount 526 (the 30 Hz tick), 2675 at vCount 1052 (the
+                 * V_BLANKS_MAX stall frame) — the SAME law the glass and
+                 * drool twins already carry (GLASS_GRAVITY30/_STALL,
+                 * DROOL_GRAVITY/_STALL). Derive it from this frame's
+                 * dtRaw (g_DeltaTime = Q12_MULT(vCount, 1063)): the
+                 * stall frame's dtRaw 273 => gravity 2675; the normal
+                 * 136 => 1337. The old hard-coded 1337 accelerated the
+                 * stall frame's droplets at half the engine's rate. */
+                int wfGrav = (dtRaw > 204) ? 2675 : 1337;
+                a->wfVyAcc[q] += (wfGrav * a->wfVy[q]) >> 7;
                 if (a->wfVyAcc[q] > 24576) a->wfVyAcc[q] = 24576;
                 int temp_s4 = (int)(((int64_t)dtRaw *
                         a->wfVyAcc[q]) >> 12);

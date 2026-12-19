@@ -63,6 +63,7 @@
 /*   - --chara-pos/--chara-rot (the standalone render path).             */
 /* ==================================================================== */
 
+#include <strings.h>  /* strcasecmp (the map-table registry lookups) */
 #include <stdbool.h>   /* the HARRY_BASE_ANIM_INFOS table's true/false */
 
 #define ANM_Q12_SHIFT 12
@@ -579,7 +580,7 @@ static void anm_blend_ease_out(AnmModel *model, const Sh1Anm *anmHdr,
 #define HA_Idle 26
 #define HA_IdleExhausted 27
 
-static AnmInfo HARRY_BASE_ANIM_INFOS[110] = {
+static AnmInfo HARRY_BASE_ANIM_INFOS[156] = {   /* 56 base + 20 weapon-gap + 80 map slots */
     /* rows 0-56: the base table VERBATIM (player_control.c:206-264). The
      * W96 map rows 76-109 (the func_8007E8C0 copy of the map tables) are
      * appended at the table tail below; slots 57-75 stay zero-filled
@@ -649,57 +650,209 @@ static AnmInfo HARRY_BASE_ANIM_INFOS[110] = {
      * stand-in would be INVENTED engine data). */
     { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },
     { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },
-    /* W96: HARRY_M0S00_ANIM_INFOS (map0_s00_anim_info.c:5-38, VERBATIM),
-     * copied at indices 76-109 exactly like the engine's own boot patch
-     * (func_8007E8C0, player_control.c:8193-8205: HARRY_BASE_ANIM_INFOS
-     * [76+i] = harryMapAnimInfos[i]; mapAnimStatusStart = ANIM_STATUS
-     * (38,false) = 76). The map kf 676-1026 resolve through the headerless
-     * HB_M0S00.ANM block (Sh1Anm.mapBuf, FS_BUFFER_4). Rows 76-95 = map
-     * anims 38-47, 96-109 = 48-54; the opening's SetState(74) chain lands
-     * on 104->105 (map anim 52: PlayOnce kf 926-972, the self-link HOLDS
-     * the final frame). */
-    { anm_blend_linear, ANIM_STATUS(38, false), 0, ANIM_STATUS(38, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 676 },
-    { anm_play_once,    ANIM_STATUS(38, true),  0, ANIM_STATUS(38, true),  ANM_Q12(10.0f), 676,         677 },
-    { anm_blend_linear, ANIM_STATUS(39, false), 0, ANIM_STATUS(39, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 678 },
-    { anm_play_once,    ANIM_STATUS(39, true),  0, ANIM_STATUS(39, true),  ANM_Q12(10.0f), 678,         713 },
-    { anm_blend_linear, ANIM_STATUS(40, false), 0, ANIM_STATUS(40, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 718 },
-    { anm_play_once,    ANIM_STATUS(40, true),  0, ANIM_STATUS(40, true),  ANM_Q12(15.0f), 718,         732 },
-    { anm_blend_linear, ANIM_STATUS(41, false), 0, ANIM_STATUS(41, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 737 },
-    { anm_play_once,    ANIM_STATUS(41, true),  0, ANIM_STATUS(41, true),  ANM_Q12(15.0f), 737,         751 },
-    { anm_blend_linear, ANIM_STATUS(42, false), 0, ANIM_STATUS(42, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 758 },
-    { anm_play_once,    ANIM_STATUS(42, true),  0, ANIM_STATUS(42, true),  ANM_Q12(15.0f), 758,         770 },
-    { anm_blend_linear, ANIM_STATUS(43, false), 0, ANIM_STATUS(43, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 777 },
-    { anm_play_once,    ANIM_STATUS(43, true),  0, ANIM_STATUS(43, true),  ANM_Q12(15.0f), 777,         789 },
-    { anm_blend_linear, ANIM_STATUS(44, false), 0, ANIM_STATUS(44, true),  ANM_Q12(8.0f),  ANM_NO_VALUE, 790 },
-    { anm_play_loop,    ANIM_STATUS(44, true),  0, ANM_NO_VALUE,                               ANM_Q12(18.0f), 790,         807 },
-    { anm_blend_linear, ANIM_STATUS(45, false), 0, ANIM_STATUS(45, true),  ANM_Q12(8.0f),  ANM_NO_VALUE, 808 },
-    { anm_play_loop,    ANIM_STATUS(45, true),  0, ANM_NO_VALUE,                               ANM_Q12(18.0f), 808,         825 },
-    { anm_blend_linear, ANIM_STATUS(46, false), 0, ANIM_STATUS(46, true),  ANM_Q12(8.0f),  ANM_NO_VALUE, 826 },
-    { anm_play_once,    ANIM_STATUS(46, true),  0, ANIM_STATUS(46, true),  ANM_Q12(18.0f), 826,         843 },
-    { anm_blend_linear, ANIM_STATUS(47, false), 0, ANIM_STATUS(47, true),  ANM_Q12(8.0f),  ANM_NO_VALUE, 844 },
-    { anm_play_once,    ANIM_STATUS(47, true),  0, ANIM_STATUS(47, true),  ANM_Q12(18.0f), 844,         861 },
-    { anm_blend_linear, ANIM_STATUS(48, false), 0, ANIM_STATUS(48, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 862 },
-    { anm_play_once,    ANIM_STATUS(48, true),  0, ANIM_STATUS(48, true),  ANM_Q12(15.0f), 862,         882 },
-    { anm_blend_linear, ANIM_STATUS(49, false), 0, ANIM_STATUS(49, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 883 },
-    { anm_play_once,    ANIM_STATUS(49, true),  0, ANIM_STATUS(49, true),  ANM_Q12(15.0f), 883,         903 },
-    { anm_blend_linear, ANIM_STATUS(50, false), 0, ANIM_STATUS(50, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 904 },
-    { anm_play_once,    ANIM_STATUS(50, true),  0, ANIM_STATUS(50, true),  ANM_Q12(15.0f), 904,         914 },
-    { anm_blend_linear, ANIM_STATUS(51, false), 0, ANIM_STATUS(51, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 915 },
-    { anm_play_once,    ANIM_STATUS(51, true),  0, ANIM_STATUS(51, true),  ANM_Q12(15.0f), 915,         925 },
-    { anm_blend_linear, ANIM_STATUS(52, false), 0, ANIM_STATUS(52, true),  ANM_Q12(2.0f),  ANM_NO_VALUE, 926 },
-    { anm_play_once,    ANIM_STATUS(52, true),  0, ANIM_STATUS(52, true),  ANM_Q12(4.0f),  926,         972 },
-    { anm_blend_linear, ANIM_STATUS(53, false), 0, ANIM_STATUS(53, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 973 },
-    { anm_play_once,    ANIM_STATUS(53, true),  0, ANIM_STATUS(53, true),  ANM_Q12(15.0f), 973,         993 },
-    { anm_blend_linear, ANIM_STATUS(54, false), 0, ANIM_STATUS(54, true),  ANM_Q12(10.0f), ANM_NO_VALUE, 994 },
-    { anm_play_once,    ANIM_STATUS(54, true),  0, ANIM_STATUS(54, true),  ANM_Q12(25.0f), 994,         1026 },
-    /* (no sentinel: the table is INDEXED by status, never iterated — the
-     * [110] fill is exact: 56 base + 20 gap + 34 map) */
+    /* W113: rows 76+ are RUNTIME-ARMED per map — the engine's own law
+     * (func_8007E8C0, player_control.c:8193-8205: the CURRENT map's
+     * harryMapAnimInfos rows are copied at [76+i] at every map load; the
+     * engine's real memory table is larger than the decomp's declared
+     * [57] — the copy writes well past 76). The PoC previously hard-copied
+     * ONLY map0_s00's 34 rows (statuses 76..109) — every OTHER map's
+     * status rows fell off the end (CAFE's map0_s01 statuses 110/113/115
+     * = the deterministic t>=6.2 SIGSEGV; the same class left other
+     * cutscenes' map anims on stale rows). All 43 overlays' tables are
+     * generated into sh1_anm_map_infos.h (tools/gen_map_anim_infos.py);
+     * sh1_anm_map_table_arm() applies the copy loop verbatim. The boot
+     * default arms map0_s00 (the OPEN world) at the player chara add. */
+    { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },
+    { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },
+    { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },
+    { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },
+    { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },
+    { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },
+    { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },
+    { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }
+    /* 80 map slots: the largest overlay table is map6_s04's 76 rows */
 };
+
+#include "sh1_anm_map_infos.h"
+
+/* func_8007E8C0 (player_control.c:8193-8205), VERBATIM copy law: the
+ * CURRENT map's rows go into HARRY_BASE_ANIM_INFOS[76+i]. Returns 1 =
+ * armed, 0 = no overlay table for that file (a loud line, not silence). */
+static int sh1_anm_map_table_arm(const char *mapAnmFile) {
+    for (int t = 0;
+         t < (int)(sizeof(g_mapAnimInfoTables) / sizeof(g_mapAnimInfoTables[0]));
+         t++) {
+        if (strcasecmp(g_mapAnimInfoTables[t].file, mapAnmFile) != 0) continue;
+        int n = g_mapAnimInfoTables[t].count;
+        if (n > 80) n = 80;
+        for (int i = 0; i < n; i++)
+            HARRY_BASE_ANIM_INFOS[76 + i] = g_mapAnimInfoTables[t].rows[i];
+        for (int i = n; i < 80; i++)
+            memset(&HARRY_BASE_ANIM_INFOS[76 + i], 0, sizeof(AnmInfo));
+        if (getenv("FOGPOC_ANM_TRACE"))
+            fprintf(stderr, "[anm-trace] map table %s armed: %d rows\n",
+                    mapAnmFile, n);
+        return 1;
+    }
+    fprintf(stderr, "[anm-chara] map table %s: no overlay table (unarmed)\n",
+            mapAnmFile);
+    return 0;
+}
+static int s_mapTableArmedDefault = 0;
+static int sh1_anm_map_table_armed_default(void) { return s_mapTableArmedDefault; }
+static void sh1_anm_map_table_arm_default_set(void) { s_mapTableArmedDefault = 1; }
+
+/* ---- W118-P1a: the NPC charas' OWN s_AnimInfo tables --------------------
+ * The engine resolves an NPC's anim the same way the player's resolves:
+ * Anim_CharaUpdate -> Anim_InfoGet (anim.c:181-203) -> the chara's own
+ * table row [status] -> the row's playbackFunc. The decomp carries the
+ * principal cutscene NPCs' tables as the commented reconstructions in
+ * the character headers (the census tools/chara_anim_infos.json
+ * transcribes them — "animInfoSource: header transcription"); the rows
+ * below are VERBATIM. The status indexes the array directly
+ * (ANIM_STATUS(animIdx, isActive) = (animIdx << 1) | isActive —
+ * anim.h:50-51 — the /false rows at the even, the /true rows at the
+ * odd indexes, so the table count is the chara's own status range). */
+/* BLOODY_LISA_ANIM_INFOS (bloody_lisa.h:23-28, the census's BLS.ANM
+ * entry — 4 statuses; bloody_lisa.c:42 Chara_AnimUpdate passes it):
+ *   [0] Still/false: BlendLinear rate  0 kfEnd   0 (the frozen spawn)
+ *   [1] Still/true : PlayLoop   rate 30 kfEnd   1
+ *   [2] Walk/false : BlendLinear rate 10 kfEnd   0 -> link [3]
+ *   [3] Walk/true  : PlayOnce   rate 10 kf 0..100 -> link [3] (the
+ *   self-link holds the final frame) */
+static const AnmInfo NPC_BLOODY_LISA_ANIM_INFOS[] = {
+    { anm_blend_linear, ANIM_STATUS(0, 0), 0, 0,
+      ANM_Q12(0.0f),  ANM_NO_VALUE, 0 },
+    { anm_play_loop,   ANIM_STATUS(0, 1), 0, ANM_NO_VALUE,
+      ANM_Q12(30.0f), ANM_NO_VALUE, 1 },
+    { anm_blend_linear, ANIM_STATUS(1, 0), 0, ANIM_STATUS(1, 1),
+      ANM_Q12(10.0f), ANM_NO_VALUE, 0 },
+    { anm_play_once,   ANIM_STATUS(1, 1), 0, ANIM_STATUS(1, 1),
+      ANM_Q12(10.0f), 0,          100 },
+};
+/* LISA_ANIM_INFOS (lisa.h:63-100 VERBATIM, the commented
+ * reconstruction — 36 statuses, LisaAnim_0..17 x false/true;
+ * lisa.c:48 Chara_AnimUpdate passes it). The three NURSE1 rows the
+ * driver writes: [3] LisaAnim_1/true PlayLoop rate 5 kf 0-9 (case 8,
+ * map7_s01_2.c:293), [29] LisaAnim_14/true PlayOnce rate 10 kf
+ * 437-547 (case 11, :309), [31] LisaAnim_15/true PlayOnce rate 10
+ * kf 548-572 (case 17, :334) — cross-checked against the census's
+ * LS.ANM subAnims idx 3/29/31 kfEnds 9/547/572. */
+static const AnmInfo NPC_LISA_ANIM_INFOS[] = {
+    { anm_blend_linear, ANIM_STATUS(0, 0),  0, ANIM_STATUS(0, 1),
+      ANM_Q12(0.0f),   ANM_NO_VALUE, 0 },
+    { anm_play_loop,    ANIM_STATUS(0, 1),  0, ANM_NO_VALUE,
+      ANM_Q12(30.0f),  ANM_NO_VALUE, 1 },
+    { anm_blend_linear, ANIM_STATUS(1, 0),  0, ANIM_STATUS(1, 1),
+      ANM_Q12(2.0f),   ANM_NO_VALUE, 0 },
+    { anm_play_loop,    ANIM_STATUS(1, 1),  0, ANM_NO_VALUE,
+      ANM_Q12(5.0f),   0,            9 },
+    { anm_blend_linear, ANIM_STATUS(2, 0),  0, ANIM_STATUS(2, 1),
+      ANM_Q12(5.0f),   ANM_NO_VALUE, 10 },
+    { anm_play_loop,    ANIM_STATUS(2, 1),  0, ANM_NO_VALUE,
+      ANM_Q12(20.0f),  10,           37 },
+    { anm_blend_linear, ANIM_STATUS(3, 0),  0, ANIM_STATUS(3, 1),
+      ANM_Q12(10.0f),  ANM_NO_VALUE, 38 },
+    { anm_play_once,    ANIM_STATUS(3, 1),  0, ANIM_STATUS(3, 1),
+      ANM_Q12(1.5f),   38,           58 },
+    { anm_blend_linear, ANIM_STATUS(4, 0),  0, ANIM_STATUS(4, 1),
+      ANM_Q12(10.0f),  ANM_NO_VALUE, 59 },
+    { anm_play_once,    ANIM_STATUS(4, 1),  0, ANIM_STATUS(4, 1),
+      ANM_Q12(5.0f),   59,           72 },
+    { anm_blend_linear, ANIM_STATUS(5, 0),  0, ANIM_STATUS(5, 1),
+      ANM_Q12(10.0f),  ANM_NO_VALUE, 73 },
+    { anm_play_once,    ANIM_STATUS(5, 1),  0, ANIM_STATUS(5, 1),
+      ANM_Q12(9.0f),   73,           189 },
+    { anm_blend_linear, ANIM_STATUS(6, 0),  0, ANIM_STATUS(6, 1),
+      ANM_Q12(5.0f),   ANM_NO_VALUE, 190 },
+    { anm_play_loop,    ANIM_STATUS(6, 1),  0, ANM_NO_VALUE,
+      ANM_Q12(5.0f),   190,          205 },
+    { anm_blend_linear, ANIM_STATUS(7, 0),  0, ANIM_STATUS(7, 1),
+      ANM_Q12(10.0f),  ANM_NO_VALUE, 206 },
+    { anm_play_once,    ANIM_STATUS(7, 1),  0, ANIM_STATUS(7, 1),
+      ANM_Q12(10.0f),  206,          227 },
+    { anm_blend_linear, ANIM_STATUS(8, 0),  0, ANIM_STATUS(8, 1),
+      ANM_Q12(10.0f),  ANM_NO_VALUE, 228 },
+    { anm_play_once,    ANIM_STATUS(8, 1),  0, ANIM_STATUS(8, 1),
+      ANM_Q12(10.0f),  228,          248 },
+    { anm_blend_linear, ANIM_STATUS(9, 0),  0, ANIM_STATUS(9, 1),
+      ANM_Q12(10.0f),  ANM_NO_VALUE, 249 },
+    { anm_play_once,    ANIM_STATUS(9, 1),  0, ANIM_STATUS(9, 1),
+      ANM_Q12(8.0f),   249,          283 },
+    { anm_blend_linear, ANIM_STATUS(10, 0), 0, ANIM_STATUS(10, 1),
+      ANM_Q12(10.0f),  ANM_NO_VALUE, 284 },
+    { anm_play_once,    ANIM_STATUS(10, 1), 0, ANIM_STATUS(10, 1),
+      ANM_Q12(10.0f),  284,          353 },
+    { anm_blend_linear, ANIM_STATUS(11, 0), 0, ANIM_STATUS(11, 1),
+      ANM_Q12(10.0f),  ANM_NO_VALUE, 354 },
+    { anm_play_once,    ANIM_STATUS(11, 1), 0, ANIM_STATUS(11, 1),
+      ANM_Q12(3.5f),   354,          403 },
+    { anm_blend_linear, ANIM_STATUS(12, 0), 0, ANIM_STATUS(12, 1),
+      ANM_Q12(10.0f),  ANM_NO_VALUE, 404 },
+    { anm_play_once,    ANIM_STATUS(12, 1), 0, ANIM_STATUS(12, 1),
+      ANM_Q12(8.0f),   404,          415 },
+    { anm_blend_linear, ANIM_STATUS(13, 0), 0, ANIM_STATUS(13, 1),
+      ANM_Q12(8.0f),   ANM_NO_VALUE, 416 },
+    { anm_play_once,    ANIM_STATUS(13, 1), 0, ANIM_STATUS(13, 1),
+      ANM_Q12(7.5f),   416,          436 },
+    { anm_blend_linear, ANIM_STATUS(14, 0), 0, ANIM_STATUS(14, 1),
+      ANM_Q12(8.0f),   ANM_NO_VALUE, 437 },
+    { anm_play_once,    ANIM_STATUS(14, 1), 0, ANIM_STATUS(14, 1),
+      ANM_Q12(10.0f),  437,          547 },
+    { anm_blend_linear, ANIM_STATUS(15, 0), 0, ANIM_STATUS(15, 1),
+      ANM_Q12(10.0f),  ANM_NO_VALUE, 548 },
+    { anm_play_once,    ANIM_STATUS(15, 1), 0, ANIM_STATUS(15, 1),
+      ANM_Q12(10.0f),  548,          572 },
+    { anm_blend_linear, ANIM_STATUS(16, 0), 0, ANIM_STATUS(16, 1),
+      ANM_Q12(10.0f),  ANM_NO_VALUE, 573 },
+    { anm_play_once,    ANIM_STATUS(16, 1), 0, ANIM_STATUS(16, 1),
+      ANM_Q12(10.0f),  573,          602 },
+    { anm_blend_linear, ANIM_STATUS(17, 0), 0, ANIM_STATUS(17, 1),
+      ANM_Q12(2.0f),   ANM_NO_VALUE, 603 },
+    { anm_play_loop,    ANIM_STATUS(17, 1), 0, ANM_NO_VALUE,
+      ANM_Q12(5.0f),   603,          618 },
+};
+/* the registry: the chara name (the GLB extras' scene name) -> the
+ * table. More of the cutscene roster drops in row-for-row (the census
+ * carries KAU.ANM/AR.ANM/DOC.ANM; LISA is now carried (W119: the
+ * NURSE1 driver's NPC rows write Lisa's cutscene states); SIBYL/
+ * DARIA's headers carry the commented tables but their ANMs are not
+ * in the staged census). */
+static const struct {
+    const char   *chara;
+    const AnmInfo *infos;
+    int           count;
+} ANM_CHARA_NPC_INFOS[] = {
+    { "BloodyLisa", NPC_BLOODY_LISA_ANIM_INFOS, 4 },
+    { "Lisa",      NPC_LISA_ANIM_INFOS,        36 },
+    { NULL, NULL, 0 }
+};
+
+/* the chara's own NPC table (NULL = the synthetic PlayLoop class) */
+static const AnmInfo *sh1_anm_npc_table(const char *charaName, int *countOut) {
+    if (countOut) *countOut = 0;
+    if (!charaName || !charaName[0]) return NULL;
+    for (int i = 0; ANM_CHARA_NPC_INFOS[i].chara; i++)
+        if (!strcmp(ANM_CHARA_NPC_INFOS[i].chara, charaName)) {
+            if (countOut) *countOut = ANM_CHARA_NPC_INFOS[i].count;
+            return ANM_CHARA_NPC_INFOS[i].infos;
+        }
+    return NULL;
+}
 
 /* the s_AnimInfo.playbackFunc call (anim.c:210, Anim_CharaUpdate) */
 static void anm_playback_exec(AnmModel *model, const Sh1Anm *anmHdr,
                               AnmBoneCoord *boneCoords, const AnmInfo *info,
                               int32_t dtQ12) {
+    /* W113: the terminator-row guard — the engine's own tables end at a
+     * playbackFunc==NULL row its drivers never reach; the PoC's
+     * reconstructed drivers may ask a status past the armed table (the
+     * pre-W113 CAFE SIGSEGV class). Loud skip, never a NULL deref. */
+    if (!info || !info->playbackFunc) {
+        fprintf(stderr, "[anm] status %d: no anim-info row (past the armed "
+                        "map table) — skipped\n", model->anim.status);
+        return;
+    }
     info->playbackFunc(model, anmHdr, boneCoords, info, dtQ12);
 }
 /* ==================================================================== */
@@ -778,6 +931,22 @@ typedef struct {
      * base64-decoded at the skin parse — a player needs ONLY the GLB) */
     uint8_t *anmRaw;
     size_t   anmRawSize;
+    /* W113: the GLB's OWN embedded MAP ANMs (extras.chara.mapAnims[] —
+     * the Harry GLB carries every HB_M-slash-HBM file's bytes; the owner's
+     * GLB-only law: "the room GLBs and the character GLBs the only file
+     * that needs to be produced"). Decoded once at the skin parse. */
+    char     mapFiles[64][24];
+    uint8_t *mapBytes[64];
+    size_t   mapSizes[64];
+    int      mapCount;
+    /* W118-P1a: the chara's OWN s_AnimInfo table (the NPC twin of the
+     * player's HARRY_BASE_ANIM_INFOS) — the driver's NPC SetState rows
+     * (sh1_dms.c's k_dmsNpcSetStateFiles) write the instance's
+     * anim.status and THIS table resolves it (Anim_InfoGet, anim.c:181-
+     * 203 — the status indexes the table). NULL = the synthetic
+     * PlayLoop range stands (the table-less NPC class). */
+    const AnmInfo *npcAnimInfos;
+    int            npcAnimCount;
     /* the dump row name */
     char     dumpName[32];
 } AnmChara;
@@ -850,6 +1019,26 @@ static const struct { const char *dms; const char *chara; } ANM_DMS_NAMES[] = {
     { "DOC1", "GhostDoctor" },  /* HIDDEN1 (map7_s02_2.c:2071, Chara_GhostDoctor :1825) */
     { "DOC2", "GhostDoctor" },  /* HIDDEN1 (map7_s02_2.c:2072, Chara_GhostDoctor :1825) */
     { "BFLA", "Flauros" },      /* AMUSE2 (map6_s04_2.c:3244 "BFLAU"'s first-4) */
+    /* W112-B (the lighting agent's Cause B — the deterministic
+     * black-speck/missing-actor class): eight MORE live roster names
+     * the drivers query. An unbound instance keeps its memset-zero
+     * posQ12 (the origin, ~100 m off-room) — the actor renders as an
+     * invisible black speck (GARAGE1's KAU measured at D=(-26139,
+     * -456,4921) Q8 = 102 m from the light, L=0). Every row grounded
+     * in its own Dms_CharacterTransformGet call + CHARA_FILE_INFOS:
+     * Kaufmann :46, MonsterCybil :32, Parasite :51, AirScreamer :10.
+     * ADOOR is deliberately NOT mapped — it drives g_WorldObject_Door
+     * (a WorldObject, map7_s01_2.c:559), not a chara model. */
+    { "KAU",  "Kaufmann" },    /* GARAGE1/HIDDEN1/LAST3 et al (map5_s02_2.c:835,
+                                 * map5_s03_2.c:593, map7_s02_2.c:2070,
+                                 * map7_s03_3.c:5209, map3_s00_2.c:458) */
+    { "MSB",  "MonsterCybil" },/* AMUSE1 (map6_s04_2.c:2125/:2408/:2703-2704) */
+    { "ICU",  "Parasite" },    /* AMUSE1 (map6_s04_2.c:2704) */
+    { "ARSIA","Alessa" },      /* AMUSE2 (map6_s04_2.c:3221 "ARSIA") */
+    { "SFLAU","Flauros" },     /* AMUSE2 (map6_s04_2.c:3230/:3234, the
+                                 * g_WorldObject_SFlauros) */
+    { "BIRD", "AirScreamer" }, /* the town flybys (map0_s01_events.c:751) */
+    { "CAT",  "Cat" },          /* map1_s01.c:1013 */
     { NULL, NULL }
 };
 /* e_CharaId (chara.h:69-125) — the full roster (W110: the corpus is now
@@ -978,6 +1167,42 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
                 } else {
                     free(raw);
                 }
+            }
+        }
+    }
+    /* W113: the GLB's embedded MAP ANMs (extras.chara.mapAnims[] =
+     * [{file, bytes}] — the ripper's embed; base64 like anmRaw). Harry's
+     * GLB carries the 38 live HB_M slots + the HBM6_S4B/S4C/HBM7_SLS
+     * specials (+ the HB_WEP weapon files, raw-only) so the map-status
+     * rows resolve with ONLY the GLB staged. */
+    {
+        /* the embed's own shape: {law, files:[{file, bytes, size}], count,
+         * notStaged} — the FILES array is the payload (the ripper's
+         * MAP_ANM_EMBED contract). */
+        const JValue *maps = jarr(jget(chInfo, "mapAnims"), "files");
+        int n = jcount(maps);
+        if (n > 64) n = 64;
+        for (int mi = 0; mi < n; mi++) {
+            const JValue *ent = jat(maps, mi);
+            const char *fn = jstr(ent, "file", "");
+            const char *b64 = jstr(ent, "bytes", NULL);
+            if (!fn[0] || !b64 || !b64[0]) continue;
+            int need = (int)(strlen(b64) * 3 / 4) + 4;
+            uint8_t *raw = (uint8_t *)malloc((size_t)need);
+            if (!raw) continue;
+            int nb = sh_b64_decode(b64, raw, need);
+            if (nb > 0) {
+                int k = c->mapCount;
+                if (k < 64) {
+                    snprintf(c->mapFiles[k], sizeof(c->mapFiles[k]), "%s", fn);
+                    c->mapBytes[k] = raw;
+                    c->mapSizes[k] = (size_t)nb;
+                    c->mapCount++;
+                } else {
+                    free(raw);
+                }
+            } else {
+                free(raw);
             }
         }
     }
@@ -1519,6 +1744,40 @@ static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
             if (c->isPlayer && c->lowerStatus >= 0) {
                 anm_player_two_pass(&c->anm, inst->bones,
                                     &inst->lower, &inst->upper, dtQ12);
+            } else if (c->npcAnimInfos && c->npcAnimCount > 0) {
+                /* W118-P1a: the DMS-driven NPC anim — the chara's OWN
+                 * s_AnimInfo table resolves the instance's anim.status
+                 * (Anim_InfoGet, anim.c:181-203: the status INDEXES the
+                 * table; the /false blend rows read the live pose — the
+                 * driver's SetState write is Model_AnimStatusSet's
+                 * status-only, model.h:144-151). The engine's NPC is a
+                 * single model — no upper/lower two-pass (that split is
+                 * the player's own, player_control.c:1248-1262). */
+                if (getenv("FOGPOC_ANM_TRACE"))
+                    fprintf(stderr, "[anm-trace] t%03d NPC %s st=%d "
+                            "time=%7.3f kf=%4d a=%4d\n",
+                            g_anmTick, c->dumpName,
+                            inst->lower.anim.status,
+                            inst->lower.anim.time / 4096.0,
+                            inst->lower.anim.keyframeIdx,
+                            inst->lower.anim.alpha);
+                if ((int)inst->lower.anim.status >= c->npcAnimCount) {
+                    /* the terminator-row guard (the W113 class): a status
+                     * past the chara's table skips loudly, never an OOB
+                     * row read */
+                    static int s_npcWarned = 0;
+                    if (!s_npcWarned) {
+                        s_npcWarned = 1;
+                        fprintf(stderr, "[anm] NPC %s: status %d past the "
+                                "chara's anim-info table (%d rows) — "
+                                "skipped\n", c->dumpName,
+                                inst->lower.anim.status, c->npcAnimCount);
+                    }
+                } else {
+                    anm_playback_exec(&inst->lower, &c->anm, inst->bones,
+                                      &c->npcAnimInfos[inst->lower.anim.status],
+                                      dtQ12);
+                }
             } else if (c->kfStart >= 0) {
                 /* the synthetic NPC range (NOT engine data — the NPC
                  * status tables live in the unreconstructed map overlays
@@ -1715,6 +1974,14 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
         }
     }
     c->isPlayer = (strcmp(c->name, "Harry") == 0);
+    /* W113: the engine arms the CURRENT map's anim-info rows at every
+     * GameBoot_MapLoad (func_8007E8C0); the PoC's default world is the
+     * OPEN map0_s00 — arm it at the first player chara add so the base
+     * rows 76+ are live before any cutscene loads a map ANM. */
+    if (c->isPlayer && !sh1_anm_map_table_armed_default()) {
+        sh1_anm_map_table_arm("HB_M0S00.ANM");
+        sh1_anm_map_table_arm_default_set();
+    }
     /* -Wrestrict: a same-object src/dst pair (dumpName/name are both
      * AnmChara fields) trips GCC's intra-object analysis; via a local */
     {
@@ -1758,7 +2025,24 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
     c->kfInfo.duration = ANM_Q12(30.0f);
     c->kfInfo.startKeyframeIdx = 0;
     c->kfInfo.endKeyframeIdx = 0;
-    if (c->hasAnm && !c->isPlayer) {
+    /* W118-P1a: the chara's OWN NPC anim-info table (the engine's law —
+     * the NPC's anim resolves through the chara's s_AnimInfo table like
+     * the player's through HARRY_BASE_ANIM_INFOS; the Creeper-Idle
+     * synthetic range is the TABLE-LESS class's documented substitution).
+     * A table-armed chara ALSO takes the ENGINE's spawn state (the
+     * zeroed model.anim: time 0, keyframeIdx 0, status 0 = the table's
+     * own /false entry) — the Creeper seed is the table-less form only. */
+    if (c->hasAnm && !c->isPlayer)
+        c->npcAnimInfos = sh1_anm_npc_table(c->name, &c->npcAnimCount);
+    if (c->hasAnm && !c->isPlayer && c->npcAnimInfos) {
+        printf("[anm-chara] %s: the chara's own anim-info table armed "
+               "(%d statuses — the DMS driver's NPC SetState rows resolve "
+               "through it)\n", glbPath, c->npcAnimCount);
+        c->kfStart = 0;               /* the engine's zeroed spawn state */
+        c->kfEnd = c->anm.keyframeCount - 1;
+        c->kfInfo.startKeyframeIdx = 0;
+        c->kfInfo.endKeyframeIdx = (int16_t)c->kfEnd;
+    } else if (c->hasAnm && !c->isPlayer) {
         c->kfEnd = c->anm.keyframeCount - 1;
         if (c->kfEnd >= 94) {
             c->kfStart = 94;    /* the Creeper Idle seed (creeper.c:69) */
@@ -1848,10 +2132,20 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
     }
     /* bind the render target AFTER the last merge (per instance: every
      * instance owns its own slice base — a shared per-chara base would
-     * collapse all instances onto the last slice) */
-    for (int i = 0; i < instances; i++) {
-        AnmCharaInst *inst = &g_anmInsts[firstInst + i];
-        inst->sceneVerts = dst->verts;
+     * collapse all instances onto the last slice).
+     * W112 (the AMUSE1 heap-use-after-free): EVERY scene_merge call in
+     * this add realloc()s dst->verts (src/sh1_sh1x_ot.c:610) — so a
+     * SECOND chara add (the DMS roster's multi-actor auto-bind: the first
+     * add's HERO, then the roster chara) moves the buffer under the
+     * FIRST add's already-bound instances: their cached sceneVerts
+     * points into the freed block and the very next anm_inst_skin_write
+     * writes to freed memory (ASan: heap-use-after-free at :1395 via
+     * sh1_chara_tick -> playback_step). Rebind EVERY live instance here,
+     * not just this add's own: the per-instance slice base
+     * (sceneVertBase, recorded pre-merge) is an INDEX into the array —
+     * realloc preserves the contents — only the raw pointer goes stale. */
+    for (int i = 0; i < g_anmInstCount; i++) {
+        g_anmInsts[i].sceneVerts = dst->verts;
     }
     if (getenv("FOGPOC_CHARA_TRACE")) {
         /* V46-F1 (A1-F3): a merged scene with fewer than 8 items made
@@ -2092,23 +2386,84 @@ static void sh1_chara_bind_dms(const Sh1Dms *dms) {
  * FS_BUFFER_4), player_control.c:8290-8304 — raw 156-B keyframes, the
  * base file's bone tables apply). Returns 1 = loaded (or already was),
  * 0 = no player chara / unreadable file. */
+/* the shared per-chara assignment (the file form and the GLB form both
+ * land here — a private copy per player chara, each frees its own).
+ * W119: the ENGINE's partial-overwrite law. The old code treated a
+ * loaded map block as final ("if (a->mapBuf) continue") — the cutscene
+ * map-ANM swap (Fs_QueueStartRead(FILE_ANIM_HBM7_SLS_ANM, FS_BUFFER_4),
+ * map7_s01_2.c:235 — NURSE1's Harry set) could never take over: the
+ * DEFAULT map ANM kept playing, the owner's reported bug class. The
+ * engine reads the new file into the SAME FS_BUFFER_4: only the bytes
+ * actually read are overwritten, the TAIL of the previous block
+ * REMAINS (the hardware truth — and NURSE1 depends on it
+ * deliberately: HBM7_SLS.ANM is 32,768 B = 210 kf (676-885), while
+ * states 51/72 resolve to kfs 954-978, which the engine serves from
+ * the RETAINED HB_M7S01.ANM bytes still in the buffer past kf 885
+ * — only anim 17's 678-732 range is re-authored). The composite
+ * below reproduces the buffer byte-for-byte: keep the previous
+ * block, overlay the new file's bytes. */
+static int sh1_anm_player_map_assign(const uint8_t *src, size_t len,
+                                     const char *label, int baseKf) {
+    int serviced = 0;
+    for (int i = 0; i < g_anmCharaCount; i++) {
+        AnmChara *c = &g_anmCharas[i];
+        if (!c->name[0] || !c->isPlayer || !c->hasAnm) continue;
+        Sh1Anm *a = &c->anm;
+        if ((size_t)len < (size_t)a->keyframeDataSize) return 0;
+        if (a->mapBuf) {
+            /* the re-read: the FS_BUFFER_4 overlay law (see the block
+             * comment). prevLen is the previously ASSIGNED length — the
+             * retained tail is the old file's own bytes; the composite
+             * length is the max of the two, exactly the buffer's live
+             * extent. */
+            size_t prevLen = (size_t)a->mapKfCount *
+                             (size_t)a->keyframeDataSize;
+            size_t big = prevLen > len ? prevLen : len;
+            uint8_t *own = (uint8_t *)malloc(big);
+            if (!own) return 0;
+            memcpy(own, a->mapBuf, prevLen);
+            memcpy(own, src, len);
+            free(a->mapBuf);
+            a->mapBuf     = own;
+            a->mapSize    = big;
+            a->mapKfBase  = baseKf;
+            a->mapKfCount = (int32_t)(big / (size_t)a->keyframeDataSize);
+            snprintf(a->mapPath, sizeof(a->mapPath), "%s", label);
+            serviced = 1;
+            printf("[anm-chara] map ANM %s overlays the block: %d new kf "
+                   "+ %d retained (global %d, chara '%s')\n",
+                   label, (int)(len / (size_t)a->keyframeDataSize),
+                   (int)(prevLen / (size_t)a->keyframeDataSize),
+                   a->mapKfBase, c->name);
+            continue;
+        }
+        uint8_t *own = (uint8_t *)malloc(len);
+        if (!own) return 0;
+        memcpy(own, src, len);
+        a->mapBuf     = own;
+        a->mapSize    = len;
+        a->mapKfBase  = baseKf;
+        a->mapKfCount = (int32_t)(len / (size_t)a->keyframeDataSize);
+        snprintf(a->mapPath, sizeof(a->mapPath), "%s", label);
+        serviced = 1;
+        printf("[anm-chara] map ANM %s: %d kf at global %d (chara '%s')\n",
+               label, a->mapKfCount, a->mapKfBase, c->name);
+    }
+    return serviced;
+}
+
 int sh1_anm_player_map_load(const char *path, int baseKf) {
-    /* B2-F4: service EVERY player chara — the old form returned after
-     * the first (a second --chara HERO instance never got the map block
-     * while the status write below drives ALL instances, so instance 2
-     * ran the map rows against a NULL mapBuf: the base-file over-read).
-     * The file is read once and a private copy given to each chara (each
-     * frees its own in sh1_anm_free). */
+    /* B2-F4: service EVERY player chara (see sh1_anm_player_map_assign).
+     * W113: arms the CURRENT map's anim-info table (the engine's own
+     * func_8007E8C0 copy law — the file's own name selects the overlay). */
     int serviced = 0;
     long len = 0;
     uint8_t *buf = NULL;
     for (int i = 0; i < g_anmCharaCount; i++) {
         AnmChara *c = &g_anmCharas[i];
-        /* (the struct's own gate: a filled name + the player table + a
-         * loaded ANM — the `loaded` field is a dead slot, never set) */
         if (!c->name[0] || !c->isPlayer || !c->hasAnm) continue;
         Sh1Anm *a = &c->anm;
-        if (a->mapBuf) { serviced = 1; continue; }   /* already loaded */
+        if (a->mapBuf) { serviced = 1; continue; }
         if (!buf) {
             buf = (uint8_t *)read_whole_file(path, &len);
             if (!buf || (size_t)len < (size_t)a->keyframeDataSize) {
@@ -2117,20 +2472,42 @@ int sh1_anm_player_map_load(const char *path, int baseKf) {
                 return 0;
             }
         }
-        uint8_t *own = (uint8_t *)malloc((size_t)len);
-        if (!own) { free(buf); return 0; }
-        memcpy(own, buf, (size_t)len);
-        a->mapBuf    = own;
-        a->mapSize   = (size_t)len;
-        a->mapKfBase = baseKf;
-        a->mapKfCount = (int32_t)(a->mapSize / (size_t)a->keyframeDataSize);
-        snprintf(a->mapPath, sizeof(a->mapPath), "%s", path);
-        serviced = 1;
-        printf("[anm-chara] map ANM %s: %d kf at global %d (chara '%s')\n",
-               path, a->mapKfCount, a->mapKfBase, c->name);
+        break;   /* one read services all (the shared assign) */
+    }
+    if (buf) {
+        const char *base = strrchr(path, '/');
+#ifdef _WIN32
+        { const char *bs = strrchr(path, '\\'); if (bs && (!base || bs > base)) base = bs; }
+#endif
+        sh1_anm_map_table_arm(base ? base + 1 : path);
+        serviced = sh1_anm_player_map_assign(buf, (size_t)len, path, baseKf);
     }
     free(buf);
     return serviced;
+}
+
+/* W113: the GLB-ONLY source — the player's map ANM bytes from the CHARA
+ * GLB's own extras.chara.mapAnims[] embed. No file access at all; the
+ * owner's law: "the room GLBs and the character GLBs the only file that
+ * needs to be produced". Arms the map's anim-info table on success (the
+ * same func_8007E8C0 law as the file form). */
+int sh1_anm_player_map_load_glb(const char *name, int baseKf) {
+    for (int i = 0; i < g_anmCharaCount; i++) {
+        AnmChara *c = &g_anmCharas[i];
+        if (getenv("FOGPOC_ANM_TRACE"))
+            fprintf(stderr, "[anm-trace] glb map probe '%s': chara '%s' "
+                    "player=%d hasAnm=%d mapCount=%d\n",
+                    name, c->name, c->isPlayer, c->hasAnm, c->mapCount);
+        if (!c->name[0] || !c->isPlayer || !c->hasAnm) continue;
+        for (int m = 0; m < c->mapCount; m++) {
+            if (strcasecmp(c->mapFiles[m], name) != 0) continue;
+            if (!sh1_anm_map_table_arm(name)) return 0;
+            return sh1_anm_player_map_assign(c->mapBytes[m], c->mapSizes[m],
+                                             name, baseKf);
+        }
+        break;   /* the first player chara's embed serves all */
+    }
+    return 0;
 }
 
 /* the PLAYER instance status write — the engine's own form (Model_
@@ -2147,6 +2524,53 @@ void sh1_anm_player_set_status(int packedStatus) {
         inst->lower.anim.status = (uint8_t)packedStatus;
         inst->upper.anim.status = (uint8_t)packedStatus;
     }
+}
+
+/* W118-P1a: the NPC instance status write — the engine's OWN law
+ * (Event_CharaAnimCmdExecute(SetState, &NPC_CHARA(n), state) ->
+ * charaAnimStateSet -> the chara's controller -> Model_AnimStatusSet,
+ * model.h:144-151: the status write ONLY; the /false blend rows read the
+ * live pose and blend from it — the standing anim's mid-play state is
+ * exactly the SetState precondition). The PoC keys the write by the
+ * chara NAME (the driver's NPC slot is the spawned chara — the row
+ * carries the engine's own chara, sh1_dms.c's k_dmsNpcSetStateFiles);
+ * the chara's OWN anim-info table (npcAnimInfos) resolves it on the next
+ * tick (the Anim_InfoGet law). A chara without the table takes only a
+ * loud note (the synthetic class keeps its range — the write has nothing
+ * to resolve through); a status past the table is refused loudly (the
+ * W113 terminator discipline). */
+void sh1_anm_npc_set_status(const char *charaName, int packedStatus) {
+    if (!charaName || !charaName[0] || packedStatus < 0) return;
+    for (int i = 0; i < g_anmCharaCount; i++) {
+        AnmChara *c = &g_anmCharas[i];
+        if (!c->name[0] || strcmp(c->name, charaName) != 0) continue;
+        if (!c->npcAnimInfos || c->npcAnimCount <= 0) {
+            printf("[anm-chara] %s: driver SetState -> status %d — the "
+                   "chara has no own anim-info table (the synthetic range "
+                   "stands)\n", charaName, packedStatus);
+            return;
+        }
+        if (packedStatus >= c->npcAnimCount) {
+            fprintf(stderr, "[anm-chara] %s: driver SetState -> status %d "
+                    "past the chara's anim-info table (%d rows) — "
+                    "refused\n", charaName, packedStatus, c->npcAnimCount);
+            return;
+        }
+        int written = 0;
+        for (int k = 0; k < g_anmInstCount; k++) {
+            if (g_anmInsts[k].c != c) continue;
+            g_anmInsts[k].lower.anim.status = (uint8_t)packedStatus;
+            written++;
+        }
+        printf("[anm-chara] %s: driver SetState -> anim status %d "
+               "(%d instance%s)\n", charaName, packedStatus,
+               written, written == 1 ? "" : "s");
+        return;
+    }
+    /* the engine's own spawn class: the driver's chara was never staged
+     * (the auto-actor probe failed) — the loud note, never silence */
+    printf("[anm-chara] driver SetState -> '%s': no staged instance "
+           "(the write has no target)\n", charaName);
 }
 
 /* the charaSpawns fallback: one instance per matching spawn (COC-bearing

@@ -356,6 +356,36 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
     s->texCount = nImgs ? nImgs : 1;
     s->tex = (TexInfo *)calloc((size_t)s->texCount, sizeof(TexInfo));
     size_t blobCap = 0, blobN = 0;
+    /* W111 (perf): the blob-dead image set. An image's RGBA8 blob is
+     * dereferenced ONLY through the OT quad loop's `tex = texBlob + off`
+     * (sh1_water.c) and ONLY when the material's quads rasterize through
+     * the rt==NULL branches: the waterAdd family (rt passed NULL) and
+     * every material without a usable W103 rawTex payload. The waterLive
+     * family replaces `tex` with the live composite tile before any
+     * raster_tri call, and a hasRawTex material (not waterAdd) draws every
+     * texel through rawtex_entry on its own sheet — the RGBA8 blob bytes
+     * for such an image are DEAD WORK (the profile: 73 MB of un-filter +
+     * expansion + blob copy per boot, the largest single block left).
+     * Those images run png_probe_rgba instead: the SAME validation
+     * pipeline and the SAME failure set (a probe failure = the decode
+     * failure: w/h -1, the quad-draw gate `t->w <= 0` culls identically,
+     * the stderr warning fires identically) — only the pixel
+     * materialization is skipped, so every observable stays
+     * bit-identical. The probe's tex[].off points at the next blob byte
+     * and is never dereferenced (the skip rule guarantees rt != NULL /
+     * tex-replacement for every consumer of the image). */
+    unsigned char *imgBlobDead = (unsigned char *)calloc(
+        (size_t)(nImgs > 0 ? nImgs : 1), 1);
+    for (int i = 0; i < nMats; i++) {
+        int ti = s->mat[i].texIdx;
+        if (ti < 0 || ti >= nImgs) continue;
+        int blobUsed = s->mat[i].waterAdd ||
+                       !(s->mat[i].hasRawTex || s->mat[i].waterLive);
+        /* tri-state: 0 untouched (decodes — conservative), 1 skip-safe,
+         * 2 needed; a needing material always wins over a skip candidate */
+        if (blobUsed) imgBlobDead[ti] = 2;
+        else if (imgBlobDead[ti] != 2) imgBlobDead[ti] = 1;
+    }
     for (int i = 0; i < nImgs; i++) {
         const JValue *img = jat(images, i);
         int bvIdx = jint(img, "bufferView", -1);
@@ -368,6 +398,19 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
         size_t len = (size_t)lenI;                     /* had the SAME */
         if (off + len > g.binLen) { s->tex[i].w = s->tex[i].h = -1; continue; }
         int w = 0, h = 0;
+        if (imgBlobDead[i] == 1) {
+            if (!png_probe_rgba(g.bin + off, len, &w, &h)) {
+                /* the probe's failure set == the decode's: identical
+                 * warning, identical w/h -1, identical draw-gate cull */
+                if (!quiet)
+                    fprintf(stderr, "warning: image %d failed to decode\n", i);
+                s->tex[i].w = s->tex[i].h = -1;
+                continue;
+            }
+            s->tex[i].w = w; s->tex[i].h = h;
+            s->tex[i].off = (uint32_t)blobN;  /* never dereferenced (above) */
+            continue;
+        }
         uint8_t *rgba = png_decode_rgba(g.bin + off, len, &w, &h);
         if (!rgba) {
             /* v43 (E-03-3): image decode warnings go to stderr only for
@@ -384,6 +427,7 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
         blobN += sz;
         free(rgba);
     }
+    free(imgBlobDead);   /* W111: the blob-dead analysis set */
     /* v31.2 (task 17-FIX1, SITAI proof enablement): UNTEXTURED materials —
      * the ripper's MISSING_TEX_* placeholders for rooms whose TIM files
      * are unavailable (the DRU sewer TIMs are not on the CDN) — get a 1x1
