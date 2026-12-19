@@ -175,26 +175,29 @@ static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
     m->endForm = 0;           /* V54: set to 1 if the walk ends at '\0'    */
     while (*s) {
         unsigned char c = (unsigned char)*s;
-        if (c == '\t' || c == ' ' || c == '\n') {
-            s++;                              /* W102 A7-F3: the widths   */
-            continue;                        /* pass IGNORES ' ', '\t', */
-        }                                     /* AND '\n' (text_draw.c:   */
-                                              /* 505-512 "Ignore tabs,    */
-                                              /* newlines, and spaces" —  */
-                                              /* no line split, no width,*/
-                                              /* no budget; a '\n' only  */
-                                              /* breaks a line as the     */
-                                              /* '~N' ARG CHAR, eaten by  */
-                                              /* the ~N case's s += 3).   */
-                                              /* The DRAW pass would take */
-                                              /* a stray '\n' as a glyph  */
-                                              /* (its switch has no case  */
-                                              /* — :749-760 — the engine  */
-                                              /* quirk: idx = '\n'-'\'' = */
-                                              /* -29, a garbage atlas     */
-                                              /* sprite); we follow the   */
-                                              /* WIDTHS law — the layout  */
-                                              /* derives from it.         */
+        if (c == '\t' || c == ' ') {
+            s++;                              /* the free skips — the      */
+            continue;                        /* DRAW pass's own skip set  */
+        }                                     /* (text_draw.c:757-760:    */
+                                              /* ' '/'\t' only).          */
+        if (c == '\n') {
+            /* W119 (the budget-pass audit): the BUDGET derives from the
+             * DRAW pass (Gfx_MapMsg_StringDraw 0x8004AF18, the NTSC #
+             * else branch), whose switch has NO '\n' case — a raw '\n'
+             * falls to default: displayLength-- (text_draw.c:896). The
+             * old W102 A7-F3 walk followed the WIDTHS pass's skip set
+             * (text_draw.c:505-512 "Ignore tabs, newlines, and spaces")
+             * for the budget too — the wrong pass: the rollout latched
+             * ONE TICK EARLY for every message carrying a raw '\n'
+             * (the shipped corpus carries them widely — map_msgs.inc
+             * #18/#21/#25/#26/#30...). The engine also DRAWS a garbage
+             * atlas sprite for it (idx = '\n'-'\\'' = -29); we consume
+             * the budget but draw nothing — the layout stays the widths
+             * law (no line split, no width). */
+            glyphs++;
+            s++;
+            continue;
+        }
         if (c == '_') {                        /* the message space: the    */
             if ((size_t)(out - linebuf[nlines]) < cap) *out++ = '_';
             s++;                              /* glyph module advances the */

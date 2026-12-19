@@ -58,7 +58,13 @@ static int fx_div_fast(int a, int b) {             /* DIV_FAST
     case 64:  return a >> 6;
     case 128: return a >> 7;
     case 256: return a >> 8;
-    default:  return b ? a / b : 0;
+    /* W119 (the #466 follow-up, repo-wide completion): the macro's
+     * terminal row is 0 — the shift-0 IDENTITY for EVERY other b
+     * (b==0 included: DIV_FAST(a,0) == a, not 0). The old
+     * `b ? a / b : 0` default was the same non-verbatim form PR #466
+     * eradicated in sh1_vcam.c's vc_div_fast. Latent only (both call
+     * sites pass 2/8/16) but the law is the law. */
+    default:  return a;   /* the shift-0 identity row */
     }
 }
 static int fx_min(int a, int b) { return a < b ? a : b; }

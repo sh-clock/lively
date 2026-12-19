@@ -1837,6 +1837,13 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                     w->y = (int)(jnum(s, "y", w->y / 4096.0) * 4096.0);
                     w->z = (int)(jnum(s, "z", w->z / 4096.0) * 4096.0);
                     w->len = (int)(jnum(s, "len", w->len / 4096.0) * 4096.0);
+                    /* W119 (the A5/B-B9 class): an authored 0 len reaches
+                     * sh_rng_next() % wfSeg[i].len at sh1_tvnoise.c:338
+                     * (the water.c:31 'Rng_Rand16() % field_28[i]' port —
+                     * the engine's field_28 is never 0 in real data) ->
+                     * SIGFPE, the whole-app crash. The same clamp class
+                     * as tileLen below and wfSegCount at the count. */
+                    if (w->len < 1) w->len = 1;
                     w->horiz = jintb(s, "horizontal", w->horiz);
                     w->heading = (int)(jnum(s, "heading",
                                             w->heading * 360.0 / 4096.0)

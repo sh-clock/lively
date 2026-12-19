@@ -105,13 +105,25 @@ static inline int32_t vc_q12_mult_precise(int32_t a, int32_t b) {
 static inline int32_t vc_mul_float_precise(int32_t a, float b, int32_t shift) {
     return vc_mul_fixed(a, (int32_t)((float)b * (float)(1 << shift)), shift);
 }
-/* DIV_FAST(a, b) (arithmetic.h:168): a >> log2(b) — FLOOR for odd negatives */
+/* DIV_FAST(a, b) (arithmetic.h:168-178): a >> log2(b) for the power-of-two
+ * divisor set {2,4,8,16,32,64,128,256}; any OTHER divisor (or 0) shifts by
+ * 0 — the identity (a >> 0 == a). The old port's default (a / b, and 0 for
+ * b == 0) was a C-division fallback, NOT the engine's shift-0 fallback: for
+ * every call site today b == 2 (a >> 1 either way — zero behavior change),
+ * but a future 16..256 call would have hit the trunc-vs-floor split (a/b
+ * rounds toward zero; a >> 4 floors for negative odd a) and b == 0 would
+ * have read 0 instead of the engine's a. Now verbatim. */
 static inline int32_t vc_div_fast(int32_t a, int32_t b) {
     switch (b) {
-    case 2: return a >> 1;
-    case 4: return a >> 2;
-    case 8: return a >> 3;
-    default: return b ? a / b : 0;
+    case 2:   return a >> 1;
+    case 4:   return a >> 2;
+    case 8:   return a >> 3;
+    case 16:  return a >> 4;
+    case 32:  return a >> 5;
+    case 64:  return a >> 6;
+    case 128: return a >> 7;
+    case 256: return a >> 8;
+    default:  return a;  /* arithmetic.h:178 — the 0-shift fallback */
     }
 }
 /* Q12_ANGLE_NORM_S (fixed_point.h:489): ((angle) << 20) >> 20 — the

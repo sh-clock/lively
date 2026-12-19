@@ -786,6 +786,7 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
     int n = jcount(tracks);
     if (n <= 0) { jfree(root); return 0; }
     cd->tracks = (CamTrack *)calloc((size_t)n, sizeof(CamTrack));
+    if (!cd->tracks) { jfree(root); return 0; } /* OOM: reject-not-crash (camdat_refuse's own :927 gate) */
     for (int i = 0; i < n; i++) {
         CamTrack t;
         if (!camdat_load_track(jat(tracks, i), &t)) continue;

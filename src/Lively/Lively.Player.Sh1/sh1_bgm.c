@@ -867,8 +867,24 @@ int sh1_bgm_parse(const JValue *aud) {
     }
     g_bgmEvents = (BgmEvent *)malloc((size_t)n * sizeof(BgmEvent));
     if (!g_bgmEvents) return 0;
-    g_bgmEventVoices = nVoices > 0 ?
-        (BgmEventVoice *)malloc((size_t)nVoices * sizeof(BgmEventVoice)) : NULL;
+    /* the voices array needs its own OOM gate (the hostile-GLB reject-not-
+     * crash law — the event array 2 lines up has one; pass 2 writes through
+     * &g_bgmEventVoices[nextVoice++] at :896 when nVoices > 0, a NULL
+     * there would crash instead of dropping the song). On failure the
+     * half-built song is torn back down and the parse reports empty
+     * (return 0 — the caller's no-song path, the same contract as the
+     * events-array gate). */
+    if (nVoices > 0) {
+        g_bgmEventVoices =
+            (BgmEventVoice *)malloc((size_t)nVoices * sizeof(BgmEventVoice));
+        if (!g_bgmEventVoices) {
+            free(g_bgmEvents);
+            g_bgmEvents = NULL;
+            return 0;
+        }
+    } else {
+        g_bgmEventVoices = NULL;
+    }
 
     /* pass 2: fill, in file order (sorted below — the dump's first 3
      * capture the file order)                                            */
