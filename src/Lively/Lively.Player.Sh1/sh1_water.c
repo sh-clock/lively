@@ -301,7 +301,12 @@ static void fx_blit_water_quad(Frame *fb, const int sx[4], const int sy[4],
             /* flat FT4 modulation (the snow rule), then the ABR blend;
              * the 0x0000 hole first (W87-A — see the banner)            */
             unsigned short tc = tile[v][u];
-            if ((tc & 0x7FFF) == 0) continue;
+            /* W121: the hardware hole test is the FULL 16 bits —
+             * swanstation's ShadePixel (gpu_sw_backend.cpp:124
+             * `if (texture_color.bits == 0) return;`): a 0x8000 (black,
+             * STP-set) texel is NOT a hole, it modulates and blends;
+             * the &0x7FFF mask wrongly holed it. */
+            if (tc == 0) continue;
             /* W88-h (item 8, dither): the engine's water prims are
              * textured non-raw polygons drawn with DTE ON (dtd=1 on every
              * SetDrawMode; GsInitGraph2 dith=1 at boot), so the modulated
@@ -323,14 +328,26 @@ static void fx_blit_water_quad(Frame *fb, const int sx[4], const int sy[4],
             if (fbv > 31) fbv = 31;
             uint8_t *p = fb->rgb + pi * 3;
             int orr, ogg, obb;
-            if (abr == 2) {         /* subtractive B5-F5 (sprite tpage 75) */
-                orr = (p[0] >> 3) - fr; if (orr < 0) orr = 0;
-                ogg = (p[1] >> 3) - fg; if (ogg < 0) ogg = 0;
-                obb = (p[2] >> 3) - fbv; if (obb < 0) obb = 0;
-            } else {                /* additive B5+F5 clamp 31 (mesh/drop)  */
-                orr = (p[0] >> 3) + fr; if (orr > 31) orr = 31;
-                ogg = (p[1] >> 3) + fg; if (ogg > 31) ogg = 31;
-                obb = (p[2] >> 3) + fbv; if (obb > 31) obb = 31;
+            /* W121: the ABR blend is gated on the TEXEL's own STP bit —
+             * swanstation's ShadePixel modulates the color with the
+             * texel's bit 15 riding along (gpu_sw_backend.cpp:139) and
+             * blends ONLY when that bit is set (:154-156); an STP-clear
+             * texel falls through to the OPAQUE SetPixel write
+             * (:207-216). The _WADD raster path already carries this law
+             * (sh1_raster.c:1039's alpha gate); the two direct blitters
+             * blended unconditionally. */
+            if (tc & 0x8000u) {
+                if (abr == 2) {     /* subtractive B5-F5 (sprite tpage 75) */
+                    orr = (p[0] >> 3) - fr; if (orr < 0) orr = 0;
+                    ogg = (p[1] >> 3) - fg; if (ogg < 0) ogg = 0;
+                    obb = (p[2] >> 3) - fbv; if (obb < 0) obb = 0;
+                } else {            /* additive B5+F5 clamp 31 (mesh/drop)  */
+                    orr = (p[0] >> 3) + fr; if (orr > 31) orr = 31;
+                    ogg = (p[1] >> 3) + fg; if (ogg > 31) ogg = 31;
+                    obb = (p[2] >> 3) + fbv; if (obb > 31) obb = 31;
+                }
+            } else {   /* STP-clear texel: the OPAQUE modulated write */
+                orr = fr; ogg = fg; obb = fbv;
             }
             p[0] = (uint8_t)((orr << 3) | (orr >> 2));
             p[1] = (uint8_t)((ogg << 3) | (ogg >> 2));
@@ -470,7 +487,9 @@ static void fx_blit_wsheet_q4(Frame *fb, const int sx[4], const int sy[4],
             if (u < 0 || u > 127 || v < 0 || v > 127) continue;
             size_t pi = (size_t)py * fb->w + px;
             unsigned short tc = sh_wspr_texel(clutRow, u, v);
-            if ((tc & 0x7FFF) == 0) continue;   /* the PS1 0x0000 hole    */
+            /* W121: the full-16-bit hole test (gpu_sw_backend.cpp:124) —
+             * 0x8000 modulates+blends, only 0x0000 is the hole */
+            if (tc == 0) continue;
             /* the Gouraud corner modulation (0..255 corners) — the SAME
              * (a, b) parametric interpolation as the UVs, per triangle  */
             int pr = (int)((double)cr[ai] +
@@ -497,9 +516,18 @@ static void fx_blit_wsheet_q4(Frame *fb, const int sx[4], const int sy[4],
                 if (fbv > 31) fbv = 31;
             }
             uint8_t *p = fb->rgb + pi * 3;
-            int orr = (p[0] >> 3) + fr; if (orr > 31) orr = 31;
-            int ogg = (p[1] >> 3) + fg; if (ogg > 31) ogg = 31;
-            int obb = (p[2] >> 3) + fbv; if (obb > 31) obb = 31;
+            /* W121: the same TEXEL-STP blend gate as the quad blitter
+             * above (gpu_sw_backend.cpp:139/:154-156 — the modulated
+             * color carries the texel's bit 15; the blend runs only when
+             * it is set, the STP-clear texel writes OPAQUE). */
+            int orr, ogg, obb;
+            if (tc & 0x8000u) {
+                orr = (p[0] >> 3) + fr; if (orr > 31) orr = 31;
+                ogg = (p[1] >> 3) + fg; if (ogg > 31) ogg = 31;
+                obb = (p[2] >> 3) + fbv; if (obb > 31) obb = 31;
+            } else {   /* STP-clear texel: the OPAQUE modulated write */
+                orr = fr; ogg = fg; obb = fbv;
+            }
             p[0] = (uint8_t)((orr << 3) | (orr >> 2));
             p[1] = (uint8_t)((ogg << 3) | (ogg >> 2));
             p[2] = (uint8_t)((obb << 3) | (obb >> 2));
@@ -1432,7 +1460,14 @@ static void sh1x_water_fx_collect(Frame *fb, const Renderer *R,
                  * old sel-2 live-composite stand-in superseded). W89: the
                  * tile is recomputed at paint time from (st, 0) by the
                  * kind-8 entry (fx_water_static_tile is pure).         */
-                float sM = (float)a->wrT[q] * 1.5f / 4096.0f;
+                /* W121: the engine's half-size is the Q12 FLOOR —
+                 * field_15C = Q12_MULT_PRECISE(t, Q12(1.5f)) =
+                 * (s32)((s64)t * 6144) >> 12 (map5_s00.c:100 +
+                 * fixed_point.h:95-96/:196-197), NOT the exact float
+                 * t*1.5 — the corner offsets then take the floored
+                 * value (t odd: 0.5 Q12 = 0.122 mm off before). */
+                float sM = (float)(int)(((int64_t)a->wrT[q] * 6144) >> 12)
+                    / 4096.0f;
                 float ex = (float)a->wrX[q] / 4096.0f;
                 float ez = (float)a->wrZ[q] / 4096.0f;
                 if (sM <= 0.0f) continue;
@@ -1647,7 +1682,17 @@ static int sh_tvpaint_project(const ShGteView *G, const mat4 *viewProj,
         gte_rtps_world(&sx2, &sy2, &sz3, G, wx, wy, wz);
         out->sx = (GTE_SCREEN_CX + (float)sx2) * R->enginePixScale;
         out->sy = (GTE_SCREEN_CY + (float)sy2) * R->enginePixScaleY;
-        out->z = (float)sz3 * (1.0f / 256.0f);
+        /* W121: the engine's TV-paint corner lattice — func_800D88C8
+         * stores RotTransPers(...)*4 (map4_s03.c:1292), i.e. (SZ3>>2)*4
+         * = SZ3 & ~3 (the Q6->Q8 OTZ restore: gtemac.h:7-13 gte_stszotz
+         * = the SZ3 COP2 reg >>2, inline_c.h:1082-1089) — the sub-quad
+         * midpoints (:1348-1372) and the MAX>>3 bucket (:1380-1384) then
+         * run on that truncated lattice; the raw-SZ3 form shifted the
+         * midpoint buckets (the W55 &~3-commutes-with-max proof at
+         * :1893-1920 covers only the corner-max sites, not the
+         * midpoints: floor((a+b)/2) vs ((a&~3)+(b&~3))>>1 differ by
+         * 0..3, a one-bucket (8 Q8) OT mis-sort on straddles). */
+        out->z = (float)(sz3 & ~3) * (1.0f / 256.0f);
         out->vcol[0] = out->vcol[1] = out->vcol[2] = 0;   /* set by caller */
         out->ocol[0] = out->ocol[1] = out->ocol[2] = 0;
         return 1;
@@ -2268,8 +2313,15 @@ static int sh1x_drool_fx_collect(const Renderer *R, const CamPose *cam,
                     i, p->type, p->state, p->dx, p->dy, p->dz,
                     p->bx, p->by, p->bz, p->alpha, p->bright,
                     p->radius, p->orient);
-        if (p->type == DROOL_TYPE_2 && p->state == 0) {
-            /* ---- the falling droplet (drool.c:85-129) ---- */
+        if (p->drawState == 0) {
+            /* ---- the falling droplet (drool.c:85-129) ----
+             * W120 (the dispatch-at-entry law): the drawer is the one the
+             * TICK dispatched (drool_drop_advance records it) — the
+             * LANDING tick included: the engine reads field_B once at
+             * entry (env_effects.c:595-609), the landing flips it
+             * MID-function (drool.c:67-80) and the SAME call still
+             * draws the droplet quad at the landed position; the splat
+             * branch only fires from the NEXT tick. */
             if (DROOL_ABS(p->vx - pvx) + DROOL_ABS(p->vz - pvz) >
                 DROOL_CULL_DIST)
                 continue;                                    /* :85-89 */
@@ -2299,8 +2351,13 @@ static int sh1x_drool_fx_collect(const Renderer *R, const CamPose *cam,
                                       (int)((SZ - 8) >> 3), 4, 0, 3,
                                       (int)br, (int)SZ, xe, ye, uc, vc,
                                       scaleX, scaleY);       /* :126 */
-        } else if (p->type == DROOL_TYPE_2) {
-            /* ---- the landed splat (drool.c:179-358) ---- */
+        } else if (p->drawState == 1) {
+            /* ---- the landed splat (drool.c:179-358) ----
+             * W120: dispatch on the recorded drawer, not the freed
+             * type — the DEATH frame included (the engine kills
+             * :173-177 and still draws the same call's quad, the
+             * PR #447 acid law's twin; a draw-flagged type-0 slot is
+             * no longer necessarily the strand). */
             if (DROOL_ABS(p->vx - pvx) + DROOL_ABS(p->vz - pvz) >
                 DROOL_CULL_DIST)
                 continue;                                    /* :179-184 */
@@ -2390,17 +2447,19 @@ static int sh1x_drool_fx_collect(const Renderer *R, const CamPose *cam,
                                       (int)((szAvg - 16) >> 3), 4, 0, 3,
                                       (int)br, (int)szAvg, xe, ye, uc, vc,
                                       scaleX, scaleY);       /* :348-354 */
-        } else if (p->type == DROOL_TYPE_0 || p->type == 0) {
+        } else if (p->drawState == 2) {
             /* ---- the one-shot strand (drool.c:434-519) ----
              * W102 A1-F2 catch: the strand's draw record lives in the
              * Drool0 slot the tick ALREADY FREED — drool.c frees BOTH
              * slots FIRST, then emits the quad once (`g_Particle_Buffer
              * [idx].field_A = 0; ... [temp_s3].field_A = 0;` :431-432),
              * so the record's type is 0 at collect time, not Drool0 —
-             * the dispatch is the draw flag (the tick clears it on every
-             * slot before the roles set it; a dead splat returns before
-             * setting it, so a draw-flagged type-0 slot is ALWAYS the
-             * one-shot strand record). */
+             * the dispatch is the recorded drawer (W120: drool_strand
+             * draw marks drawState=2; the old draw-flag-only dispatch
+             * relied on "a dead splat returns before setting it",
+             * which the W120 death-frame law removed — the freed splat
+             * record now carries drawState=1 and reaches its own
+             * branch). */
             int32_t rxA, ryA, SZa, rxB, ryB, SZb;
             if (!sh_acidsmoke_project(R, viewProj, view, gteViewP, fb,
                                       p->dx << 4, (int32_t)p->dy << 4,

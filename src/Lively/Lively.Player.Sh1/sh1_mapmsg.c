@@ -34,16 +34,20 @@
  *                    decimal parse of the parenthesized seconds, value
  *                    -= '0' - digit, Q12 at the decimal count);
  *      ~E            END — returnCode NO_VALUE, line walk stops
- *                    (text_draw.c:878-880);
+ *                    (text_draw.c:870-873);
  *      '\0'          Terminate (text_draw.c:887-889);
- *      ~N            newline (posY += 16, text_draw.c:312-315);
+ *      ~N            newline (glyphPosY += 16, the walk's ~N case,
+ *                    text_draw.c:772-794 — :793 the pitch law);
  *      ~L<n>         MAP_MSG_CODE_LINE_POSITION — positionIdx = n
  *                    (text_draw.c:539-541 widths / :763-765 draw — the
  *                    anchor switch at :697-718; 4 = the riddle rows);
- *      ~D            display-all (displayLength = 400, :867);
- *      ~C<n>         color switch (STRING_COLORS[n], :866);
- *      ~M/~T         align modes (visual only, handled by the glyph
- *                    module's caller);
+ *      ~D            display-all (displayLength = 400, :866-868);
+ *      ~C<n>         color switch (STRING_COLORS[n], :861-863 — the
+ *                    W103-C mid-walk PEN switch, W103-C re-cited);
+ *      ~M/~T         align modes — NOT PORTED (W103-C REAL-BUT-
+ *                    UNFIXED: no shipped driver row carries either;
+ *                    the MAP corpus's 8 ~M rows are never rendered by
+ *                    a PoC path — see the walk's own case comment);
  *    every drawn glyph consumes 1 of displayLength; spaces/'_'/'\t' do
  *    NOT consume (text_draw.c:241-258). The walk reaching ~E or '\0'
  *    with the budget still >= the glyph count = the rollout complete;
@@ -65,9 +69,9 @@
  *  branch reads the ROLLOUT state set by the PREVIOUS tick's walk.
  *
  *  THE DRAW (map_msg.c:150-153 + text_draw.c): the driver messages draw
- *  WHITE (Gfx_StringColorSet(StringColorId_White)=7, map_msg.c:151) at
+ *  WHITE (Gfx_StringColorSet(StringColorId_White)=7, map_msg.c:141) at
  *  Gfx_StringPositionSet(SCREEN_WIDTH/8, (SCREEN_HEIGHT/3)*2) = (40,160)
- *  (map_msg.c:149 — top-left pixels of the 320x224 raster, the glyph
+ *  (map_msg.c:144 — top-left pixels of the 320x224 raster, the glyph
  *  module's documented position law), '\n'/~N lines pitch 16px down
  *  (text_draw.c:312-315), glyphs via the FONT16 atlas (sh1_glyph.c —
  *  the text_draw.c:224-331 default branch port).
@@ -134,6 +138,18 @@ typedef struct Sh1MapMsg {
                                * rows) — consumed one per Terminate     */
     int         chainN;      /* the chain length                        */
     int         chainIdx;    /* the next chain slot                     */
+    int         half;        /* W103-C: g_SysWork.enableHalfHeightGlyphs
+                               * (text_draw.c:880-881) — a LATCH armed by
+                               * ~H anywhere in the message (the engine's
+                               * WidthsCompute walks the whole string at
+                               * INIT, map_msg.c:98 -> text_draw.c:557-
+                               * 558, so ~H arms the whole message from
+                               * tick 1); cleared ONLY at the INIT
+                               * (Gfx_MapMsg_Reset, text_draw.c:992-999)
+                               * and the FINISH (map_msg.c:309) — the V54
+                               * chain advance does NOT clear it (the
+                               * engine's own quirk: a ~H predecessor's
+                               * successor keeps half-height glyphs)     */
 } Sh1MapMsg;
 
 /* the module's current message (one at a time — the engine's own
@@ -239,10 +255,20 @@ static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
             }
             case 'E':                          /* END: the walk stops here  */
                 s += 2; goto done;
-            case 'N': {                        /* the ~N newline (text_draw */
-                if (nlines + 1 < linemax) {    /* .c:878-882: glyphIdx=21, */
-                    *out = 0;                 /*  posY += 16)              */
+            case 'N': {                        /* the ~N newline — the walk's */
+                if (nlines + 1 < linemax) {    /* glyphPosY += 16, text_draw  */
+                    *out = 0;                 /* .c:772-794 (the :793 law)  */
                     nlines++; out = linebuf[nlines]; *out = 0;
+                    /* W103-C: the walk color PERSISTS across the ~N (the
+                     * engine's local `color` var — text_draw.c:772-794 has
+                     * no reset at the newline), but each line's draw walk
+                     * starts at the tick's White — re-emit the current
+                     * color as the line-head marker so the successor line
+                     * inherits it (map_msg.c:141 re-arms White per tick,
+                     * :861-863 switches mid-walk).                       */
+                    if (color != MAPMSG_COLOR_WHITE && color >= 1 &&
+                        (size_t)(out - linebuf[nlines]) < cap)
+                        *out++ = (char)color;
                 } else {
                     goto done;   /* the 9-line cap: the walk ends here    */
                 }
@@ -253,8 +279,39 @@ static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
                 m->displayLength = MAPMSG_DISPLAY_ALL_LENGTH;
                 s += 3;
                 break;
-            case 'C':                          /* color switch (id 0..7)    */
-                if (s[2] >= '0' && s[2] <= '7') color = s[2] - '0';
+            case 'C': {                      /* color switch (id 0..7) — the
+                                             * W103-C mid-string law: the engine
+                                             * switches the PEN color MID-WALK
+                                             * (text_draw.c:861-863 `color =
+                                             * STRING_COLORS[arg]`), so glyphs
+                                             * after the ~C draw in the new
+                                             * color and glyphs before it keep
+                                             * the old one.  The port emits the
+                                             * engine's OWN in-line color bytes
+                                             * (1..7 — Gfx_StringDraw's `charCode
+                                             * > 0 && charCode <= 7` switch,
+                                             * text_draw.c:318-321, already
+                                             * ported in sh1_glyph_string_draw)
+                                             * into the line; ~C0 (Gold) is
+                                             * byte 0 — Gfx_StringDraw's own
+                                             * terminator — unrepresentable in
+                                             * the engine's byte format too (the
+                                             * corpus never carries ~C0).     */
+                if (s[2] >= '0' && s[2] <= '7') {
+                    color = s[2] - '0';
+                    if (color >= 1 &&
+                        (size_t)(out - linebuf[nlines]) < cap)
+                        *out++ = (char)color;  /* the 1..7 marker — no width,
+                                               * no budget (the engine's ~C
+                                               * touches neither, text_draw
+                                               * .c:861-863 + :318-321)      */
+                }
+                s += 3;
+                break;
+            }
+            case 'H':                       /* HALF-HEIGHT: arm the latch  */
+                m->half = 1;                 /* text_draw.c:880-881 — see the
+                                             * struct field's own law banner */
                 s += 3;
                 break;
             case 'L': {                      /* MAP_MSG_CODE_LINE_POSITION */
@@ -267,7 +324,18 @@ static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
                 s += 3;
                 break;
             }
-            case 'M': case 'T':                /* align codes: visual only  */
+            case 'M': case 'T':  /* align codes ~M (re-center the line on
+                                    * its own width, text_draw.c:850-853) /
+                                    * ~T (x = -120 = screen 40, :855-858):
+                                    * NOT PORTED (W103-C REAL-BUT-UNFIXED).
+                                    * The rendered driver corpus carries
+                                    * neither (tools/driver_semantics.json:
+                                    * codes C/D/E/J/N only, scanned); the
+                                    * MAP corpus DOES carry ~M (8 rows of
+                                    * the ~L4 riddle family, tools/
+                                    * map_data_table.json) but no PoC path
+                                    * renders mapMessages; the lines keep
+                                    * the longest-line centering          */
                 s += 3;
                 break;
             default:                           /* unknown code: skip 3     */
@@ -436,9 +504,51 @@ int sh1_mapmsg_tick(Sh1MapMsg *m, double dt)
         m->finished = 1;                       /* FINISH_MAP_MSG          */
         m->active = 0;                         /* isMsgStringSet = false  */
         m->displayLength = 0;
+        m->half = 0;    /* W103-C: the FINISH clears the half-height latch
+                         * (map_msg.c:308-310: isMsgStringSet = false,
+                         * enableHalfHeightGlyphs = false, displayLength =
+                         * 0; the other clearers live in ranking.c and
+                         * item_screens_2.c, other screens)              */
         return 1;                              /* selectedEntryIdx + 1 = 1 */
     }
     return 0;                                  /* MapMsgState_Idle (0)     */
+}
+
+/* W103-A: the INPUT-GATED page — the ~J-less form's only exits are the
+ * controller paths. A page without MAP_MSG_CODE_JUMP never arms
+ * mapMsgTimer (text_draw.c:802-841 arms it ONLY inside the ~J parse),
+ * so the auto-finish law above (`audioType != None && mapMsgTimer == 0`,
+ * map_msg.c:163-184) can NEVER fire for it: the engine's exits are the
+ * skip/enter/cancel input paths (map_msg.c:178-187 `!skip` for an
+ * AudioType-None page, :191-227 the cancel/enter menus). The shipped
+ * corpus's examples are GARAGE1's plain item texts — msg 54
+ * "Used_the_ ~C2 Motorcycle_key ~C7 . ~E" (map5_s03_2.c:348), msg 24
+ * "A_small_glass_vial,..." (:374), msg 26 (:385) — the bar-fight
+ * driver's own steps 1/6/7. This entry point performs the SAME
+ * transition the engine's skip takes, for the headless replay (no
+ * controller): the '\0' (Terminate) form CHAINS to the successor page
+ * (map_msg.c:229-236's skip branch — g_MapMsg_CurrentIdx++,
+ * mapMsgTimer = maxIdx = NO_VALUE, displayLength = 0, rolloutState =
+ * 0 — and the VoiceDialog SD_Call(19) + the Finish return that fires
+ * the driver's next audioCmd happen at the CALLER, the walk), the
+ * ~E/cap form FINISHES (map_msg.c:178-187's FINISH_MAP_MSG ->
+ * :303-317's SelectEntry0). Returns 1 = the page CHAINED (the caller
+ * stops the line + fires the next audioCmd), 0 = the message FINISHED
+ * (SelectEntry0 — the caller advances the step). */
+int sh1_mapmsg_input_advance(Sh1MapMsg *m)
+{
+    if (!m->active) return 0;
+    if (m->endForm == 1 && m->chainIdx < m->chainN) {
+        m->text         = m->chain[m->chainIdx++];
+        m->timerQ12     = MAPMSG_NO_VALUE;
+        m->displayLength = 0;
+        m->rolloutDone   = 0;
+        return 1;
+    }
+    m->finished = 1;                       /* FINISH_MAP_MSG            */
+    m->active   = 0;                       /* isMsgStringSet = false     */
+    m->displayLength = 0;
+    return 0;
 }
 
 /** The draw (map_msg.c:146-153 + the glyph module): WHITE at (40,160),
@@ -465,6 +575,10 @@ void sh1_mapmsg_draw_fb(int w, int h, unsigned char *rgb)
     int nlines = mapmsg_walk(m, lines, MAPMSG_MAX_LINES,
                              &glyphs, &color, &posIdx);
     sh1_glyph_target_set(w, h, rgb);   /* bind the glyph raster        */
+    (void)color;  /* W103-C: the walk's FINAL color is no longer the draw
+                   * initial (White per tick, map_msg.c:141) — the ~C
+                   * switches ride the line's marker bytes; the out-param
+                   * stays for the walk API's own contract              */
     /* V47 (W10-E F-N3) + W102 A7-F2: the engine's POSITION LAW. The
      * (40,160) the driver passes (Gfx_StringPositionSet(SCREEN_WIDTH/8,
      * (SCREEN_HEIGHT/3)*2), map_msg.c:143) is OVERWRITTEN before any
@@ -517,15 +631,31 @@ void sh1_mapmsg_draw_fb(int w, int h, unsigned char *rgb)
     int budget = m->displayLength;
     for (int i = 0; i < nlines; i++) {
         /* this line's own budget-consuming glyph count — '_' is the 6px
-         * space: pen advance but NO consume (text_draw.c:241-243)     */
+         * space: pen advance but NO consume (text_draw.c:241-243); the
+         * W103-C in-line color markers (bytes 1..7) consume NO budget
+         * either (text_draw.c:318-321 — the color switch leaves sizeCpy
+         * untouched)                                                    */
         int lineGlyphs = 0;
         for (const char *p = lines[i]; *p; p++)
-            if (*p != ' ' && *p != '\t' && *p != '_') lineGlyphs++;
+            if (*p != ' ' && *p != '\t' && *p != '_' &&
+                !(*p >= 1 && *p <= 7)) lineGlyphs++;
         int draw = budget < 0 ? 0 : budget;
         if (lineGlyphs > 0 && draw > 0)
-            sh1_glyph_string_draw(lines[i], draw, color,
+            /* W103-C: the initial colorId is the tick's WHITE — the
+             * engine re-arms White every tick (Gfx_StringColorSet(
+             * StringColorId_White), map_msg.c:141) and the ~C switches
+             * ride the line's own 1..7 marker bytes (text_draw.c:861-
+             * 863 + :318-321).  The last arg is the ~H half-height
+             * latch (text_draw.c:880-881): the glyph module's own
+             * half branch doubles vy internally (quadTop = 112 + 2*vy),
+             * which IS the engine's setXY4(... posY*2 ...) law
+             * (text_draw.c:263-274) — the anchor + per-line pitch stay
+             * 16 (the engine's glyphPosY += 16, text_draw.c:788-810). */
+            sh1_glyph_string_draw(lines[i], draw,
+                                  MAPMSG_COLOR_WHITE,
                                   posX,
-                                  posY + i * MAPMSG_LINE_PITCH, 0);
+                                  posY + i * MAPMSG_LINE_PITCH,
+                                  m->half);
         budget -= lineGlyphs;
         if (budget < 0 && draw <= 0) break;
     }

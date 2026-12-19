@@ -546,14 +546,21 @@ static void vab_payload_dump(void) {
     }
     int vh = 0xA20 + g_vabPs * 0x200;
     const unsigned char *sz = g_vabRaw + 0x820 + g_vabPs * 0x200;
-    int vag0 = sz[2] | (sz[3] << 8);        /* the size table's first entry */
+    /* W122: VAG 1's address accumulates from entry 0 — smf_snd.c:1430-
+     * 1433 sums size[0..vag-1] before the *8 (smf_snd.c:1439), so VAG 1
+     * sits at size[0]*8 (0 on every bank in input/SND: entry 0 is the
+     * dummy the closure law starts at 1); size[1] is VAG 1's own SIZE
+     * (== VAG 2's address term), NOT VAG 1's address — the old print
+     * showed size[1]*8 as "VAG1 @" (A2.VAB: 18528 = VAG 2's offset). */
+    int vag0 = sz[0] | (sz[1] << 8);        /* size[0] — the VAG 1 address term */
+    int vag1 = sz[2] | (sz[3] << 8);        /* size[1] — VAG 1's own size */
     long long off0 = (long long)vag0 * 8;    /* VAG 1 address (from vh) */
     printf("[vab] dump: %s %d B (%s) ps=%d ts=%d vs=%d mvol=%d fsize=%d "
-           "vh=0x%X closure=OK size[1]=%d (VAG1 @ vh+%lld) — the %s law "
-           "(magic %c%c%c%c)\n",
+           "vh=0x%X closure=OK size[0]=%d size[1]=%d (VAG1 @ vh+%lld) — "
+           "the %s law (magic %c%c%c%c)\n",
            g_vabName, g_vabRawSize, g_vabFromGlb ? "GLB embed" : "disk",
            g_vabPs, g_vabTs, g_vabVs, g_vabMvol, g_vabFsize, vh, vag0,
-           off0, "sum(size[1..vs])*8 == fsize - vh (smf_snd.c:1428-33)",
+           vag1, off0, "sum(size[1..vs])*8 == fsize - vh (smf_snd.c:1428-33)",
            g_vabRaw[0], g_vabRaw[1], g_vabRaw[2], g_vabRaw[3]);
 }
 
@@ -810,6 +817,39 @@ static int bed_rows_parse(const JValue *bed) {
                 if (use64 == vb64) {
                     int sr = jint(vj, "sampleRate", 0);
                     if (sr > 0) v->rate = sr;
+                }
+                /* W122: the volumeMin BASE-VOLUME term the emitted gain
+                 * omits.  The engine's caller-side volume is built BEFORE
+                 * the key-on: sd_call.c:427-428 targetVol = volumeSe(127,
+                 * Q7_CLAMPED(1.0f) — sd_call.c:284/:300) +
+                 * g_Vab_InfoTable[].volumeMin (the row's own emitted
+                 * field, ipd2gltf.py:3336), minus the reduction; the
+                 * key-on then passes Sd_SeVolumeGet(targetVol) (sd_call.c
+                 * :473-474) = Q7_MULT(targetVol, globalVolumeSe=127) —
+                 * sd_call.c:1175-1178, :315 — which enters SdUtKeyOnV's
+                 * (l_vol*voll)>>7 (smf_snd.c:1498).  The emitted `gain`
+                 * bakes ONLY the tone-side l_vol chain with voll assumed
+                 * full-scale 127 (ipd2gltf.py:3404-3407), so the base
+                 * term rides here: factor = ((base*127)>>7)/127.  The
+                 * payload carries the reduction (`volume`) and the base
+                 * (`volumeMin`) as SEPARATE factors — the split reproduces
+                 * the engine's ((127+vmin) - reduction, then *127>>7) to
+                 * <=1 LSB (OPEN's Sfx_Unk1361 vmin -20 vol 144: engine
+                 * voll 46, the split 106*0.435294 = 46.14).  Absent/zero
+                 * volumeMin (jint default 0) takes base 127 — factor
+                 * 126/127 (the engine's OWN voll for a full row is
+                 * Sd_SeVolumeGet(127) = 126; the emitted gain had assumed
+                 * 127, so even these rows trim 0.8% toward the engine);
+                 * a hostile vmin outside the q0_7 s8 field domain
+                 * (sd_call.h:258) clamps to it, and base < 0 clamps to
+                 * the engine's own >= 0 output law (sd_call.c:446-453).  */
+                {
+                    int vmin = jint(row, "volumeMin", 0);
+                    if (vmin < -128) vmin = -128;
+                    if (vmin > 127) vmin = 127;
+                    int base = 127 + vmin;
+                    if (base < 0) base = 0;
+                    v->gain *= (float)(((base * 127) >> 7) / 127.0);
                 }
                 /* W106: the row's own volume multiplier — the RESOLVED
                  * fraction the ripper emits (gen_cutscene_audio.py:205-
@@ -2818,7 +2858,22 @@ int sh1_audio_dump(const char *path, float seconds) {
      * fire on the machine clock; an armed machine has something to dump
      * even when the room bed is idle (the bed_start above resets
      * g_active; the machine rows carry the program). */
-    if (!g_active && !sh1_bgm_playing() && !g_csArmed && !g_meArmed)
+    /* W103-A: the registered DUMP TICK is its own surface — the W123/E1-c
+     * law (9e9b96e: "a cutscene WITHOUT an audio program still walks its
+     * driver ... the walk never ticked once for the whole dump") keys
+     * the tick on the CUTSCENE PLAYER (g_cutPlayer.dms.buf, sh1_main.c's
+     * cutsceneTick), but THIS gate still early-returned when the room
+     * itself carries no audio (a silent-room corpus: bed [] AND no BGM
+     * song AND no SH1X.audio.cutscenes block — the PARK-on-ER03FD E2E
+     * class) — the tick was registered yet never invoked, the W122 walk
+     * never ticked, its sfxCalls XA sites never fired, and the dump
+     * printed "nothing to dump" with the cutscene striding nowhere. The
+     * engine's own law: the game loop runs unconditionally — the driver
+     * walks whether or not the room sounds; silence renders as silence.
+     * A registered tick (only the --audio-dump cutscene path sets one)
+     * must run the loop. */
+    if (!g_active && !sh1_bgm_playing() && !g_csArmed && !g_meArmed
+        && !g_dumpTick)
         return 0;
     int nOut = (int)((double)g_audioRate * (double)seconds);
     if (nOut <= 0) nOut = g_audioRate * 5;

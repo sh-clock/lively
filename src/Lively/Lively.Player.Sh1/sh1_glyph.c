@@ -28,12 +28,17 @@
  *    (MODULATE 2x; the neutral is 0x80 = STRING_COLORS[7] White
  *    (128,128,128), text_draw.c:66 — proof the engine's sprite path is the
  *    /128 modulate).  Ported exactly in the PS1's 5-bit domain:
- *    out5 = (T5 * K5) >> 4, clamped to 31, with T5 = the CLUT entry's
- *    5-bit channel and K5 = the STRING_COLORS channel >> 3.
+ *    out5 = clamp((T5 * C8) >> 7, 0, 31), with T5 = the CLUT entry's 5-bit
+ *    channel and C8 = the FULL 8-bit STRING_COLORS channel — the packet
+ *    color is 8-bit end to end (see glyph_mod5's own W122 citation).
  *  - CLUT entry 0x0000 = a transparent texel (the glyph cell background —
- *    the FONT16 ramp's entry 0 is 0x0000); nibble 0 is skipped, exactly
- *    like the GPU's CLUT transparency rule, so the glyph boxes do not paint
- *    black.  Entries with STP (bit 15) are irrelevant for an opaque SPRT.
+ *    the FONT16 ramp's entry 0 is 0x0000); a texel whose fetched CLUT
+ *    VALUE is 0x0000 is skipped — the GPU's own CLUT transparency rule
+ *    (swanstation gpu_sw_backend.cpp:124-125: `if (texture_color.bits == 0)
+ *    return;` — the CLUT value, NOT the nibble index; for FONT16 only
+ *    entry 0 is 0x0000 — decoded and verified — so the skipped texels are
+ *    the same either way).  Entries with STP (bit 15) are irrelevant for
+ *    an opaque SPRT.
  *  - Pixels are written opaque into the bound RGB24 raster with the HUD's
  *    own convention (row = rgb + py*w*3; p[0]=r p[1]=g p[2]=b, per-pixel
  *    clip — sh1_hud.c:124-136 hud_glyph).  Dithering is not applicable:
@@ -187,6 +192,22 @@ static uint8_t *glyph_read_file(const char *path, long *lenOut) {
 /* (the sh1_main loop may call up to 4x; the owner's log counted 3).     */
 /* ==================================================================== */
 static int glyph_tim_find(const char *given, char *out, size_t outSz) {
+    /* W122: the caller-given value may be a FULL FILE PATH — the selftest
+     * contract (sh1_glyph.h:48-49: FOGPOC_GLYPH_TEST=<path.TIM> loads that
+     * TIM) and sh1_main.c's probe loop (:504) both pass one.  Appending
+     * /FONT16.TIM to it probed <path.TIM>/FONT16.TIM — never a file — and
+     * the walk then silently fell through to the input/ layouts (the WRONG
+     * file: a FOGPOC_GLYPH_TEST copy loaded input/FONT16.TIM instead).
+     * Stat the given value FIRST: a regular file is used verbatim;
+     * everything else stays a DIRECTORY candidate below (the documented
+     * probe order is otherwise unchanged). */
+    if (given && given[0]) {
+        struct stat gst;
+        if (stat(given, &gst) == 0 && S_ISREG(gst.st_mode)) {
+            snprintf(out, outSz, "%s", given);
+            return 1;   /* the given file IS the candidate                 */
+        }
+    }
     /* the booted GLB dir — "." (the CWD) when the accessor says NULL    */
     const char *glbDir = sh1_main_glb_dir();
     if (!glbDir || !glbDir[0]) glbDir = ".";
@@ -202,7 +223,9 @@ static int glyph_tim_find(const char *given, char *out, size_t outSz) {
     cands[n++] = fstDir;      /* <glbdir>/1ST/ — the disc file's own dir  */
     cands[n++] = "TIM";      /* TIM/ relative to the working dir (rip)   */
     cands[n++] = "1ST";      /* 1ST/ relative to the working dir (disc) */
-    if (given && given[0]) cands[n++] = given;  /* the caller's own probe */
+    if (given && given[0]) cands[n++] = given;  /* the caller's own probe
+                                 * (a DIRECTORY here — a regular file was
+                                 * consumed by the W122 file-first check) */
     cands[n++] = "input/anim";   /* the legacy PoC repo layouts — the    */
     cands[n++] = "input";
     cands[n++] = ".";
@@ -383,14 +406,27 @@ static uint8_t glyph_texel(int idx, int gx, int gy)
     return g_glyphAtlas[(size_t)gy * 4 * FONT_12X16_PAGE_TEXELS + tx];
 }
 
-/* MODULATE 2x in the PS1's 5-bit domain: out5 = (T5*K5)>>4 clamped 31
- * (the neutral K=16 <-> STRING_COLORS 128 — White (128,128,128),
- * text_draw.c:66 — is the identity, pinning the /128 modulate); the
- * 5-bit result carries to the PoC's 8-bit raster with <<3. */
+/* MODULATE 2x in the PS1's 5-bit domain: out5 = clamp((T5*C8)>>7, 0, 31)
+ * (the neutral C8=128 <-> STRING_COLORS 128 — White (128,128,128),
+ * text_draw.c:66 — is the identity, (31*128)>>7 = 31, pinning the /128
+ * modulate).  W122: C8 is the FULL 8-bit packet color, NOT a pre-truncated
+ * 5-bit one — swanstation's software backend (the reference GPU):
+ * DrawRectangle unpacks the packet color at 8 bits (UnpackColorRGB24,
+ * gpu_sw_backend.cpp:224) and passes r/g/b to ShadePixel verbatim
+ * (:246-247); ShadePixel's modulate index is (texture_color.r * color_r)
+ * >> 4 (:136-138) and the LUT computes clamp((value + DITHER_MATRIX[i][j])
+ * >> 3, 0, 31) (ComputeDitherLUT, :69-70) with rects hardwired
+ * dithering_enable=false (:246 — dither row/col 2/3, DITHER_MATRIX[2][3]
+ * = 0, gpu_types.h:207-210), so the net is (T5*C8)>>7 clamped.  The LUT
+ * is 512 wide because the index runs to (31*255)>>4 = 494
+ * (gpu_sw_backend.h:19-20) — proof the color is not pre-truncated (a
+ * 5-bit color would cap the index at (31*31)>>4 = 60).  LightGrey 100 —
+ * the one STRING_COLORS channel where it shows — is (31*100)>>7 = 24
+ * (the old (31*(100>>3))>>4 = 23).  The 5-bit result carries to the
+ * PoC's 8-bit raster with <<3. */
 static unsigned glyph_mod5(unsigned t5, unsigned color8)
 {
-    unsigned k5 = color8 >> 3; /* the GPU stores the prim color as 5-bit */
-    unsigned v = (t5 * k5) >> 4;
+    unsigned v = (t5 * color8) >> 7;
     if (v > 31u) v = 31u;
     return v << 3;
 }
@@ -417,9 +453,11 @@ static void glyph_draw_cell(int idx, int sx, int sy,
     for (int ty = 0; ty < FONT_12X16_SIZE_Y; ty++) {
         for (int tx = 0; tx < FONT_12X16_SIZE_X; tx++) {
             unsigned n = glyph_texel(idx, tx, ty);
-            uint16_t c;
-            if (n == 0u) continue; /* CLUT entry 0x0000 = transparent */
-            c = g_glyphClut[n];
+            uint16_t c = g_glyphClut[n];
+            if (c == 0u) continue; /* the GPU's CLUT transparency rule: the
+                                    * fetched VALUE 0x0000 is the hole
+                                    * (swanstation gpu_sw_backend.cpp:124-125
+                                    * — texture_color.bits, not the index) */
             glyph_put_px(sx + tx, sy + ty,
                          glyph_mod5(c & 31u, colR),
                          glyph_mod5((c >> 5) & 31u, colG),
@@ -433,19 +471,33 @@ static void glyph_draw_cell(int idx, int sx, int sy,
  * 0xF0..0xFF over 30 screen rows (text_draw.c:270-274 + :280-283) — the
  * 16 texel rows are STRETCHED over a 30-row box (the engine's own law;
  * on the interlaced 448-row screens this is the fix that restores the
- * 16-game-row glyph height).  This port samples v linearly: the nearest
- * texel row per output row, r -> (r*16+15)/30.  X and the per-glyph
+ * 16-game-row glyph height).  W122: the v law is the GPU's own polygon
+ * DDA, not nearest-rounding.  The quad splits into triangles (v0,v1,v2)
+ * + (v2,v1,v3) (swanstation gpu_sw_backend.cpp:36-38); BOTH seed their
+ * attribute DDA at the core vertex — the leftmost-x vertex after the
+ * y-sort, the BL corner (posX, posY*2+30), v=0xFF — with the +0.5-texel
+ * bias (ig.v = (v<<12 + 2048)<<12, DrawTriangle :491-492) and step
+ * dv_dy = +0.5 texel/row EXACTLY (CalcIDeltas :315-316: 180*4096/360 =
+ * 2048 Q12, no truncation for this geometry; dv_dx = 0 — u is the same
+ * plane, 1:1), and DrawSpan evaluates at the integer pixel row,
+ * truncating >>24 (:392-393):  v(r) = trunc(240.5 + 0.5r)  ->  texel
+ * row ty = trunc(0.5 + 0.5r) = (r+1)/2 — the same +0.5-bias
+ * integer-lattice law as the PoC's own audited rasterizer
+ * (sh1_raster.c:372-396).  The old (r*16+15)/30 (nearest) matched only
+ * r<=15 and sat one row high at r=16,18,..,28; the pixel-center
+ * (r*16+8)/30 is wrong at r=1,3,5,22,24,26,28.  X and the per-glyph
  * widths are unchanged (text_draw.c:270-276). */
 static void glyph_draw_half(int idx, int sx, int quadTopY,
                             unsigned colR, unsigned colG, unsigned colB)
 {
     for (int r = 0; r < 30; r++) { /* the quad's 30-row span */
-        int ty = (r * FONT_12X16_SIZE_Y + 15) / 30;
+        int ty = (r + 1) / 2; /* the DDA law: trunc(0.5 + 0.5r) — above */
         for (int tx = 0; tx < FONT_12X16_SIZE_X; tx++) {
             unsigned n = glyph_texel(idx, tx, ty);
-            uint16_t c;
-            if (n == 0u) continue;
-            c = g_glyphClut[n];
+            uint16_t c = g_glyphClut[n];
+            if (c == 0u) continue; /* the CLUT VALUE 0x0000 is the hole —
+                                    * the same gpu_sw_backend.cpp:124-125
+                                    * rule as glyph_draw_cell above */
             glyph_put_px(sx + tx, quadTopY + r,
                          glyph_mod5(c & 31u, colR),
                          glyph_mod5((c >> 5) & 31u, colG),
@@ -558,13 +610,22 @@ int sh1_glyph_char_width(void)
 }
 
 /* V47 (W10-E F-N3): the per-glyph pen advance — the widths-table law the
- * engine's draw walk uses (the '!'/'&' mapping at text_draw.c:755-765
+ * engine's draw walk uses (the '!'/'&' mapping at text_draw.c:737-746
  * precedes the table lookup; posX += widths[idx] per drawn glyph,
- * text_draw.c:270-276; '_' advances 6 with no glyph, :241-243). */
+ * text_draw.c:270-276; '_' advances 6 with no glyph, :241-243).
+ * W103-C: bytes 1..7 — Gfx_StringDraw's in-line STRING_COLORS switch
+ * (text_draw.c:318-321) — advance the pen ZERO (the color branch never
+ * touches posX); sh1_mapmsg's walk now emits them into walked lines as
+ * the ~C markers, so they reach this lookup (previously 'never hit by
+ * walked lines'; the old 12px cell return would have shifted every
+ * ~C-carrying line's centering). */
 int sh1_glyph_char_advance(int c)
 {
     unsigned char ch = (unsigned char)c;
     if (ch == '_') return FONT_12X16_SPACE_SIZE; /* 6 — the message space */
+    if (ch >= 1u && ch <= 7u)
+        return 0;   /* the in-line color bytes: no pen move, no glyph
+                     * (text_draw.c:318-321 — posX untouched)            */
     if (ch == '!') ch = '\\';   /* the engine's own atlas mapping  */
     else if (ch == '&') ch = '^';
     if (ch < GLYPH_TABLE_ASCII_OFFSET ||
