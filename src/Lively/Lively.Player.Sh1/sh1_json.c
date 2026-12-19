@@ -70,7 +70,11 @@ static char *jparse_string_raw(JParser *p) {
      * — the slow path is the original code, untouched. */
     {
         size_t q = p->pos;
-        while (q < p->len && p->s[q] != '"' && p->s[q] != '\\') q++;
+        /* W120: a raw control byte (U+0000-U+001F) is not a
+         * JSONStringCharacter — stop the escape-free run at it so the
+         * per-char loop below rejects it (the shared check). */
+        while (q < p->len && p->s[q] != '"' && p->s[q] != '\\'
+               && (unsigned char)p->s[q] >= 0x20) q++;
         size_t run = q - p->pos;
         if (run) {
             while (n + run + 1 > cap) cap = cap * 2 + 4;
@@ -82,6 +86,11 @@ static char *jparse_string_raw(JParser *p) {
     }
     while (p->pos < p->len && p->s[p->pos] != '"') {
         char c = p->s[p->pos++];
+        /* W120: the raw control byte is not a JSONStringCharacter
+         * (ECMA-262 excludes U+0000-U+001F; JSON.parse throws and the
+         * Java twin rejects — CamtrackJson.java:280-281); only the
+         * ESCAPED forms (\n, \t, \uXXXX...) reach the output. */
+        if ((unsigned char)c < 0x20) { p->failed = 1; free(out); return NULL; }
         if (c == '\\' && p->pos < p->len) {
             char e = p->s[p->pos++];
             switch (e) {
@@ -104,6 +113,14 @@ static char *jparse_string_raw(JParser *p) {
                     else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
                     else { p->failed = 1; free(out); return NULL; }
                 }
+                /* W120: \u0000 is rejected — the char* data model cannot
+                 * represent it (the NUL truncates every strcmp/jstr/jget
+                 * read): a hostile 'f\u0000x' key shadowed the genuine
+                 * 'f' key at jget (a first-wins violation between
+                 * DISTINCT ECMA keys — JSON.parse keeps them distinct).
+                 * The Java twin RETAINS the NUL (Java strings can); the
+                 * C model cannot, so the reject is the accurate law. */
+                if (cp == 0) { p->failed = 1; free(out); return NULL; }
                 /* encode UTF-8 (surrogates: keep raw — glTF/camdat are ASCII) */
                 if (n + 4 >= cap) { cap = cap * 2 + 4; out = (char *)realloc(out, cap); }
                 if (cp < 0x80) out[n++] = (char)cp;
@@ -127,6 +144,33 @@ static char *jparse_string_raw(JParser *p) {
     p->pos++;  /* closing quote */
     out[n] = 0;
     return out;
+}
+
+/* W120: the ECMA-262 JSONNumber production, validated over the scanned
+ * token — -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?  (every other
+ * form is a SyntaxError under JSON.parse; see the number scanner's own
+ * comment). Returns 1 when the token is a legal JSONNumber. */
+static int json_number_valid(const char *s, size_t n) {
+    size_t i = 0;
+    if (i < n && s[i] == '-') i++;
+    if (i >= n || s[i] < '0' || s[i] > '9') return 0;
+    if (s[i] == '0') {
+        i++;
+    } else {
+        while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+    }
+    if (i < n && s[i] == '.') {
+        i++;
+        if (i >= n || s[i] < '0' || s[i] > '9') return 0;
+        while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+    }
+    if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        if (i < n && (s[i] == '+' || s[i] == '-')) i++;
+        if (i >= n || s[i] < '0' || s[i] > '9') return 0;
+        while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+    }
+    return i == n;
 }
 
 static JValue *jparse_value(JParser *p) {
@@ -191,18 +235,48 @@ static JValue *jparse_value(JParser *p) {
     }
     /* number */
     {
-        char buf[64]; size_t n = 0;
-        while (p->pos < p->len && n + 1 < sizeof buf) {
+        /* W120 (the unbounded token law): ECMA-262 JSONNumber has no
+         * length cap — the old 63-char stack buffer SILENTLY TRUNCATED
+         * a longer token (a 71-digit literal parsed to 1e+62 at top
+         * level instead of 1e+70, and failed the in-container ','/'}'
+         * check as a phantom parse error; JSON.parse and the Java twin
+         * read the whole token). The stack buffer covers every real
+         * payload; the heap fallback grows for the hostile tail. */
+        char small[64];
+        char *buf = small;
+        size_t cap = sizeof small, n = 0;
+        while (p->pos < p->len) {
             char d = p->s[p->pos];
             if ((d >= '0' && d <= '9') || d == '-' || d == '+' || d == '.' ||
                 d == 'e' || d == 'E') {
+                if (n + 1 >= cap) {
+                    cap = cap * 2;
+                    char *grown = (char *)realloc(buf == small ? NULL : buf, cap);
+                    if (!grown) { if (buf != small) free(buf); p->failed = 1; return NULL; }
+                    if (buf == small) { memcpy(grown, small, n); }
+                    buf = grown;
+                }
                 buf[n++] = d; p->pos++;
             } else break;
         }
         if (n == 0) { p->failed = 1; return NULL; }
         buf[n] = 0;
+        /* W120 (the strict-parse law): the ECMA-262 JSONNumber production
+         *   -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+         * The old charset+strtod-prefix scan accepted '+1', '-', '--1',
+         * '.5', '01', '1.', '1e', '1e+', 'e1' with FABRICATED values
+         * (strtod's prefix: [-] -> 0, [.5] -> 0.5, [1e] -> 1, [e1] -> 0)
+         * where JSON.parse throws SyntaxError and the Java twin validates
+         * the grammar digit-by-digit (CamtrackJson.java:288-346) — a
+         * corrupt payload field silently booted with a garbage value
+         * instead of rejecting the file (the hostile-GLB law). */
+        if (!json_number_valid(buf, n)) {
+            if (buf != small) free(buf);
+            p->failed = 1; return NULL;
+        }
         JValue *v = jnew(JV_NUM);
         v->num = strtod(buf, NULL);
+        if (buf != small) free(buf);
         return v;
     }
 }
@@ -212,6 +286,16 @@ static JValue *json_parse(const char *text, size_t len) {
     p.s = text; p.len = len; p.pos = 0; p.depth = 0; p.failed = 0;
     JValue *v = jparse_value(&p);
     if (p.failed) { jfree(v); return NULL; }
+    /* W120 (the trailing-content law): ECMA-262 JSONText permits ONLY
+     * JSONWhitespace after the root value — 'A B' concatenations and
+     * any trailing garbage are a SyntaxError under JSON.parse, and the
+     * Java twin refuses ('trailing content', CamtrackJson.java:79-84).
+     * The old form silently loaded document A and DROPPED the tail —
+     * a hand-merged camdat booted the wrong file. The corpus is safe:
+     * every GLB JSON chunk and camdat carries a whitespace-only tail
+     * (verified: 120 GLBs + 5 jsons, the glTF space-padding law). */
+    jskip_ws(&p);
+    if (p.pos != p.len) { jfree(v); return NULL; }
     return v;
 }
 

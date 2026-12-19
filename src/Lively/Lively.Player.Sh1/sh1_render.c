@@ -709,7 +709,7 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
                 float qz = M->m[2]*bq[0] + M->m[6]*bq[1] + M->m[10]*bq[2] + M->m[14];
                 float qd = -(view->m[2]*qx + view->m[6]*qy + view->m[10]*qz
                              + view->m[14]);
-                int zq8 = sh_f2i_sat(floorf(qd * 256.0f));   /* V44 D-3: SZ truncates; w64-s2: the defined saturated conversion (a hostile far MASK quad corner overflowed the raw cast — UBSAN, reproduced) */
+                int zq8 = sh_f2i_sat(floorf(qd * 256.0f)) & ~3;   /* V44 D-3: SZ truncates; w64-s2: the defined saturated conversion (a hostile far MASK quad corner overflowed the raw cast — UBSAN, reproduced). W122: the veil rides the OTZ — RotTransPers returns OTZ (SZ3>>2, gte_stszotz sra $12,$12,2), billboard.c:312 feeds it back <<6 and func_80055A50 >>4's it: net input = OTZ<<2 = SZ3 & ~3 (the same law the diamond block below carries at its own zq8) */
                 int ramp = engine_fog_vertex(R->fog, zq8);
                 int fq12 = ramp * 16 + R->fog->fogIntensity;
                 if (fq12 > 4096) fq12 = 4096;

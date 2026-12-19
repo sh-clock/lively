@@ -1975,6 +1975,45 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                 p->semWaitAcc = p->semFadeAcc = p->semHoldAcc = 0.0;
                 continue;
             }
+            /* W103-A: the INPUT-GATED page — the ~J-less form. The page
+             * never arms the display timer (text_draw.c:802-841 arms it
+             * only inside the ~J parse), so the engine's auto-finish
+             * (map_msg.c:163-184 `audioType != None && mapMsgTimer == 0`)
+             * can never fire: the page waits for the CONTROLLER (the
+             * skip/enter paths, map_msg.c:178-227). The headless replay
+             * has no controller — the walk's own never-stall law (the
+             * (b2)/(f) nominal-hold class): after 1.0 s of display take
+             * the SAME transition the engine's skip takes (the '\0'
+             * form chains — map_msg.c:229-236 — with the SD_Call(19)+
+             * next-audioCmd the Finish return fires; the ~E form
+             * finishes — :178-187 -> SelectEntry0). Without this,
+             * GARAGE1's plain item texts (msg 54 @step 1, msg 24 @6,
+             * msg 26 @7 — map5_s03_2.c:348/:374/:385) froze the walk
+             * at step 1 forever (the E2E: 30 s of steptrace stuck at
+             * step 0..1, no END). */
+            if (p->msg.active && p->msg.timerQ12 < 0) {
+                p->semHoldAcc += dt;
+                if (p->semHoldAcc >= 1.0) {
+                    p->semHoldAcc = 0.0;
+                    if (sh1_mapmsg_input_advance(&p->msg)) {
+                        /* the chained form — the Finish return: stop the
+                         * line + fire the NEXT audioCmd (the plain rows
+                         * carry none — nAudio 0 — the guards hold)      */
+                        sh1_audio_dialogue_xa_stop();
+                        if (m->nAudio > 0 && p->semAudioIdx < m->nAudio) {
+                            sh1_audio_dialogue_xa_fire(
+                                m->audioCmds[p->semAudioIdx++]);
+                        }
+                    } else {
+                        /* SelectEntry0 — the message ENDS             */
+                        sh1_audio_dialogue_xa_stop();
+                        p->semMsgIdx = -1;
+                        p->semStep = step + 1;
+                        p->semWaitAcc = p->semFadeAcc = p->semHoldAcc = 0.0;
+                        continue;
+                    }
+                }
+            }
             /* the message still displaying: the step HOLDS (the case's
              * other gates run concurrently in the engine — the timer
              * advances WITH the message; the WAIT can also fire)        */
