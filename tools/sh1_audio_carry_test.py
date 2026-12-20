@@ -11,9 +11,11 @@ law (the corpus's 38-GLB set; SIBYL.glb carries the folded EndingCybil
 rows, MAR.glb the Incubator fold) staged by the W120-E1b factory feed
 (tools/sh1_factory_feed.py — the newest glbc- corpus release, FULL SYNC:
 the 10 chara speakers + the 61 camdat rooms; no committed GLBs remain
-in git — the feed is the only source); the corpus's 39 voiceline rows,
-all 39 with payloads, across the 10 staged chara GLBs (the factory
-HERO — the 129 MB GH001 build — included).
+in git — the feed is the only source); the corpus's voiceline rows
+(W115-era 39, W130-era 488 — see the W133 re-baseline note below for
+the payload law: every row payloaded OR measured-short-marked, only
+the unmarked data-only row is a failure) across the 10 staged chara
+GLBs (the factory HERO — the GH001 build — included).
 
 THE GATE (adapted from the PoC's tools/tests/chara_voices_test.py — the
 reference implementation — onto the twin's OWN shipped artifacts):
@@ -76,13 +78,32 @@ CC = os.environ.get("CC", "cc")
 # reference needles in W123/W124/W128 ("Tests updated to the new law"),
 # and this twin's adaptation follows: (1) the 488-row B4 full voice corpus
 # (the W124 #518 census for THIS twin's own 10 staged speakers: LISA 136,
-# SIBYL 198, HERO 132, TAR 16, BAR/BLISA/MAR 2 each — ALL WITH PAYLOADS,
-# the W128 #545 class), (2) the walk-fire pair (the PoC reference's exact
-# assertion), (3) the DRIVER-EXIT CUT: LAST5's own "step 2: SD_Call(19)"
+# SIBYL 198, HERO 132, TAR 16, BAR/BLISA/MAR 2 each — the payload half
+# re-baselined by the W133 law below), (2) the walk-fire pair (the PoC
+# reference's exact assertion), (3) the DRIVER-EXIT CUT: LAST5's own "step 2: SD_Call(19)"
 # stops the 10.24 s line ~1 s in (the engine's XA exclusivity law — the
 # same class the PoC recorded for NURSE2's 4662 cut at 7.035 s,
 # map7_s01_2.c:520 case 18), so the A/B delta spans the CUT, not the
 # full line, and the peak is the audible head's own.
+#
+# THE W133 RE-BASELINE (the PoC's own W130-A2 corpus law — the "all with
+# payloads" half was vintage-pinned, not law): the W130 carry measured
+# this gate on the then-newest corpus release (glbc-ff783f6ca990,
+# 488/488 payloaded). The PoC factory then landed W130-A2: the CDN's own
+# XA rips are TAIL-TRUNCATED vs the engine's g_FileXaLoc law (15_07496
+# stages 7444 of the true 7496 sectors; 20_06552/25_03904/30_04056/
+# 40_10384 the same class), so the NEWER glbc- corpus releases ship those
+# rows DATA-ONLY with the payloadShort marker (reason 'cdn-xa-short',
+# measuredSectors < trueSectors + the missing tail bytes). The PoC's own
+# factory payload gate (poc.yml, the W128-A1/W130-A2 law this gate
+# cites) TOLERATES the marker class loudly — "0 unexplained data-only
+# tolerated", the aggregate names every rip file + the exact missing
+# bytes, the owner must RE-UPLOAD the complete rip — and this twin's
+# gate now follows the same law: the census is 488 rows with every row
+# payloaded OR measured-short-marked; a data-only row WITHOUT the
+# marker is a genuine decode bug and still fails. (Measured on the
+# failing run's exact corpus glbc-4a91b006420c: 488 rows / 471
+# payloaded / 17 marked — HERO 10, LISA 3, SIBYL 3, TAR 1.)
 ROOM = "ER03FD"
 CUT = "LAST5"
 SFX = 4698
@@ -209,27 +230,70 @@ for r in RETIRED:
        f"the retired made-up name {r} is NOT staged (the W118 fold law)")
 nrows = 0
 nrows_payload = 0
+short_rows = []     # the W130-A2 measured-short class (cdn-xa-short)
+unexplained = []   # data-only WITHOUT the marker — the genuine class
 for s in staged:
     j = glb_json(os.path.join(BUNDLE, s))
     rows = j["scenes"][0]["extras"]["chara"].get("voices", [])
     nrows += len(rows)
-    nrows_payload += sum(1 for v in rows if v.get("payload"))
-# W124-B4 (#518) + W128 (#545): the staged corpus is the B4 FULL VOICE
-# CORPUS — every XA voiceline demanded by the 44 DMS drivers, carried by
-# the speakers this twin stages (the 10-name ILM-stem law): 488 rows, ALL
-# with payloads (the 606-row corpus's twin subset — the W115-era 39-row
-# expectation moved with the B4 census). HERO (the 156 MB GH001 single
-# file) rides the feed, never a git blob — the W120-E1b law.
+    for v in rows:
+        if v.get("payload"):
+            nrows_payload += 1
+            continue
+        ps = v.get("payloadShort") or {}
+        if ps.get("reason") == "cdn-xa-short" and \
+                ps.get("measuredSectors", 1 << 30) \
+                < ps.get("trueSectors", 0):
+            short_rows.append((s[:-4], v.get("sfxId"), v.get("xaFile"),
+                               ps.get("measuredSectors"),
+                               ps.get("trueSectors"),
+                               ps.get("missingBytes")))
+        else:
+            unexplained.append((s[:-4], v.get("sfxId"), v.get("xaFile")))
+# W124-B4 (#518) + W128 (#545) + W133 (the W130-A2 corpus law): the
+# staged corpus is the B4 FULL VOICE CORPUS — every XA voiceline demanded
+# by the 44 DMS drivers, carried by the speakers this twin stages (the
+# 10-name ILM-stem law): 488 rows (the 606-row corpus's twin subset — the
+# W115-era 39-row expectation moved with the B4 census), every row
+# payloaded OR carrying the PoC factory's own measured-short marker
+# (payloadShort 'cdn-xa-short', measuredSectors < trueSectors — the
+# tail-truncated CDN XA rips; the PoC's factory payload gate tolerates
+# the marker class loudly, and this twin's gate follows — a data-only row
+# WITHOUT the marker is the genuine decode-bug class and still fails).
+# HERO (the 156 MB GH001 single file) rides the feed, never a git blob —
+# the W120-E1b law.
 hero_path = os.path.join(BUNDLE, "HERO.glb")
 hero_size = os.path.getsize(hero_path) if os.path.exists(hero_path) else 0
 expect = 488
-ok(nrows == expect and nrows_payload == expect,
-   "the staged chara corpus carries the B4 full voice rows, all with "
-   f"payloads ({expect}: the factory speakers from the glb-factory feed — "
-   "the W124-B4/W128 corpus law; the W120-E1b law: the feed is the only "
+ok(nrows == expect and nrows_payload + len(short_rows) == expect
+   and not unexplained,
+   "the staged chara corpus carries the B4 full voice rows, every row "
+   f"payloaded or measured-short-marked ({expect}: the factory speakers "
+   "from the glb-factory feed — the W124-B4/W128 corpus law + the W133 "
+   "W130-A2 marker tolerance; the W120-E1b law: the feed is the only "
    "source)",
-   f"{nrows} rows / {nrows_payload} with payload across {len(staged)} "
-   f"chara GLBs (HERO.glb {hero_size / (1024 * 1024):.1f} MB)")
+   f"{nrows} rows / {nrows_payload} with payload / {len(short_rows)} "
+   f"measured-short / {len(unexplained)} unexplained across "
+   f"{len(staged)} chara GLBs (HERO.glb "
+   f"{hero_size / (1024 * 1024):.1f} MB)"
+   + (f" — UNEXPLAINED: {unexplained[:5]}" if unexplained else ""))
+# the W130-A2 loud aggregate (the PoC factory gate's own form): every
+# measured-short row is named per rip file — the class is tolerated,
+# never silenced; the owner must re-upload the complete rip.
+if short_rows:
+    per_file = {}
+    for (_s, _id, xf, m, t, mb) in short_rows:
+        e = per_file.setdefault(xf, [m, t, mb, 0])
+        e[3] += 1
+    print("      EXPECTED-SHORT (the W130-A2 law): "
+          f"{len(short_rows)}/{expect} rows ride tail-truncated CDN XA "
+          "rips — the data is unavailable upstream, RE-UPLOAD the "
+          "complete rip (the PoC factory's own payload gate tolerates "
+          "the same class):")
+    for xf, (m, t, mb, n) in sorted(per_file.items()):
+        print(f"        {xf}: staged {m} sectors < the true {t} "
+              f"({mb} B missing at the tail) — {n} voice lines ride the "
+              f"missing tail")
 
 wavA = os.path.join(work, "A.wav")
 rcA, logA = boot(plain_bin, os.path.join(BUNDLE, ROOM + ".glb"), wavA)
