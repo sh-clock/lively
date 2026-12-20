@@ -2037,12 +2037,20 @@ static void sh_tvpaint_draw_quad(Frame *fb, const Renderer *R,
      * 'triangles' on the right hand side of the TV — only a partial view
      * of the TV is shown", the owner's report). The same bug class the
      * 461d0bd flare fix (fsq streaks) corrected for fx_blit_sprite_quad. */
+    /* W128-D (D3-F2): the paint sub-quad's own flat OTZ slab — the SAME
+     * MAX-corner rule its collect-side bucket took (the V53 form:
+     * max(SZ_i & ~3) >> 3); the 2x2 subdivision's corner z's differ, so
+     * the legacy per-pixel reference carried a gradient where the engine
+     * orders the quad by ONE OTZ. */
+    float zm = fmaxf(fmaxf(q->v[0].z, q->v[1].z),
+                     fmaxf(q->v[2].z, q->v[3].z));
+    float tvSlab = (float)sh_f2i_sat(floorf(zm * 256.0f)) * (1.0f / 256.0f);
     raster_tri(fb, &q->v[0], &q->v[1], &q->v[2], q->tex, 256, 256, NULL,
                RP_OPAQUE, &R->opts, R->opts.ps1, R->dither,
-               R->enginePixScale, R->enginePixScaleY);
+               R->enginePixScale, R->enginePixScaleY, tvSlab);
     raster_tri(fb, &q->v[2], &q->v[1], &q->v[3], q->tex, 256, 256, NULL,
                RP_OPAQUE, &R->opts, R->opts.ps1, R->dither,
-               R->enginePixScale, R->enginePixScaleY);
+               R->enginePixScale, R->enginePixScaleY, tvSlab);
 }
 
 /* ---- V44 (D-2 companion): the particle Q8 input lattice ----------------
@@ -4143,6 +4151,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
 
             }
             int bucket = -1;
+            int slabQ8 = 0;   /* W128-D (D3-F2): the quad's flat OTZ slab  */
             if (!bad) {
                 if (ams == 1) {
                     /* MASK: engine Gfx_BillboardDraw — ANCHOR-depth bucket.
@@ -4239,8 +4248,11 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                     }
                     int cq8 = sh_f2i_sat(floorf(cz * 256.0f));  /* V44 D-3: RotTransPers OTZ<<2 truncates (billboard.c:263-266); v6 (W63): the defined saturated conversion. w77: a behind anchor is the SZ3 = 0 saturation (z = 0, transform_item2), no sentinel is left to overflow */
                     int cq6 = cq8 >> 2;                 /* Q8 -> Q6 (Q6>>1 == Q8>>3) */
-                    if (cq6 > 32 && (cq8 & ~3) < farCullQ8) /* engine: >32, STRICT far cull */
+                    if (cq6 > 32 && (cq8 & ~3) < farCullQ8) { /* engine: >32, STRICT far cull */
                         bucket = cq6 >> 1;
+                        slabQ8 = cq8;   /* W128-D (D3-F2): the flat slab = the
+                                          anchor SZ the bucket came from */
+                    }
                 } else {
                     /* OPAQUE + BLEND: engine Gfx_MeshDraw — OTZ = MAX vertex
                      * SZ (Q8); the engine far cull drops the WHOLE quad. */
@@ -4267,6 +4279,13 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                     dbgMz = mz;
                     if (mz > 0 && mz <= farCullQ8) {    /* engine: <=0 skip; >field_1C skip */
                         if (mz < 32) mz = 32;           /* engine: <=32 -> 32 */
+                        slabQ8 = mz;   /* W128-D (D3-F2): the clamped
+                                         MAX-vertex OTZ — the integer the
+                                         bucket below is computed from
+                                         (the waterLive 640 fixed slot
+                                         excepted: its prims are semi-
+                                         trans, no depth write anyway)
+                                         (bodyprog_80056D8C.c:706-738) */
                         if (sc->mat[it->matIdx].waterLive) {
                             bucket = 640;
                         } else {
@@ -4301,6 +4320,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                     PostEnt pe;
                     memset(&pe, 0, sizeof(pe));
                     pe.bucket = bucket; pe.seq = seq++;
+                    pe.slabQ8 = slabQ8;   /* W128-D (D3-F2) */
                     pe.kind = 0; pe.item = i;
                     pe.tri0 = k; pe.ntri = isQuad ? 2 : 1;
                     post[nPost++] = pe;
@@ -4506,6 +4526,14 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
             : m->waterAdd ? RP_ADD_TEX
             : ((m->alphaMode == 0) ? RP_OPAQUE
                : ((m->alphaMode == 1) ? RP_MASK_TEX : RP_BLEND_TEX));
+        /* W128-D (D3-F2): the entry's flat per-quad OTZ slab (the clamped
+         * MAX-vertex SZ the entry's OT bucket came from at creation —
+         * Gfx_MeshDraw's own ONE depth per quad, bodyprog_80056D8C.c:706-
+         * 738) — the whole quad's fb->z reference paints at it, never a
+         * per-pixel gradient. slabQ8 == 0 (the 2D fx classes) keeps the
+         * legacy per-pixel reference. */
+        const float quadSlab = post[bi].slabQ8 > 0
+            ? (float)post[bi].slabQ8 * (1.0f / 256.0f) : -1.0f;
         for (int ti = 0; ti < post[bi].ntri && post[bi].tri0 + ti * 3 + 2 < it->icount; ti++) {
             int k = post[bi].tri0 + ti * 3;
             uint32_t ia = sc->idxs[it->ibase + k], ib = sc->idxs[it->ibase + k + 1],
@@ -4627,7 +4655,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                 rc.ocol[0] = rc.ocol[1] = rc.ocol[2] = 0;
                 raster_tri(fb, &ra, &rb, &rc, tex, tw, th, NULL, quadPass,
                            &R->opts, R->opts.ps1, R->dither,
-                           R->enginePixScale, R->enginePixScaleY);
+                           R->enginePixScale, R->enginePixScaleY, quadSlab);
             } else if (waterAddEngine) {
                 /* v46-2/W71: the func_80059E34 case-2 packet — flat
                  * (128,128,128) UNITY modulate (packedColor 0x2E808080:
@@ -4647,7 +4675,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                 rc.ocol[0] = rc.ocol[1] = rc.ocol[2] = 0;
                 raster_tri(fb, &ra, &rb, &rc, tex, tw, th, NULL, quadPass,
                            &R->opts, R->opts.ps1, R->dither,
-                           R->enginePixScale, R->enginePixScaleY);
+                           R->enginePixScale, R->enginePixScaleY, quadSlab);
             } else {
                 /* W103: the material's raw payload — the GPU's own texel
                  * pipeline (the LIVE CLUT lookup + the TWIN mask law,
@@ -4658,7 +4686,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                 const RawTexInfo *rt = m->hasRawTex ? &m->rawTex : NULL;
                 raster_tri(fb, a, b, c, tex, tw, th, rt, quadPass,
                            &R->opts, R->opts.ps1, R->dither,
-                           R->enginePixScale, R->enginePixScaleY);
+                           R->enginePixScale, R->enginePixScaleY, quadSlab);
             }
         }
     }
@@ -4734,7 +4762,9 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
      * draw AFTER the whole 3D OT (GsDrawOt, game_main.c:300) and UNDER the
      * bucket-6 text (the PoC's live_draw_overlay). Both are no-ops unless
      * a --cutscene run armed them (the state machines stay None).          */
+    sh1_perf_enter(SH1_PERF_CUT_UI);   /* W128-F: border + fade + mapmsg */
     sh1_cutscene_ui_draw(fb, R->dither);   /* B7-1: the border's DTE gate; the fade TILE never dithers */
+    sh1_perf_exit();
     /* ---- W80 (MapDataRun): the SH1X.mapData debug overlay ----------------
      * ON TOP of everything (a debug layer — the trigger rects / speed
      * zones / map points / spawn instances at the decomp world positions;

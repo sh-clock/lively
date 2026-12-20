@@ -481,7 +481,29 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
                        const uint8_t *tex, int tw, int th,
                        const RawTexInfo *rt,   /* W103: NULL = the RGBA8 blob */
                        PassMode pass, const RenderOpts *opts, int quantize, int dither,
-                       float engScaleX, float engScaleY) {
+                       float engScaleX, float engScaleY,
+                       float zSlab) {
+    /* W128-D (D3-F2) — THE FLAT PER-QUAD OTZ SLAB. The engine resolves
+     * quad-vs-quad visibility ENTIRELY by the Ordering Table: Gfx_MeshDraw
+     * computes ONE OTZ per quad — the MAX of the 4 vertex SZs (Q8),
+     * `<=0 -> skip', `<=32 -> 32', `> field_1C -> skip' — and addPrim's the
+     * WHOLE quad at tag[(OTZ >> otShift) >> 2] (bodyprog_80056D8C.c:706-738
+     * verbatim: the four keep-the-max ifs, the three culls, the :856/:859/
+     * :874/:993 addPrim sites); GsDrawOt paints far bucket -> near bucket
+     * LIFO, and the GPU has NO per-pixel depth anywhere. The PoC's only
+     * per-pixel depth residue is this fb->z write (the PoC-internal
+     * snow/rain/flare occlusion reference — see the v15 note below): it was
+     * the interpolated per-pixel z (plus the per-TRIANGLE front-depth
+     * substitution for behind corners), i.e. one gradient value per pixel
+     * where the engine orders the quad by ONE flat OTZ. The flat slab makes
+     * the reference read exactly the quad's own OT depth — the same integer
+     * the entry's OT bucket came from (render_frame's creation site) — so
+     * the flare gate's bucket comparison (sh1_fx_pass.c V43 E-14-4: the
+     * occluder covers the tile iff its bucket is <= the flare's) now reads
+     * the engine's own per-quad MAX-corner OT rule (closing that audit's
+     * "per-pixel fb->z cannot model the per-quad MAX-corner OT rule"
+     * residual). zSlab < 0 = the caller has no per-quad OTZ (the 2D fx
+     * families) — the legacy per-pixel reference, unchanged. */
     /* accept BOTH windings (the glTF converter emits either order, matching
      * the engine's dual gte_nclip test which accepts a quad either way)     */
     RVert V0 = *vA, V1 = *vB, V2 = *vC;
@@ -538,9 +560,14 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
      * 671-678 precedes the backend's y-sort, gpu_sw_backend.cpp:428-446). */
     float area = (V1.sx - V0.sx) * (V2.sy - V0.sy) - (V2.sx - V0.sx) * (V1.sy - V0.sy);
     if (area == 0.0f) return;
+    /* W125-R3: remember the canonicalization swap — the DDA's core-vertex
+     * chain below must see the PACKET order (vA,vB,vC), which the swap
+     * exchanges (see the W125-R3 note at the core selection).            */
+    int canonicalSwapped = 0;
     if (area < 0.0f) {                     /* canonicalize to CCW in screen space */
         RVert t = V1; V1 = V2; V2 = t;
         area = -area;
+        canonicalSwapped = 1;
     }
     float x0 = V0.sx, y0 = V0.sy, x1 = V1.sx, y1 = V1.sy, x2 = V2.sx, y2 = V2.sy;
     float inv = 1.0f / area;
@@ -602,9 +629,11 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
      * occlusion reference — so the stretched part of the polygon must not
      * reference a depth that dips to 0 at the behind corner (it would
      * occlude every flake in front of the wall): the saturated corner takes
-     * the triangle's FRONT depth, the quad's OT bucket (MAX vertex SZ) the
-     * engine orders the quad by. A front vertex never has z == 0 (cw > 1e-6
-     * -> z > 1e-6), so the substitution is exact for the stretched class. */
+     * the triangle's FRONT depth on the legacy per-pixel path, and the
+     * quad's own flat OTZ slab (the MAX vertex SZ the engine orders the
+     * quad by, W128-D D3-F2) when the caller passes one. A front vertex
+     * never has z == 0 (cw > 1e-6 -> z > 1e-6), so the substitution is
+     * exact for the stretched class. */
     {
         float zmax = fmaxf(z0, fmaxf(z1, z2));
         if (z0 <= 0.0f) z0 = zmax;
@@ -678,13 +707,43 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
              * every pixel is now bit-identical (the per-pixel readout here
              * is exact i64 math + a u32 cast; DuckStation's u32 wrapping
              * adds/multiplies give the same mod-2^32 value — ring
-             * homomorphism, no inner truncating shifts on either side).  */
+             * homomorphism, no inner truncating shifts on either side).
+             *
+             * W125-R3: the chain runs on the PACKET order (vA,vB,vC), not
+             * on the canonicalized (V0,V1,V2). SwanStation computes cvtemp
+             * on the three pointers EXACTLY as DrawPolygon passed them
+             * (gpu_sw_backend.cpp:410-417) and only THEN y-sorts, the swap
+             * network permuting the cvtemp bits so the tracked vertex —
+             * the x-MINIMUM, with the packet order's tie-break — is
+             * preserved (:418-447). This rasterizer canonicalizes FIRST
+             * (the area<0 V1<->V2 swap above) and ran the same chain on
+             * the swapped order, which re-orders the x-tie breaks: with
+             * A(5,0) B(5,400) C(10,200) (negative area) the GPU anchors at
+             * B (packet slot 1: v1.x<=v0.x && v2.x>v1.x) while the
+             * canonicalized chain (A,C,B) anchors at A (slot 0) — two
+             * different vertices, both x-minimal. The steps are
+             * permutation-invariant (numerator and denominator flip
+             * together), but the truncated step times the lever arm
+             * shifts the whole plane by a CONSTANT: 70/715 doubly-covered
+             * px of that triangle sample a different texel
+             * (tools/tests/w125_raster_lens_harness.c FINDING 3; 0 with the
+             * packet-order chain). So: evaluate the chain on the packet
+             * order's x's and map the chosen slot back through the
+             * canonicalization swap. */
             int core;
-            if (ex[1] <= ex[0]) {
-                if (ex[2] <= ex[1]) core = 2;
-                else                core = 1;
-            } else if (ex[2] < ex[0]) core = 2;
-            else                      core = 0;
+            {
+                int p1x = canonicalSwapped ? ex[2] : ex[1];   /* packet slot 1 */
+                int p2x = canonicalSwapped ? ex[1] : ex[2];   /* packet slot 2 */
+                if (p1x <= ex[0]) {
+                    if (p2x <= p1x) core = 2;
+                    else            core = 1;
+                } else if (p2x < ex[0]) core = 2;
+                else                      core = 0;
+                if (canonicalSwapped) {          /* packet slot -> canonical slot */
+                    if (core == 1)      core = 2;
+                    else if (core == 2) core = 1;
+                }
+            }
             /* UVStepper::Init: (u << 12) + (1 << 11), all << 12 -> Q24 texel */
             ddaU0 = ((uint32_t)(uint8_t)iu[core] << 24) + (2048u << 12);
             ddaV0 = ((uint32_t)(uint8_t)iv[core] << 24) + (2048u << 12);
@@ -1034,8 +1093,12 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
              * (shLensFlareLightCenterIsVisible reads it back non-white).
              * BLEND semi-trans prims still write nothing (white + F
              * saturates at 0x7FFF — they never cover the tile).        */
+            /* W128-D (D3-F2): the flat per-quad OTZ slab — the engine's
+             * ONE depth per quad (see the signature block); zSlab < 0
+             * keeps the legacy interpolated reference for the 2D fx
+             * callers. */
             if (pass == RP_OPAQUE || pass == RP_MASK_TEX)
-                fb->z[pi] = z;   /* flake-occlusion ref */
+                fb->z[pi] = zSlab >= 0.0f ? zSlab : z;
             if (pass == RP_ADD_TEX && ta >= 128) {
                 /* v37/W71: the STP-CLEAR texel of a semi-trans prim — the
                  * PS1 rule (DuckStation gpu_sw_rasterizer): the ABR blend
