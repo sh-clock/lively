@@ -5,6 +5,75 @@ WORKLOG lives in sh-clock/PoC (the wave records every carry below cites);
 this file records the twin-side view: what landed here, against which PoC
 HEAD, with which proofs.
 
+## SESSION W133 RECORD (2026-12-20) — THE CI AUDIO-CARRY CORPUS RE-BASELINE (the PoC's W130-A2 measured-short law)
+
+THE MANDATE (Lively_Agent_w133_ci): CI run 50625196694 (sh1-app-ci on
+8047494, the #63 W130 twin-carry merge) went RED at the ipc16-gate job's
+last step — the W115 audio-carry gate — while the two prior runs were
+green. The verbatim failure:
+
+  [FAIL] the staged chara corpus carries the B4 full voice rows, all with
+  payloads (488: ...) — 488 rows / 471 with payload across 10 chara GLBs
+  (HERO.glb 156.5 MB)
+  W115 AUDIO CARRY: 1 FAIL    ##[error]Process completed with exit code 1.
+
+THE ROOT CAUSE (a vintage-pinned needle, not a carry bug): the W130 carry
+re-baselined this gate's census to "488 rows, ALL WITH PAYLOADS" measured
+on the THEN-newest corpus release glbc-ff783f6ca990 (488/488 payloaded).
+The PoC factory subsequently landed W130-A2 — the CDN's own XA rips are
+TAIL-TRUNCATED vs the engine's g_FileXaLoc law (15_07496 stages 7444 of
+the true 7496 sectors; 20_06552/25_03904/30_04056/40_10384 the same
+class) — and its NEWER glbc- corpus releases (96cf06a527b5, then the
+failing run's 4a91b006420c, the newest the feed law pulls) ship those
+rows DATA-ONLY with the payloadShort marker (reason 'cdn-xa-short',
+measuredSectors < trueSectors). The PoC's OWN factory payload gate
+(poc.yml, the W128-A1/W130-A2 law this twin's gate cites) TOLERATES the
+marker class loudly — "0 unexplained data-only tolerated", the aggregate
+names every rip file + the exact missing bytes, the owner must RE-UPLOAD
+the complete rip. Measured on the failing run's exact corpus (downloaded
+and inspected first-hand): 488 rows / 471 payloaded / 17 marked — HERO
+10 (25_03904 2, 30_04056 3, 40_10384 5), LISA 3 (20_06552 1, 30_04056
+2), SIBYL 3 (15_07496 1, 25_03904 2), TAR 1 (40_10384). The twin's gate
+was stricter than the PoC law it cites — the census's payload half had
+to move with the corpus, exactly the class the W130 record itself
+recorded for the earlier needles ("the corpus refresh moves needles").
+
+THE FIX (tools/sh1_audio_carry_test.py, the census block only — the
+W133 re-baseline): the gate now follows the PoC factory gate's own law:
+488 rows, every row payloaded OR measured-short-marked; a data-only row
+WITHOUT the marker is the genuine decode-bug class and STILL fails (the
+gate's teeth kept); the tolerated set is printed LOUDLY per rip file in
+the PoC gate's own aggregate form (staged vs true sectors, the missing
+bytes, the row count — never silenced). The feed, the engine, and the
+staged-set law are untouched: the failure was the needle, not the bytes.
+
+THE PROOF (this host, the failing run's exact corpus re-staged by the
+feed itself — `POC_PAT=... python3 tools/sh1_factory_feed.py --no-zip`
+pulling release glbc-4a91b006420c, 71 GLBs, HERO 156.5 MB — the same
+staging the failing CI logged): factory feed PASS; the ipc16 gate PASS
+(3 scene switches, 0 Category:1 errors, clean exit — as it already had
+in the failing run); the W115 audio-carry gate ALL PASS — the census now
+reads "488 rows / 471 with payload / 17 measured-short / 0 unexplained"
+with the per-file EXPECTED-SHORT aggregate printed, the 4698 walk-fire /
+timer-write / SD_Call(19)-cut / A/B-decode / LP-plain byte-identity
+assertions all unchanged and green; and the build job's regression trio
+re-run on the new corpus (the gcc zig-shim build, the W130 session's own
+method): gate1 non-black 0.2865 / gate2 motion 38778 px / gate3 water
+959 px — ALL PASS, identical to the W130 records (the corpus drift is
+chara-payload-side; the room renders are unchanged).
+
+REMAINS (the honest tail): the 17 rows' bytes are genuinely missing
+upstream — the CDN XA rips' tails; the owner must re-upload the complete
+rip, after which the PoC factory publishes a payloaded corpus and this
+census returns to 488/488 (the gate law already accepts that state —
+0 short rows, 0 unexplained); the Windows-side build job
+(dotnet/zig-cross packaging, the layout audit, the real-user IPC tests)
+runs only after the merge — the workflow's push filter is
+[core-separation, sh1-port], so the PR branch itself carries no CI (the
+local gates above are the pre-merge proof); the PoC's own HEAD (3a09e94)
+has moved past the twin's 6892c76 carry — the next twin wave is the
+W131+ debt, unchanged by this fix.
+
 ## SESSION W130 RECORD (2026-12-20) — THE 8-WAVE TWIN CARRY (W121–W128, the PoC main 6892c76) + THE 2.zip/HERO >100MB STRUCTURAL FIX
 
 THE MANDATE (Twin_Agent_w130_lively): the twin was 8 waves behind — the
