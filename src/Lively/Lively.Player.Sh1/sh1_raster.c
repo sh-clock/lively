@@ -403,6 +403,42 @@ static inline const uint8_t *tex_sample_engine(const uint8_t *tex, int tw, int t
     return tex + ((size_t)iv * tw + iu) * 4;
 }
 
+/* ---- W130: THE TEXWINDOW REGISTER SEMANTICS (gpu.cpp:1480-1499 verbatim) ----
+ * SetTextureWindow(value) — the GP0(0xE3)/DR_TWIN decode law the W103 twin
+ * masks are DERIVED from (swanstation gpu.cpp, the register setter the
+ * command handler calls at gpu_commands.cpp:249-256):
+ *   value &= TEXTURE_WINDOW_MASK (0xFFFFF);
+ *   mask_x   = value & 0x1F;          offset_x = (value>>10) & 0x1F;
+ *   mask_y   = (value>>5) & 0x1F;     offset_y = (value>>15) & 0x1F;
+ *   and_x = ~(mask_x * 8);            (u8 truncated)
+ *   and_y = ~(mask_y * 8);
+ *   or_x  = (offset_x & mask_x) * 8;  — the offset is ANDed with the mask
+ *   or_y  = (offset_y & mask_y) * 8;    BEFORE the shift (gpu.cpp:1488-1496)
+ * i.e. the window is a 5-bit mask/offset pair per axis, in units of 8
+ * texels (the TW register's block granularity — one "1-stbpp stride" step
+ * = 8 u8 texel rows/cols): the mask CLEARS the selected 8-texel blocks of
+ * the u8 texel coordinate and the offset ORs its own masked blocks back in
+ * — the coordinate FOLDS into the window, it never bends through a
+ * modulo-tw wrap. The power-on default (value 0, gpu.cpp:121) is the
+ * identity window and=0xFF/or=0. The game NEVER queues a DR_TWIN (no
+ * SetTexWindow call in the decomp — W103's finding), so every shipped GLB
+ * carries reg 0; this port makes the ENGINE derive the masks from the
+ * register word itself (the GLB's rawTex.twin.reg field, ipd2gltf.py's
+ * emission) instead of trusting hand-written and/or fields.            */
+void sh1_gpu_texwindow(uint32_t value,
+                       uint8_t *andX, uint8_t *orX,
+                       uint8_t *andY, uint8_t *orY) {
+    value &= 0xFFFFFu;                          /* gpu.cpp:1482            */
+    const uint8_t mask_x   = (uint8_t)(value & 0x1Fu);
+    const uint8_t mask_y   = (uint8_t)((value >> 5) & 0x1Fu);
+    const uint8_t offset_x = (uint8_t)((value >> 10) & 0x1Fu);
+    const uint8_t offset_y = (uint8_t)((value >> 15) & 0x1Fu);
+    *andX = (uint8_t)~(uint8_t)(mask_x * 8);    /* gpu.cpp:1493            */
+    *andY = (uint8_t)~(uint8_t)(mask_y * 8);
+    *orX  = (uint8_t)((offset_x & mask_x) * 8u); /* gpu.cpp:1495 — the      */
+    *orY  = (uint8_t)((offset_y & mask_y) * 8u); /* masked-offset AND law   */
+}
+
 /* W103 — THE GPU'S OWN TEXEL PIPELINE (the runtime CLUT decode + the
  * texture-window mask law), verbatim from swanstation's software backend
  * (gpu_sw_backend.cpp:87-124, ShadePixel's texture step):
@@ -1673,13 +1709,19 @@ int32_t sh1_cutscene_border_tick(int32_t dtQ12)
     /* the engine's plain-ScreenBorders projection zoom (cutscene_border.c:
      * 179-182): while a border is drawn WITHOUT the cutscene flag, the
      * projection distance lerps SCREEN_GEOM_DIST -> 377 by the shade.
-     * The --cutscene boot arms the CutsceneBorders variant (the flag set),
-     * so the DMS projection stands — mirrored here for the audits only. */
-    if (!g_SysWork_sysFlags_CutsceneActive)
+     * W133: APPLIED — vcChangeProjectionValue (vc_main.c:222-225) writes
+     * vcWork.geom_screen_dist (the PoC's sh1_vcam_change_projection_value);
+     * the next tick's vc_pre_set_data_in_vc_work recomputes the half-angles
+     * and the LIM_UP far-watch adjust reads it. The --cutscene boot arms
+     * the CutsceneBorders variant (the flag set), so the DMS projection
+     * (the per-frame Dms_CameraTargetsGet feed) stands. */
+    if (!g_SysWork_sysFlags_CutsceneActive) {
         g_Cut_ProjDistNoFlag = CUT_GEOM_DIST +
             (int32_t)(((int64_t)(377 - CUT_GEOM_DIST) * (int64_t)g_Screen_BlackBorderShade) >> 12);
-    else
+        sh1_vcam_change_projection_value(g_Cut_ProjDistNoFlag);
+    } else {
         g_Cut_ProjDistNoFlag = 0;   /* not applied */
+    }
     return g_Screen_BlackBorderShade;
 }
 

@@ -275,4 +275,15 @@ int vcam_zone_from_json(const float sw[4], const float rd[4], const char *flags,
  * the null road's Custom, screen/data.c:29 — the game's own fallback). */
 int vcam_zone_flare_follow(const VcRoadData *roads, v3 posGlb);
 
+/* ---- W133 (C2): the cutscene-border projection zoom + ev_cam_rate law --
+ * cutscene_border.c:179-182: while a border draws WITHOUT SysFlag_
+ * CutsceneActive, vcChangeProjectionValue(SCREEN_GEOM_DIST + Q12_MULT(377
+ * - SCREEN_GEOM_DIST, shade)) — the letterbox fade ZOOMS the projection
+ * 224 -> 377 (fov 53.1 -> 32.7 deg).  cutscene_border.c:120: vcSetEvCam-
+ * Rate(g_Screen_BlackBorderShade) every border frame; the consumer is
+ * vcMoveAndSetCamera's normal-play branch (vc_util.c:132-142):
+ * hero_bottom_y = feet + Q12_MULT(ev_cam_rate, Q12(-0.5)) and the
+ * VC_INHIBIT_FAR_WATCH_F toggle (rate>0 sets, else clears).            */
+void    sh1_vcam_change_projection_value(int32_t scr_y);
+
 #endif /* FOG_POC_SH1_VCAM_H */
