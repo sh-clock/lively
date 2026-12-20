@@ -39,11 +39,16 @@
  * a one-file driver:
  *
  *   cat > /tmp/glyph_driver.c <<EOF
+ *   extern const char *sh1_main_glb_dir(void);
+ *   const char *sh1_main_glb_dir(void) { return 0; }  -- the standalone stub
  *   int sh1_glyph_selftest(void);
  *   int main(void) { return sh1_glyph_selftest(); }
  *   EOF
  *   cc -O2 -std=c99 -Isrc src/sh1_glyph.c /tmp/glyph_driver.c \
  *      -o /tmp/glyph_selftest && FOGPOC_GLYPH_TEST=1 /tmp/glyph_selftest
+ *   (the sh1_main_glb_dir stub is required — the W117 rip-dir law added
+ *   that extern (sh1_glyph.c:65); without it the documented one-file
+ *   driver fails to LINK with an undefined reference.  W103-C.)
  *
  * FOGPOC_GLYPH_TEST=1 uses input/FONT16.TIM; FOGPOC_GLYPH_TEST=<path.TIM>
  * (any value containing '/' or '.') loads that TIM instead.
@@ -100,7 +105,7 @@ int sh1_glyph_char_width(void);
 
 /* V47 (W10-E F-N3): the engine's per-glyph PEN ADVANCE for layout
  * arithmetic — the widths-table law the draw walk itself uses
- * (text_draw.c:755-765 maps '!'->'\\' and '&'->'^' BEFORE the table
+ * (text_draw.c:737-746 maps '!'->'\\' and '&'->'^' BEFORE the table
  * lookup; posX += widths[idx] per drawn glyph + 6 per '_',
  * text_draw.c:270-276 + :241-243). '_' returns FONT_12X16_SPACE_SIZE
  * (6 — the message space advances the pen without a glyph); a char

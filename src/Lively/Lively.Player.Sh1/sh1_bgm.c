@@ -208,15 +208,26 @@ static int g_bgmPlaying = 0;
 static int g_bgmDisabled = 0;        /* FOGPOC_AUDIO=0 (sh1_audio.c:30)   */
 static double g_bgmClock = 0.0;
 /* W2-D: the Sd_BgmStop fade — the engine's BGM stop is a TASK step that
- * ramps volumeBgmToSet down by Q7(1/32) = 4/128 of full per 60 Hz update
- * and only hard-stops (Sd_BgmStopStep: Sd_BgmVolumeSet(0,0) + SdSeqStop)
+ * ramps volumeBgmToSet down by Q7(1/32) = 4 units per task update and
+ * only hard-stops (Sd_BgmStopStep: Sd_BgmVolumeSet(0,0) + SdSeqStop)
  * when it reaches 0 (sd_call.c:739-754). The PoC cut the song instantly.
- * g_bgmStopVol is the ABSOLUTE master volume (the volumeBgm domain, 0..1
- * = 0..Q7(1.0)) the stop task drives while armed — the engine's own
- * `volumeBgm = volumeBgmToSet` per update: the ramp starts from the
- * CURRENT master (the default 40/128 = 0.3125 -> 10 updates = 0.167 s),
- * NOT from full scale; the mixer uses it INSTEAD of the layer master
- * while stopping. Rate: 4/128 per 60 Hz update = 1.875/s linear.       */
+ * g_bgmStopVol is the ABSOLUTE master volume the stop task drives while
+ * armed — the engine's own `volumeBgm = volumeBgmToSet` per update: the
+ * ramp starts from the CURRENT master, NOT from full scale; the mixer
+ * uses it INSTEAD of the layer master while stopping.
+ *
+ * W125: the two domain facts the old comment got wrong.
+ *  (1) volumeBgmToSet's full scale is 40, not Q7(1.0)=128: the CC7 route
+ *      is `volumeBgm = (vol*40)/127` (Sd_MidiChannelsVolumeSet,
+ *      sd_call.c:804) and the default is 40 (sd_call.c:375). The PoC's
+ *      layer-0 master is 0..1 where 1.0 == CC7 127 == volumeBgm 40, so
+ *      the fade is 4/40 = 0.1 master units per task update.
+ *  (2) the task update is one Sd_TaskPoolExecute per MainLoop iteration
+ *      (game_main.c:214), and in gameplay the loop waits
+ *      g_IntervalVBlanks = 2 vblanks (game_sys_states.c:90) = 30 Hz, so
+ *      the engine's 10 updates take 10/30 = 0.333 s. In the 0..1 master
+ *      domain that is 0.1 * 30 = 3.0/s. (The old 1.875/s was
+ *      4/128 * 60 — the wrong full scale AND the wrong cadence.)       */
 static double g_bgmStopVol = 1.0;
 static int g_bgmStopping = 0;
 static int g_bgmCursor = 0;          /* the monotone event cursor        */
@@ -524,13 +535,16 @@ static void bgm_fire(const BgmEvent *ev) {
 
 void sh1_bgm_tick(double dt) {
     if (!g_bgmPlaying || g_bgmDisabled) return;
-    /* W2-D: the Sd_BgmStop fade step — volumeBgmToSet -= Q7(1/32) per
-     * 60 Hz task update (sd_call.c:741-745) in the ABSOLUTE 0..1 master
-     * domain (4/128 per update = 1.875/s); the hard stop at <= 0
-     * (Sd_BgmStopStep, sd_call.c:747-753). dt-based so the audio-callback
-     * cadence and the frame loops land the same rate.                  */
+    /* W2-D: the Sd_BgmStop fade step — volumeBgmToSet -= Q7(1/32) = 4
+     * per task update (sd_call.c:741-745). The task runs once per
+     * MainLoop iteration, 30 Hz in gameplay (game_main.c:214 +
+     * g_IntervalVBlanks=2, game_sys_states.c:90), and the full scale is
+     * volumeBgm 40 (sd_call.c:375/:804), so the 0..1 master ramps at
+     * 4/40 * 30 = 3.0/s; the hard stop at <= 0 (Sd_BgmStopStep,
+     * sd_call.c:747-753). dt-based so the audio-callback cadence and the
+     * frame loops land the same rate.                                  */
     if (g_bgmStopping) {
-        g_bgmStopVol -= dt * 1.875;
+        g_bgmStopVol -= dt * 3.0;
         if (g_bgmStopVol <= 0.0) {
             g_bgmStopping = 0;
             g_bgmPlaying = 0;
@@ -867,8 +881,24 @@ int sh1_bgm_parse(const JValue *aud) {
     }
     g_bgmEvents = (BgmEvent *)malloc((size_t)n * sizeof(BgmEvent));
     if (!g_bgmEvents) return 0;
-    g_bgmEventVoices = nVoices > 0 ?
-        (BgmEventVoice *)malloc((size_t)nVoices * sizeof(BgmEventVoice)) : NULL;
+    /* the voices array needs its own OOM gate (the hostile-GLB reject-not-
+     * crash law — the event array 2 lines up has one; pass 2 writes through
+     * &g_bgmEventVoices[nextVoice++] at :896 when nVoices > 0, a NULL
+     * there would crash instead of dropping the song). On failure the
+     * half-built song is torn back down and the parse reports empty
+     * (return 0 — the caller's no-song path, the same contract as the
+     * events-array gate). */
+    if (nVoices > 0) {
+        g_bgmEventVoices =
+            (BgmEventVoice *)malloc((size_t)nVoices * sizeof(BgmEventVoice));
+        if (!g_bgmEventVoices) {
+            free(g_bgmEvents);
+            g_bgmEvents = NULL;
+            return 0;
+        }
+    } else {
+        g_bgmEventVoices = NULL;
+    }
 
     /* pass 2: fill, in file order (sorted below — the dump's first 3
      * capture the file order)                                            */

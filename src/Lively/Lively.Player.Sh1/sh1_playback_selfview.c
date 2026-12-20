@@ -56,6 +56,11 @@ static int s_cutDynWarp = 1;
  * load latch. Reset by every arm (cutscene_arm_loaded -> the reset call). */
 static int s_cutAnimState = -1;
 static int s_cutMapAnmLoaded = 0;
+/* W127: the loaded cutscene map ANM's own name (the driver's mapAnm
+ * record — HBM7_SLS.ANM for NURSE1), kept for the per-status clip trace
+ * (sh1_anm_player_map_clip_served — the fired status's animations[]
+ * clip, the dedicated-field proof). Cleared with the latch above. */
+static char s_cutMapAnm[32] = "";
 /* W108: the ended-edge latch for the audio lifecycle above — the tick
  * fires the END restore ONCE (the border FadeOut's own state-stabilized
  * guard pattern) and clears it when the timer rewinds (the re-arm). */
@@ -66,6 +71,7 @@ static int s_csAudioEnded = 0;
 void sh1_cutscene_anim_script_reset(void) {
     s_cutAnimState = -1;
     s_cutMapAnmLoaded = 0;
+    s_cutMapAnm[0] = 0;
     s_csAudioEnded = 0;   /* W108: a fresh arm replays its own audio */
     /* B3-F4: re-arm the --cutscene-dynamics warp too — the one-tick
      * warp spent on the FIRST dynamics tick; a re-arm without this
@@ -378,14 +384,20 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
          * velocity path (the cam_mv_prm_user/deflt_watch_mv_prm system,
          * warp on the first tick only — see sh1_vcam.c's W90b block).   */
         if (ovr->cut) {
-            if (!P->paused && dt > 0) sh1_dms_player_step(ovr->cut, dt);
+            if (!P->paused && dt > 0) {
+                sh1_perf_enter(SH1_PERF_DMS_STEP);   /* W128-F: the DMS walk */
+                sh1_dms_player_step(ovr->cut, dt);
+                sh1_perf_exit();
+            }
             /* W106: the cutscene-audio program rides the SAME timeline
              * (the driver SFX rows' `at`/`stopAt` seconds = the
              * g_Cutscene_Timer Q12 frames / 4096 — the map event state
              * machine's own gates, e.g. HSPTL6's door Sfx_DoorOpen0 at
              * timer Q12(81.0f), map7_s00_2.c:255). Paused ticks pass
              * the SAME timer (idempotent — the fired latch holds). */
+            sh1_perf_enter(SH1_PERF_CS_AUDIO);   /* W128-F: the timeline rows */
             sh1_audio_cutscene_tick((double)ovr->cut->timerQ12 / 4096.0);
+            sh1_perf_exit();
             /* W96: the ported driver's anim-state script (the SetState
              * rows, sh1_dms.c's Sh1DmsDriver) — edge-triggered like the
              * event steps themselves: the LAST row whose atQ12 <= timer
@@ -405,6 +417,7 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
              * rows (status -1) never become the active row — the
              * engine's no-row-matching law writes NOTHING, the
              * previous status stands (sh1_dms.c's anim_state filter). */
+            sh1_perf_enter(SH1_PERF_ANIM_SCRIPT);
             {
                 int st = sh1_dms_driver_anim_state(ovr->cut, ovr->cut->timerQ12);
                 if (st >= 0 && st != s_cutAnimState) {
@@ -448,6 +461,13 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
                                 }
                             }
                             s_cutMapAnmLoaded = ok;
+                            /* W127: the loaded map ANM's name for the
+                             * per-status clip trace (the fired status's
+                             * animations[] clip — the dedicated-field
+                             * proof) */
+                            if (ok)
+                                snprintf(s_cutMapAnm, sizeof(s_cutMapAnm),
+                                         "%s", mn);
                             if (!ok)
                                 printf("[cutscene] map ANM %s not found — "
                                        "the map-status write is SKIPPED "
@@ -459,11 +479,20 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
                     if (status < 76 || s_cutMapAnmLoaded) {
                         sh1_anm_player_set_status(status);
                         s_cutAnimState = st;
+                        /* W127: the fired map status's clip — resolved from
+                         * the CHARA GLB's OWN animations[] field (GLB-first,
+                         * the owner's dedicated-field law; the armed C
+                         * table + the raw payload remain the runtime decode,
+                         * the W110-C dual law) */
+                        if (status >= 76 && s_cutMapAnm[0])
+                            sh1_anm_player_map_clip_served(s_cutMapAnm,
+                                                           status);
                     } else {
                         s_cutAnimState = st;   /* the row is skipped, not retried */
                     }
                 }
             }
+            sh1_perf_exit();   /* W128-F: ANIM_SCRIPT */
             if (!P->paused && dt > 0) {
                 /* B3-F6: TRUNCATE like the engine's own g_DeltaTime
                  * (game_main.c:292 `Q12_MULT(526, 1063) >> 12` = 136
@@ -543,12 +572,16 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
                      * own frame order runs Dms_CharacterTransformGet/
                      * the chara update regardless of the camera mode,
                      * map0_s00_2.c:226-233) */
+                    sh1_perf_enter(SH1_PERF_CHARA_TICK);   /* W128-F */
                     sh1_chara_tick((!P->paused && dt > 0) ? dt : 0.0,
                                    ovr->cut);
+                    sh1_perf_exit();
                     return cp;
                 }
             }
+            sh1_perf_enter(SH1_PERF_DMS_APPLY);   /* W128-F: the camera compose */
             sh1_dms_player_apply(ovr->cut, ovr);
+            sh1_perf_exit();
         }
         /* W94-F2: the cutscene CHARA tick - the same session tick the DMS
          * timer steps on (after it: the chara's Dms_CharacterTransformGet
@@ -560,8 +593,10 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
          * kf-0 pose). Paused = dt 0 (the scrub hold, like the DMS timer).
          * The TRS source: the DMS entry when paired, else the room's
          * charaSpawn / --chara-pos. */
+        sh1_perf_enter(SH1_PERF_CHARA_TICK);   /* W128-F: the ANM + skin write */
         sh1_chara_tick((!P->paused && dt > 0) ? dt : 0.0,
                        ovr->cut ? ovr->cut : NULL);
+        sh1_perf_exit();
         /* fixed debug camera: the POSE bypasses the track, but the SESSION
          * CLOCK still advances (v6 fix). The engine runs Gfx_EffectsUpdate
          * (the flashlight ramp) and the particle system on the GAME CLOCK
@@ -582,9 +617,15 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
     }
     /* W94-F2: the chara tick on the non-fixed track path too (the
      * standalone --chara render with a camtrack camera) */
+    sh1_perf_enter(SH1_PERF_CHARA_TICK);   /* W128-F */
     sh1_chara_tick((!P->paused && dt > 0) ? dt : 0.0, NULL);
-    return cam_update_track(&P->turn, tr, P->t, (!P->paused && dt > 0) ? dt : 0.0,
-                            modelDiag);
+    sh1_perf_exit();
+    sh1_perf_enter(SH1_PERF_CAM_TRACK);   /* W128-F */
+    CamPose camCp = cam_update_track(&P->turn, tr, P->t,
+                                     (!P->paused && dt > 0) ? dt : 0.0,
+                                     modelDiag);
+    sh1_perf_exit();
+    return camCp;
 }
 
 /* ==================================================================== */

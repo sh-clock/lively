@@ -38,6 +38,15 @@
 #undef printf
 #define printf(...) ((void)0)   /* chatter silenced; stderr untouched    */
 #endif
+#include "sh1_perf.c"      /* W128-F (the cutscene freeze profiler): the
+                            * env-gated stall table + frame histogram —
+                            * FIRST after the platform (every later
+                            * component's zone hooks use it; no-op unless
+                            * FOGPOC_STALLTAB is set). Kept AFTER the D5-1
+                            * silencer so the profiler's own [perf] printf
+                            * reports stay silenced in LIVELY builds too
+                            * (the seam's clean-wire law: stdout IS the
+                            * JSON IPC wire there). */
 #include "sh1_json.c"
 #include "sh1_inflate.c"
 #include "sh1_math.c"

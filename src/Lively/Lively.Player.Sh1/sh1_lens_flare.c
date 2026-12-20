@@ -58,7 +58,13 @@ static int fx_div_fast(int a, int b) {             /* DIV_FAST
     case 64:  return a >> 6;
     case 128: return a >> 7;
     case 256: return a >> 8;
-    default:  return b ? a / b : 0;
+    /* W119 (the #466 follow-up, repo-wide completion): the macro's
+     * terminal row is 0 — the shift-0 IDENTITY for EVERY other b
+     * (b==0 included: DIV_FAST(a,0) == a, not 0). The old
+     * `b ? a / b : 0` default was the same non-verbatim form PR #466
+     * eradicated in sh1_vcam.c's vc_div_fast. Latent only (both call
+     * sites pass 2/8/16) but the law is the law. */
+    default:  return a;   /* the shift-0 identity row */
     }
 }
 static int fx_min(int a, int b) { return a < b ? a : b; }
@@ -204,8 +210,10 @@ static void fx_blit_sprite_quad(
      * cpp:36-38) splits the quad (v0,v1,v2)+(v2,v1,v3) and CalcIDeltas
      * (:287-322) derives a FULL 2D affine map per triangle — du_dx AND
      * du_dy, dv_dx AND dv_dy — from the corner UVs; for the engine's
-     * parallelogram quads with the window (0,0),(sw,0),(0,sh),(sw,sh)
-     * both triangles interpolate the SAME map: u = sw*a, v = sh*b where
+     * parallelogram quads with the INCLUSIVE texel window
+     * (0,0)..(sw-1,sh-1) (setUV4's u1-u0+1 == the sheet width — the
+     * W125-R1 note at the sample below) both triangles interpolate
+     * the SAME map: u = (sw-1)*a, v = (sh-1)*b in sheet texels, where
      * (a,b) are the quad's own parallelogram coordinates P = P0 +
      * a*(P1-P0) + b*(P2-P0) — u follows the V0->V1 EDGE, v the V0->V2
      * edge, whatever the screen heading (the streaks' setUV4,
@@ -282,9 +290,38 @@ static void fx_blit_sprite_quad(
                  * plain floor sampled one texel lower on every pixel
                  * whose exact plane value had frac >= 0.5 (~half the
                  * covered pixels). The A2c axis-aligned CONTROL VARIANT
-                 * above stays byte-frozen (its own identity proof). */
-                u = (int)(ua * sw + 0.5);
-                v = (int)(vb * sh + 0.5);
+                 * above stays byte-frozen (its own identity proof).
+                 *
+                 * W125-R1: the PLANE SPAN is sw-1, not sw. The engine's
+                 * setUV4 windows are INCLUSIVE [u0,u1] with u1-u0+1 == the
+                 * sheet width (streaks u 0x20..0x3F v 0x40..0x5F = the
+                 * 32x32 kFlareStreak sheet, lens_flare.c:424; cores
+                 * 0..63, :336/:363/:392), so the GPU interpolates u from
+                 * u0 to u0+sw-1 across the quad — CalcIDeltas derives the
+                 * steps from the corner UVs (gpu_sw_backend.cpp:287-322)
+                 * and the DDA walks the closed window, the +2048 init bias
+                 * being the only offset. `ua*sw` stretched the sheet by
+                 * one texel: the sample ran AHEAD of the GPU
+                 * (floor(32a+0.5) vs floor(31a+0.5) on the streaks) and
+                 * reached sw at a >= 1-1/(2sw), which the [0,sw) window
+                 * reject then DROPPED. Measured on the 0-deg streak kite
+                 * (tools/tests/w125_raster_lens_harness.c, FINDING 1):
+                 * 3216/4418 doubly-covered px sampled a different texel,
+                 * 143 of them a different CLUT index (visible color), and
+                 * 93 GPU-painted px were rejected (all at the transparent
+                 * texel-31 ring, so invisible on THIS sheet). The span
+                 * fix lands the window endpoints exactly (a=0 -> texel 0,
+                 * a=1 -> texel sw-1) and leaves only the GPU's own
+                 * truncated-step residue: 70 coord / 8 visible-index px.
+                 * The A2c axis-aligned CONTROL VARIANT above stays
+                 * byte-frozen per its identity-proof contract, so the two
+                 * branches now INTENTIONALLY disagree on the span law —
+                 * the frozen branch is the documented legacy control, not
+                 * the GPU model (its u=(int)(rx*sw/(w+1e-4)) still runs the
+                 * pre-W117 law; changing it would break the A2c byte
+                 * proof, AUDIT.md:965). */
+                u = (int)(ua * (sw - 1) + 0.5);
+                v = (int)(vb * (sh - 1) + 0.5);
             }
             if (u < 0 || u >= sw || v < 0 || v >= sh) continue;
             unsigned idxv = idx_plane[(size_t)v * sw + u];
