@@ -1837,6 +1837,13 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                     w->y = (int)(jnum(s, "y", w->y / 4096.0) * 4096.0);
                     w->z = (int)(jnum(s, "z", w->z / 4096.0) * 4096.0);
                     w->len = (int)(jnum(s, "len", w->len / 4096.0) * 4096.0);
+                    /* W119 (the A5/B-B9 class): an authored 0 len reaches
+                     * sh_rng_next() % wfSeg[i].len at sh1_tvnoise.c:338
+                     * (the water.c:31 'Rng_Rand16() % field_28[i]' port —
+                     * the engine's field_28 is never 0 in real data) ->
+                     * SIGFPE, the whole-app crash. The same clamp class
+                     * as tileLen below and wfSegCount at the count. */
+                    if (w->len < 1) w->len = 1;
                     w->horiz = jintb(s, "horizontal", w->horiz);
                     w->heading = (int)(jnum(s, "heading",
                                             w->heading * 360.0 / 4096.0)
@@ -2359,6 +2366,7 @@ typedef struct {
 } Glb;
 
 static int glb_open(Glb *g, const char *path) {
+    sh1_perf_enter(SH1_PERF_GLB_OPEN);   /* W128-F: the JSON container parse */
     memset(g, 0, sizeof(*g));
     long len = 0;
     g->fileData = read_whole_file(path, &len);
@@ -2387,6 +2395,7 @@ static int glb_open(Glb *g, const char *path) {
             if (p + 8 + (size_t)blen > (size_t)len) g->binLen = (size_t)len - p - 8;
         }
     }
+    sh1_perf_exit();   /* W128-F: GLB_OPEN */
     return 1;
 fail:
     /* v27.2 (C-D3): self-clean — early failures free what they allocated
@@ -2395,6 +2404,7 @@ fail:
     jfree(g->json);
     free(g->fileData);
     memset(g, 0, sizeof(*g));
+    sh1_perf_exit();   /* W128-F: GLB_OPEN (the fail path) */
     return 0;
 }
 static void glb_close(Glb *g) {

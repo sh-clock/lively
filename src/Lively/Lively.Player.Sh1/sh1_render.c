@@ -690,6 +690,14 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
         anchorQ8[0] = sh_f2i_sat(floorf(wx2 * 256.0f + 0.5f));
         anchorQ8[1] = sh_f2i_sat(floorf(wy2 * 256.0f + 0.5f));
         anchorQ8[2] = sh_f2i_sat(floorf(wz2 * 256.0f + 0.5f));
+        /* Gfx_BillboardDraw (billboard.c:174-180): the light anchor is
+         * Q12_TO_Q8(posY) + g_BillboardWorks[2].offsetY. The bush work's
+         * offsetY is q7_8 0xFF67 = -153 in the engine's y-down frame;
+         * this anchorQ8 is glTF y-up (the converter's (x,-y,-z) map), so
+         * the offset is +153. The canopy works carry offsetY 0. The veil
+         * and the geometry keep the raw ring position (the engine uses
+         * worldMat only for WorldEnvRender_LightTransform). */
+        if (it->vcount == 20) anchorQ8[1] += 153;
         /* the anchor's forward view depth (worldToScreenMat.t[2]) */
         float dvz = view->m[2]*wx2 + view->m[6]*wy2 + view->m[10]*wz2
                   + view->m[14];
@@ -709,7 +717,7 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
                 float qz = M->m[2]*bq[0] + M->m[6]*bq[1] + M->m[10]*bq[2] + M->m[14];
                 float qd = -(view->m[2]*qx + view->m[6]*qy + view->m[10]*qz
                              + view->m[14]);
-                int zq8 = sh_f2i_sat(floorf(qd * 256.0f));   /* V44 D-3: SZ truncates; w64-s2: the defined saturated conversion (a hostile far MASK quad corner overflowed the raw cast — UBSAN, reproduced) */
+                int zq8 = sh_f2i_sat(floorf(qd * 256.0f)) & ~3;   /* V44 D-3: SZ truncates; w64-s2: the defined saturated conversion (a hostile far MASK quad corner overflowed the raw cast — UBSAN, reproduced). W122: the veil rides the OTZ — RotTransPers returns OTZ (SZ3>>2, gte_stszotz sra $12,$12,2), billboard.c:312 feeds it back <<6 and func_80055A50 >>4's it: net input = OTZ<<2 = SZ3 & ~3 (the same law the diamond block below carries at its own zq8) */
                 int ramp = engine_fog_vertex(R->fog, zq8);
                 int fq12 = ramp * 16 + R->fog->fogIntensity;
                 if (fq12 > 4096) fq12 = 4096;
@@ -1303,7 +1311,7 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
      * cannot face a moving viewer), so a tangential quad seen edge-on
      * collapsed to a sliver and the canopy thinned with the view angle.
      * This pass re-derives the half-sizes from that static quad — field_6
-     * = |right - bottom| and field_8 = |top - bottom| / 2 in WORLD units
+     * = |right - left| / 2 and field_8 = |top - bottom| / 2 in WORLD units
      * through the item model, rounded back to the engine's Q8 integers
      * (the converter wrote field_6/256 and field_8/256 exactly) — and
      * rebuilds the engine's INTEGER-pixel diamond at the anchor's
@@ -1333,11 +1341,19 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
             if (!(oB->z > 0.0f) || (zq8 >> 2) <= 32)
                 continue;                     /* billboard.c:266 — not drawn */
             /* field_6 / field_8 from the static quad (world units via the
-             * item model's rotation — identity for the BILLBOARDS_* nodes) */
+             * item model's rotation — identity for the BILLBOARDS_* nodes).
+             * field_6 is the DIAMETER half-width: the converter's right and
+             * left corners sit at +-field_6 along the ring tangent at the
+             * same height (ipd2gltf.py build_billboard_meshes), so
+             * |right - left| / 2 is the table field_6 — NOT the 3-D
+             * |right - bottom| diagonal, which folds in field_8 and draws
+             * every leaf 14-41 % wider than the engine (billboard.c:294-301
+             * uses field_6 for x±w and field_8 for y-h). */
             const float *lb = V + (size_t)(it->vbase + q * 4 + 3) * 8;
             const float *lr = V + (size_t)(it->vbase + q * 4 + 1) * 8;
+            const float *ll = V + (size_t)(it->vbase + q * 4 + 2) * 8;
             const float *lt = V + (size_t)(it->vbase + q * 4) * 8;
-            float drx = lr[0] - lb[0], dry = lr[1] - lb[1], drz = lr[2] - lb[2];
+            float drx = lr[0] - ll[0], dry = lr[1] - ll[1], drz = lr[2] - ll[2];
             float dtx = lt[0] - lb[0], dty = lt[1] - lb[1], dtz = lt[2] - lb[2];
             float rx = M->m[0]*drx + M->m[4]*dry + M->m[8]*drz;
             float ry = M->m[1]*drx + M->m[5]*dry + M->m[9]*drz;
@@ -1345,7 +1361,7 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
             float tx = M->m[0]*dtx + M->m[4]*dty + M->m[8]*dtz;
             float ty = M->m[1]*dtx + M->m[5]*dty + M->m[9]*dtz;
             float tz = M->m[2]*dtx + M->m[6]*dty + M->m[10]*dtz;
-            int hwQ8 = (int)lrintf(sqrtf(rx*rx + ry*ry + rz*rz) * 256.0f);
+            int hwQ8 = (int)lrintf(0.5f * sqrtf(rx*rx + ry*ry + rz*rz) * 256.0f);
             int hhQ8 = (int)lrintf(0.5f * sqrtf(tx*tx + ty*ty + tz*tz) * 256.0f);
             if (hwQ8 <= 0 || hhQ8 <= 0) continue;
             int dsf = (H << 12) / zq8;        /* Q12(H) / (OTZ << 2)          */
@@ -2042,6 +2058,10 @@ static void fire_blit_quad(Frame *fb, const FireDraw *fd,
  * is UNCHANGED from the v13 baseline. */
 typedef struct {
     int bucket;              /* OT bucket = Q8 depth >> 3 (32/m, otShift 1) */
+    int slabQ8;              /* W128-D (D3-F2): the quad's flat OTZ — the
+                              * clamped MAX-vertex SZ (Q8) the bucket itself
+                              * came from; 0 = no slab (the 2D fx families
+                              * keep the legacy per-pixel reference)      */
     int seq;                 /* engine add order (flakes first, then quads) */
     int kind;                /* 0 = quad, 1 = snow, 2/3/4 = rain, 5 = TV paint,
                               * 7 = fire quad (W77; sheet 1 = the W82 glass quad,

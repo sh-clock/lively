@@ -42,10 +42,20 @@ The pipeline (every step fails the build loudly on drift):
                 timestamps) + the E-7 read-back check: every source file
                 in the zip byte-identical, no zip-only entries. --no-zip
                 skips this (the gate job boots the SOURCE DIR, not the zip).
-  5. GIT LAWS — re-proved every run: no tracked *.glb/*.zip anywhere in
-                the tree (the owner's no-prebuilt law) and no tracked blob
-                over GitHub's 100 MB limit (the GH001 law; the shipped
-                zip is a release ASSET, never a git blob).
+  5. GIT LAWS — re-proved every run at all THREE git layers (the W130
+                structural fix, the 2.zip/HERO >100MB class): no tracked
+                *.glb/*.zip anywhere in the tree (the owner's no-prebuilt
+                law), no blob over GitHub's 100 MB limit in HEAD, in the
+                INDEX (any staged blob, ANY name — the `git add -f` class),
+                or among UNTRACKED non-ignored files in the working tree —
+                so a >100 MB single file is caught LOUDLY at the feed (the
+                local one-command fetch runs before any push) instead of
+                as the cryptic remote GH001 push rejection. The >100 MB
+                artifacts themselves (the factory HERO, the built 2.zip)
+                are LAW-BLESSED on the FEED/release-asset path — "the
+                129 MB factory HERO and the ~300 MB shipped zip ride the
+                feed/release asset, never a git blob" (SH1_PORT.md, the
+                W120-E1b law) — and are reported by name every run.
 
 Usage (the one-command fetch, local dev and CI alike):
   POC_PAT=<token> python3 tools/sh1_factory_feed.py          # full sync + zip
@@ -119,6 +129,131 @@ def gh(url, accept, token, out=None):
         die(f"GitHub API {e.code} on {url}: {body[:400]}")
     except urllib.error.URLError as e:
         die(f"network error on {url}: {e.reason}")
+
+
+def git_laws_gate():
+    # ---- 5. GIT LAWS: no prebuilt bytes, no >100MB blob ----
+    # THE W130 STRUCTURAL FIX (the 2.zip/HERO >100MB class — the
+    # W119-recorded "final resolution" completed): the law's own
+    # words (SH1_PORT.md, the W120-E1b CI law): "the 129 MB factory
+    # HERO and the ~300 MB shipped zip ride the feed/release asset,
+    # NEVER A GIT BLOB."  The staged HERO.glb (156.5 MB at the W128
+    # corpus) and the feed-built 2.zip (~450 MB) are LAW-BLESSED
+    # single files >100 MB on the FEED/RELEASE-ASSET path (a split
+    # into <=100 MB volumes is IMPOSSIBLE while HERO rides whole:
+    # HERO deflates to 104.2 MB, over GitHub's limit even as a lone
+    # zip member — measured); the GIT path is what must never carry
+    # a >100 MB single file, and the old gate only checked HEAD
+    # (committed blobs) — the push-time GH001 rejection kills the
+    # branch BEFORE CI ever runs, so a HEAD-only check can never
+    # prevent the class.  The gate now proves the git path at all
+    # three of its layers, so a >100 MB single file is caught LOUDLY
+    # at the next feed run (the local one-command fetch runs BEFORE
+    # any push) instead of as the cryptic remote GH001 push failure:
+    #   (a) the INDEX — any staged blob >100 MB, ANY name (the
+    #       `git add -f`/GUI-auto-stage class: `git add -f HERO.dat`);
+    #   (b) the WORKING TREE — any UNTRACKED, NON-IGNORED file
+    #       >100 MB (one `git add` away from the rejection);
+    #   (c) HEAD — committed blobs >100 MB (the W120-E1b check).
+    if os.path.isdir(os.path.join(REPO, ".git")):
+        out = subprocess.run(["git", "ls-files"], cwd=REPO,
+                             capture_output=True, text=True)
+        tracked = [f for f in out.stdout.splitlines()
+                   if f.lower().endswith((".glb", ".zip"))]
+        if tracked:
+            die(f"the tree still tracks prebuilt GLB/zip bytes "
+                f"(the W120-E1b law): {tracked[:10]}")
+        # (c) HEAD FIRST (the W120-E1b check, the most severe class:
+        # the blob is already committed — the W130 gate runs the three
+        # layers in increasing-push-proximity order): committed blobs,
+        # then the index, then the non-ignored tree.
+        out = subprocess.run(["git", "ls-tree", "-r", "-l", "HEAD"],
+                             cwd=REPO, capture_output=True, text=True)
+        big = []
+        for line in out.stdout.splitlines():
+            parts = line.split(None, 3)
+            if len(parts) == 4 and parts[1] == "blob":
+                # <mode> <type> <sha> <size>\t<path> — ls-tree pads the
+                # size with spaces and separates the path with a TAB.
+                size = parts[3].split("\t", 1)[0].strip()
+                if size.isdigit() and int(size) > BLOB_LIMIT:
+                    big.append((parts[3].split("\t", 1)[1], int(size)))
+        if big:
+            die(f"HEAD carries blobs over GitHub's 100 MB limit "
+                f"(GH001): {big}")
+        # (a) the INDEX: every staged blob's size, ANY file name — a
+        # staged 156 MB HERO under ANY name is caught BEFORE the
+        # commit exists, before the push can be GH001-rejected.
+        out = subprocess.run(["git", "ls-files", "-s"], cwd=REPO,
+                             capture_output=True, text=True)
+        staged_big = []
+        shas = {}
+        for line in out.stdout.splitlines():
+            # <mode> <sha> <stage>\t<path> — str.split(None, ...) treats
+            # the TAB as whitespace too, so the line parses to 4 parts:
+            # mode / sha / stage / path. The SHA is parts[1].
+            parts = line.split(None, 3)
+            if len(parts) == 4 and len(parts[1]) == 40:
+                shas.setdefault(parts[1], []).append(parts[3])
+        for sha, paths in shas.items():
+            sz = subprocess.run(["git", "cat-file", "-s", sha],
+                                cwd=REPO, capture_output=True,
+                                text=True)
+            if sz.returncode == 0 and sz.stdout.strip().isdigit() \
+                    and int(sz.stdout.strip()) > BLOB_LIMIT:
+                staged_big += [(p, int(sz.stdout.strip()))
+                               for p in paths]
+        if staged_big:
+            die(f"the INDEX carries staged blobs over GitHub's 100 MB "
+                f"limit (GH001 — one commit away from the push "
+                f"rejection; unstage them — the >100 MB artifacts "
+                f"ride the feed/release asset, NEVER a git blob, the "
+                f"W120-E1b law): {staged_big[:10]}")
+        # (b) the WORKING TREE: untracked, NON-IGNORED files >100 MB
+        # (git ls-files --others --exclude-standard skips the ignored
+        # staged GLBs + the built zips — exactly the blessed ones).
+        out = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard"],
+            cwd=REPO, capture_output=True, text=True)
+        untracked_big = []
+        for f in out.stdout.splitlines():
+            try:
+                if os.path.getsize(os.path.join(REPO, f)) > BLOB_LIMIT:
+                    untracked_big.append(f)
+            except OSError:
+                pass
+        if untracked_big:
+            die(f"the working tree carries UNTRACKED (non-ignored) files "
+                f"over GitHub's 100 MB limit (GH001 — one `git add` "
+                f"away from the push rejection; move them out or add "
+                f"ignore rules — they must ride the feed/release asset, "
+                f"never a git blob, the W120-E1b law): "
+                f"{untracked_big[:10]}")
+        # the artifact-path law report (the invariant, printed every
+        # run): the >100 MB single files on the FEED path are named
+        # + the law cited; the git path is proven clean at all three
+        # layers — HEAD, the index, and the non-ignored tree.
+        artifacts = []
+        for f in ("HERO.glb",):
+            p = os.path.join(BUNDLE, f)
+            if os.path.isfile(p) and os.path.getsize(p) > BLOB_LIMIT:
+                artifacts.append(f"{f} "
+                                f"{os.path.getsize(p) / (1024 * 1024):.1f} MB")
+        if os.path.isfile(ZIP_PATH) and \
+                os.path.getsize(ZIP_PATH) > BLOB_LIMIT:
+            artifacts.append(
+                f"2.zip {os.path.getsize(ZIP_PATH) / (1024 * 1024):.1f} MB")
+        if artifacts:
+            print("artifact path: " + ", ".join(artifacts) +
+                  " — single files over the 100 MB limit ride the "
+                  "FEED/release asset, NEVER a git blob (the W120-E1b "
+                  "law; the W130 gate keeps the git path clean at "
+                  "HEAD + index + tree)")
+        print("git laws re-proved: 0 tracked GLB/zip bytes, "
+              "0 blobs over the 100 MB limit (HEAD + the index + the "
+              "non-ignored working tree — the W130 structural fix)")
+    else:
+        print("git laws: no .git here (a tarball checkout?) — skipped")
 
 
 def main():
@@ -286,32 +421,8 @@ def main():
                   "(E-7: the zip mirrors the staged source dir)")
 
         # ---- 5. GIT LAWS: no prebuilt bytes, no >100MB blob ----
-        if os.path.isdir(os.path.join(REPO, ".git")):
-            out = subprocess.run(["git", "ls-files"], cwd=REPO,
-                                 capture_output=True, text=True)
-            tracked = [f for f in out.stdout.splitlines()
-                       if f.lower().endswith((".glb", ".zip"))]
-            if tracked:
-                die(f"the tree still tracks prebuilt GLB/zip bytes "
-                    f"(the W120-E1b law): {tracked[:10]}")
-            out = subprocess.run(["git", "ls-tree", "-r", "-l", "HEAD"],
-                                 cwd=REPO, capture_output=True, text=True)
-            big = []
-            for line in out.stdout.splitlines():
-                parts = line.split(None, 3)
-                if len(parts) == 4 and parts[1] == "blob":
-                    # <mode> <type> <sha> <size>\t<path> — ls-tree pads the
-                    # size with spaces and separates the path with a TAB.
-                    size = parts[3].split("\t", 1)[0].strip()
-                    if size.isdigit() and int(size) > BLOB_LIMIT:
-                        big.append((parts[3].split("\t", 1)[1], int(size)))
-            if big:
-                die(f"HEAD carries blobs over GitHub's 100 MB limit "
-                    f"(GH001): {big}")
-            print("git laws re-proved: 0 tracked GLB/zip bytes, "
-                  "0 blobs over the 100 MB limit")
-        else:
-            print("git laws: no .git here (a tarball checkout?) — skipped")
+        git_laws_gate()
+
         print("FACTORY FEED PASS")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

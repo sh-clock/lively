@@ -481,7 +481,29 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
                        const uint8_t *tex, int tw, int th,
                        const RawTexInfo *rt,   /* W103: NULL = the RGBA8 blob */
                        PassMode pass, const RenderOpts *opts, int quantize, int dither,
-                       float engScaleX, float engScaleY) {
+                       float engScaleX, float engScaleY,
+                       float zSlab) {
+    /* W128-D (D3-F2) — THE FLAT PER-QUAD OTZ SLAB. The engine resolves
+     * quad-vs-quad visibility ENTIRELY by the Ordering Table: Gfx_MeshDraw
+     * computes ONE OTZ per quad — the MAX of the 4 vertex SZs (Q8),
+     * `<=0 -> skip', `<=32 -> 32', `> field_1C -> skip' — and addPrim's the
+     * WHOLE quad at tag[(OTZ >> otShift) >> 2] (bodyprog_80056D8C.c:706-738
+     * verbatim: the four keep-the-max ifs, the three culls, the :856/:859/
+     * :874/:993 addPrim sites); GsDrawOt paints far bucket -> near bucket
+     * LIFO, and the GPU has NO per-pixel depth anywhere. The PoC's only
+     * per-pixel depth residue is this fb->z write (the PoC-internal
+     * snow/rain/flare occlusion reference — see the v15 note below): it was
+     * the interpolated per-pixel z (plus the per-TRIANGLE front-depth
+     * substitution for behind corners), i.e. one gradient value per pixel
+     * where the engine orders the quad by ONE flat OTZ. The flat slab makes
+     * the reference read exactly the quad's own OT depth — the same integer
+     * the entry's OT bucket came from (render_frame's creation site) — so
+     * the flare gate's bucket comparison (sh1_fx_pass.c V43 E-14-4: the
+     * occluder covers the tile iff its bucket is <= the flare's) now reads
+     * the engine's own per-quad MAX-corner OT rule (closing that audit's
+     * "per-pixel fb->z cannot model the per-quad MAX-corner OT rule"
+     * residual). zSlab < 0 = the caller has no per-quad OTZ (the 2D fx
+     * families) — the legacy per-pixel reference, unchanged. */
     /* accept BOTH windings (the glTF converter emits either order, matching
      * the engine's dual gte_nclip test which accepts a quad either way)     */
     RVert V0 = *vA, V1 = *vB, V2 = *vC;
@@ -538,9 +560,14 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
      * 671-678 precedes the backend's y-sort, gpu_sw_backend.cpp:428-446). */
     float area = (V1.sx - V0.sx) * (V2.sy - V0.sy) - (V2.sx - V0.sx) * (V1.sy - V0.sy);
     if (area == 0.0f) return;
+    /* W125-R3: remember the canonicalization swap — the DDA's core-vertex
+     * chain below must see the PACKET order (vA,vB,vC), which the swap
+     * exchanges (see the W125-R3 note at the core selection).            */
+    int canonicalSwapped = 0;
     if (area < 0.0f) {                     /* canonicalize to CCW in screen space */
         RVert t = V1; V1 = V2; V2 = t;
         area = -area;
+        canonicalSwapped = 1;
     }
     float x0 = V0.sx, y0 = V0.sy, x1 = V1.sx, y1 = V1.sy, x2 = V2.sx, y2 = V2.sy;
     float inv = 1.0f / area;
@@ -602,9 +629,11 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
      * occlusion reference — so the stretched part of the polygon must not
      * reference a depth that dips to 0 at the behind corner (it would
      * occlude every flake in front of the wall): the saturated corner takes
-     * the triangle's FRONT depth, the quad's OT bucket (MAX vertex SZ) the
-     * engine orders the quad by. A front vertex never has z == 0 (cw > 1e-6
-     * -> z > 1e-6), so the substitution is exact for the stretched class. */
+     * the triangle's FRONT depth on the legacy per-pixel path, and the
+     * quad's own flat OTZ slab (the MAX vertex SZ the engine orders the
+     * quad by, W128-D D3-F2) when the caller passes one. A front vertex
+     * never has z == 0 (cw > 1e-6 -> z > 1e-6), so the substitution is
+     * exact for the stretched class. */
     {
         float zmax = fmaxf(z0, fmaxf(z1, z2));
         if (z0 <= 0.0f) z0 = zmax;
@@ -619,6 +648,10 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
     int64_t ddaX0 = 0, ddaY0 = 0;
     double ddaKX = 0.0, ddaKY = 0.0;
     int ddaValid = 0;
+    /* W125-R4: the six gouraud planes (vcol rgb + the folded veil ocol rgb)
+     * ride the SAME truncated integer DDA — see the init in the block.     */
+    uint32_t ddaCsx[6] = {0}, ddaCsy[6] = {0}, ddaC0[6] = {0};
+    int ddaCValid = 0;
     if (!persp && tex && tw > 0 && th > 0 && tw <= 256 && th <= 256 &&
         engScaleX > 0.5f && engScaleY > 0.5f) {
         /* engine-space integer vertex coords: the PoC's sx/sy are the GTE
@@ -678,13 +711,43 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
              * every pixel is now bit-identical (the per-pixel readout here
              * is exact i64 math + a u32 cast; DuckStation's u32 wrapping
              * adds/multiplies give the same mod-2^32 value — ring
-             * homomorphism, no inner truncating shifts on either side).  */
+             * homomorphism, no inner truncating shifts on either side).
+             *
+             * W125-R3: the chain runs on the PACKET order (vA,vB,vC), not
+             * on the canonicalized (V0,V1,V2). SwanStation computes cvtemp
+             * on the three pointers EXACTLY as DrawPolygon passed them
+             * (gpu_sw_backend.cpp:410-417) and only THEN y-sorts, the swap
+             * network permuting the cvtemp bits so the tracked vertex —
+             * the x-MINIMUM, with the packet order's tie-break — is
+             * preserved (:418-447). This rasterizer canonicalizes FIRST
+             * (the area<0 V1<->V2 swap above) and ran the same chain on
+             * the swapped order, which re-orders the x-tie breaks: with
+             * A(5,0) B(5,400) C(10,200) (negative area) the GPU anchors at
+             * B (packet slot 1: v1.x<=v0.x && v2.x>v1.x) while the
+             * canonicalized chain (A,C,B) anchors at A (slot 0) — two
+             * different vertices, both x-minimal. The steps are
+             * permutation-invariant (numerator and denominator flip
+             * together), but the truncated step times the lever arm
+             * shifts the whole plane by a CONSTANT: 70/715 doubly-covered
+             * px of that triangle sample a different texel
+             * (tools/tests/w125_raster_lens_harness.c FINDING 3; 0 with the
+             * packet-order chain). So: evaluate the chain on the packet
+             * order's x's and map the chosen slot back through the
+             * canonicalization swap. */
             int core;
-            if (ex[1] <= ex[0]) {
-                if (ex[2] <= ex[1]) core = 2;
-                else                core = 1;
-            } else if (ex[2] < ex[0]) core = 2;
-            else                      core = 0;
+            {
+                int p1x = canonicalSwapped ? ex[2] : ex[1];   /* packet slot 1 */
+                int p2x = canonicalSwapped ? ex[1] : ex[2];   /* packet slot 2 */
+                if (p1x <= ex[0]) {
+                    if (p2x <= p1x) core = 2;
+                    else            core = 1;
+                } else if (p2x < ex[0]) core = 2;
+                else                      core = 0;
+                if (canonicalSwapped) {          /* packet slot -> canonical slot */
+                    if (core == 1)      core = 2;
+                    else if (core == 2) core = 1;
+                }
+            }
             /* UVStepper::Init: (u << 12) + (1 << 11), all << 12 -> Q24 texel */
             ddaU0 = ((uint32_t)(uint8_t)iu[core] << 24) + (2048u << 12);
             ddaV0 = ((uint32_t)(uint8_t)iv[core] << 24) + (2048u << 12);
@@ -693,6 +756,44 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
             ddaKX = 4096.0 / (double)engScaleX; /* output px -> Q12 engine px */
             ddaKY = 4096.0 / (double)engScaleY;
             ddaValid = 1;
+            /* W125-R4: the six gouraud planes (vcol rgb + the folded veil
+             * ocol rgb — the engine's separate fog G4 rides the same corners
+             * and the same split, so its color plane is the same DDA with
+             * other corner values) take the GPU's own interpolator, not the
+             * exact float barycentric: swanstation derives r/g/b with
+             * CalcIDeltas' TRUNCATING s32 quotients (gpu_sw_backend.cpp:
+             * 300-307 — the same CALCIS(attr,y)/CALCIS(x,attr) numerators and
+             * the same denom as the UVs), initializes ig.r/g/b at the core
+             * vertex with the same +2048 Q12 half-unit bias (:495-500) and
+             * reads ig.r >> 24 per pixel (:389-392, uint8_t). The exact
+             * plane + 0.5f rounding this replaces differs wherever the
+             * truncated step times the lever arm carries the accumulator
+             * across a level boundary: on a 280x190 gradient triangle
+             * 801/873/402 channel samples flip one 8-bit level and 254
+             * final 5-bit modulated channels differ
+             * (tools/tests/w125_raster_lens_harness.c FINDING 4 — 0/0/0 and 0
+             * with this DDA, i.e. bit-exact). The corner colors are the
+             * packet's u8 values (gte_dpcl_fc0 clamps 0..255, sh1_env.c:
+             * 381-398), so the (uint8_t) init cast is lossless. Same gating
+             * as the UV DDA (ps1/affine + textured + native scale); the
+             * untextured and modern paths keep the float form. */
+            {
+                int chan[6][3];
+                for (int c = 0; c < 3; c++) {
+                    chan[c][0] = V0.vcol[c]; chan[c][1] = V1.vcol[c]; chan[c][2] = V2.vcol[c];
+                    chan[3 + c][0] = V0.ocol[c]; chan[3 + c][1] = V1.ocol[c]; chan[3 + c][2] = V2.ocol[c];
+                }
+                for (int c = 0; c < 6; c++) {
+                    int32_t det_cx = (chan[c][1] - chan[c][0]) * (ey[2] - ey[1])
+                                   - (chan[c][2] - chan[c][1]) * (ey[1] - ey[0]); /* det(c,y) = dc/dx num */
+                    int32_t det_cy = (ex[1] - ex[0]) * (chan[c][2] - chan[c][1])
+                                   - (ex[2] - ex[1]) * (chan[c][1] - chan[c][0]); /* det(x,c) = dc/dy num */
+                    ddaCsx[c] = (uint32_t)(int32_t)((int64_t)det_cx * 4096 / det) << 12;
+                    ddaCsy[c] = (uint32_t)(int32_t)((int64_t)det_cy * 4096 / det) << 12;
+                    ddaC0[c] = ((uint32_t)(uint8_t)chan[c][core] << 24) + (2048u << 12);
+                }
+                ddaCValid = 1;
+            }
         }
     }
 
@@ -783,17 +884,39 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
              * rounding bias stays (it is the GPU's own init bias).
              * Coverage keeps the pixel-center test here; E-10-1's
              * fill-rule fix lands the integer sample position for
-             * coverage and then shares these same weights.             */
-            float gx = (float)x, gy = (float)y;
-            float gw0 = ((x1 - gx) * (y2 - gy) - (x2 - gx) * (y1 - gy)) * inv;
-            float gw1 = ((x2 - gx) * (y0 - gy) - (x0 - gx) * (y2 - gy)) * inv;
-            float gw2 = 1.0f - gw0 - gw1;
-            int vr = (int)(gw0 * V0.vcol[0] + gw1 * V1.vcol[0] + gw2 * V2.vcol[0] + 0.5f);
-            int vg = (int)(gw0 * V0.vcol[1] + gw1 * V1.vcol[1] + gw2 * V2.vcol[1] + 0.5f);
-            int vb = (int)(gw0 * V0.vcol[2] + gw1 * V1.vcol[2] + gw2 * V2.vcol[2] + 0.5f);
-            int orr = (int)(gw0 * V0.ocol[0] + gw1 * V1.ocol[0] + gw2 * V2.ocol[0] + 0.5f);
-            int og = (int)(gw0 * V0.ocol[1] + gw1 * V1.ocol[1] + gw2 * V2.ocol[1] + 0.5f);
-            int ob = (int)(gw0 * V0.ocol[2] + gw1 * V1.ocol[2] + gw2 * V2.ocol[2] + 0.5f);
+             * coverage and then shares these same weights.
+             *
+             * W125-R4: on the DDA path the colors are no longer the exact
+             * float barycentric + 0.5f — they are the GPU's own truncated
+             * color DDA (the block init above), read out at the same Q12
+             * displacement from the same core-vertex anchor as the UVs.
+             * The float form stays for the paths without the DDA
+             * (untextured / modern / non-native scale).                     */
+            int64_t dxq = (int64_t)(x * ddaKX) - ddaX0;
+            int64_t dyq = (int64_t)(y * ddaKY) - ddaY0;
+            int vr, vg, vb, orr, og, ob;
+            if (ddaCValid) {
+                int cout[6];
+                for (int c = 0; c < 6; c++) {
+                    int64_t csum = (int64_t)ddaC0[c]
+                                 + (((int64_t)(int32_t)ddaCsx[c] * dxq) >> 12)
+                                 + (((int64_t)(int32_t)ddaCsy[c] * dyq) >> 12);
+                    cout[c] = (int)((uint32_t)csum >> 24) & 0xFF;
+                }
+                vr = cout[0]; vg = cout[1]; vb = cout[2];
+                orr = cout[3]; og = cout[4]; ob = cout[5];
+            } else {
+                float gx = (float)x, gy = (float)y;
+                float gw0 = ((x1 - gx) * (y2 - gy) - (x2 - gx) * (y1 - gy)) * inv;
+                float gw1 = ((x2 - gx) * (y0 - gy) - (x0 - gx) * (y2 - gy)) * inv;
+                float gw2 = 1.0f - gw0 - gw1;
+                vr = (int)(gw0 * V0.vcol[0] + gw1 * V1.vcol[0] + gw2 * V2.vcol[0] + 0.5f);
+                vg = (int)(gw0 * V0.vcol[1] + gw1 * V1.vcol[1] + gw2 * V2.vcol[1] + 0.5f);
+                vb = (int)(gw0 * V0.vcol[2] + gw1 * V1.vcol[2] + gw2 * V2.vcol[2] + 0.5f);
+                orr = (int)(gw0 * V0.ocol[0] + gw1 * V1.ocol[0] + gw2 * V2.ocol[0] + 0.5f);
+                og = (int)(gw0 * V0.ocol[1] + gw1 * V1.ocol[1] + gw2 * V2.ocol[1] + 0.5f);
+                ob = (int)(gw0 * V0.ocol[2] + gw1 * V1.ocol[2] + gw2 * V2.ocol[2] + 0.5f);
+            }
 
             /* ---- the texel sample: W103's TWO SOURCES ----------------------
              * rt (the material's raw payload) = the GPU's own texel pipeline
@@ -814,8 +937,6 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
                  * lattice IS the engine grid, its natural extension when
                  * the presentation supersamples it. All adds wrap in u32
                  * exactly like the hardware stepper.                            */
-                int64_t dxq = (int64_t)(x * ddaKX) - ddaX0;
-                int64_t dyq = (int64_t)(y * ddaKY) - ddaY0;
                 /* (int32_t) re-widens the u32-wrapped gradients with their
                  * TWO'S-COMPLEMENT SIGN — DuckStation accumulates them in
                  * u32 modular arithmetic, where the wrapped bit pattern of a
@@ -1034,8 +1155,12 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
              * (shLensFlareLightCenterIsVisible reads it back non-white).
              * BLEND semi-trans prims still write nothing (white + F
              * saturates at 0x7FFF — they never cover the tile).        */
+            /* W128-D (D3-F2): the flat per-quad OTZ slab — the engine's
+             * ONE depth per quad (see the signature block); zSlab < 0
+             * keeps the legacy interpolated reference for the 2D fx
+             * callers. */
             if (pass == RP_OPAQUE || pass == RP_MASK_TEX)
-                fb->z[pi] = z;   /* flake-occlusion ref */
+                fb->z[pi] = zSlab >= 0.0f ? zSlab : z;
             if (pass == RP_ADD_TEX && ta >= 128) {
                 /* v37/W71: the STP-CLEAR texel of a semi-trans prim — the
                  * PS1 rule (DuckStation gpu_sw_rasterizer): the ABR blend

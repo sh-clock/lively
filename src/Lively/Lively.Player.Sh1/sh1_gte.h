@@ -129,6 +129,21 @@ void sh1_gte_rtps(int16_t vx, int16_t vy, int16_t vz,
 /*   :382-399). This is the value the game's fog feed consumes:                */
 /*   bodyprog_80056D8C.c:565-567 — sz < (1<<fog.depthShift) ?                  */
 /*   fogRamp[(sz << 7) >> fog.depthShift] : 0xFF.                             */
+/*   W126-B caveat — the game's readback is S16, not u16: gte_stsz3's          */
+/*   swc2 destinations are the scratch MATRIX's short slots                    */
+/*   (bodyprog_80056D8C.c:538; inline_c.h:1048-1054) and the copy target       */
+/*   field_18C is s16[99] (bodyprog_80056D8C.h:12).  A console SZ3 >=          */
+/*   0x8000 (view depth >= 128 m Q8) therefore reaches BOTH the fog feed       */
+/*   (:565-567) and the :707-718 keep-the-max OTZ as a NEGATIVE value:         */
+/*   the fog takes the (neg < (1<<shift)) branch into an OOB                   */
+/*   fogRamp[(neg<<7)>>shift] read (deterministic garbage off the adjacent     */
+/*   struct — NOT this engine's 255), and the OTZ MAX IGNORES the wrapped      */
+/*   far vertex (a >=128 m mixed quad is DRAWN on console, culled here).       */
+/*   The PoC consumers take the u16 view (sh1_render.c:1151-1152,              */
+/*   sh1_fog.c:93-96, sh1_water.c:4247-4268) — a documented >=128 m            */
+/*   boundary divergence; the shipped chunks are 40 m-local so the class       */
+/*   is unreachable on the corpus (the W126-B hostile audit's verdict:         */
+/*   law-level divergence REAL, shipped-data exposure ~nil).                   */
 /* ========================================================================== */
 
 /* R2 AUDIT (R2_Agent_c2_GteFixedPoint): the four GTE fixed-point laws were   */

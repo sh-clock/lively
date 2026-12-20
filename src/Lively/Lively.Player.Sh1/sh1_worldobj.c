@@ -91,11 +91,17 @@
 /* r2_ratan2 (sh1_playback_selfview.c),                                  */
 /* sh1x_rot_matrix_zxy_neg (sh1_render.c)) ---------------------------- */
 
-/* Q12_MULT_PRECISE (fixed_point.h:190-196) — the 64-bit precise form    */
-#define WOBJ_Q12_MULT(a, b) \
-    ((int)(((int64_t)(a) * (int64_t)(b)) >> 12))
-/* SQUARE (arithmetic.h:9-11) */
-#define WOBJ_SQUARE(x) WOBJ_Q12_MULT((x), (x))
+/* SQUARE (arithmetic.h:9-11) — the RAW square, no shift: the engine's
+ * TouchFacing compare is raw Q24 on both sides (events_main.c:246:
+ * (SQUARE(deltaX) + SQUARE(deltaZ)) > SQUARE(Q12(0.8f)), SQUARE(x)=x*x).
+ * The old Q12_MULT form floored each square >>12 — a different
+ * lattice that flips the verdict at the 0.8 m boundary (e.g. dx=3276,
+ * dz=1: the engine rejects 10732177 > 10732176, the floored form passed
+ * 2620 > 2620 false). |operands| <= 3276 (the 0.8 m abs gates above):
+ * 3276^2 = 10,732,176, the sum <= 21.5M — the int32 raw multiply is
+ * the MIPS mult exact. (The old WOBJ_Q12_MULT helper is gone: SQUARE
+ * was its only user.) */
+#define WOBJ_SQUARE(x) ((int32_t)(x) * (int32_t)(x))
 /* ABS (abs.h:12) */
 #define WOBJ_ABS(x) (((x) >= 0) ? (x) : (-(x)))
 
@@ -285,12 +291,24 @@ static int wobj_collide_obb(const Sh1xMapPoint *pt, int32_t posX,
     /* the engine's own odd conversion: angle = -(tp0 << 20) >> 16       */
     int32_t angle = -(tp0 << 20) >> 16;
     int sinAngle = sh_sin_q12(angle);
-    int temp = (int)((((int64_t)(-deltaX) * sinAngle) >> 12) +
-                     (((int64_t)deltaZ * sh_cos_q12(angle)) >> 12));
-    if (temp > sh1x_q12f(4.0f)) return 0;
+    /* W119 (the shift-law audit): the engine SUMS the two raw 32-bit
+     * products and shifts the SUM once (events_main.c:377-384:
+     * temp    = FP_FROM((-deltaX * sinAngle) + (deltaZ * Math_Cos(angle)), Q12_SHIFT);
+     * temp_v0 = FP_FROM((deltaX * cosAngle) + (deltaZ * Math_Sin(angle)), Q12_SHIFT)
+     * — FP_FROM(x,12) = x >> 12, fixed_point.h:39-40). The old port
+     * shifted EACH product >>12 then summed — a different lattice
+     * (floor-of-parts vs floor-of-sum) that flips verdicts exactly on
+     * the Q12(4)/shift8 boundaries. temp is u32 in the engine (:356
+     * 'u32 temp') — the >>12 of a NEGATIVE sum wraps huge and the
+     * compare rejects (the 'behind the plane' class); the signed int
+     * let negatives pass. |dx|,|dz| <= tp1<<9 <= 130560 and the trig
+     * terms <= 4096: each product <= 534,773,760, the sum <= ~1.07B —
+     * the raw int32 multiply is the MIPS mult exact (no int64 needed). */
+    int sumT = (-deltaX) * sinAngle + deltaZ * sh_cos_q12(angle);
+    unsigned temp = (unsigned)(sumT >> 12);
+    if (temp > 0x4000u) return 0;          /* Q12(4.0f) = 16384, u32 compare */
     int cosAngle = sh_cos_q12(angle);
-    int temp_v0 = (int)((((int64_t)deltaX * cosAngle) >> 12) +
-                        (((int64_t)deltaZ * sinAngle) >> 12));
+    int temp_v0 = (deltaX * cosAngle + deltaZ * sinAngle) >> 12;
     if (shift8Field_7 < WOBJ_ABS(temp_v0)) return 0;
     return 1;
 }
@@ -303,8 +321,17 @@ static int wobj_collide_obb_facing(const Sh1xMapPoint *pt, int32_t posX,
     int tp1 = (int)((pt->packed4 >> 24) & 0xFF);
     /* Q12_ANGLE_FROM_Q8(tp0) = tp0 << 4 (fixed_point.h)                  */
     int halfSinRotY = fx_div_fast(sh_sin_q12(rotYQ12), 2);
-    int scaledCosRotY = -(int)(((int64_t)
-        sh_cos_q12(tp0 << 4) * tp1) >> 12);
+    /* W119 (the P1 extent audit): the engine's product is RAW 32-bit
+     * (events_main.c:283: scaledCosRotY = -Math_Cos(...) * tp1 — NO
+     * Q12_MULT/shift; compare :222 where the decomp writes Q12_MULT
+     * explicitly when it means it). The Q16 product is reduced ONCE by
+     * DIV_FAST(x,16) = >>4 at the temp_a0 site (:285/:307) -> Q12
+     * meters. The OLD port pre-shifted >>12 here as well: the extents
+     * came out ~4096x too small (temp_a0 ~ 2 instead of ~2048 for
+     * tp1=8/cos=4096) and the whole TouchObbFacing walk rejected
+     * everything outside a ~0.5mm window — the trigger class was
+     * dead. |cos*tp1| <= 4096*255 = 1,044,480 — fits int32 raw. */
+    int scaledCosRotY = -(int)(sh_cos_q12(tp0 << 4) * tp1);
     int clamped = halfSinRotY > 0 ? halfSinRotY : 0;   /* MAX(h, 0) */
     int32_t deltaX = pt->x - posX;
     int temp_a0 = fx_div_fast(scaledCosRotY, 16);
@@ -320,8 +347,10 @@ static int wobj_collide_obb_facing(const Sh1xMapPoint *pt, int32_t posX,
     int mx = temp_s2 > temp_s4 ? temp_s2 : temp_s4;   /* MAX(s2,s4) */
     if (!(mn <= mx)) return 0;
     int halfCosRotY = fx_div_fast(sh_cos_q12(rotYQ12), 2);
-    int scaledSinRotY = (int)(((int64_t)
-        sh_sin_q12(tp0 << 4) * tp1) >> 12);
+    /* W119: the same raw-product law (events_main.c:308-309:
+     * scaledSinPlayerRotY = Math_Sin(...) * tp1 — raw; DIV_FAST(x,16)
+     * at :313). */
+    int scaledSinRotY = (int)(sh_sin_q12(tp0 << 4) * tp1);
     int clamped2 = halfCosRotY > 0 ? halfCosRotY : 0;  /* MAX(c, 0)  */
     int temp_a0z = fx_div_fast(scaledSinRotY, 16);
     int32_t deltaZ = pt->z - posZ;

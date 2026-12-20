@@ -244,8 +244,10 @@ static CamPose live_advance(LiveApp *A, double dt) {
          * engine's single stall iteration, and a between-tick render
          * at --fps 60 / live_render's save-final paint holds the rate). */
         g_fxEasePending = 1;
+        sh1_perf_enter(SH1_PERF_PB_STEP);   /* W128-F: the cutscene tick chain */
         cp = playback_step(&A->play, A->track, stepT,
                            A->sc->bounds.diag, &A->ovr);
+        sh1_perf_exit();
         /* v23: the engine SELF_VIEW tick (vcExecCamera discipline — one
          * camera update per game tick, on the same tick as the env/light
          * and snow). While active/returning the RENDERED pose becomes the
