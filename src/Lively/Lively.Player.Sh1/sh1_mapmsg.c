@@ -562,7 +562,8 @@ int sh1_mapmsg_input_advance(Sh1MapMsg *m)
 void sh1_mapmsg_draw_fb(int w, int h, unsigned char *rgb)
 {
     Sh1MapMsg *m = g_mapMsg;
-    if (!m || !m->active || !m->text) return;
+    sh1_perf_enter(SH1_PERF_MAPMSG);   /* W128-F: the glyph layout */
+    if (!m || !m->active || !m->text) { sh1_perf_exit(); return; }
     char lines[MAPMSG_MAX_LINES][MAPMSG_LINE_MAX];
     int glyphs = 0, color = MAPMSG_COLOR_WHITE, posIdx = 1;
     /* W99-PR391 / V47 W10-E F-N1: the walk's RETURN is the loop bound —
@@ -659,6 +660,7 @@ void sh1_mapmsg_draw_fb(int w, int h, unsigned char *rgb)
         budget -= lineGlyphs;
         if (budget < 0 && draw <= 0) break;
     }
+    sh1_perf_exit();   /* W128-F: MAPMSG */
 }
 
 /** Stop displaying (a disarm / a cutscene switch clears the singleton). */

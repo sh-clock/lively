@@ -1661,10 +1661,12 @@ static void cs_xa_corpus_register(const char *path) {
         int sfxId = jint(v, "sfxId", 0);
         if (sfxId <= 0) continue;
         int ok = 0;
+        sh1_perf_enter(SH1_PERF_XA_REG);   /* W128-F: b64 + ADPCM decode */
         if (xab64)
             ok = sh1_audio_xa_register_raw(sfxId, xab64);
         else
             ok = sh1_audio_xa_register(sfxId, b64);
+        sh1_perf_exit();
         if (ok)
             printf("[audio] chara voiceline registered from %s: sfxId %d "
                    "(%s, %s, %.1f s) [the corpus scan — the driver stages "
@@ -1677,7 +1679,8 @@ static void cs_xa_corpus_register(const char *path) {
 }
 
 static void cs_xa_corpus_scan(void) {
-    if (s_xaCorpusScanned) return;
+    sh1_perf_enter(SH1_PERF_CORPUS_SCAN);   /* W128-F: the chara-GLB sweep */
+    if (s_xaCorpusScanned) { sh1_perf_exit(); return; }
     s_xaCorpusScanned = 1;
     /* the staged chara corpus dir (the same first search dir the
      * --cutscene auto-actor probes, sh1_main.c:4940).
@@ -1725,6 +1728,7 @@ static void cs_xa_corpus_scan(void) {
         FindClose(h);
 #endif
     }
+    sh1_perf_exit();   /* W128-F: CORPUS_SCAN */
 }
 
 /* ==================================================================== */
@@ -1953,7 +1957,9 @@ static void mapevent_arm(const Sh1MapEventXaSite *s, int forced,
         Sh1MeXaRow *r = &g_meXa[g_meXaCount++];
         r->sfxId = s->sfxId[i];
         r->at = s->at[i];
+        sh1_perf_enter(SH1_PERF_XA_BIND);   /* W128-F: the first-fire bind */
         r->voiceIdx = xa_pool_bind(s->sfxId[i]);
+        sh1_perf_exit();
         r->fired = 0;
         printf("[audio] map-event XA sfxId %d registered to fire at t=%.2f "
                "(machine %s, %s)%s\n", r->sfxId, r->at, s->machine, s->cite,
@@ -2056,7 +2062,9 @@ static void cs_xa_resolve(void) {
     }
     for (int i = 0; i < g_csXaCount; i++) {
         if (g_csXa[i].voiceIdx >= 0) continue;
+        sh1_perf_enter(SH1_PERF_XA_BIND);   /* W128-F */
         int vi = xa_pool_bind(g_csXa[i].sfxId);
+        sh1_perf_exit();
         if (vi < 0) continue;
         g_csXa[i].voiceIdx = vi;
         Sh1AudioVoice *v = &g_voices[vi];
@@ -2216,23 +2224,17 @@ int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
         if (drv && drv->type == JV_OBJ) {
             /* W123-b: THE WALK-ARMED GATE — the suppression is lawful
              * ONLY when the walk ACTUALLY arms for this cutscene.
-             * sh1_dms_glb_tab_load REFUSES the driver block when its
-             * rows[] is empty (the not-yet-extracted files:
-             * HIDDEN1/KITCHEN1/LAST12 — the same refusal law the
-             * compiled fallback names) — a refused block leaves the
-             * legacy rows the ONLY firing surface (KITCHEN1's 4731:
-             * the arm-only suppression would have deleted the line
-             * outright — the missing-dialogue family). The walk arms
-             * iff rows[] is in [1,1024] AND any of msgs/timerSteps/
-             * charaStates is present (the sem-armed condition,
-             * sh1_dms.c: the `semMsgsN>0 || semTimersN>0 ||
-             * semStatesN>0` law). */
-            int nRows = jcount(jarr(drv, "rows"));
+             * W127/F12: the walk arms on its OWN data (msgs/timerSteps/
+             * charaStates) — rows[] is the OLD timer-row walk's separate
+             * surface and may be EMPTY (the not-yet-extracted files:
+             * HIDDEN1/KITCHEN1/LAST12 — sh1_dms.c's arming decoupling;
+             * their semantics load and the legacy rows the walk covers
+             * suppress — the walk is the SOLE authority; an uncovered row
+             * (a follow-on map-event fn site) keeps firing). */
             int semAny = jcount(jarr(drv, "msgs")) > 0 ||
                          jcount(jarr(drv, "timerSteps")) > 0 ||
                          jcount(jarr(drv, "charaStates")) > 0;
-            int walkArmed = (nRows >= 1 && nRows <= 1024) && semAny;
-            if (!walkArmed) {
+            if (!semAny) {
                 /* the walk stands down — collect NOTHING; the legacy
                  * rows keep firing (KITCHEN1's 4731 rides the events[]
                  * row alone) */
@@ -2332,7 +2334,28 @@ void sh1_audio_dialogue_xa_stop(void);   /* the forward (the fire calls it) */
 
 int sh1_audio_dialogue_xa_fire(int sfxId) {
     if (g_disabled || sfxId <= 0) return -1;
-    cs_xa_corpus_scan();                       /* the payloads (idempotent) */
+    /* W128-F (THE CUTSCENE FREEZE FIX): sweep the chara corpus ONLY when
+     * THIS line's payload is actually missing — cs_xa_resolve's own
+     * payload-gap law, applied to the fire. The old unconditional scan
+     * made the FIRST dialogue fire stall the cutscene for the whole
+     * corpus sweep (a measured 827 ms single-frame freeze, frame 304 of
+     * 450 on NURSE2 — 38 GLBs / 266 MB of JSON re-parsed mid-cutscene)
+     * even when the line was ALREADY registered at the boot: the
+     * NURSE2 4662 line's speaker IS the DMS roster's own auto-actor
+     * (BLISA.glb — its voices registered at boot via the auto-actor's
+     * cutscene_xa_voices_register), so the sweep re-registered 51
+     * already-known lines for nothing and froze the frame. The scan
+     * stays lazy for the GENUINE gap (the W114 speaker-staging law: a
+     * fired line whose speaker's GLB is NOT among the roster's
+     * auto-actors — CAFE's Cybil, the ENDC SIBYL family — the sweep
+     * registers it exactly as before; the diagnostics census changes
+     * only for the already-registered class). */
+    {
+        int have = 0;
+        for (int i = 0; i < g_xaCount; i++)
+            if (g_xa[i].sfxId == sfxId) { have = 1; break; }
+        if (!have) cs_xa_corpus_scan();      /* the payloads (the gap law) */
+    }
     /* THE XA EXCLUSIVITY LAW: the engine's CD-XA channel is ONE stream —
      * a new Sd_XaAudioPlayTaskAdd REPLACES the playing line (the drive
      * filter re-targets; the old task's stream ends — sd_call.c:828-860,
@@ -2347,7 +2370,9 @@ int sh1_audio_dialogue_xa_fire(int sfxId) {
         if (g_dlgBind[i].sfxId == sfxId) { vi = g_dlgBind[i].voiceIdx; break; }
     if (vi < 0 || vi >= g_voiceCount) {
         /* a fresh bind (or a pool reset between arms re-binds)         */
+        sh1_perf_enter(SH1_PERF_XA_BIND);   /* W128-F */
         vi = xa_pool_bind(sfxId);
+        sh1_perf_exit();
         if (vi < 0) {
             printf("[audio] dialogue XA sfxId %d: no payload staged — "
                    "data-only\n", sfxId);
@@ -2384,6 +2409,24 @@ void sh1_audio_dialogue_xa_stop(void) {
             v->playing = 0;
         }
     }
+}
+
+/* W127: Sd_AudioStreamingCheck's PoC twin (the CD-XA drive state the map
+ * drivers' exit steps hold on — e.g. NURSE2 case 14, map7_s01_2.c:500
+ * `if (Sd_AudioStreamingCheck() != AudioStreamingState_None) break;`).
+ * The engine's states: None (idle) / XaLoadPending / XaPlaying; the PoC
+ * fires lines synchronously (no CD latency), so "a dialogue line is
+ * streaming" == any bound voice still playing — the mixer's serial-XA
+ * stream-end clears v->playing (sh1_audio.c's `the serial stream's own
+ * end`), so the query tracks the line's real playback length. */
+int sh1_audio_dialogue_xa_active(void) {
+    if (g_disabled) return 0;
+    for (int i = 0; i < g_dlgBindCount; i++) {
+        int vi = g_dlgBind[i].voiceIdx;
+        if (vi < 0 || vi >= g_voiceCount) continue;
+        if (g_voices[vi].playing) return 1;
+    }
+    return 0;
 }
 
 void sh1_audio_cutscene_tick(double t) {

@@ -2366,6 +2366,7 @@ typedef struct {
 } Glb;
 
 static int glb_open(Glb *g, const char *path) {
+    sh1_perf_enter(SH1_PERF_GLB_OPEN);   /* W128-F: the JSON container parse */
     memset(g, 0, sizeof(*g));
     long len = 0;
     g->fileData = read_whole_file(path, &len);
@@ -2394,6 +2395,7 @@ static int glb_open(Glb *g, const char *path) {
             if (p + 8 + (size_t)blen > (size_t)len) g->binLen = (size_t)len - p - 8;
         }
     }
+    sh1_perf_exit();   /* W128-F: GLB_OPEN */
     return 1;
 fail:
     /* v27.2 (C-D3): self-clean — early failures free what they allocated
@@ -2402,6 +2404,7 @@ fail:
     jfree(g->json);
     free(g->fileData);
     memset(g, 0, sizeof(*g));
+    sh1_perf_exit();   /* W128-F: GLB_OPEN (the fail path) */
     return 0;
 }
 static void glb_close(Glb *g) {

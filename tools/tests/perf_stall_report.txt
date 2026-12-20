@@ -1,0 +1,114 @@
+W128-F — CUTSCENE FREEZE PROFILE (the stall table) + the safe fix's A/B proof
+=============================================================================
+Owner complaint: "The app is very poorly optimised and the cutscene will freeze
+for long periods of time!"
+
+Machine: the local E2E sandbox. Room: ER04FD.glb (NURSE2's authored room,
+factory corpus). Chara corpus: glbs_chara/ (38 GLBs, 266 MB, incl. HERO.glb
+137 MB). Boot form (the owner's own):
+
+  ./fog_poc --glb glbs_all/ER04FD.glb --cutscene NURSE2 \
+      --audio-dump /tmp/out.wav --audio-seconds 60
+  ./fog_poc --glb glbs_all/ER04FD.glb --cutscene NURSE2 \
+      --benchmark --duration 15 --fps 30 --save-final F.png     (realtime loop)
+
+MEASUREMENT (landed this wave): src/sh1_perf.c/.h — FOGPOC_STALLTAB=1 arms
+a zone table (per subsystem: calls, total ms, max single-call ms) + a
+frame-time histogram, printed once at process exit. Zones are INCLUSIVE
+(child zones nest inside their parents — read bottom-up for leaf costs).
+Hooks: run_benchmark + the SDL/X11 window loops (FRAME/ADVANCE/RENDER),
+playback_step (PB_STEP/DMS_STEP/CS_AUDIO/ANIM_SCRIPT/DMS_APPLY/CHARA_TICK/
+CAM_TRACK), sh1_cutscene_ui_draw + sh1_mapmsg_draw_fb (CUT_UI/MAPMSG),
+cs_xa_corpus_scan / xa register / xa_pool_bind / glb_open
+(CORPUS_SCAN/XA_REG/XA_BIND/GLB_OPEN). Env unset = zero output, zero
+behavior change (A/B-proven below).
+
+(a) THE STALL TABLE — BEFORE the fix (NURSE2 realtime, 15 s @30 fps = 450
+frames, glbs_chara staged):
+  [perf] zone              calls     total ms     max ms    %wall
+  [perf] FRAME               450       3842.0      834.4  (the loop body)
+  [perf] ADVANCE             450        842.5      827.6
+  [perf] PB_STEP             450        840.2      827.6
+  [perf] DMS_STEP            450        827.8      827.6   <-- THE FREEZE
+  [perf] RENDER              449       2999.4       16.2  (steady 6.7 ms/f)
+  [perf] CHARA_TICK          450         11.2        0.1
+  [perf] CUT_UI              450         26.5        0.4
+  [perf] MAPMSG              450          0.0        0.0
+  [perf] CORPUS_SCAN           1        827.4      827.4   <-- one call, one frame
+  [perf] XA_REG               53         56.7       10.6
+  [perf] XA_BIND               1          0.1        0.1
+  [perf] GLB_OPEN             53       1337.7      179.5
+  [perf] wall 4888.5 ms | frames 450 | avg 8.54 ms | max 834.4 ms @frame 304
+
+(b) FRAME-TIME HISTORAM — BEFORE (ms): 1x<2, 58x2-5, 387x5-10, 3x10-20,
+1x500-1000 (the 834 ms single frame = ~25 dropped 30 Hz frames of frozen
+screen). The --audio-dump path shows the same class: DMS_STEP 1078.6 ms
+total / CORPUS_SCAN 1078.2 ms 1 call (dump wall 2912 ms -> 1288 ms after).
+
+(c) TOP OFFENDER (file:line): the XA-voiceline corpus sweep fired LAZILY on
+the FIRST dialogue line, MID-CUTSCENE, inside the DMS walk:
+  sh1_dms.c:1951/1967  sem walk fires m->audioCmds[idx] ->
+  sh1_audio.c:2341     sh1_audio_dialogue_xa_fire() ->
+  sh1_audio.c:2343     cs_xa_corpus_scan()  (was UNCONDITIONAL) ->
+  sh1_audio.c:1679     the glbs_chara sweep: glb_open() + JSON parse of
+                       EVERY chara GLB (38 files, 266 MB — HERO.glb alone
+                       137 MB, a 180-230 ms single parse) + b64+XA-ADPCM
+                       decode of every voiceline (53 registers, 57 ms)
+= a measured 827-1078 ms single-frame stall, though the fired line
+(sfxId 4662, BloodyLisa) was ALREADY registered at the boot by the
+auto-actor's own cutscene_xa_voices_register (sh1_main.c:338). The other
+suspected per-frame paths are EXONERATED by the table: the DMS walk is
+0.03 ms/frame (no re-parse — the segments are parsed once at the arm),
+the mapmsg glyph layout is 0.0 ms, the anim re-bind is edge-triggered
+(ANIM_SCRIPT 0.1 ms TOTAL), the border/fade is 0.4 ms max. The steady
+cost is RENDER at 6.7 ms/frame (320x224 software raster) — never a
+"freeze". GLB_OPEN 722-1337 ms is BOOT-ONLY (the room + auto-actor
+parses; the GLB-only law's necessary cost).
+
+THE FIX (W128-F, sh1_audio.c:2341 sh1_audio_dialogue_xa_fire): sweep the
+corpus ONLY when THIS line's payload is actually missing — the same
+payload-gap law cs_xa_resolve() (sh1_audio.c:2051) already applies at the
+arm. The NURSE2-class fire (the speaker IS the roster's auto-actor, its
+voices registered at boot) no longer re-sweeps 38 GLBs for nothing; the
+GENUINE gap case (the W114 speaker-staging law — CAFE's Cybil, ENDAB's
+BloodyIncubator: the fired line's speaker is NOT in the DMS roster) still
+sweeps and registers exactly as before.
+
+AFTER (same command, post-fix):
+  [perf] zone              calls     total ms     max ms
+  [perf] FRAME               450       3024.1       15.5   (was 834.4)
+  [perf] DMS_STEP            450          0.5        0.2   (was 827.8)
+  [perf] RENDER             449       3006.5       15.4
+  [perf] GLB_OPEN            15        818.6      186.7   (boot-only)
+  [perf] CORPUS_SCAN          -    never entered (the zone is gone)
+  [perf] wall 4112.8 ms | avg 6.72 ms/frame | max 15.5 ms @frame 311
+  histogram (ms): 1x<2, 58x2-5, 388x5-10, 3x10-20 — NO frame over 20 ms
+  (the 30 Hz budget is 33.4 ms; the worst frame was 834.4 ms = 60x worse).
+  Driver #2 (NURSE1 on the same room, no audio program): max 7.0 ms/frame,
+  avg 2.12 ms; dump path DMS_STEP 0.3 ms total (was 1078.6 ms).
+
+A/B NO-OUTPUT-CHANGE PROOF (the fix + the profiler itself):
+  1. The PROFILER (env unset = no measurement active):
+     pristine HEAD binary vs instrumented binary, same boot ->
+     --audio-dump WAV md5 5bd10a2058b107a31a2f7ff95c0df507 BOTH.
+  2. THE FIX, pre-change vs post-change binary, same boot:
+     --audio-dump WAV          md5 5bd10a2058b107a31a2f7ff95c0df507 BOTH
+     --benchmark --save-final  md5 ea3adc693d7673c6e3b6fb2576bd38ba BOTH
+     (the audio bed + the fired 4662 voiceline and every rendered frame
+     are byte-identical; the timeline, the bind order and the pool voice
+     indices are unchanged).
+  3. The honest diagnostics delta (the "where possible" caveat): the 53
+     "[the corpus scan" registration lines for OTHER speakers' GLBs
+     (DARIA/LISA/MAR/...) no longer print in NURSE2-class boots — the
+     sweep that printed them WAS the freeze. The booted speakers' own
+     boot-time registration lines (BLISA/HERO) still print. No test
+     surface asserts the already-registered class's sweep lines
+     (tools/tests/chara_voices_test.py's matrix asserts the GENUINE gap
+     boots — CAFE/LAST4 — whose fired lines are unregistered pre-scan:
+     those still sweep + print, by construction).
+
+make -j4: 0 errors / 0 warnings. Reproduce:
+  FOGPOC_STALLTAB=1 ./fog_poc --glb glbs_all/ER04FD.glb \
+      --cutscene NURSE2 --benchmark --duration 15 --fps 30
+  FOGPOC_STALLTAB=1 ./fog_poc --glb glbs_all/ER04FD.glb \
+      --cutscene NURSE2 --audio-dump /tmp/out.wav --audio-seconds 60

@@ -2042,6 +2042,10 @@ static void fire_blit_quad(Frame *fb, const FireDraw *fd,
  * is UNCHANGED from the v13 baseline. */
 typedef struct {
     int bucket;              /* OT bucket = Q8 depth >> 3 (32/m, otShift 1) */
+    int slabQ8;              /* W128-D (D3-F2): the quad's flat OTZ — the
+                              * clamped MAX-vertex SZ (Q8) the bucket itself
+                              * came from; 0 = no slab (the 2D fx families
+                              * keep the legacy per-pixel reference)      */
     int seq;                 /* engine add order (flakes first, then quads) */
     int kind;                /* 0 = quad, 1 = snow, 2/3/4 = rain, 5 = TV paint,
                               * 7 = fire quad (W77; sheet 1 = the W82 glass quad,
