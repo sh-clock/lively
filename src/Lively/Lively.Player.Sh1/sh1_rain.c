@@ -411,7 +411,10 @@ static void snow_reset_seed(Snow *S, unsigned seed) {
          * D0B18(1) switch sets the selector to 1). */
         density = (S->snowDensitySel == 1) ? 1 : 3;
     } else {
-        density = 10;  /* !MAP5_S00 && !MAP6_S03 */
+        /* W132-C1: the per-overlay warm-up density (particle.c:705-709) —
+         * the sewer overlays' rain compile spawns 1 per draw, every other
+         * overlay 10 (the old flat 10 gave the DR* rooms 10x the flakes). */
+        density = S->sewerRain ? 1 : 10;  /* MAP5_S00 / MAP6_S03 : else    */
     }
 
     int dt = 136;                      /* Q12(0.1/3) = Q12(1/30)            */
@@ -757,10 +760,11 @@ typedef struct {
                                  * refreshes eye/target/fovDeg per tick BEFORE
                                  * the static branch reads them, so the DMS
                                  * camera rides this same override path */
-    int cutDynamics;            /* W90b: --cutscene-dynamics — the camera rides
-                                 * the cam_mv_prm_user/deflt_watch_mv_prm
-                                 * velocity system (warp on the first tick
-                                 * only) instead of the hard-glued apply */
+    int cutDynamics;            /* W90b: --cutscene-dynamics — the camera
+                                 * rides the REAL vcExecCamera machinery
+                                 * (W134-A6/D3: warp=true re-armed EVERY
+                                 * tick, the drivers' 43/43 form) instead
+                                 * of the direct hard-glued apply */
 } CamOverrideFixed;
 
 /* snow camera source: during PLAYBACK the engine samples the ACTUAL view

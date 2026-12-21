@@ -205,6 +205,28 @@ static void fx_water_static_tile(int sel, int mesh,
             out[y][x] = pal[g_bldRippleIdx[sel * 32 + y][x]];
 }
 
+/* W129-C: the GPU drops an OVERSIZED primitive instead of clipping it:
+ * swanstation gpu_sw_backend.cpp:452-455 returns when any pairwise
+ * |dx| >= MAX_PRIMITIVE_WIDTH (1024) or the y-sorted top-to-bottom span
+ * >= MAX_PRIMITIVE_HEIGHT (512). raster_tri and fire_blit_tri carry this
+ * law; the water blitters clipped to the framebuffer and painted a
+ * cropped additive quad where the console draws nothing. The test is in
+ * ENGINE pixels (fb->w/320 x fb->h/224), on the triangle's own three
+ * corners (the GPU sorts them by y; this helper does the same). */
+static int fx_tri_gpu_oversize(const Frame *fb, int x0, int y0,
+                               int x1, int y1, int x2, int y2) {
+    const float sX = (float)fb->w / 320.0f;
+    const float sY = (float)fb->h / 224.0f;
+    const float ex0 = (float)x0 / sX, ex1 = (float)x1 / sX,
+                ex2 = (float)x2 / sX;
+    const float eyTop = fminf((float)y0, fminf((float)y1, (float)y2)) / sY;
+    const float eyBot = fmaxf((float)y0, fmaxf((float)y1, (float)y2)) / sY;
+    return fabsf(ex1 - ex0) >= 1024.0f ||
+           fabsf(ex2 - ex1) >= 1024.0f ||
+           fabsf(ex2 - ex0) >= 1024.0f ||
+           (eyBot - eyTop) >= 512.0f;
+}
+
 /* the water quad rasterizer: a world-space POLY_FT4 sampling a 32x32
  * 15-bit tile (raw CLUT halfwords; 0x0000 = the PSX transparent hole)
  * through an affine UV map. The prim color modulation = the snow
@@ -280,6 +302,8 @@ static void fx_blit_water_quad(Frame *fb, const int sx[4], const int sy[4],
         if (!triOK[t]) continue;
         tIa[t] =  e2y / det; tIb[t] = -e2x / det;
         tIc[t] = -e1y / det; tId[t] =  e1x / det;
+        if (fx_tri_gpu_oversize(fb, sx[ai], sy[ai], sx[1], sy[1],
+                                sx[ci], sy[ci])) triOK[t] = 0;
     }
     if (!triOK[0] && !triOK[1]) return;    /* fully degenerate quad     */
     for (int py = mny; py <= mxy; py++) {
@@ -469,6 +493,8 @@ static void fx_blit_wsheet_q4(Frame *fb, const int sx[4], const int sy[4],
         if (!triOK[t]) continue;
         tIa[t] =  e2y / det; tIb[t] = -e2x / det;
         tIc[t] = -e1y / det; tId[t] =  e1x / det;
+        if (fx_tri_gpu_oversize(fb, sx[ai], sy[ai], sx[1], sy[1],
+                                sx[ci], sy[ci])) triOK[t] = 0;
     }
     if (!triOK[0] && !triOK[1]) return;    /* fully degenerate quad     */
     for (int py = mny; py <= mxy; py++) {
@@ -4375,8 +4401,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
      * AFTER the walk = ON TOP of the water floor (the octagonal blob
      * 'lens effect above the water'). */
     fx_lens_exec(fb, R, cam);
-    fx_water_zone_collect(fb, R, cam, post, &nPost, &seq,
-                          nQuadMax + SNOW_COUNT_MAX + 65 + 112);
+    fx_water_zone_collect(fb, R, cam, post, &nPost, &seq, nPostCap);
 
     /* OT walk: bucket DESC (far -> near), LIFO within a bucket (seq DESC) */
     qsort(post, (size_t)nPost, sizeof(PostEnt), postent_cmp);
@@ -4797,6 +4822,46 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
     sh1_perf_enter(SH1_PERF_CUT_UI);   /* W128-F: border + fade + mapmsg */
     sh1_cutscene_ui_draw(fb, R->dither);   /* B7-1: the border's DTE gate; the fade TILE never dithers */
     sh1_perf_exit();
+    /* W134-W2b: THE LIGHTNING/STATIC FAMILY'S RENDER BRIDGE — the engine's
+     * func_800E9874 fx hook runs on the game frame, AFTER the 3D OT and
+     * UNDER the fade tile/border/text (the bolts ride the world's own OT
+     * layers; the PoC's post-scene paint = the same stacking). The bridge
+     * is a NO-OP unless the walk armed the family (sh1_lightning_active,
+     * map7_s03-only) — every other room pays one branch. The ctx: the
+     * gte view registers (the same G the per-item compose uses), the live
+     * actor positions (the god NPC4 / Dahlia NPC1 — the AnmChara inst
+     * list by e_CharaId), and Harry's 18 bone worlds (the static family's
+     * node walk). */
+    if (sh1_lightning_active()) {
+        Sh1LightningCtx lnCtx;
+        static int32_t lnPos[8][3];       /* the inst list's Q12 worlds */
+        static int32_t lnHero[18][3];     /* HarryBone_Count == 18 */
+        int lnIds[8];
+        int lnN = sh1_chara_inst_list(8, lnPos, lnIds);
+        const int32_t (*god)[3] = NULL, (*dah)[3] = NULL;
+        for (int i = 0; i < lnN; i++) {
+            /* e_CharaId (chara.h:98-117): Incubator=36 / MonsterIncubator=23
+             * (the god — NPC_CHARA(4)'s spawned row) and EndingDahlia=31
+             * (NPC_CHARA(1)) */
+            if (!god && (lnIds[i] == 36 || lnIds[i] == 23)) god = &lnPos[i];
+            if (!dah && lnIds[i] == 31) dah = &lnPos[i];
+        }
+        int32_t heroR[9], heroT[3];
+        for (int b = 0; b < 18; b++)
+            if (sh1_anm_player_bone_world(b, heroR, heroT))
+                memcpy(lnHero[b], heroT, sizeof(heroT));
+        memset(&lnCtx, 0, sizeof(lnCtx));
+        lnCtx.rgb = fb->rgb;  lnCtx.w = fb->w;  lnCtx.h = fb->h;
+        memcpy(lnCtx.rt, gteView.rt, sizeof(lnCtx.rt));
+        memcpy(lnCtx.camQ8, gteView.camQ8, sizeof(lnCtx.camQ8));
+        lnCtx.viewH = gteView.h;
+        lnCtx.dither = R->dither;
+        lnCtx.ps1 = R->opts.ps1;
+        lnCtx.godPos = god;
+        lnCtx.dahliaPos = dah;
+        lnCtx.heroBones = (const int (*)[3])lnHero;
+        sh1_lightning_tick(0.0f, &lnCtx);   /* dt: the walk's stored clock */
+    }
     /* ---- W80 (MapDataRun): the SH1X.mapData debug overlay ----------------
      * ON TOP of everything (a debug layer — the trigger rects / speed
      * zones / map points / spawn instances at the decomp world positions;

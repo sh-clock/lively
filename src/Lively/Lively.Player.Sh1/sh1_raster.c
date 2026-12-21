@@ -1712,9 +1712,12 @@ int32_t sh1_cutscene_border_tick(int32_t dtQ12)
      * W133: APPLIED — vcChangeProjectionValue (vc_main.c:222-225) writes
      * vcWork.geom_screen_dist (the PoC's sh1_vcam_change_projection_value);
      * the next tick's vc_pre_set_data_in_vc_work recomputes the half-angles
-     * and the LIM_UP far-watch adjust reads it. The --cutscene boot arms
-     * the CutsceneBorders variant (the flag set), so the DMS projection
-     * (the per-frame Dms_CameraTargetsGet feed) stands. */
+     * and the LIM_UP far-watch adjust reads it. W134-A6/D2: the --cutscene
+     * boot arms the PER-CUTSCENE letterbox class (sh1_cutscene_presentation_
+     * boot -> the sweep table) — the class's flag column gates this branch
+     * exactly like the driver's own flag write does in the engine; the
+     * W134-A6/D1 consumer (sh1_vcam_cutscene_projection_fov) renders with
+     * whatever this tick leaves in the carrier. */
     if (!g_SysWork_sysFlags_CutsceneActive) {
         g_Cut_ProjDistNoFlag = CUT_GEOM_DIST +
             (int32_t)(((int64_t)(377 - CUT_GEOM_DIST) * (int64_t)g_Screen_BlackBorderShade) >> 12);
@@ -1880,12 +1883,101 @@ void sh1_cutscene_event_fade_cmd(int cmdStart, int fadeOut, int fadeType,
         else                    CutsceneBorder_FadeOutStart();
     }
 }
-/* the boot form the drivers' case-0 uses most: the letterbox snaps on
- * (CutsceneBorder_ForceShow, e.g. map3_s00_2.c:158, map7_s01_2.c:139)    */
-void sh1_cutscene_border_force_show(void)
+/* ---- W134-A6/D2: the per-cutscene letterbox class ----------------------
+ * The engine arms the entry presentation per DRIVER (A5_camera.md 3.2):
+ * the map0_s00 case-0 form (ForceShow + the flag, map0_s00_2.c:111-114),
+ * the type-2/3 entry fade (CutsceneBorder_FadeInStart; events_util.c:
+ * 249-269 arms the border for both, sets the flag ONLY for type 3), and
+ * the no-border entries (NURSE2: no CutsceneBorder arm, no flag -- its
+ * entry is the black reveal Event_ScreenFadeCmd(Start, false, 0, Q12(0.0)),
+ * map7_s01_2.c:429). The VERIFIED per-driver sweep (tools/gen_cutscene_
+ * border_tab.py -- the A5 open-Q1 walk, the flag matched in BOTH idioms:
+ * symbolic `|= SysFlag_CutsceneActive` and the raw bit `|= 1 << 3`, the
+ * same flag, game.h:78): 43/44 letterboxed DMS entries SET the flag
+ * (HIDDEN1's own raw-bit write sits next to its ForceShow,
+ * map7_s02_2.c:1837) -- for this corpus the DMS projectionDistance
+ * stands at every letterboxed entry exactly like the engine. The
+ * no-flag zoom law (cutscene_border.c:179-182) stays WIRED through the
+ * flag column + the W134-A6/D1 consumer: the engine's no-flag border
+ * sites (the 31 ScreenBorders census) are room-entry fades + non-DMS
+ * scripted cutscenes, which this DMS corpus never boots.               */
+#include "sh1_cutscene_border_tab.h"
+
+/** Resolve one .DMS path's letterbox class row (NULL = not in the corpus:
+ *  the map0_s00 form stands -- the PoC's pre-W134 default, so a corrupt or
+ *  custom file keeps the old boot). The match is the file's base name
+ *  (OPEN.DMS / open.dms -> OPEN), case-insensitive. */
+const Sh1CutsceneBorderRow *sh1_cutscene_border_row(const char *dmsPath)
 {
-    CutsceneBorder_ForceShow();
-    g_SysWork_sysFlags_CutsceneActive = 1;
+    if (!dmsPath || !dmsPath[0]) return NULL;
+    char base[64];
+    size_t n = 0;
+    const char *slash = strrchr(dmsPath, '/');
+    const char *dot   = strrchr(dmsPath, '.');
+    const char *bn   = slash ? slash + 1 : dmsPath;
+#ifdef _WIN32
+    { const char *bs = strrchr(dmsPath, '\\'); if (bs && (!slash || bs > slash)) bn = bs + 1; }
+#endif
+    while (bn[n] && bn + n != dot && n < sizeof(base) - 1) {
+        char c = bn[n];
+        base[n] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+        n++;
+    }
+    base[n] = 0;
+    for (int i = 0; k_cutsceneBorderTab[i].dms; i++)
+        if (!strcmp(base, k_cutsceneBorderTab[i].dms))
+            return &k_cutsceneBorderTab[i];
+    return NULL;
+}
+
+/** The presentation boot the three arm/restart/reset sites run (W134-A6/D2):
+ *  arm the driver's own letterbox class + the black-fade chain the class
+ *  calls for. The flag write mirrors the driver's own `g_SysWork.sysFlags
+ *  |= SysFlag_CutsceneActive` (map0_s00_2.c:114 / the type-3 fade's
+ *  events_util.c:253; HIDDEN1's raw-bit `|= 1 << 3` form, map7_s02_2.c:
+ *  1837, is the SAME flag -- game.h:78); while the border draws WITHOUT
+ *  it the border tick runs the 224->377 zoom (cutscene_border.c:179-182)
+ *  and the W134-A6/D1 consumer renders the live projection -- a no-flag
+ *  row (or a mid-cutscene flag clear) lands in the zoom blend exactly
+ *  where the engine's does; the verified 44-DMS sweep found every
+ *  letterboxed entry flag-set, so for this corpus the DMS projection
+ *  stands, exactly like the engine (A5 open Q1's own answer).
+ *  The black-fade boot chain (Screen_FadeTimestepReset + the one park
+ *  tick + the Q12(3.0) black reveal -- the map0_s00 case-0 family form,
+ *  kept verbatim from the pre-W134 boot) rides the ForceShow-family and
+ *  the no-border rows; the FADEIN rows skip it -- the engine's type-2/3
+ *  entry fade starts NO screen fade (events_util.c:232-255 touches the
+ *  fade machine only for types 0/1), the border ramp IS the entry.     */
+void sh1_cutscene_presentation_boot(const char *dmsPath)
+{
+    const Sh1CutsceneBorderRow *r = sh1_cutscene_border_row(dmsPath);
+    int arm  = r ? r->arm : CUTBORDER_FORCESHOW;
+    int flag = r ? (int)r->flag : 1;
+    /* the loud class line (the repo's data-failures-are-loud discipline):
+     * which of the engine's entry forms THIS cutscene boots with + the
+     * decomp cite the sweep pinned it to (unknown file -> the map0_s00
+     * default, the pre-W134 behavior). For arm NONE the flag is MOOT --
+     * the border never draws, the zoom gate is unreachable. */
+    printf("[cutscene] letterbox: %s%s (%s)\n",
+           arm == CUTBORDER_NONE ? "NONE (no bars)" :
+           arm == CUTBORDER_FADEIN ? "FadeIn (the type-2/3 entry ramp)" :
+           "ForceShow (the snap)",
+           arm == CUTBORDER_NONE ? " -- the border never draws, no zoom" :
+           (flag ? " + the flag (the zoom law suppressed -- the DMS projection stands)"
+                 : " NO flag (the 224->377 zoom law runs)"),
+           r ? r->cite : "the pre-W134 default (not in the sweep's 44-DMS corpus)");
+    switch (arm) {
+        case CUTBORDER_FORCESHOW: CutsceneBorder_ForceShow(); break;
+        case CUTBORDER_FADEIN:    CutsceneBorder_FadeInStart(); break;
+        default: break;                    /* NONE: no bars at the entry */
+    }
+    g_SysWork_sysFlags_CutsceneActive = flag;
+    if (arm != CUTBORDER_FADEIN) {
+        /* the black-fade boot chain (map0_s00_2.c:112/:116-131's form)   */
+        sh1_screen_fade_timestep_reset();
+        sh1_screen_fade_tick(0, 0);
+        sh1_cutscene_event_fade_cmd(1, 0, 0 /*Black*/, 3 * 4096 /*Q12(3.0)*/);
+    }
 }
 
 /* ---- the UI-OT draw (bucket 4 border, then bucket 5 fade) -------------- */

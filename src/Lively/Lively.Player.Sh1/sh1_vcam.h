@@ -286,4 +286,28 @@ int vcam_zone_flare_follow(const VcRoadData *roads, v3 posGlb);
  * VC_INHIBIT_FAR_WATCH_F toggle (rate>0 sets, else clears).            */
 void    sh1_vcam_change_projection_value(int32_t scr_y);
 
+/* ---- W134-A6/D1: THE CUTSCENE PROJECTION CONSUMER ---------------------
+ * The live vcWork.geom_screen_dist the tick wrote (the DMS lerp's
+ * vcChangeProjectionValue first, the border's no-flag 224->377 zoom
+ * override after — cutscene_border.c:179-182) — the value the engine's
+ * SetGeomScreen(vcWork.geom_screen_dist) (vc_main.c:314) renders with.
+ * The cutscene render path (sh1_playback_selfview.c's compose + the
+ * dynamics tick, sh1_preview.c's pose source) reads THIS, not the DMS
+ * sample: in a no-flag letterbox cutscene the effective projection is
+ * 224 + (377-224)*shade, NOT the DMS projectionDistance (A5_camera.md
+ * 3.2). The _fov form is the PoC's own conversion, fovDeg =
+ * 2*atan(112/projDist) (the 224-line NTSC half-height; 53.1301 deg
+ * fallback for a non-positive carrier).                                  */
+int32_t sh1_vcam_cutscene_projection(void);
+float   sh1_vcam_cutscene_projection_fov(void);
+
+/* ---- W134-A6/D7: THE CUTSCENE EXIT RESTORE STACK ----------------------
+ * vcReturnPreAutoCamWork (vc_main.c:259-270) — the drivers' default-step
+ * cutscene end: clear the user flags, re-arm the warp flags (the auto
+ * camera SNAPS to the map road camera's ideal position), reset the
+ * projection to SCREEN_GEOM_DIST. vcam_cutscene_end() runs the warp form;
+ * the disarm (sh1_main.c live_cutscene_disarm) calls it.                 */
+void    vcam_return_pre_auto_cam_work(int warp_f);
+void    vcam_cutscene_end(void);
+
 #endif /* FOG_POC_SH1_VCAM_H */

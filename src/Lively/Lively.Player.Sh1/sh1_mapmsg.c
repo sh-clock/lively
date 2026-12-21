@@ -110,6 +110,28 @@
 #define MAPMSG_MAX_LINES            9        /* FONT_12X16_LINE_COUNT_MAX */
 #define MAPMSG_Q12(x)               ((int32_t)((x) * 4096.0 + 0.5))
 
+/* W134-A9 (A4 root cause A — THE CRASH FIX): the chain's own bound.
+ * The engine's V54 law chains the Terminate-form successors
+ * (g_MapMsg_CurrentIdx++, map_msg.c:229-283) with NO length cap of its
+ * own; the PORT's caller sizes it: sh1_dms.c's page extraction built
+ * chain[SH1_DMS_SEM_PAGES - 1] = 63 successor pointers (sh1_dms.c:
+ * 2645-2652, SH1_DMS_SEM_PAGES 64 — the W127 "F4 the 8-page extraction
+ * cap" fix raised the extractor to 64 pages WITHOUT raising the 8-slot
+ * consumer). The corpus's live data (tools/driver_semantics.json)
+ * proves 11 msg rows carry 10-15 pages (AQSH1 23/29/36, CAFE 14,
+ * HIDDEN1 3 (15!), HP1F03 18, HSPTL6 5, POOL1 26, SIP 21/23/25) —
+ * every one of them wrote 2-7 pointers PAST the [8] array's end (the
+ * Sh1MapMsg tail: chainN/chainIdx/half + the adjacent module
+ * statics) — the "some cutscenes ... the app crashes" family. The fix:
+ * the chain grows to the caller's own page cap (64 slots — one MORE
+ * than the max 63 successors the caller can pass), set_chain BOUNDS
+ * at it, and the compile-time guard below pins the law. */
+#define MAPMSG_CHAIN_MAX            64
+/* the assert-style guard: 63 successors MUST fit (a negative array
+ * size fails the build if anyone ever shrinks the bound back) */
+typedef char mapmsg_chain_fits_63_successors[
+    (MAPMSG_CHAIN_MAX >= 63) ? 1 : -1];
+
 /* the message instance state (the engine's statics, per active draw) */
 typedef struct Sh1MapMsg {
     const char *text;        /* the raw string (control codes embedded)  */
@@ -133,9 +155,13 @@ typedef struct Sh1MapMsg {
                                * 887-889 — map_msg.c:229-283 CHAINS these
                                * to the next overlay message on timer
                                * expiry instead of finishing)             */
-    const char *chain[8];    /* V54: the engine's g_MapMsg_CurrentIdx+1
-                               * successors (the overlay table's next
-                               * rows) — consumed one per Terminate     */
+    const char *chain[MAPMSG_CHAIN_MAX];  /* V54 + W134-A9: the engine's
+                               * g_MapMsg_CurrentIdx+1 successors (the
+                               * overlay table's next rows) — consumed one
+                               * per Terminate; sized at the caller's own
+                               * 63-successor bound (see the fix banner
+                               * above — the old [8] overflowed the
+                               * struct tail on the 10-15-page rows) */
     int         chainN;      /* the chain length                        */
     int         chainIdx;    /* the next chain slot                     */
     int         half;        /* W103-C: g_SysWork.enableHalfHeightGlyphs
@@ -415,7 +441,22 @@ void sh1_mapmsg_start(Sh1MapMsg *m, const char *text)
  * following rows). Call AFTER sh1_mapmsg_start. */
 void sh1_mapmsg_set_chain(Sh1MapMsg *m, const char *const *succ, int n)
 {
-    if (n > 8) n = 8;
+    /* W134-A9 (A4 root cause A): the BOUND — n is the caller's own page
+     * count (<= 63 by the SH1_DMS_SEM_PAGES 64 cap); a hostile/greater
+     * count CLAMPS with a loud print (reject-not-crash — the engine's
+     * own failed-task form), and a negative count is the empty chain.
+     * The old `if (n > 8) n = 8;` silently DROPPED pages 9..n — the
+     * 11 corpus rows with 10-15 pages lost their successors (the walk
+     * stalled mid-cutscene); the overflow before THAT wrote past the
+     * struct end (the crash family). */
+    if (n < 0) n = 0;
+    if (n > MAPMSG_CHAIN_MAX) {
+        printf("[mapmsg] set_chain: %d successors exceed the %d-slot "
+               "chain — clamped (the caller's cap is %d pages; "
+               "map_msg.c:229-283 chains one successor per Terminate)\n",
+               n, MAPMSG_CHAIN_MAX, MAPMSG_CHAIN_MAX);
+        n = MAPMSG_CHAIN_MAX;
+    }
     for (int i = 0; i < n; i++) m->chain[i] = succ[i];
     m->chainN = n;
     m->chainIdx = 0;

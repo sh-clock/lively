@@ -94,11 +94,38 @@ void sh1_bgm_mix(int *acc, int nOut);    /* additive onto acc[] (W110: the
                                            * wide int accumulator — the
                                            * integrator clamps once) */
 int  sh1_bgm_playing(void);
+/* W135-A6: THE CROSSFADE / NEW-SONG SURFACE (the ending family's
+ * Bgm_* driver rows, bgm_utils.c):
+ *   sh1_bgm_pending_parse  — parse the TARGET track's payload (the
+ *       room GLB's audio.cutscenes[NAME].crossfades[].bgm node) into
+ *       the ONE pending slot, keeping the armed bed untouched (the
+ *       parse-twice form: the armed song is stashed out, the payload
+ *       parsed in, then swapped back — the EAGER arm-side parse, the
+ *       W134-A9 never-mid-cutscene law);
+ *   sh1_bgm_pending_is     — the pending slot's target identity (the
+ *       Sd_ActiveBgmCheck compare, song_control.c:0x800358A8);
+ *   sh1_bgm_crossfade_begin — Bgm_CrossfadeToTrack's fade law: the
+ *       mute request + SD_Call(23) (bgmFadeSpeed = 2 on the 0..40
+ *       volumeBgm scale = 2/40 per task tick @30 Hz = 1.5/s on the
+ *       0..1 master, sd_call.c:238-240 + :1739-1750), then the pending
+ *       song STARTS at the fade's zero (the Sd_BgmSet moment);
+ *   sh1_bgm_new_song_now  — Bgm_NewSongPlay's immediate law (the
+ *       Sd_BgmSet with no fade, bgm_utils.c:14-22);
+ *   sh1_bgm_track        — the armed song's bgmCmd identity. */
+int  sh1_bgm_pending_parse(const JValue *aud);
+int  sh1_bgm_pending_is(const char *track);
+void sh1_bgm_crossfade_begin(void);
+void sh1_bgm_new_song_now(void);
+const char *sh1_bgm_track(void);
 
 /* the FOGPOC_BGMDUMP self-check (the last section) — called from
  * sh1_bgm_parse before its definition */
 static void bgm_selfcheck(void);
 static void bgm_all_off(void);   /* W2-D: the stop-fade tick lands it early */
+/* W135-A6: the pending-song machinery (defined in the lifecycle section
+ * below) — the tick's crossfade-completion branch consumes them */
+static int  g_bgmHavePending(void);
+static void bgm_pending_swap(void);
 
 /* ==================================================================== */
 /* the constants                                                        */
@@ -229,7 +256,21 @@ static double g_bgmClock = 0.0;
  *      domain that is 0.1 * 30 = 3.0/s. (The old 1.875/s was
  *      4/128 * 60 — the wrong full scale AND the wrong cadence.)       */
 static double g_bgmStopVol = 1.0;
+static double g_bgmStopRate = 3.0;  /* W135-A6: the fade rate per law —
+                                         * the Sd_BgmStop stop Q7(1/32)=4/40
+                                         * @30Hz = 3.0/s; the CROSSFADE's
+                                         * SD_Call(23) speed 2 = 2/40 @30Hz
+                                         * = 1.5/s (sd_call.c:238-240) */
 static int g_bgmStopping = 0;
+/* W135-A6: the crossfade's pending song — the target track's payload
+ * (stashed at the cutscene ARM, the never-mid-cutscene law) + the
+ * crossfade-in-flight latch (the fade completes -> the pending song
+ * STARTS, the Sd_BgmSet moment). */
+static int g_bgmCrossPending = 0;
+static char g_bgmPrevCmd[48];   /* W135-A6: the pre-switch song identity
+                                 * (the crossfade trace) — declared with the
+                                 * state (the tick's completion branch and
+                                 * the lifecycle section both read it) */
 static int g_bgmCursor = 0;          /* the monotone event cursor        */
 static int g_bgmHaveLoop = 0;
 static double g_bgmLoopStartTime = -1.0, g_bgmLoopEndTime = -1.0;
@@ -544,9 +585,30 @@ void sh1_bgm_tick(double dt) {
      * sd_call.c:747-753). dt-based so the audio-callback cadence and the
      * frame loops land the same rate.                                  */
     if (g_bgmStopping) {
-        g_bgmStopVol -= dt * 3.0;
+        g_bgmStopVol -= dt * g_bgmStopRate;
         if (g_bgmStopVol <= 0.0) {
+            /* W135-A6: the CROSSFADE's completion — the engine's case-2
+             * Sd_BgmSet moment (bgm_utils.c:51-58): the pending song
+             * takes over as the fade hits zero. The port's one-pool
+             * form: the old song's fade runs to zero, THEN the new song
+             * starts (the engine overlaps them for the ~0.3 s the load
+             * task takes — the one-voice-pool port cannot cross-fade
+             * two songs at once; the end state + the 0.67 s fade law
+             * are exact, the overlap is the documented divergence). */
+            if (g_bgmCrossPending && g_bgmHavePending()) {
+                bgm_pending_swap();
+                sh1_bgm_start();
+                g_bgmCrossPending = 0;
+                g_bgmStopping = 0;
+                printf("[bgm] the crossfade completes: the pending song "
+                       "starts (%s -> %s, the Sd_BgmSet moment, "
+                       "bgm_utils.c:51-58)\n",
+                       g_bgmPrevCmd[0] ? g_bgmPrevCmd : "?",
+                       sh1_bgm_track());
+                return;
+            }
             g_bgmStopping = 0;
+            g_bgmStopRate = 3.0;
             g_bgmPlaying = 0;
             bgm_all_off();
             return;
@@ -584,24 +646,40 @@ void sh1_bgm_tick(double dt) {
             g_bgmLayerVol[s] = v;
         }
     }
-    /* one monotone pass: fire every event whose time <= clock */
-    while (g_bgmCursor < g_bgmEventCount &&
-           g_bgmEvents[g_bgmCursor].time <= g_bgmClock) {
-        bgm_fire(&g_bgmEvents[g_bgmCursor]);
-        g_bgmCursor++;
-        g_bgmStatFired++;
-    }
-    /* the loop wrap (the NRPN jump, smf_mid.c:931-973): at the end
-     * marker's time the clock jumps to the start marker's time and the
-     * cursor rewinds to the first event at/after the loop start — the
-     * song head before the start never replays; the wrap is infinite
-     * (loop_count 127, smf_mid.c:939-953).                              */
-    if (g_bgmHaveLoop && g_bgmClock >= g_bgmLoopEndTime) {
-        g_bgmClock = g_bgmLoopStartTime;
+    /* one monotone pass: fire every event whose time <= clock, bounded by
+     * the loop end. The loop body is (startTick, endTick] on every track:
+     * the marker tick's events play ONCE (0x63/0x14 is the RETURN point
+     * saved at the END of its tick — smf_mid.c:443-446 -> :937-945), the
+     * end tick's events play, and nothing past the end tick does. The old
+     * form fired the whole frame (including events past loopEnd) before
+     * wrapping and rewound with `<` (replaying the marker tick every
+     * loop); the frame remainder past the end marker was dropped. The
+     * loop keeps the remainder and runs the pass again, exactly as the
+     * engine's tick at the end marker jumps at the END of that tick
+     * (smf_mid.c:471-476 -> :946-960). */
+    for (;;) {
+        double limit = g_bgmClock;
+        if (g_bgmHaveLoop && limit > g_bgmLoopEndTime)
+            limit = g_bgmLoopEndTime;
+        while (g_bgmCursor < g_bgmEventCount &&
+               g_bgmEvents[g_bgmCursor].time <= limit) {
+            bgm_fire(&g_bgmEvents[g_bgmCursor]);
+            g_bgmCursor++;
+            g_bgmStatFired++;
+        }
+        if (!g_bgmHaveLoop || g_bgmClock <= g_bgmLoopEndTime)
+            break;
+        /* the frame remainder past the end marker rides into the new
+         * pass; an empty/inverted loop would spin — refuse it.        */
+        if (!(g_bgmLoopEndTime > g_bgmLoopStartTime))
+            break;
+        g_bgmClock = g_bgmLoopStartTime + (g_bgmClock - g_bgmLoopEndTime);
         g_bgmLoops++;
         g_bgmCursor = 0;
+        /* the loop body starts STRICTLY after the start marker's tick:
+         * skip events at/before loopStart (the old `<` replayed them). */
         while (g_bgmCursor < g_bgmEventCount &&
-               g_bgmEvents[g_bgmCursor].time < g_bgmLoopStartTime)
+               g_bgmEvents[g_bgmCursor].time <= g_bgmLoopStartTime)
             g_bgmCursor++;
     }
     /* the no-loop exhaustion: all events fired and nothing sounding */
@@ -676,6 +754,245 @@ void sh1_bgm_stop(void) {
 }
 
 int sh1_bgm_playing(void) { return g_bgmPlaying; }
+
+/* ==================================================================== */
+/* W135-A6: THE PENDING SONG + THE CROSSFADE / NEW-SONG LAWS            */
+/* ==================================================================== */
+/* The stash: the FULL parsed song state (the events + the VAG decode
+ * cache + the layer-law inputs + the src identity). The parse-twice
+ * arm form: the armed bed is stashed out, the payload parsed into the
+ * globals, then swapped into the pending slot; the armed bed returns.
+ * ONE pending slot — the corpus law (a cutscene carries at most ONE
+ * target-track payload; the rows whose target IS the armed bed are the
+ * engine's own already-active no-op branch, bgm_utils.c:34-38, and
+ * need no payload). A second payload is the loud reject.            */
+typedef struct {
+    BgmPcm         cache[BGM_CACHE_MAX];
+    int            cacheCount;
+    BgmEvent      *events;
+    int            eventCount;
+    BgmEventVoice *voices;
+    int            voiceCount;
+    int            haveLoop;
+    double         loopStartTime, loopEndTime;
+    int            loopStartTick, loopEndTick;
+    char           loopCount[80];
+    char           kdt[24], vab[24], cmd[48];
+    int            task, division, tracks;
+    int            layerCh[16];
+    double         layerTarget[BGM_LAYER_SLOTS];
+    double         fadeSpeed;
+    int            haveLayerLaw;
+    /* the LIVE session state (the pending-parse round trip must not
+     * disturb the armed song's playback: clock/cursor/session/loops +
+     * the layer fade state travel with the song) */
+    int            playing;
+    double         clock, session;
+    int            cursor, loops;
+    double         layerVol[BGM_LAYER_SLOTS];
+    int             stopping;
+    double          stopVol, stopRate;
+} BgmSongStash;
+static BgmSongStash g_bgmPending;
+static int g_bgmHavePendingSlot = 0;
+
+static int g_bgmHavePending(void) { return g_bgmHavePendingSlot; }
+
+/* move the globals into a stash (the globals ZEROED, never freed — the
+ * next parse starts from a clean slate without touching the stashed
+ * ownership) */
+static void bgm_stash_save(BgmSongStash *s) {
+    memset(s, 0, sizeof(*s));
+    memcpy(s->cache, g_bgmCache, sizeof(s->cache));
+    s->cacheCount = g_bgmCacheCount;
+    s->events = g_bgmEvents;
+    s->eventCount = g_bgmEventCount;
+    s->voices = g_bgmEventVoices;
+    s->voiceCount = g_bgmEventVoiceCount;
+    s->haveLoop = g_bgmHaveLoop;
+    s->loopStartTime = g_bgmLoopStartTime;
+    s->loopEndTime = g_bgmLoopEndTime;
+    s->loopStartTick = g_bgmLoopStartTick;
+    s->loopEndTick = g_bgmLoopEndTick;
+    snprintf(s->loopCount, sizeof(s->loopCount), "%s", g_bgmLoopCount);
+    snprintf(s->kdt, sizeof(s->kdt), "%s", g_bgmKdt);
+    snprintf(s->vab, sizeof(s->vab), "%s", g_bgmVab);
+    snprintf(s->cmd, sizeof(s->cmd), "%s", g_bgmCmd);
+    s->task = g_bgmTask;
+    s->division = g_bgmDivision;
+    s->tracks = g_bgmTracks;
+    memcpy(s->layerCh, g_bgmLayerCh, sizeof(s->layerCh));
+    memcpy(s->layerTarget, g_bgmLayerTarget, sizeof(s->layerTarget));
+    s->fadeSpeed = g_bgmFadeSpeed;
+    s->haveLayerLaw = g_bgmHaveLayerLaw;
+    s->playing = g_bgmPlaying;
+    s->clock = g_bgmClock;
+    s->session = g_bgmSession;
+    s->cursor = g_bgmCursor;
+    s->loops = g_bgmLoops;
+    memcpy(s->layerVol, g_bgmLayerVol, sizeof(s->layerVol));
+    s->stopping = g_bgmStopping;
+    s->stopVol = g_bgmStopVol;
+    s->stopRate = g_bgmStopRate;
+    /* zero the globals WITHOUT freeing the moved ownership */
+    memset(g_bgmCache, 0, sizeof(g_bgmCache));
+    g_bgmCacheCount = 0;
+    g_bgmEvents = NULL;
+    g_bgmEventCount = 0;
+    g_bgmEventVoices = NULL;
+    g_bgmEventVoiceCount = 0;
+    g_bgmHaveLoop = 0;
+    g_bgmLoopStartTime = g_bgmLoopEndTime = -1.0;
+    g_bgmLoopStartTick = g_bgmLoopEndTick = -1;
+    g_bgmKdt[0] = g_bgmVab[0] = g_bgmCmd[0] = 0;
+    g_bgmLoopCount[0] = 0;
+    g_bgmTask = g_bgmDivision = g_bgmTracks = 0;
+    memset(g_bgmLayerCh, 0, sizeof(g_bgmLayerCh));
+    memset(g_bgmLayerTarget, 0, sizeof(g_bgmLayerTarget));
+    g_bgmFadeSpeed = 0.1;
+    g_bgmHaveLayerLaw = 0;
+    /* the playback state resets with the swap-out (the voices note-off;
+     * the session state travels WITH the stash — a stashed-out song
+     * resumes from its own clock/cursor on the restore) */
+    bgm_all_off();
+    g_bgmPlaying = 0;
+    g_bgmClock = 0.0;
+    g_bgmCursor = 0;
+    g_bgmLoops = 0;
+    g_bgmSession = 0.0;
+    memset(g_bgmLayerVol, 0, sizeof(g_bgmLayerVol));
+    g_bgmStopping = 0;
+    g_bgmStopRate = 3.0;
+    g_bgmCrossPending = 0;
+}
+
+/* free the CURRENT globals' ownership + move a stash in (the restored
+ * song: NOT playing — sh1_bgm_start() opens the fresh session) */
+static void bgm_stash_restore(const BgmSongStash *s) {
+    for (int i = 0; i < g_bgmCacheCount; i++) free(g_bgmCache[i].pcm);
+    free(g_bgmEvents);
+    free(g_bgmEventVoices);
+    g_bgmCacheCount = 0;
+    g_bgmEvents = NULL;
+    g_bgmEventVoices = NULL;
+    g_bgmEventCount = g_bgmEventVoiceCount = 0;
+    memcpy(g_bgmCache, s->cache, sizeof(g_bgmCache));
+    g_bgmCacheCount = s->cacheCount;
+    g_bgmEvents = s->events;
+    g_bgmEventCount = s->eventCount;
+    g_bgmEventVoices = s->voices;
+    g_bgmEventVoiceCount = s->voiceCount;
+    g_bgmHaveLoop = s->haveLoop;
+    g_bgmLoopStartTime = s->loopStartTime;
+    g_bgmLoopEndTime = s->loopEndTime;
+    g_bgmLoopStartTick = s->loopStartTick;
+    g_bgmLoopEndTick = s->loopEndTick;
+    snprintf(g_bgmLoopCount, sizeof(g_bgmLoopCount), "%s", s->loopCount);
+    snprintf(g_bgmKdt, sizeof(g_bgmKdt), "%s", s->kdt);
+    snprintf(g_bgmVab, sizeof(g_bgmVab), "%s", s->vab);
+    snprintf(g_bgmCmd, sizeof(g_bgmCmd), "%s", s->cmd);
+    g_bgmTask = s->task;
+    g_bgmDivision = s->division;
+    g_bgmTracks = s->tracks;
+    memcpy(g_bgmLayerCh, s->layerCh, sizeof(g_bgmLayerCh));
+    memcpy(g_bgmLayerTarget, s->layerTarget, sizeof(g_bgmLayerTarget));
+    g_bgmFadeSpeed = s->fadeSpeed;
+    g_bgmHaveLayerLaw = s->haveLayerLaw;
+    g_bgmPlaying = s->playing;
+    g_bgmClock = s->clock;
+    g_bgmSession = s->session;
+    g_bgmCursor = s->cursor;
+    g_bgmLoops = s->loops;
+    memcpy(g_bgmLayerVol, s->layerVol, sizeof(g_bgmLayerVol));
+    g_bgmStopping = s->stopping;
+    g_bgmStopVol = s->stopVol;
+    g_bgmStopRate = s->stopRate;
+    bgm_all_off();
+    g_bgmCrossPending = 0;
+}
+
+int sh1_bgm_pending_parse(const JValue *aud) {
+    if (g_bgmHavePendingSlot) {
+        fprintf(stderr, "[bgm] a SECOND crossfade payload for one "
+                "cutscene — the loud reject (the one-pending-slot law, "
+                "W135-A6; the corpus carries at most one per cutscene)\n");
+        return 0;
+    }
+    BgmSongStash keep;
+    bgm_stash_save(&keep);           /* the armed bed out */
+    int ok = sh1_bgm_parse(aud);     /* the payload in (the free is a
+                                      * no-op — the globals were zeroed) */
+    if (!ok) {
+        bgm_stash_restore(&keep);    /* the parse failed — the bed back */
+        return 0;
+    }
+    /* the payload -> the pending slot; the armed bed back in place */
+    BgmSongStash payload;
+    bgm_stash_save(&payload);
+    g_bgmPending = payload;
+    g_bgmHavePendingSlot = 1;
+    bgm_stash_restore(&keep);
+    printf("[bgm] the crossfade target staged: %s (the pending slot — "
+           "%d events, the EAGER arm-side parse)\n",
+           g_bgmPending.cmd, g_bgmPending.eventCount);
+    return 1;
+}
+
+int sh1_bgm_pending_is(const char *track) {
+    if (!g_bgmHavePendingSlot || !track || !track[0]) return 0;
+    return strcmp(g_bgmPending.cmd, track) == 0;
+}
+
+/* the SWAP: the current song's ownership freed, the pending moved in */
+static void bgm_pending_swap(void) {
+    for (int i = 0; i < g_bgmCacheCount; i++) free(g_bgmCache[i].pcm);
+    free(g_bgmEvents);
+    free(g_bgmEventVoices);
+    snprintf(g_bgmPrevCmd, sizeof(g_bgmPrevCmd), "%s", g_bgmCmd);
+    bgm_stash_restore(&g_bgmPending);
+    g_bgmHavePendingSlot = 0;
+}
+
+const char *sh1_bgm_track(void) { return g_bgmCmd; }
+
+void sh1_bgm_crossfade_begin(void) {
+    if (!g_bgmHavePendingSlot) return;
+    if (!g_bgmPlaying) {           /* nothing sounding: the switch is the
+                                      * end state — no fade to run */
+        bgm_pending_swap();
+        sh1_bgm_start();
+        return;
+    }
+    /* Bgm_CrossfadeToTrack's case 1 (bgm_utils.c:44-49): the mute
+     * request + SD_Call(23) — bgmFadeSpeed 2 on the 0..40 volumeBgm
+     * scale (sd_call.c:238-240), decremented per task tick in Sd_
+     * TaskPoolExecute (sd_call.c:1750): 2/40 * 30 Hz = 1.5/s on the
+     * 0..1 master — the fade law the tick runs to zero, then the
+     * pending song STARTS (the tick's completion branch). */
+    snprintf(g_bgmPrevCmd, sizeof(g_bgmPrevCmd), "%s", g_bgmCmd);
+    g_bgmStopVol = bgm_master_factor();
+    if (g_bgmStopVol <= 0.0) g_bgmStopVol = 1.0;
+    g_bgmStopRate = 1.5;
+    g_bgmStopping = 1;
+    g_bgmCrossPending = 1;
+    printf("[bgm] the crossfade fade engages: %s -> %s (the mute "
+           "request + SD_Call(23), bgm_utils.c:44-49; the 1.5/s master "
+           "ramp — the 0.67 s engine law)\n",
+           g_bgmPrevCmd, g_bgmPending.cmd);
+}
+
+void sh1_bgm_new_song_now(void) {
+    if (!g_bgmHavePendingSlot) return;
+    /* Bgm_NewSongPlay (bgm_utils.c:14-22): the IMMEDIATE Sd_BgmSet —
+     * no mute request, no fade; the port's W2-D law (the new song
+     * flushes any in-flight stop fade; the fresh session opens). */
+    snprintf(g_bgmPrevCmd, sizeof(g_bgmPrevCmd), "%s", g_bgmCmd);
+    bgm_pending_swap();
+    sh1_bgm_start();
+    printf("[bgm] the new song plays: %s -> %s (Bgm_NewSongPlay's "
+           "immediate Sd_BgmSet, bgm_utils.c:14-22)\n",
+           g_bgmPrevCmd, g_bgmCmd);
+}
 
 /* ==================================================================== */
 /* the mixer — the W110 SPU output stage: the SAME walk the bed's

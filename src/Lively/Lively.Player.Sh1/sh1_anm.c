@@ -65,6 +65,7 @@
 
 #include <strings.h>  /* strcasecmp (the map-table registry lookups) */
 #include <stdbool.h>   /* the HARRY_BASE_ANIM_INFOS table's true/false */
+#include "sh1_anm.h"   /* W134-A3: the runtime's public API face (signature-checked) */
 
 #define ANM_Q12_SHIFT 12
 #define ANM_Q12(x) ((int32_t)((x) * (float)(1 << ANM_Q12_SHIFT)))
@@ -77,6 +78,17 @@
 #define ANM_Q12_ANGLE_360 4096          /* Q12_ANGLE(360.0f) — anim.c:64 */
 #define ANM_DT_Q12 136   /* g_DeltaTime @ interval 2 (game_main.c:289-292:
                           * 526 hblanks * 1063 >> 12 = 136 per 30 Hz tick) */
+
+/* W135-A3: the WEAPON ANM region's keyframe extent in the unified space —
+ * FS_BUFFER_12 - FS_BUFFER_0 = 89012 = dataOffset + 568*keyframeDataSize
+ * (fs_queue.h:23 "Used for weapon anim" — the first row past HB_BASE.ANM's
+ * own 568 rows); the region ends at FS_BUFFER_4's map boundary 676
+ * (fs_queue.h:24) — 108 rows total. GameFs_WeaponInfoUpdate's
+ * Fs_QueueStartRead(FILE_ANIM_HB_WEP*_ANM, FS_BUFFER_12) sites:
+ * player_control.c:8427-8464. (sh1_anm_map_infos.h's SH1_ANM_WEAPON_KF_*
+ * twins state the same law at the generated table.) */
+#define ANM_WEP_KF_BASE 568
+#define ANM_WEP_KF_END 676
 
 /* HARRY_UPPER_BODY_BONE_MASK = BITMASK_RANGE(HarryBone_Root,
  * HarryBone_RightHand) = bits 0..10 (player.h:23); LOWER = bits 11..17
@@ -128,6 +140,20 @@ typedef struct {
     int32_t  mapKfBase;           /* the global kf where the block sits (676) */
     int32_t  mapKfCount;           /* usable kf = size / keyframeDataSize */
     char mapPath[512];
+    /* W135-A3: the headerless WEAPON ANM block (HB_WEP1..53.ANM) — the
+     * engine's FS_BUFFER_12 (fs_queue.h:23 "Used for weapon anim";
+     * GameFs_WeaponInfoUpdate reads the equipped weapon's file there,
+     * player_control.c:8427-8464) = global keyframe 568 in the unified
+     * space (FS_BUFFER_12 - FS_BUFFER_0 = 89012 = dataOffset + 568*
+     * keyframeDataSize — the first row past HB_BASE.ANM's own 568 rows;
+     * the region ends at FS_BUFFER_4's 676). No header, no bind poses —
+     * the BASE file's bone tables apply (one skeleton, three buffers:
+     * base + weapon + map). */
+    uint8_t *wepBuf;              /* NULL = no weapon equipped */
+    size_t   wepSize;
+    int32_t  wepKfBase;           /* 568 (the FS_BUFFER_12 boundary) */
+    int32_t  wepKfCount;           /* usable kf = size / keyframeDataSize */
+    char wepPath[512];
     char path[512];
 } Sh1Anm;
 
@@ -226,11 +252,16 @@ static void sh1_anm_free(Sh1Anm *a) {
     free(a->buf);
     a->buf = NULL;
     /* B2-F2: the map-ANM block is owned here too — the old form leaked
-     * the ~54 KB block per player chara at every free/shutdown */
+     * the ~54 KB block per player chara at every free/shutdown; the
+     * W135-A3 weapon block (FS_BUFFER_12) is the same owned class */
     free(a->mapBuf);
     a->mapBuf = NULL;
     a->mapKfBase = 0;
     a->mapKfCount = 0;
+    free(a->wepBuf);
+    a->wepBuf = NULL;
+    a->wepKfBase = 0;
+    a->wepKfCount = 0;
 }
 
 /* ==================================================================== */
@@ -317,10 +348,12 @@ static void anm_bones_init(const Sh1Anm *a, AnmBoneCoord *bc) {
 
 /* W96: the unified keyframe addressing — the engine's ONE keyframe space
  * (Anim_BonesUpdate: anmHdr + dataOffset + kfDataSize*kf, anim.c:94-96
- * — anmHdr is the base file; the map rows' kf 676+ live in the FS_BUFFER_4
- * map block instead). kf < keyframeCount -> the base file; kf >= mapKfBase
- * -> the map block (the base file's own kf 0-567 + the weapon ANM gap
- * 568-675 stay base-file-only, exactly the engine's own buffers). */
+ * — anmHdr is the base file; the weapon rows' kf 568+ live in the
+ * FS_BUFFER_12 weapon block and the map rows' kf 676+ in the FS_BUFFER_4
+ * map block instead). kf < keyframeCount -> the base file; 568..675 ->
+ * the weapon block (the FS_BUFFER_12 mirror, W135-A3); kf >= mapKfBase
+ * -> the map block (the base file's own kf 0-567 stays base-file-only,
+ * exactly the engine's own buffers). */
 static const uint8_t *anm_frame_data(const Sh1Anm *a, int32_t kf) {
     /* B2-F1: the kf is CLAMPED into the loaded blocks — the engine's
      * own arithmetic is unclamped (anim.c:94-97 `frame0Data = anmHdr +
@@ -330,9 +363,24 @@ static const uint8_t *anm_frame_data(const Sh1Anm *a, int32_t kf) {
      * exact-size heap would over-read ~71 KB on the PlayOnce end+1
      * sample of a map row ending at the block's last kf. The clamp is
      * the engine's own CLAMP discipline (dms.c:316) applied to the
-     * frame index; kfs in the unloaded weapon gap 568..675 clamp to the
-     * base file's last kf. */
+     * frame index; kfs in the UNLOADED weapon gap 568..675 (no weapon
+     * equipped — the engine's own uncopied FS_BUFFER_12 state) clamp to
+     * the base file's last kf. */
     if (kf < 0) kf = 0;
+    /* W135-A3: the weapon region — FS_BUFFER_12's 108-row extent
+     * (kf 568..675, fs_queue.h:23/:24; every weapon row's authored
+     * range lies inside its own file's rows, verified per weapon: the
+     * axe 568..635 = local 0..67 of the 68-row HB_WEP1.ANM, etc.).
+     * (sh1_anm_map_infos.h is included below the playback fn defs —
+     * its SH1_ANM_WEAPON_* twins state the same law at the table.) */
+    if (a->wepBuf && kf >= ANM_WEP_KF_BASE && kf < ANM_WEP_KF_END) {
+        if (kf < a->wepKfBase + a->wepKfCount)
+            return a->wepBuf +
+                (size_t)a->keyframeDataSize * (size_t)(kf - a->wepKfBase);
+        kf = a->wepKfBase + a->wepKfCount - 1;   /* the pad-slack read */
+        return a->wepBuf +
+            (size_t)a->keyframeDataSize * (size_t)(kf - a->wepKfBase);
+    }
     if (a->mapBuf && kf >= a->mapKfBase) {
         if (kf < a->mapKfBase + a->mapKfCount)
             return a->mapBuf +
@@ -582,10 +630,12 @@ static void anm_blend_ease_out(AnmModel *model, const Sh1Anm *anmHdr,
 
 static AnmInfo HARRY_BASE_ANIM_INFOS[156] = {   /* 56 base + 20 weapon-gap + 80 map slots */
     /* rows 0-56: the base table VERBATIM (player_control.c:206-264). The
-     * W96 map rows 76-109 (the func_8007E8C0 copy of the map tables) are
-     * appended at the table tail below; slots 57-75 stay zero-filled
-     * exactly like the engine's own uncopied gap (the weapon ANM rows
-     * 568-675 kf are a separate FS_BUFFER_12 block, not ported). */
+     * W96 map rows 76+ (the func_8007E8C0 copy of the map tables) are
+     * appended at the table tail below; slots 56-75 are RUNTIME-ARMED per
+     * equipped weapon (the W135-A3 GameFs_WeaponInfoUpdate copy law,
+     * player_control.c:8409-8412 — sh1_anm_weapon_table_arm) and stay
+     * zero-filled when no weapon is equipped, exactly the engine's own
+     * uncopied slots for a weaponless Harry. */
     { anm_blend_linear, ANIM_STATUS(HA_Still,                   false), 0, ANIM_STATUS(HA_Still,                   true),  ANM_Q12(10.0f), ANM_NO_VALUE, 0   },
     { anm_play_loop,    ANIM_STATUS(HA_Still,                   true),  0, ANM_NO_VALUE,                                      ANM_Q12(30.0f), ANM_NO_VALUE, 1   },
     { anm_blend_linear, ANIM_STATUS(HA_TransitionToStill,       false), 0, ANIM_STATUS(HA_TransitionToStill,       true),  ANM_Q12(10.0f), ANM_NO_VALUE, 0   },
@@ -642,12 +692,15 @@ static AnmInfo HARRY_BASE_ANIM_INFOS[156] = {   /* 56 base + 20 weapon-gap + 80 
     { anm_play_loop,    ANIM_STATUS(HA_Idle,                    true),  0, ANM_NO_VALUE,                                      ANM_Q12(10.0f), 503,         542 },
     { anm_blend_linear, ANIM_STATUS(HA_IdleExhausted,           false), 0, ANIM_STATUS(HA_IdleExhausted,           true),  ANM_Q12(5.0f),  ANM_NO_VALUE, 543 },
     { anm_play_loop,    ANIM_STATUS(HA_IdleExhausted,           true),  1, ANM_NO_VALUE,                                      ANM_Q12(30.0f), 543,         567 },
-    /* W96: slots 57-75 = the WEAPON-ANM rows' own table region
-     * (weapon_anim_data.c; the weapon ANMs are a separate FS_BUFFER_12
-     * block, statuses the gameplay weapon code drives) — NOT PORTED:
-     * zero rows (the 56-row base table's own old sentinel slot + these), exactly the engine's uncopied slots for a map that
-     * carries no weapon data (nothing valid indexes them; a PlayLoop
-     * stand-in would be INVENTED engine data). */
+    /* W96->W135-A3: slots 56-75 = the WEAPON rows' table region — the
+     * engine's GameFs_WeaponInfoUpdate copies the equipped weapon's 20
+     * HARRY_WEAPON_ANIM_INFOS rows here at every weapon change
+     * (player_control.c:8409-8412; weapon_anim_data.c — the generated
+     * MI_WEAPON_INFOS table). Zero rows = the engine's own uncopied
+     * state for a weaponless Harry (weaponAttack NO_VALUE, :8319-8321 —
+     * the early return leaves whatever the prior state held; nothing
+     * valid indexes them then; a PlayLoop stand-in would be INVENTED
+     * engine data). The W135-A3 arm: sh1_anm_weapon_table_arm(). */
     { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },
     { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },
     /* W113: rows 76+ are RUNTIME-ARMED per map — the engine's own law
@@ -701,6 +754,91 @@ static int sh1_anm_map_table_arm(const char *mapAnmFile) {
 static int s_mapTableArmedDefault = 0;
 static int sh1_anm_map_table_armed_default(void) { return s_mapTableArmedDefault; }
 static void sh1_anm_map_table_arm_default_set(void) { s_mapTableArmedDefault = 1; }
+
+/* ==================================================================== */
+/* W135-A3 — THE WEAPON REGION (statuses 56..75, kf 568..675)             */
+/*                                                                        */
+/* THE ENGINE LAW (GameFs_WeaponInfoUpdate, player_control.c:8306-8468):  */
+/* the equipped weapon's switch (:8317-8406) sets relAnimInfoIdx (the     */
+/* weapon's row offset in HARRY_WEAPON_ANIM_INFOS, weapon_anim_data.c:17- */
+/* 189 — the generated MI_WEAPON_INFOS) and the copy loop (:8409-8412)   */
+/* overwrites HARRY_BASE_ANIM_INFOS[56..75] with that weapon's 20 rows   */
+/* (the copy ALWAYS takes 20 rows — the shorter sets bleed into the next  */
+/* weapon's rows, the decomp's own note weapon_anim_data.c:12-14; only   */
+/* the weapon's OWN authored statuses 56..73 are ever driven).  The same  */
+/* switch's Fs_QueueStartRead(FILE_ANIM_HB_WEP*_ANM, FS_BUFFER_12) sites */
+/* (:8427-8464) read the weapon file's raw keyframes into the buffer at  */
+/* global kf 568 (fs_queue.h:23 "Used for weapon anim") — the SECOND ANM */
+/* source the engine keeps alive beside FS_BUFFER_4's map block; the     */
+/* region ends at FS_BUFFER_4's 676 (fs_queue.h:24), 108 rows total.     */
+/* NO CUTSCENE DRIVER FIRES THESE STATUSES (the A3 census: "none known,   */
+/* but gameplay attacks do" — the equip/attack events are gameplay       */
+/* input); the port's arming twin is the CLI --anm-weapon (the same      */
+/* 20-row copy + the same FS_BUFFER_12 assign the engine's equip runs).  */
+/* ==================================================================== */
+
+/* the registry lookup: accepts the AttackType enum name ("Handgun"/
+ * "AttackType_Handgun"), the HB_WEP file name ("HB_WEP4.ANM") or the
+ * bare stem ("HB_WEP4"). HB_WEP2 binds TWO attacks (Hammer rowOffset 10,
+ * SteelPipe 20 — player_control.c:8340-8357's shared case); a file-name
+ * lookup takes the FIRST registry row (Hammer — the engine's own case
+ * order, :8345 checks Hammer before SteelPipe). */
+static const AnmWeaponInfoTable *sh1_anm_weapon_find(const char *name,
+                                                    char *fileOut,
+                                                    size_t fileOutLen) {
+    if (!name || !name[0]) return NULL;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s", name);
+    /* the ".ANM" suffix is optional; "AttackType_" too */
+    size_t blen = strlen(buf);
+    if (blen > 4 && strcasecmp(buf + blen - 4, ".ANM") == 0) {
+        buf[blen - 4] = 0;
+        blen -= 4;
+    }
+    char atk[64];
+    snprintf(atk, sizeof(atk), "AttackType_%s", buf);
+    for (int t = 0;
+         t < (int)(sizeof(g_weaponAnimInfoTables) /
+                   sizeof(g_weaponAnimInfoTables[0])); t++) {
+        const AnmWeaponInfoTable *w = &g_weaponAnimInfoTables[t];
+        if (strcasecmp(w->attack, atk) == 0 ||
+            strcasecmp(w->file, buf) == 0) {
+            if (fileOut) snprintf(fileOut, fileOutLen, "%s", w->file);
+            return w;
+        }
+    }
+    return NULL;
+}
+
+/* the copy loop, player_control.c:8409-8412 VERBATIM:
+ *   for (i = 56; i < 76; i++)
+ *       HARRY_BASE_ANIM_INFOS[i] = HARRY_WEAPON_ANIM_INFOS[(i-56) + relAnimInfoIdx];
+ * One engine-side divergence, the decomp's OWN @bug (weapon_anim_data.c:15
+ * "AttackType_HyperBlaster will copy past the end of this array?"):
+ * HyperBlaster's rowOffset 132 + the 20-row copy reads rows 150/151,
+ * past the 150-row table end — the engine reads adjacent .data. The port
+ * stops at the table end (the two tail slots keep their prior rows) with
+ * one loud note — never an OOB read. */
+static int sh1_anm_weapon_table_arm(const AnmWeaponInfoTable *w) {
+    int copied = 0;
+    for (int i = 0; i < 20; i++) {
+        if (w->rowOffset + i >= SH1_ANM_WEAPON_ROWS_MAX) {
+            fprintf(stderr, "[anm-chara] weapon %s: the 20-row copy's row "
+                    "%d reads past HARRY_WEAPON_ANIM_INFOS' %d-row end (the "
+                    "engine's own @bug, weapon_anim_data.c:15 — the slot "
+                    "keeps its prior row)\n", w->attack,
+                    w->rowOffset + i, SH1_ANM_WEAPON_ROWS_MAX);
+            break;
+        }
+        HARRY_BASE_ANIM_INFOS[56 + i] = w->rows[i];
+        copied++;
+    }
+    if (getenv("FOGPOC_ANM_TRACE"))
+        fprintf(stderr, "[anm-trace] weapon table %s (%s) armed: %d rows "
+                "at slots 56..%d\n", w->file, w->attack, copied,
+                55 + copied);
+    return copied;
+}
 
 /* ---- W118-P1a: the NPC charas' OWN s_AnimInfo tables --------------------
  * The engine resolves an NPC's anim the same way the player's resolves:
@@ -898,6 +1036,68 @@ static void anm_player_two_pass(const Sh1Anm *a, AnmBoneCoord *bc,
 }
 
 /* ==================================================================== */
+/* W134-A3 — THE ALIAS ANM SETS + ROWS (RC-1/RC-2)                        */
+/*                                                                        */
+/* THE ENGINE LAW (PoC/docs/cutscene_map/A3_anm_chara.md, sections 2/6/7):*/
+/* EndingCybil/EndingDahlia/EndingKaufmann/Incubator are their OWN         */
+/* e_CharaId rows in CHARA_FILE_INFOS with their OWN animFileIdx           */
+/* (FILE_ANIM_SBL2/DA2/KAU2_ANM — chara_file_infos.c:35/:39/:47; and     */
+/* Incubator's animFileIdx IS the primary's MAR.ANM, :44 — the           */
+/* anmIn=="anm" sharer class) while sharing the host's modelFileIdx        */
+/* (SIBYL.ILM :34/:35, DARIA.ILM :38/:39, KAU.ILM :46/:47, MAR.ILM        */
+/* :31/:44). The fold emits exactly that as ONE <ILM-stem>.glb whose       */
+/* extras.chara.charaIds.rows[] carry the rows and whose                  */
+/* extras.chara.aliasAnms[] carry the rows' OWN ANM bytes (the anmRaw of    */
+/* SBL2/DA2/KAU2 — and the factory's four *_LAST runtimeOverride files     */
+/* land there too; treated uniformly here as alias sets).                 */
+/*                                                                        */
+/* THE MODEL (Q-1's contract, A3 §8.1: "stage the alias rows as their own    */
+/* AnmChara (anmRaw from aliasAnms) + apply the finale swap at the         */
+/* driver's Chara_Load step"):                                            */
+/*  - an ALIAS SET = one aliasAnms entry: its chara name + its file + its   */
+/*    OWN Sh1Anm parse (the SAME parse the primary's anmRaw takes — the    */
+/*    RC-2 decode law). A set carries NO anim-info table of its own:      */
+/*    A3's Q-2 — "the LAST files bind the same CYBIL/KAUFMANN tables ...  */
+/*    an implementation only needs the raw ANM swap, not new tables".     */
+/*  - an ALIAS ROW = one identity (a non-primary charaIds row): the name,   */
+/*    the STATIC set (the row's own animFileIdx — the SBL2 set for          */
+/*    EndingCybil; the primary parse for the anmIn=="anm" sharers like     */
+/*    Incubator) + the anim-info table by the NAME-KEYED lookup into       */
+/*    ANM_CHARA_NPC_INFOS (EndingCybil 63 / EndingDahlia 45 /              */
+/*    EndingKaufmann 34 rows — already registered in                        */
+/*    src/sh1_anm_npc_infos.h).                                            */
+/*  - the CURRENT SET pointer: per-instance anmSet — the engine reads      */
+/*    CHARA_FILE_INFOS[charaId].animFileIdx through every load            */
+/*    (fs_queue.c:102-112 -> Fs_CharaAnimDataAlloc, chara_anim.c:164);     */
+/*    the runtime rewrite (func_800E94C0, map7_s03_3.c:8106-8117) swaps    */
+/*    the resolved file to the *_LAST set and func_800E94F4 (:8122-8140)    */
+/*    restores the static rows.                                            */
+/* ==================================================================== */
+#define ANM_MAX_ALIAS_SETS 8
+typedef struct {
+    char     chara[32];        /* the entry's own charaId-row name */
+    int      charaId;
+    char     file[24];          /* "SBL2.ANM" / "SBL_LAST.ANM" ... */
+    Sh1Anm   anm;               /* its OWN parse (RC-2's decode law) */
+    int      runtimeOverride;  /* the factory's *_LAST landing marker */
+} AnmAliasSet;
+typedef struct {
+    char     name[32];          /* the charaId row's name ("EndingCybil") */
+    int      charaId;
+    char     animFile[24];      /* the row's STATIC animFileIdx file */
+    int      defSet;           /* the row's static set: -1 = the host
+                                * primary parse (the anmIn=="anm"
+                                * class); k = aliasSets[k] */
+    int      curSet;           /* the CURRENTLY resolved set (the
+                                * CHARA_FILE_INFOS[.animFileIdx] cell —
+                                * swap rewrites it, restore resets) */
+    int      noAnm;            /* anmMissing: the row's own ANIM file is
+                                * not staged under the rip (the loud skip) */
+    const AnmInfo *infos;      /* the name-keyed anim-info table */
+    int      infoCount;
+} AnmAliasRow;
+
+/* ==================================================================== */
 /* the chara: the GLB skin binding + the per-instance ANM state           */
 /* ==================================================================== */
 typedef struct {
@@ -947,10 +1147,12 @@ typedef struct {
      * W110-C dual raw+parsed law — the base ANMs' anmRaw precedent:
      * a float32 quaternion round-trip can NOT re-quantize the int8
      * blocks bit-exactly, the raw block is the decode law). */
-    char     mapClipStem[56][24];
-    uint8_t  mapClipPB[56][78];
-    int      mapClipCount[56];
-    int      mapClipN;
+    char     mapClipStem[72][24];
+    uint8_t  mapClipPB[72][78];
+    int      mapClipCount[72];
+    int      mapClipN;   /* W135-A3: 46 map/registry stems + the 10 HB_WEP
+                           * weapon stems (Hammer+SteelPipe share HB_WEP2's
+                           * roster row) — the cap 56 -> 72 */
     /* W118-P1a: the chara's OWN s_AnimInfo table (the NPC twin of the
      * player's HARRY_BASE_ANIM_INFOS) — the driver's NPC SetState rows
      * (sh1_dms.c's k_dmsNpcSetStateFiles) write the instance's
@@ -959,8 +1161,24 @@ typedef struct {
      * PlayLoop range stands (the table-less NPC class). */
     const AnmInfo *npcAnimInfos;
     int            npcAnimCount;
+    /* W134-A3 (RC-1/RC-2): the GLB's OWN folded alias rows + sets — the
+     * AnmAliasSet/AnmAliasRow block comment above (the staging happens
+     * at the skin parse: every extras.chara.aliasAnms entry decodes into
+     * its own Sh1Anm, the charaIds rows stage as their own identities). */
+    AnmAliasSet aliasSets[ANM_MAX_ALIAS_SETS];
+    int         aliasSetCount;
+    AnmAliasRow aliasRows[ANM_MAX_ALIAS_SETS];
+    int         aliasRowCount;
+    int         curSet;         /* the PRIMARY row's current set (-1 = its
+                                * own parse) — the same animFileIdx cell
+                                * the alias rows carry */
     /* the dump row name */
     char     dumpName[32];
+    /* W130: the STAGED GLB path this registry entry was loaded from —
+     * sh1_anm_npc_rebind's slice-load source (the re-bind merges the TO
+     * chara's own staged GLB; the pre-W130 form probed the chara NAME as
+     * a path, which is no file — the re-bind could never fire). */
+    char     glbPath[512];
 } AnmChara;
 
 typedef struct {
@@ -984,6 +1202,18 @@ typedef struct {
     int32_t   worldT[ANM_MAX_BONES][3];   /* Q8 meters, engine frame */
     int32_t   worldR[ANM_MAX_BONES][9];   /* Q12, engine frame */
     int       worldCount;
+    /* W134-A3: the instance's identity row + its CURRENT ANM set.
+     * idRow: -1 = the host's primary row (the GLB's own extras.chara
+     * name); k = c->aliasRows[k] (an Ending-asterisk/Incubator identity).
+     * anmSet: the instance's "current ANM set" — the CHARA_FILE_INFOS
+     * [charaId].animFileIdx indirection the engine's load chain bakes
+     * into the anim-data slot (Fs_CharaAnimDataAlloc ->
+     * Fs_CharaAnimDataUpdate, chara_anim.c:190-229): -1 = the host's
+     * primary parse, k = c->aliasSets[k]. The finale's runtime swap
+     * (func_800E94C0) re-points it; restore (func_800E94F4) returns it
+     * to the row's static set. */
+    int       idRow;
+    int       anmSet;
     /* the render target: this instance's merged vertex slice (the last
      * scene_merge realloc rule: recorded AFTER the final merge) */
     float   *sceneVerts;        /* the Scene.verts pointer (8 floats/v) */
@@ -996,6 +1226,403 @@ static int          g_anmCharaCount = 0;
 static AnmCharaInst g_anmInsts[ANM_MAX_INSTANCES];
 static int          g_anmInstCount = 0;
 static FILE        *g_anmDump = NULL;
+
+/* ==================================================================== */
+/* W134-A3 (RC-2): THE ALIAS STAGING + THE NAME-KEYED RESOLUTION           */
+/* ==================================================================== */
+
+/* the alias staging — the skin parse's tail (every extras.chara.aliasAnms
+ * entry decodes into its own Sh1Anm — the SAME parse the primary's
+ * anmRaw takes — and the charaIds rows stage as their own identities).
+ * THE GLB-FIRST LAW: only the GLB's OWN payloads are read here (no disk
+ * reads anywhere on this path); a missing/malformed entry is the loud
+ * skip, never a crash (the reject-not-crash law). */
+static void sh1_anm_alias_stage(AnmChara *c, const JValue *chInfo,
+                                const char *path) {
+    /* (1) THE SETS: one per aliasAnms entry — SBL2/DA2/KAU2 today, the
+     * factory's four *_LAST runtimeOverride landings when they arrive
+     * (treated uniformly: a set is a set). A set carries its OWN parse
+     * and NO anim-info table (A3 Q-2: "an implementation only needs the
+     * raw ANM swap, not new tables"). */
+    const JValue *sets = jarr(chInfo, "aliasAnms");
+    int nSets = jcount(sets);
+    for (int si = 0; si < nSets; si++) {
+        const JValue *ent = jat(sets, si);
+        const char *chara = jstr(ent, "chara", "");
+        const char *file  = jstr(ent, "file", "");
+        const char *b64   = jstr(ent, "anmRaw", NULL);
+        if (!b64 || !b64[0])
+            b64 = jstr(ent, "bytes", NULL);   /* the mapAnims key idiom */
+        if (!chara[0] || !file[0] || !b64 || !b64[0]) {
+            fprintf(stderr, "[anm-chara] %s: aliasAnms entry %d carries no "
+                    "chara/file/anmRaw payload — skipped\n", path, si);
+            continue;
+        }
+        if (c->aliasSetCount >= ANM_MAX_ALIAS_SETS) {
+            fprintf(stderr, "[anm-chara] %s: the alias-set roster is full "
+                    "(%d) — '%s' (%s) dropped\n", path, ANM_MAX_ALIAS_SETS,
+                    chara, file);
+            continue;
+        }
+        int need = (int)(strlen(b64) * 3 / 4) + 4;
+        uint8_t *raw = (uint8_t *)malloc((size_t)need);
+        if (!raw) continue;
+        int nb = sh_b64_decode(b64, raw, need);
+        if (nb <= 0) { free(raw); continue; }
+        AnmAliasSet *set = &c->aliasSets[c->aliasSetCount];
+        memset(set, 0, sizeof(*set));
+        char label[300];
+        snprintf(label, sizeof(label), "%s (extras.chara.aliasAnms[%s])",
+                 path, file);
+        if (!sh1_anm_load_buf(&set->anm, raw, (size_t)nb, label)) {
+            /* the parse's own loud reject freed the buffer — the entry
+             * is skipped, the chara's primary parse stands */
+            continue;
+        }
+        /* the skin-compat gate: the ANM's own boneCount drives the
+         * engine's bone loop (anim.c:85) against the SAME boneCoords
+         * array the host's skin binds — a mismatched skeleton is refused
+         * (reject-not-crash), not played */
+        if (set->anm.boneCount != c->boneCount) {
+            fprintf(stderr, "[anm-chara] %s: alias set '%s' (%s) boneCount "
+                    "%d != the skin's %d joints — the set is refused "
+                    "(reject-not-crash)\n", path, chara, file,
+                    set->anm.boneCount, c->boneCount);
+            sh1_anm_free(&set->anm);
+            continue;
+        }
+        snprintf(set->chara, sizeof(set->chara), "%s", chara);
+        set->charaId = jint(ent, "charaId", 0);
+        snprintf(set->file, sizeof(set->file), "%s", file);
+        set->runtimeOverride = jintb(ent, "runtimeOverride", 0) ||
+                               jintb(ent, "override", 0);
+        c->aliasSetCount++;
+        printf("[anm-chara] %s: alias set '%s' (%s) decoded — its own "
+               "parse (%d kf, %d bones)%s\n", path, chara, file,
+               set->anm.keyframeCount, set->anm.boneCount,
+               set->runtimeOverride ? " [runtimeOverride]" : "");
+    }
+
+    /* (2) THE ROWS: the charaIds metadata's non-primary rows (the
+     * Ending-name/Incubator identities), each with its STATIC set (its own
+     * animFileIdx — the SBL2 set for EndingCybil; the primary's own
+     * parse for the anmIn=="anm" sharers, the MAR.ANM class) + its
+     * anim-info table by the NAME-KEYED lookup (EndingCybil's own 63
+     * rows / EndingDahlia 45 / EndingKaufmann 34 — the generated
+     * src/sh1_anm_npc_infos.h registry). */
+    const JValue *rows = jarr(jget(chInfo, "charaIds"), "rows");
+    int nRows = jcount(rows);
+    for (int ri = 0; ri < nRows; ri++) {
+        const JValue *r = jat(rows, ri);
+        if (jintb(r, "primary", 0)) continue;   /* the host's own row */
+        if (jintb(r, "runtimeOverride", 0) || jintb(r, "override", 0)) {
+            /* the factory's override LANDING descriptor: the static row
+             * for the name is another row here (or already staged); the
+             * BYTES ride aliasAnms (the set above) — never a second row */
+            continue;
+        }
+        const char *name = jstr(r, "name", "");
+        if (!name[0]) continue;
+        int dup = 0;
+        for (int k = 0; k < c->aliasRowCount && !dup; k++)
+            if (!strcmp(c->aliasRows[k].name, name)) dup = 1;
+        if (dup) continue;
+        if (c->aliasRowCount >= ANM_MAX_ALIAS_SETS) {
+            fprintf(stderr, "[anm-chara] %s: the alias-row registry is full "
+                    "(%d) — '%s' dropped\n", path, ANM_MAX_ALIAS_SETS, name);
+            continue;
+        }
+        const char *animFile = jstr(r, "animFile", "");
+        const char *anmIn    = jstr(r, "anmIn", "");
+        int anmMissing       = jintb(r, "anmMissing", 0);
+        /* the row's STATIC set: the aliasAnms set with (chara == name &&
+         * file == animFile) — a non-override set first (an override set
+         * never becomes a row's static default) */
+        int def = -1;
+        for (int k = 0; k < c->aliasSetCount && def < 0; k++)
+            if (!strcmp(c->aliasSets[k].chara, name) &&
+                !strcmp(c->aliasSets[k].file, animFile) &&
+                !c->aliasSets[k].runtimeOverride)
+                def = k;
+        if (def < 0)
+            for (int k = 0; k < c->aliasSetCount && def < 0; k++)
+                if (!strcmp(c->aliasSets[k].chara, name) &&
+                    !strcmp(c->aliasSets[k].file, animFile))
+                    def = k;
+        /* the row's own-parse note (the anmIn=="anm" sharer class: the
+         * row's animFileIdx IS the primary's own ANM file — DUMMY.ANM
+         * for DummyDoctor, chara_file_infos.c:27; MAR.ANM for
+         * Incubator, :44 — the primary parse serves, def stays -1) */
+        const char *note;
+        if (def >= 0)
+            note = "its own alias parse";
+        else if (anmMissing)
+            note = "NO own ANM staged (the loud skip)";
+        else if (anmIn[0] && strcmp(anmIn, "anm") == 0)
+            note = "the primary's own parse (the anmIn==\"anm\" sharer)";
+        else
+            note = "no own alias set decoded — the primary's parse serves";
+        AnmAliasRow *row = &c->aliasRows[c->aliasRowCount];
+        memset(row, 0, sizeof(*row));
+        snprintf(row->name, sizeof(row->name), "%s", name);
+        row->charaId = jint(r, "charaId", 0);
+        snprintf(row->animFile, sizeof(row->animFile), "%s", animFile);
+        row->defSet = def;
+        row->curSet = def;
+        row->noAnm  = anmMissing;
+        int cnt = 0;
+        row->infos = sh1_anm_npc_table(name, &cnt);
+        row->infoCount = cnt;
+        c->aliasRowCount++;
+        printf("[anm-chara] %s: alias row '%s' (charaId %d) staged — "
+               "anmFile %s, %s (%d statuses)%s\n", path, name,
+               row->charaId, animFile, note, row->infoCount,
+               row->noAnm ? " — the row cannot animate" : "");
+    }
+
+    /* (3) the defensive synthesis: an aliasAnms entry whose chara name
+     * has NO row and is NOT the host's own primary name stages a row of
+     * its own (a GLB carrying aliasAnms without the charaIds metadata).
+     * An override-marked set never synthesizes a row (its static row is
+     * another row's business — the factory's landing contract). */
+    for (int k = 0; k < c->aliasSetCount; k++) {
+        const char *nm = c->aliasSets[k].chara;
+        if (!nm[0] || !strcmp(nm, c->name)) continue;
+        if (c->aliasSets[k].runtimeOverride) continue;
+        int have = 0;
+        for (int rr = 0; rr < c->aliasRowCount && !have; rr++)
+            if (!strcmp(c->aliasRows[rr].name, nm)) have = 1;
+        if (have) continue;
+        if (c->aliasRowCount >= ANM_MAX_ALIAS_SETS) {
+            fprintf(stderr, "[anm-chara] %s: the alias-row registry is full "
+                    "(%d) — '%s' dropped\n", path, ANM_MAX_ALIAS_SETS, nm);
+            continue;
+        }
+        AnmAliasRow *row = &c->aliasRows[c->aliasRowCount];
+        memset(row, 0, sizeof(*row));
+        snprintf(row->name, sizeof(row->name), "%s", nm);
+        row->charaId = c->aliasSets[k].charaId;
+        snprintf(row->animFile, sizeof(row->animFile), "%s",
+                 c->aliasSets[k].file);
+        row->defSet = k;
+        row->curSet = k;
+        int cnt = 0;
+        row->infos = sh1_anm_npc_table(nm, &cnt);
+        row->infoCount = cnt;
+        c->aliasRowCount++;
+        printf("[anm-chara] %s: alias row '%s' (charaId %d) staged from the "
+               "aliasAnms payload alone — anmFile %s (%d statuses)\n",
+               path, nm, row->charaId, row->animFile, row->infoCount);
+    }
+}
+
+/* the file-stem compare ("SBL_LAST" == "SBL_LAST.ANM", case-insensitive) */
+static int anm_file_stem_eq(const char *file, const char *stem) {
+    if (!file || !stem) return 0;
+    size_t L = strlen(file);
+    if (L >= 4 && strcasecmp(file + L - 4, ".ANM") == 0) L -= 4;
+    return strlen(stem) == L && strncasecmp(file, stem, L) == 0;
+}
+
+/* the row helpers — row -1 is the host's PRIMARY row (the GLB's own
+ * extras.chara name); k >= 0 is c->aliasRows[k] */
+static const Sh1Anm *sh1_anm_set_anm(const AnmChara *c, int set) {
+    if (set >= 0 && set < c->aliasSetCount) return &c->aliasSets[set].anm;
+    return &c->anm;
+}
+static int sh1_anm_row_cur_set(const AnmChara *c, int row) {
+    if (row >= 0 && row < c->aliasRowCount) return c->aliasRows[row].curSet;
+    return c->curSet;
+}
+static const char *sh1_anm_row_static_file(const AnmChara *c, int row) {
+    if (row >= 0 && row < c->aliasRowCount) return c->aliasRows[row].animFile;
+    return c->anmFile;   /* the host's own CHARA_FILE_INFOS animFile */
+}
+static const char *sh1_anm_row_name(const AnmChara *c, int row) {
+    if (row >= 0 && row < c->aliasRowCount) return c->aliasRows[row].name;
+    return c->name;
+}
+static int sh1_anm_row_chara_id(const AnmChara *c, int row) {
+    if (row >= 0 && row < c->aliasRowCount) return c->aliasRows[row].charaId;
+    return c->charaId;
+}
+/* the row's CURRENTLY-resolved ANM file — the CHARA_FILE_INFOS[charaId]
+ * .animFileIdx read (fs_queue.c:102-112) the engine's load chain walks */
+static const char *sh1_anm_row_cur_file(const AnmChara *c, int row) {
+    int cs = sh1_anm_row_cur_set(c, row);
+    if (cs >= 0 && cs < c->aliasSetCount) return c->aliasSets[cs].file;
+    return sh1_anm_row_static_file(c, row);
+}
+
+/* the name -> (host, row) resolution: the host's primary name, or one of
+ * its alias rows' names (EndingCybil/EndingDahlia/EndingKaufmann/
+ * Incubator...). rowOut -1 = the primary row. */
+static AnmChara *sh1_anm_chara_find(const char *name, int *rowOut) {
+    if (rowOut) *rowOut = -1;
+    if (!name || !name[0]) return NULL;
+    for (int i = 0; i < g_anmCharaCount; i++) {
+        AnmChara *c = &g_anmCharas[i];
+        if (c->name[0] && strcmp(c->name, name) == 0) return c;
+        for (int k = 0; k < c->aliasRowCount; k++)
+            if (strcmp(c->aliasRows[k].name, name) == 0) {
+                if (rowOut) *rowOut = k;
+                return c;
+            }
+    }
+    return NULL;
+}
+
+/* the (charaName, anmStem) alias-set resolution — the engine's
+ * animFileIdx indirection: the stem names the FILE, the chara the row.
+ * The exact pair on the row's own host first, then the stem on the row's
+ * host (a runtimeOverride landing may carry the host's own primary name
+ * — BAR_LAST on the BAR host), then the exact pair on any host, then
+ * the stem on any host. Returns 1 + hostOut/setOut, else 0. */
+static int sh1_anm_alias_set_find(const char *charaName, const char *anmStem,
+                                  AnmChara *rowHost, AnmChara **hostOut,
+                                  int *setOut) {
+    if (hostOut) *hostOut = NULL;
+    if (setOut) *setOut = -1;
+    if (!charaName || !charaName[0] || !anmStem || !anmStem[0]) return 0;
+    char stem[32];
+    snprintf(stem, sizeof(stem), "%s", anmStem);
+    size_t L = strlen(stem);
+    if (L >= 4 && strcasecmp(stem + L - 4, ".ANM") == 0) stem[L - 4] = 0;
+    if (!stem[0]) return 0;
+    if (rowHost) {
+        for (int k = 0; k < rowHost->aliasSetCount; k++)
+            if (anm_file_stem_eq(rowHost->aliasSets[k].file, stem) &&
+                strcmp(rowHost->aliasSets[k].chara, charaName) == 0) {
+                *hostOut = rowHost; *setOut = k; return 1;
+            }
+        for (int k = 0; k < rowHost->aliasSetCount; k++)
+            if (anm_file_stem_eq(rowHost->aliasSets[k].file, stem)) {
+                *hostOut = rowHost; *setOut = k; return 1;
+            }
+    }
+    for (int i = 0; i < g_anmCharaCount; i++) {
+        AnmChara *c = &g_anmCharas[i];
+        for (int k = 0; k < c->aliasSetCount; k++)
+            if (anm_file_stem_eq(c->aliasSets[k].file, stem) &&
+                strcmp(c->aliasSets[k].chara, charaName) == 0) {
+                *hostOut = c; *setOut = k; return 1;
+            }
+    }
+    for (int i = 0; i < g_anmCharaCount; i++) {
+        AnmChara *c = &g_anmCharas[i];
+        for (int k = 0; k < c->aliasSetCount; k++)
+            if (anm_file_stem_eq(c->aliasSets[k].file, stem)) {
+                *hostOut = c; *setOut = k; return 1;
+            }
+    }
+    return 0;
+}
+
+/* W134-A3 RC-2: the alias-staging query — 1 when the (charaName, anmStem)
+ * alias set is staged (its own parse decoded at the skin parse). */
+int sh1_anm_chara_alias_staged(const char *charaName, const char *anmStem) {
+    AnmChara *host = NULL; int setIdx = -1;
+    return sh1_anm_alias_set_find(charaName, anmStem, NULL, &host, &setIdx);
+}
+
+/* W134-A3 RC-1: the row's CURRENTLY-resolved ANM file (the animFileIdx
+ * read) — NULL when no staged chara/row carries that name. */
+const char *sh1_anm_chara_anim_file_current(const char *charaName) {
+    int row = -1;
+    AnmChara *host = sh1_anm_chara_find(charaName, &row);
+    if (!host) return NULL;
+    return sh1_anm_row_cur_file(host, row);
+}
+
+/* W134-A3 RC-1 — THE FINALE'S RUNTIME animFileIdx SWAP (func_800E94C0,
+ * map7_s03_3.c:8106-8117: CHARA_FILE_INFOS[Chara_EndingCybil] =
+ * FILE_ANIM_SBL_LAST_ANM, [Chara_BloodyIncubator] = BAR_LAST,
+ * [Chara_EndingKaufmann] = KAU_LAST, [Chara_Incubator] = MAR_LAST —
+ * the four-row rewrite the Fs_CharaAnimDataAlloc chain then reads). The
+ * row's cell is rewritten AND every live instance of that row is
+ * re-pointed (its "current ANM set" — the mission's per-instance
+ * indirection: the SUBSEQUENT SetState decodes from the named file's
+ * keyframes), each re-taking the new file's bind pose (Anim_BonesInit at
+ * the load, chara_anim.c:226). */
+int sh1_anm_chara_anim_file_swap(const char *charaName, const char *anmStem) {
+    if (!charaName || !charaName[0] || !anmStem || !anmStem[0]) {
+        fprintf(stderr, "[anm-chara] anim file swap: no chara/stem given — "
+                "refused\n");
+        return 0;
+    }
+    int row = -1;
+    AnmChara *host = sh1_anm_chara_find(charaName, &row);
+    if (!host) {
+        fprintf(stderr, "[anm-chara] anim file swap for '%s': no staged "
+                "chara row — refused (func_800E94C0's target row is not "
+                "staged)\n", charaName);
+        return 0;
+    }
+    AnmChara *setHost = NULL; int setIdx = -1;
+    if (!sh1_anm_alias_set_find(charaName, anmStem, host, &setHost, &setIdx)) {
+        fprintf(stderr, "[anm-chara] anim file swap for '%s' -> '%s': no "
+                "staged alias set (the aliasAnms payload carries none) — "
+                "refused (reject-not-crash)\n", charaName, anmStem);
+        return 0;
+    }
+    char oldFile[64];
+    snprintf(oldFile, sizeof(oldFile), "%s", sh1_anm_row_cur_file(host, row));
+    /* the cell rewrite (the CHARA_FILE_INFOS[...].animFileIdx law) */
+    if (row >= 0) host->aliasRows[row].curSet = setIdx;
+    else          host->curSet = setIdx;
+    /* the live instances: the "current ANM set" re-point + the new file's
+     * own bind pose (Anim_BonesInit rides every Fs_CharaAnimDataUpdate,
+     * chara_anim.c:226) */
+    int n = 0;
+    for (int k = 0; k < g_anmInstCount; k++) {
+        AnmCharaInst *inst = &g_anmInsts[k];
+        if (!inst->c || inst->c != host || inst->idRow != row) continue;
+        inst->anmSet = setIdx;
+        anm_bones_init(sh1_anm_set_anm(setHost, setIdx), inst->bones);
+        n++;
+    }
+    printf("[anm-chara] %s: animFileIdx %s -> %s (func_800E94C0, "
+           "map7_s03_3.c:8106-8117 — the set's own keyframes, %d kf; "
+           "%d instance%s re-pointed)%s\n", charaName, oldFile,
+           setHost->aliasSets[setIdx].file,
+           setHost->aliasSets[setIdx].anm.keyframeCount, n,
+           n == 1 ? "" : "s",
+           setHost != host ? " [the set rides another host's GLB]" : "");
+    return 1;
+}
+
+/* W134-A3 RC-1 — THE RESTORE (func_800E94F4, map7_s03_3.c:8122-8140: the
+ * four rows return to their static animFileIdx files in one call). The
+ * port's synchronous form also re-points the live instances back (the
+ * engine's own FS queue loads inside the 94C0..94F4 window and the
+ * loaded slot KEEPS the LAST bytes past a restore — a driver wanting
+ * that slot persistence wires the swap AFTER its Chara_Load-step rebind
+ * instead; documented in src/sh1_anm.h). */
+void sh1_anm_chara_anim_file_restore(void) {
+    int rowsReturned = 0, instsRepointed = 0;
+    for (int i = 0; i < g_anmCharaCount; i++) {
+        AnmChara *c = &g_anmCharas[i];
+        if (c->curSet != -1) rowsReturned++;
+        c->curSet = -1;
+        for (int k = 0; k < c->aliasRowCount; k++) {
+            if (c->aliasRows[k].curSet != c->aliasRows[k].defSet)
+                rowsReturned++;
+            c->aliasRows[k].curSet = c->aliasRows[k].defSet;
+        }
+    }
+    if (!rowsReturned) return;   /* nothing was swapped — a silent no-op */
+    for (int k = 0; k < g_anmInstCount; k++) {
+        AnmCharaInst *inst = &g_anmInsts[k];
+        if (!inst->c) continue;
+        int def = sh1_anm_row_cur_set(inst->c, inst->idRow);
+        if (inst->anmSet != def) { inst->anmSet = def; instsRepointed++; }
+    }
+    printf("[anm-chara] animFileIdx restored: %d row%s back to their static "
+           "files, %d instance%s re-pointed (func_800E94F4, "
+           "map7_s03_3.c:8122-8140)\n", rowsReturned,
+           rowsReturned == 1 ? "" : "s", instsRepointed,
+           instsRepointed == 1 ? "" : "s");
+}
 
 /* the drivers' own 4-char DMS names (Dms_CharacterTransformGet callers,
  * map0_s00_2.c:229 "HERO" etc.) -> the CHARA_FILE_INFOS chara names
@@ -1052,6 +1679,29 @@ static const struct { const char *dms; const char *chara; } ANM_DMS_NAMES[] = {
                                  * g_WorldObject_SFlauros) */
     { "BIRD", "AirScreamer" }, /* the town flybys (map0_s01_events.c:751) */
     { "CAT",  "Cat" },          /* map1_s01.c:1013 */
+    /* W135-A5: THE map7_s03 FINALE'S OWN DMS TRACKS — the LAST* family's
+     * rosters (LAST12/LAST3/LAST4/LAST5/ENDA*: SIBYL, DARIA, ARSIA, KAU,
+     * MAR, BAR, LITL, BOS — the driver_semantics dmsReads census, every
+     * one the shared Map_CutsceneObjectsUpdate tail reads, map7_s03_3.c:
+     * 5187-5226).  The four names below had NO row: the MAR track is THE
+     * GOD's TRS source (NPC4 — the slot func_800E9444(Chara_Incubator,
+     * &NPC_CHARA(4)) seeds at map7_s03_3.c:6007, driven by the "MAR"
+     * Dms_CharacterTransformGet at :5213 once g_Cutscene_UpdateMar turns
+     * on at case 25, :6057) — without the row the roster's MAR entry
+     * bound NOTHING (the actor renders as the memset-zero black speck,
+     * the W112-B class) and the god-birth's slot spawn had no live
+     * instance to take the row.  The chara side of each row is the HOST
+     * stem's e_CharaId-first primary (the W118 naming law: MAR.ILM ->
+     * "MonsterIncubator", chara_file_infos.c:31; BAR.ILM -> "BloodyIn-
+     * cubator", :45; LITL.ILM -> "LittleIncubus", :49; BOS.ILM ->
+     * "Incubus", :30) — the alias-row identity (Incubator...) is the
+     * walk's own row-keyed rebind's business (sh1_anm_chara_slot_spawn),
+     * the DMS pairing keeps the host primary (sh1_chara_bind_dms pairs
+     * by the HOST name and the rebind never un-pairs the track). */
+    { "MAR",  "MonsterIncubator" }, /* map7_s03_3.c:5213 (NPC4 — the god) */
+    { "BAR",  "BloodyIncubator" },  /* map7_s03_3.c:5217 (NPC5) */
+    { "LITL", "LittleIncubus" },    /* map7_s03_3.c:5221 (NPC0) */
+    { "BOS",  "Incubus" },          /* map7_s03_3.c:5225 (NPC2) */
     { NULL, NULL }
 };
 /* e_CharaId (chara.h:69-125) — the full roster (W110: the corpus is now
@@ -1089,6 +1739,44 @@ static const struct { const char *chara; const char *stem; } ANM_CHARA_STEMS[] =
      * SIBYL :34, DARIA :38, DOC :50, BFLU :48) */
     { "Cybil", "SIBYL" }, { "Dahlia", "DARIA" },
     { "GhostDoctor", "DOC" }, { "Flauros", "BFLU" },
+    /* W130: THE STAGED-CORPUS STEMS — every row VERIFIED against the
+     * staged GLB's own extras.chara.name (the B4/CI factory corpus: the
+     * 10-speaker set + the W130 enemy set; MSB=MonsterCybil,
+     * ICU=Parasite, KAU=Kaufmann, TAR=GhostChildAlessa, MAR=Monster-
+     * Incubator, BAR=BloodyIncubator, ROD=Bloodsucker, CLD4=Mumbler,
+     * CLD1=LarvalStalker, CLD2=Stalker, CLD3=GreyChild, DOG=Groaner,
+     * DG2=Wormhead, JACK=Romper, SLT=HangedScratcher, WRM=Twinfeeler,
+     * MTH=Floatstinger, FAT=SplitHead, BOS=Incubus, CKN=Chicken,
+     * DEAD=LockerDeadBody, DUMMY=DummyNurse, BD2=NightFlutter,
+     * BIRD=AirScreamer). Serves the boot's LOAD-ROW staging (sh1_main.c:
+     * the driver's Chara_Load rows name charas the DMS roster never
+     * names — NURSE1's BloodyLisa, CAFE's AirScreamer) and
+     * sh1_anm_npc_rebind's TO-chara slice load. */
+    { "MonsterCybil", "MSB" }, { "Parasite", "ICU" },
+    { "Kaufmann", "KAU" }, { "AirScreamer", "BIRD" },
+    { "GhostChildAlessa", "TAR" }, { "MonsterIncubator", "MAR" },
+    { "BloodyIncubator", "BAR" }, { "Bloodsucker", "ROD" },
+    { "Mumbler", "CLD4" }, { "LarvalStalker", "CLD1" },
+    { "Stalker", "CLD2" }, { "GreyChild", "CLD3" },
+    { "Groaner", "DOG" }, { "Wormhead", "DG2" },
+    { "Romper", "JACK" }, { "HangedScratcher", "SLT" },
+    { "Twinfeeler", "WRM" }, { "Floatstinger", "MTH" },
+    { "SplitHead", "FAT" }, { "Incubus", "BOS" },
+    { "Chicken", "CKN" }, { "LockerDeadBody", "DEAD" },
+    { "DummyNurse", "DUMMY" }, { "NightFlutter", "BD2" },
+    /* W135-A5: THE ALIAS-ROW STEMS — the four e_CharaId rows whose
+     * modelFileIdx SHARES a host ILM (chara_file_infos.c:35 EndingCybil
+     * -> SIBYL.ILM, :39 EndingDahlia -> DARIA.ILM, :47 EndingKaufmann
+     * -> KAU.ILM, :44 Incubator -> MAR.ILM — the W118 fold's own rows).
+     * The boot's LOAD-ROW staging (sh1_main.c's "roster ∪ spawns" law)
+     * feeds the spawns2 charaIds here: the finale's modelLoad/slotSpawn
+     * rows name Chara_Incubator (map7_s03_3.c:5913/:6007) and the
+     * Chara_Ending* rows (:5725/:5852/:6128...) — without these stems
+     * the staging skipped them ("no staged stem (the ANM_CHARA_STEMS
+     * map)") and the walk's row-keyed rebind had no host instance to
+     * take the row (the god never rendered). */
+    { "Incubator", "MAR" }, { "EndingCybil", "SIBYL" },
+    { "EndingDahlia", "DARIA" }, { "EndingKaufmann", "KAU" },
     { NULL, NULL }
 };
 
@@ -1118,6 +1806,22 @@ const char *sh1_anm_dms_glb_stem(const char *dmsName) {
                 if (!strcmp(ANM_DMS_NAMES[t].chara,
                             ANM_CHARA_STEMS[s].chara))
                     return ANM_CHARA_STEMS[s].stem;
+    return NULL;
+}
+
+/* W130: the CHARA NAME -> the staged chara-GLB STEM (the inverse of
+ * sh1_anm_dms_glb_stem's chara->stem half) — the boot's LOAD-ROW staging
+ * law (sh1_main.c: the driver's Chara_Load/Chara_Spawn rows name charas
+ * the DMS roster never names — NURSE1's Chara_Load(1, Chara_BloodyLisa)
+ * at map7_s01_2.c:344, CAFE's Chara_Load(0, Chara_AirScreamer) at
+ * map0_s01_events.c:427 — the engine registers those models for their
+ * LATER spawns; the PoC stages the same GLBs so the runtime re-bind has
+ * its TO chara). NULL = no staged stem (the graceful skip). */
+const char *sh1_anm_chara_glb_stem(const char *charaName) {
+    if (!charaName || !charaName[0]) return NULL;
+    for (int s = 0; ANM_CHARA_STEMS[s].chara; s++)
+        if (!strcmp(charaName, ANM_CHARA_STEMS[s].chara))
+            return ANM_CHARA_STEMS[s].stem;
     return NULL;
 }
 
@@ -1290,9 +1994,9 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
                     break;
                 }
             if (s < 0) {
-                if (c->mapClipN >= 56) {
+                if (c->mapClipN >= 72) {
                     fprintf(stderr, "[anm-chara] map-clip roster full at "
-                            "'%s' (56 stems) — the clip is dropped from the "
+                            "'%s' (72 stems) — the clip is dropped from the "
                             "roster (the raw payload still serves)\n", nm);
                     continue;
                 }
@@ -1570,6 +2274,11 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
     c->bindPos = pos;
     c->bindNrm = nrm;
     c->joint = jn;
+    /* W134-A3 (RC-2): the alias rows + sets stage HERE — the skin's own
+     * boneCount (the joints parse above) is the compat gate the alias
+     * parses must pass. Placed at the parse tail so no later failure
+     * path can leak the staged buffers (the shutdown owns them). */
+    sh1_anm_alias_stage(c, chInfo, path);
     return 1;
 }
 
@@ -1749,13 +2458,12 @@ static void anm_inst_skin_write(AnmCharaInst *inst) {
 /* ==================================================================== */
 /* the per-tick driver: the DMS TRS + the ANM playback + the skin write    */
 /* ==================================================================== */
-static void anm_chara_dump_row(const AnmChara *c, int instIdx,
-                               const AnmBoneCoord *bones) {
+static void anm_chara_dump_row(const Sh1Anm *a, const char *dumpName,
+                               int instIdx, const AnmBoneCoord *bones) {
     if (!g_anmDump) return;
-    for (int b = 0; b < c->anm.boneCount; b++) {
-        fprintf(g_anmDump, "%d,%s,%d,%d,%d,%d,%d", g_anmTick, c->dumpName,
-                instIdx, b, c->anm.parent[b], c->anm.rotIdx[b],
-                c->anm.traIdx[b]);
+    for (int b = 0; b < a->boneCount; b++) {
+        fprintf(g_anmDump, "%d,%s,%d,%d,%d,%d,%d", g_anmTick, dumpName,
+                instIdx, b, a->parent[b], a->rotIdx[b], a->traIdx[b]);
         for (int i = 0; i < 3; i++) fprintf(g_anmDump, ",%d", bones[b].t[i]);
         for (int i = 0; i < 9; i++) fprintf(g_anmDump, ",%d", bones[b].m[i]);
         fprintf(g_anmDump, "\n");
@@ -1840,11 +2548,28 @@ static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
         /* 2. the ANM playback (Anim_CharaUpdate per tick — the anim runs
          * even at dt=0, the engine's own Creeper_Update discipline:
          * control at g_DeltaTime!=0, the anim ALWAYS, creeper.c:24-31) */
+        /* W134-A3: the instance's CURRENT ANM set — the per-instance
+         * "current set" pointer (the CHARA_FILE_INFOS[.animFileIdx]
+         * indirection; -1 = the host's primary parse, k = the k'th
+         * alias set: the SBL2 row static, a swapped SBL_LAST...) */
+        const Sh1Anm *aF = sh1_anm_set_anm(c, inst->anmSet);
         if (c->hasAnm) {
             if (c->isPlayer && c->lowerStatus >= 0) {
                 anm_player_two_pass(&c->anm, inst->bones,
                                     &inst->lower, &inst->upper, dtQ12);
-            } else if (c->npcAnimInfos && c->npcAnimCount > 0) {
+            } else {
+                /* the identity row's table (the primary's npcAnimInfos or
+                 * the alias row's own name-keyed table) — RC-5's "resolve
+                 * ANY registered table" */
+                const AnmInfo *infos;
+                int cnt;
+                if (inst->idRow >= 0) {
+                    infos = c->aliasRows[inst->idRow].infos;
+                    cnt   = c->aliasRows[inst->idRow].infoCount;
+                } else {
+                    infos = c->npcAnimInfos;
+                    cnt   = c->npcAnimCount;
+                }
                 /* W118-P1a: the DMS-driven NPC anim — the chara's OWN
                  * s_AnimInfo table resolves the instance's anim.status
                  * (Anim_InfoGet, anim.c:181-203: the status INDEXES the
@@ -1853,46 +2578,70 @@ static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
                  * status-only, model.h:144-151). The engine's NPC is a
                  * single model — no upper/lower two-pass (that split is
                  * the player's own, player_control.c:1248-1262). */
-                if (getenv("FOGPOC_ANM_TRACE"))
-                    fprintf(stderr, "[anm-trace] t%03d NPC %s st=%d "
-                            "time=%7.3f kf=%4d a=%4d\n",
-                            g_anmTick, c->dumpName,
-                            inst->lower.anim.status,
-                            inst->lower.anim.time / 4096.0,
-                            inst->lower.anim.keyframeIdx,
-                            inst->lower.anim.alpha);
-                if ((int)inst->lower.anim.status >= c->npcAnimCount) {
-                    /* the terminator-row guard (the W113 class): a status
-                     * past the chara's table skips loudly, never an OOB
-                     * row read */
-                    static int s_npcWarned = 0;
-                    if (!s_npcWarned) {
-                        s_npcWarned = 1;
-                        fprintf(stderr, "[anm] NPC %s: status %d past the "
-                                "chara's anim-info table (%d rows) — "
-                                "skipped\n", c->dumpName,
-                                inst->lower.anim.status, c->npcAnimCount);
+                if (infos && cnt > 0) {
+                    if (getenv("FOGPOC_ANM_TRACE")) {
+                        /* W134-A3: the trace names the CURRENT set's file
+                         * when the instance rides an alias/LAST set (the
+                         * driver wiring's own decode proof) */
+                        char setBuf[44]; setBuf[0] = 0;
+                        if (inst->anmSet >= 0 &&
+                            inst->anmSet < c->aliasSetCount)
+                            snprintf(setBuf, sizeof(setBuf), " anmFile=%s",
+                                     c->aliasSets[inst->anmSet].file);
+                        fprintf(stderr, "[anm-trace] t%03d NPC %s st=%d "
+                                "time=%7.3f kf=%4d a=%4d%s\n",
+                                g_anmTick,
+                                sh1_anm_row_name(c, inst->idRow),
+                                inst->lower.anim.status,
+                                inst->lower.anim.time / 4096.0,
+                                inst->lower.anim.keyframeIdx,
+                                inst->lower.anim.alpha, setBuf);
                     }
-                } else {
-                    anm_playback_exec(&inst->lower, &c->anm, inst->bones,
-                                      &c->npcAnimInfos[inst->lower.anim.status],
-                                      dtQ12);
+                    if ((int)inst->lower.anim.status >= cnt) {
+                        /* the terminator-row guard (the W113 class): a
+                         * status past the chara's table skips loudly,
+                         * never an OOB row read */
+                        static int s_npcWarned = 0;
+                        if (!s_npcWarned) {
+                            s_npcWarned = 1;
+                            fprintf(stderr, "[anm] NPC %s: status %d past "
+                                    "the chara's anim-info table (%d rows) "
+                                    "— skipped\n",
+                                    sh1_anm_row_name(c, inst->idRow),
+                                    inst->lower.anim.status, cnt);
+                        }
+                    } else {
+                        anm_playback_exec(&inst->lower, aF, inst->bones,
+                                          &infos[inst->lower.anim.status],
+                                          dtQ12);
+                    }
+                } else if (inst->idRow >= 0) {
+                    /* RC-5: an ALIAS row with no own registered table NEVER
+                     * falls back to the host's synthetic default PlayLoop —
+                     * that IS the owner's "the models play their default
+                     * animations in sequence" bug class; the row stays at
+                     * its bind pose (the loud note rides the SetState
+                     * write, sh1_anm_npc_set_status) */
+                } else if (c->kfStart >= 0) {
+                    /* the synthetic NPC range (NOT engine data — the NPC
+                     * status tables live in the unreconstructed map
+                     * overlays (CREEPER_ANIM_INFOS etc. are extern-only);
+                     * the PoC drives the same verbatim PlayLoop over a
+                     * raw range) */
+                    anm_playback_exec(&inst->lower, aF, inst->bones,
+                                      &c->kfInfo, dtQ12);
                 }
-            } else if (c->kfStart >= 0) {
-                /* the synthetic NPC range (NOT engine data — the NPC
-                 * status tables live in the unreconstructed map overlays
-                 * (CREEPER_ANIM_INFOS etc. are extern-only); the PoC
-                 * drives the same verbatim PlayLoop over a raw range) */
-                anm_playback_exec(&inst->lower, &c->anm, inst->bones,
-                                  &c->kfInfo, dtQ12);
             }
         }
         /* 3. the skinned write */
         anm_inst_skin_write(inst);
         /* 3b. W97: the post-skin world-vertex audit rows */
         sh1_anm_vert_dump_rows(c, i, inst);
-        /* 4. the audit row (the LOCAL bone coords, Q8 t + Q12 m) */
-        if (c->hasAnm) anm_chara_dump_row(c, i, inst->bones);
+        /* 4. the audit row (the LOCAL bone coords, Q8 t + Q12 m) — through
+         * the instance's CURRENT set's own parse (W134-A3) */
+        if (c->hasAnm)
+            anm_chara_dump_row(aF, sh1_anm_row_name(c, inst->idRow),
+                               i, inst->bones);
     }
     g_anmTick++;
 }
@@ -1928,7 +2677,11 @@ int sh1_chara_inst_list(int maxOut, int32_t posQ12[][3], int *charaIds) {
         const AnmCharaInst *inst = &g_anmInsts[i];
         if (!inst->c || inst->c->isPlayer) continue;
         for (int k = 0; k < 3; k++) posQ12[n][k] = inst->posQ12[k];
-        charaIds[n] = inst->c->charaId;
+        /* W134-A3: the IDENTITY row's charaId (an Ending*-row instance is
+         * its own e_CharaId — the engine's model.charaId is the row, and
+         * the vcam's 2..24 enemy gate excludes the 27+ Ending* rows
+         * exactly like the engine's own scan) */
+        charaIds[n] = sh1_anm_row_chara_id(inst->c, inst->idRow);
         n++;
     }
     return n;
@@ -1988,6 +2741,9 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
         atexit(sh1_chara_shutdown);   /* the ANM/skin buffer cleanup */
     AnmChara *c = &g_anmCharas[g_anmCharaCount];
     memset(c, 0, sizeof(*c));
+    /* W134-A3: the primary row's animFileIdx cell — -1 = its own parse
+     * (memset's 0 would read aliasSets[0]) */
+    c->curSet = -1;
     Glb g;
     if (!glb_open(&g, glbPath)) {
         fprintf(stderr, "cannot open chara GLB %s\n", glbPath);
@@ -2089,6 +2845,10 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
         char dumpNameTmp[32];
         snprintf(dumpNameTmp, sizeof(dumpNameTmp), "%s", c->name);
         memcpy(c->dumpName, dumpNameTmp, sizeof(dumpNameTmp));
+        /* W130: the staged GLB path — sh1_anm_npc_rebind's slice-load
+         * source (the registry entry's own provenance; the re-bind
+         * re-merges exactly the GLB the boot staged). */
+        snprintf(c->glbPath, sizeof(c->glbPath), "%s", glbPath);
     }
     /* the defaults: Harry walks (the cutscene driver's own flow —
      * Player_AnimStateSet(PlayerState_WalkForward) then the standard
@@ -2187,6 +2947,11 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
         AnmCharaInst *inst = &g_anmInsts[g_anmInstCount++];
         memset(inst, 0, sizeof(*inst));
         inst->c = c;
+        /* W134-A3: the primary-row identity + the CURRENT ANM set (the
+         * cell read at the load — the static set at boot; memset's 0
+         * would read aliasSets[0]) */
+        inst->idRow  = -1;
+        inst->anmSet = c->curSet;
         inst->lower.anim.status = (uint8_t)(c->lowerStatus >= 0
                                             ? c->lowerStatus : 0);
         inst->upper.anim.status = (uint8_t)(c->upperStatus >= 0
@@ -2446,7 +3211,7 @@ static int sh1_chara_dms_pairs(const Sh1Dms *dms, const char *glbPath) {
  * entry returning the zero TRS is the Text_Debug_Draw debug state,
  * dms.c:85-93). No blind fallback: pairing e.g. a Creeper to a "HERO"
  * entry would teleport it onto Harry's track. */
-static void sh1_chara_bind_dms(const Sh1Dms *dms) {
+void sh1_chara_bind_dms(const Sh1Dms *dms) {
     int paired[ANM_MAX_INSTANCES];
     memset(paired, 0, sizeof(paired));
     /* B4-F5: reset EVERY instance's binding first — a re-arm (browser
@@ -2662,6 +3427,130 @@ int sh1_anm_player_map_load_glb(const char *name, int baseKf) {
     return 0;
 }
 
+/* the weapon block into the PLAYER chara (the FS_BUFFER_12 twin of
+ * sh1_anm_player_map_assign): the equipped weapon's file bytes at global
+ * kf 568. The assign is a whole-file REPLACE (not the FS_BUFFER_4
+ * partial-overwrite composite): the engine re-reads the whole file at
+ * every weapon change and no weapon row addresses kfs past its own
+ * file's rows (verified per weapon: the axe's rows end at 635 = local
+ * 67 of the 68-row HB_WEP1.ANM; the rifle's at 642 = local 74 of 75;
+ * every weapon's authored ranges lie inside its own file), so the
+ * retained-tail class the W119 map law ports has no weapon consumer. */
+static int sh1_anm_player_weapon_assign(const uint8_t *src, size_t len,
+                                        const char *label) {
+    int serviced = 0;
+    for (int i = 0; i < g_anmCharaCount; i++) {
+        AnmChara *c = &g_anmCharas[i];
+        if (!c->name[0] || !c->isPlayer || !c->hasAnm) continue;
+        Sh1Anm *a = &c->anm;
+        if ((size_t)len < (size_t)a->keyframeDataSize) return 0;
+        uint8_t *own = (uint8_t *)malloc(len);
+        if (!own) return 0;
+        memcpy(own, src, len);
+        free(a->wepBuf);
+        a->wepBuf     = own;
+        a->wepSize    = len;
+        a->wepKfBase  = ANM_WEP_KF_BASE;
+        a->wepKfCount = (int32_t)(len / (size_t)a->keyframeDataSize);
+        if (a->wepKfCount > ANM_WEP_KF_END - ANM_WEP_KF_BASE)
+            a->wepKfCount = ANM_WEP_KF_END - ANM_WEP_KF_BASE;
+        snprintf(a->wepPath, sizeof(a->wepPath), "%s", label);
+        serviced = 1;
+        printf("[anm-chara] weapon ANM %s: %d kf at global %d (chara '%s')\n",
+               label, a->wepKfCount, a->wepKfBase, c->name);
+    }
+    return serviced;
+}
+
+/* W135-A3: the GameFs_WeaponInfoUpdate twin — arms the equipped weapon's
+ * 20 rows (the copy law, sh1_anm_weapon_table_arm) + reads its HB_WEP
+ * file into the FS_BUFFER_12 mirror (the wepBuf). The bytes resolve
+ * GLB-FIRST like the map twin above (sh1_anm_player_map_load_glb, W127):
+ * (1) the chara GLB's own animations[] roster (the weapon clips' proof
+ * — the "<STEM>_st<animIdx>_<playback>" names, the W135-A3 factory
+ * emission), (2) the SAME GLB's extras.chara.mapAnims raw payload — the
+ * byte-exact Fs_QueueStartRead form the verbatim int8 decode reads (the
+ * W110-C dual raw+parsed law). The raw payload IS the decode source; a
+ * GLB carrying neither falls through to the caller's disk probe (the
+ * engine's own CD read). Returns 1 = the weapon armed+loaded, 0 = the
+ * loud reject (unknown weapon / no player chara / no payload — never a
+ * crash). */
+int sh1_anm_player_weapon_load_glb(const char *name) {
+    char file[24];
+    const AnmWeaponInfoTable *w = sh1_anm_weapon_find(name, file,
+                                                     sizeof(file));
+    if (!w) {
+        fprintf(stderr, "[anm-chara] weapon '%s': no AttackType registry row "
+                "(the GameFs_WeaponInfoUpdate switch, player_control.c:8317-"
+                "8406, has no such weapon)\n", name);
+        return 0;
+    }
+    int armed = sh1_anm_weapon_table_arm(w);
+    int serviced = 0;
+    for (int i = 0; i < g_anmCharaCount; i++) {
+        AnmChara *c = &g_anmCharas[i];
+        if (getenv("FOGPOC_ANM_TRACE"))
+            fprintf(stderr, "[anm-trace] weapon probe '%s' (%s): chara '%s' "
+                    "player=%d hasAnm=%d mapCount=%d mapClips=%d\n",
+                    w->file, w->attack, c->name, c->isPlayer, c->hasAnm,
+                    c->mapCount, c->mapClipN);
+        if (!c->name[0] || !c->isPlayer || !c->hasAnm) continue;
+        /* (1) the DEDICATED animations[] field — the weapon clip roster
+         * (the stem of "HB_WEP4.ANM" == the roster key) */
+        char stem[24];
+        snprintf(stem, sizeof(stem), "%.*s",
+                 (int)(strlen(w->file) - 4), w->file);
+        int clips = -1;
+        for (int s = 0; s < c->mapClipN; s++)
+            if (strcasecmp(c->mapClipStem[s], stem) == 0) {
+                clips = s;
+                break;
+            }
+        /* (2) the raw payload twin */
+        int m = -1;
+        for (int t = 0; t < c->mapCount; t++)
+            if (strcasecmp(c->mapFiles[t], w->file) == 0) {
+                m = t;
+                break;
+            }
+        if (clips >= 0)
+            printf("[anm-chara] weapon ANM %s (%s): %d clip(s) in the chara "
+                   "GLB's animations[] (the dedicated field — the W135-A3 "
+                   "emission)%s\n", w->file, w->attack,
+                   c->mapClipCount[clips],
+                   m >= 0 ? "" : " — NO raw payload in extras.chara."
+                   "mapAnims (the disk probe is the decode source)");
+        else if (m >= 0)
+            printf("[anm-chara] weapon ANM %s (%s): no animations[] clips "
+                   "(the pre-W135 GLB vintage) — the extras.chara.mapAnims "
+                   "payload serves it\n", w->file, w->attack);
+        if (m < 0) {
+            /* clips without a payload: the roster resolved the rows; the
+             * block falls through to the caller's disk probe */
+            break;
+        }
+        serviced = sh1_anm_player_weapon_assign(c->mapBytes[m],
+                                                c->mapSizes[m], w->file);
+        if (!serviced) break;
+        /* the fired status's clip proof: the current player status (the
+         * CLI twin writes it before the loads) — a weapon-region status
+         * resolves through the roster exactly like the map twin's
+         * driver-row trace (sh1_anm_player_map_clip_served) */
+        int cur = -1;
+        if (sh1_anm_player_anim_status(&cur) && cur >= 56 && cur < 76)
+            sh1_anm_player_map_clip_served(w->file, cur);
+        break;   /* one assign services all (the shared region) */
+    }
+    if (!serviced) {
+        fprintf(stderr, "[anm-chara] weapon ANM %s: no player chara "
+                "payload served (the FS_BUFFER_12 assign found no target)\n",
+                w->file);
+        return 0;
+    }
+    (void)armed;
+    return 1;
+}
+
 /* W127: the driver-fired map status's clip — the [anm-chara] trace line
  * (the dedicated-field proof the owner's law asks for). The driver's
  * anim row fired a map-range packed status (>= 76); the row's anim idx
@@ -2758,43 +3647,94 @@ void sh1_anm_player_set_status(int packedStatus) {
  * exactly the SetState precondition). The PoC keys the write by the
  * chara NAME (the driver's NPC slot is the spawned chara — the row
  * carries the engine's own chara, sh1_dms.c's k_dmsNpcSetStateFiles);
- * the chara's OWN anim-info table (npcAnimInfos) resolves it on the next
- * tick (the Anim_InfoGet law). A chara without the table takes only a
- * loud note (the synthetic class keeps its range — the write has nothing
- * to resolve through); a status past the table is refused loudly (the
- * W113 terminator discipline). */
+ * the chara's OWN anim-info table resolves it on the next tick (the
+ * Anim_InfoGet law). A chara without the table takes only a loud note
+ * (the synthetic class keeps its range — the write has nothing to
+ * resolve through); a status past the table is refused loudly (the
+ * W113 terminator discipline).
+ *
+ * W134-A3 (RC-2 + RC-5): the name-keyed resolution now covers the ALIAS
+ * rows too — a driver SetState naming an alias charaId row
+ * (EndingCybil/EndingDahlia/EndingKaufmann/Incubator...) resolves the
+ * ROW's OWN anim-info table (the name-keyed lookup: 63/45/34 rows in the
+ * generated registry), never the host primary's, and the write targets
+ * only that row's instances. THE fc48 TIME SEED (RC-5): every
+ * TABLE-RESOLVED write also seeds anim.time = Q12(row kfStart) and
+ * anim.keyframeIdx = kfStart — Model_AnimStatusKeyframeSet VERBATIM
+ * (model.h:129-136, the macro the recovered NPC controllers call —
+ * lisa.c:140/:209/:214 LisaControl 5/17/18; the player twin is the fc48
+ * law, player_control.c:8852-8886, ported at
+ * sh1_anm_player_set_status:2783). The /false blend rows carry
+ * startKeyframeIdx == NO_VALUE — the status-only Model_AnimStatusSet
+ * form stands for them (the engine's own two-macro split), the seed
+ * fires only where the row resolves a start kf. The seed rides every
+ * set path alike — the primary rows, the alias rows, and the swapped
+ * *_LAST sets (the row's table family is the same across the swap:
+ * A3 Q-2). */
 void sh1_anm_npc_set_status(const char *charaName, int packedStatus) {
     if (!charaName || !charaName[0] || packedStatus < 0) return;
-    for (int i = 0; i < g_anmCharaCount; i++) {
-        AnmChara *c = &g_anmCharas[i];
-        if (!c->name[0] || strcmp(c->name, charaName) != 0) continue;
-        if (!c->npcAnimInfos || c->npcAnimCount <= 0) {
-            printf("[anm-chara] %s: driver SetState -> status %d — the "
-                   "chara has no own anim-info table (the synthetic range "
-                   "stands)\n", charaName, packedStatus);
-            return;
-        }
-        if (packedStatus >= c->npcAnimCount) {
-            fprintf(stderr, "[anm-chara] %s: driver SetState -> status %d "
-                    "past the chara's anim-info table (%d rows) — "
-                    "refused\n", charaName, packedStatus, c->npcAnimCount);
-            return;
-        }
-        int written = 0;
-        for (int k = 0; k < g_anmInstCount; k++) {
-            if (g_anmInsts[k].c != c) continue;
-            g_anmInsts[k].lower.anim.status = (uint8_t)packedStatus;
-            written++;
-        }
-        printf("[anm-chara] %s: driver SetState -> anim status %d "
-               "(%d instance%s)\n", charaName, packedStatus,
-               written, written == 1 ? "" : "s");
+    int row = -1;
+    AnmChara *c = sh1_anm_chara_find(charaName, &row);
+    if (!c) {
+        /* the engine's own spawn class: the driver's chara was never staged
+         * (the auto-actor probe failed) — the loud note, never silence */
+        printf("[anm-chara] driver SetState -> '%s': no staged instance "
+               "(the write has no target)\n", charaName);
         return;
     }
-    /* the engine's own spawn class: the driver's chara was never staged
-     * (the auto-actor probe failed) — the loud note, never silence */
-    printf("[anm-chara] driver SetState -> '%s': no staged instance "
-           "(the write has no target)\n", charaName);
+    /* the identity row's own anim-info table (RC-5: resolve ANY
+     * registered table — the alias rows' own tables included) */
+    const AnmInfo *infos;
+    int infoCount;
+    if (row >= 0) {
+        infos     = c->aliasRows[row].infos;
+        infoCount = c->aliasRows[row].infoCount;
+    } else {
+        infos     = c->npcAnimInfos;
+        infoCount = c->npcAnimCount;
+    }
+    if (!infos || infoCount <= 0) {
+        printf("[anm-chara] %s: driver SetState -> status %d — the chara "
+               "has no own anim-info table (the synthetic range "
+               "stands)\n", charaName, packedStatus);
+        return;
+    }
+    if (packedStatus >= infoCount) {
+        fprintf(stderr, "[anm-chara] %s: driver SetState -> status %d "
+                "past the chara's anim-info table (%d rows) — "
+                "refused\n", charaName, packedStatus, infoCount);
+        return;
+    }
+    /* the fc48 time seed (Model_AnimStatusKeyframeSet, model.h:129-136) */
+    const AnmInfo *ai = &infos[packedStatus];
+    int32_t seedTime = 0, seedKf = 0;
+    int haveSeed = 0;
+    if (ai->startKeyframeIdx != ANM_NO_VALUE) {
+        seedTime = ANM_Q12((float)ai->startKeyframeIdx);
+        seedKf   = ai->startKeyframeIdx;
+        haveSeed = 1;
+    }
+    int written = 0;
+    for (int k = 0; k < g_anmInstCount; k++) {
+        if (g_anmInsts[k].c != c || g_anmInsts[k].idRow != row) continue;
+        g_anmInsts[k].lower.anim.status = (uint8_t)packedStatus;
+        if (haveSeed) {
+            /* model.h:131-132: anim.time = Q12(start kf); keyframeIdx =
+             * the same start kf (the engine macro writes all three) */
+            g_anmInsts[k].lower.anim.time = seedTime;
+            g_anmInsts[k].lower.anim.keyframeIdx = seedKf;
+        }
+        written++;
+    }
+    char seedNote[48];
+    if (haveSeed)
+        snprintf(seedNote, sizeof(seedNote),
+                 ", the fc48 time seed kf %d", seedKf);
+    else
+        seedNote[0] = 0;
+    printf("[anm-chara] %s: driver SetState -> anim status %d "
+           "(%d instance%s%s)\n", charaName, packedStatus,
+           written, written == 1 ? "" : "s", seedNote);
 }
 
 /* ==================================================================== */
@@ -2846,51 +3786,80 @@ int sh1_anm_player_playback_end(void) {
 
 int sh1_anm_npc_playback_end(const char *charaName) {
     if (!charaName || !charaName[0]) return -1;
-    for (int i = 0; i < g_anmCharaCount; i++) {
-        const AnmChara *c = &g_anmCharas[i];
-        if (!c->name[0] || strcmp(c->name, charaName) != 0) continue;
-        for (int k = 0; k < g_anmInstCount; k++) {
-            const AnmCharaInst *inst = &g_anmInsts[k];
-            if (inst->c != c) continue;
-            if (c->npcAnimInfos && c->npcAnimCount > 0)
-                return anm_playback_state_of(&inst->lower, c->npcAnimInfos,
-                                             c->npcAnimCount);
-            /* the synthetic PlayLoop range (no engine table) — the
-             * engine's own getter would read the NPC's overlay table;
-             * the PoC's range class never reads End */
-            return -1;
-        }
+    int row = -1;
+    const AnmChara *c = sh1_anm_chara_find(charaName, &row);
+    if (!c) return -1;
+    for (int k = 0; k < g_anmInstCount; k++) {
+        const AnmCharaInst *inst = &g_anmInsts[k];
+        if (inst->c != c || inst->idRow != row) continue;
+        /* W134-A3: the identity ROW's table (the alias rows' own tables
+         * resolve exactly like the primary's) */
+        const AnmInfo *infos; int cnt;
+        if (row >= 0) { infos = c->aliasRows[row].infos;
+                        cnt   = c->aliasRows[row].infoCount; }
+        else          { infos = c->npcAnimInfos; cnt = c->npcAnimCount; }
+        if (infos && cnt > 0)
+            return anm_playback_state_of(&inst->lower, infos, cnt);
+        /* the synthetic PlayLoop range (no engine table) — the
+         * engine's own getter would read the NPC's overlay table;
+         * the PoC's range class never reads End */
         return -1;
     }
     return -1;
 }
 
 /* ==================================================================== */
-/* W127/F10: the runtime model re-bind — Chara_Load's PoC twin          */
-/* (NURSE1 case 19's Chara_Load(1, Chara_BloodyLisa, ..., map7_s01_2.c: */
-/* 344): the DMS-driven Lisa instance renders BloodyLisa for the        */
-/* finale). The engine: Chara_Load -> WorldGfx_CharaLoad ->             */
-/* WorldGfx_CharaModelLoad registers g_WorldGfxWork.registeredChara-     */
-/* Models[charaId] = model (draw.c:1187-1195) — the NPC slot's render    */
-/* picks the registered model. The PoC: the staged TO chara's GLB merge */
-/* (a fresh scene slice — its own DrawItem draws it) + the FROM chara's */
-/* instances re-point c (the AnmChara registry entry) and their slice   */
-/* base to the new region; the OLD item retires (vcount 0 — the render   */
-/* loop's `v < it->vcount` skips it). Requires the boot's staging of    */
-/* the LOAD-row charas (sh1_main.c's roster ∪ spawns law). Returns 1 =   */
-/* re-bound, 0 = the TO chara is not staged (the honest print-only).    */
+/* W127/F10 + W130: the runtime model re-bind — Chara_Load's PoC twin.   */
+/* The decomp's own law (verified in full): Chara_Load(modelIdx, charaId,*/
+/* boneCoords, forceFree, lmHdr, tex) (spawn.c:13-19) registers the model  */
+/* (Fs_CharaAnimDataAlloc(modelIdx+1, charaId, ...) — the ANM slot +     */
+/* g_CharaAnimDataIdxs; WorldGfx_CharaLoad -> WorldGfx_CharaModelLoad —  */
+/* registeredCharaModels[charaId] = &charaModels[modelIdx], draw.c:     */
+/* 1124-1196) and NEVER writes an NPC slot — the live NPC renders its OWN*/
+/* charaId to the cutscene's end (npc_main.c:364 WorldGfx_CharaDraw(    */
+/* curNpc->model.charaId, ...)); the loaded model serves a LATER spawn   */
+/* (NURSE1's case-19/24 Chara_Load(1, Chara_BloodyLisa) feeds NURSE2's  */
+/* own case-0 Chara_Spawn(Chara_BloodyLisa) in the same overlay,        */
+/* map7_s01_2.c:415). The PoC's ONE-BOOT-PER-CUTSCENE form manifests    */
+/* that next-cutscene swap at the load step: the FROM chara's instances  */
+/* re-point c (the AnmChara registry entry) to the TO chara's entry and */
+/* their render slice re-bases to a freshly merged TO-chara GLB slice   */
+/* (the old slice's items retire, vcount 0 draws nothing); the anim     */
+/* state re-seeds at the engine's own spawn form (controlState 0 —       */
+/* spawn.c:107 — the chara's default status + the kfStart seed).        */
+/* W130's two fixes over the W127 form (both made the re-bind print-only) */
+/* in practice): (1) the boot stages the LOAD-row charas (the roster ∪   */
+/* spawns law — sh1_main.c), so the TO entry exists; (2) the slice load  */
+/* uses the registry entry's OWN staged GLB path (glbPath — the W127     */
+/* form probed the chara NAME as a path, which is no file). Also the    */
+/* W112 law now honored at the re-bind: EVERY scene_merge reallocs       */
+/* sc->verts — every live instance's cached sceneVerts re-points.       */
+/* Returns 1 = re-bound, 0 = refused (the loud print names the reason). */
 /* ==================================================================== */
 int sh1_anm_npc_rebind(const char *from, const char *to) {
     if (!from || !from[0] || !to || !to[0]) return 0;
-    AnmChara *dst = NULL;
-    for (int i = 0; i < g_anmCharaCount && !dst; i++)
-        if (g_anmCharas[i].name[0] &&
-            strcmp(g_anmCharas[i].name, to) == 0)
-            dst = &g_anmCharas[i];
+    int fromRow = -1, toRow = -1;
+    AnmChara *src = sh1_anm_chara_find(from, &fromRow);
+    AnmChara *dst = sh1_anm_chara_find(to, &toRow);
+    /* W134-A3: `to` may name an ALIAS row (the finale's Chara_Load(
+     * Chara_EndingCybil) — Q-1's contract: "stage the alias rows as their
+     * own AnmChara + apply the finale swap at the driver's Chara_Load
+     * step"): the Ending* rows share the host's ILM (EndingCybil's
+     * modelFileIdx IS Cybil's SIBYL.ILM, chara_file_infos.c:34/:35), so
+     * the re-bind keeps the host's staged GLB and re-points the identity
+     * row + the current ANM set (the Fs_CharaAnimDataAlloc read through
+     * the row's cell — a swap active at the re-bind bakes the LAST set
+     * exactly like the engine's load inside the 94C0..94F4 window) */
     if (!dst) {
         printf("[anm-chara] model re-bind %s -> %s: the TO chara is not "
                "staged (the boot's load-row staging missed it) — the "
                "honest print-only\n", from, to);
+        return 0;
+    }
+    if (!dst->glbPath[0]) {
+        printf("[anm-chara] model re-bind %s -> %s: the TO chara's "
+               "registry entry carries no staged GLB path — the honest "
+               "print-only\n", from, to);
         return 0;
     }
     Scene *sc = g_anmHostScene;   /* W127/F10 fix: the host scene (the g_anmScene name never existed) */
@@ -2899,33 +3868,185 @@ int sh1_anm_npc_rebind(const char *from, const char *to) {
     for (int i = 0; i < g_anmInstCount; i++) {
         AnmCharaInst *inst = &g_anmInsts[i];
         if (!inst->c || inst->c->isPlayer) continue;
-        if (strcmp(inst->c->name, from) != 0) continue;
-        if (inst->c == dst) continue;
-        /* the fresh slice: the TO chara's GLB merged once per FROM
-         * instance (the merge appends the verts + the item that draws
-         * the region — scene_merge's documented contract) */
+        if (inst->c != src || inst->idRow != fromRow) continue;
+        if (inst->c == dst && inst->idRow == toRow) continue;   /* already */
+        if (inst->c == dst) {
+            /* the SAME host GLB — the Ending* model-swap class: the slice
+             * is already the right model, only the identity row + the ANM
+             * set re-point (the Chara_Load twin of func_800E9260's
+             * case-4/5 form, map7_s03_3.c:8052-8067) */
+            inst->idRow  = toRow;
+            inst->anmSet = sh1_anm_row_cur_set(dst, toRow);
+            if (dst->hasAnm)
+                anm_bones_init(sh1_anm_set_anm(dst, inst->anmSet),
+                               inst->bones);   /* Anim_BonesInit at the
+                                                 * load, chara_anim.c:226 */
+            /* the engine's zeroed spawn state (spawn.c:107 controlState 0:
+             * the row's /false entry, time 0, kf 0 — the table-armed
+             * instance-init law, sh1_chara_add) */
+            inst->lower.anim.status = 0;
+            inst->upper.anim.status = 0;
+            inst->lower.anim.time = 0;
+            inst->lower.anim.keyframeIdx = 0;
+            inst->upper.anim.time = 0;
+            inst->upper.anim.keyframeIdx = 0;
+            printf("[anm-chara] model re-bind %s -> %s: the same host GLB — "
+                   "the identity row + the current ANM set re-pointed (the "
+                   "Ending* rows share the host's ILM, "
+                   "chara_file_infos.c:34/:35)\n", from, to);
+            n++;
+            continue;
+        }
+        /* the FROM slice's extent (the retirement range below) */
+        int oldBase = inst->sceneVertBase;
+        int oldSpan = inst->c->vertCount;
+        /* the fresh slice: the TO chara's OWN staged GLB (the registry
+         * entry's recorded path — W130 fix; the merge appends the verts
+         * + the item that draws the region — scene_merge's contract) */
         Scene tmp;
-        if (!scene_load_glb_q(&tmp, dst->dumpName[0] ? dst->dumpName : "",
-                              1)) {
-            /* the GLB path re-derivation: the chara's own staged GLB
-             * (the boot recorded it on the registry entry) */
+        if (!scene_load_glb_q(&tmp, dst->glbPath, 1)) {
+            fprintf(stderr, "[anm-chara] model re-bind %s -> %s: the TO "
+                    "chara's staged GLB %s did not load — the re-bind "
+                    "refused\n", from, to, dst->glbPath);
             return 0;
         }
         int vertBase = sc->vertCount;
         if (!scene_merge(sc, &tmp)) return 0;
         inst->c = dst;
         inst->sceneVertBase = vertBase;
-        /* the OLD slice's item retires (vcount 0 draws nothing) */
+        /* W134-A3: the TO identity row + its CURRENT ANM set (the cell
+         * read — a swap active at the re-bind bakes the swapped set) */
+        inst->idRow  = toRow;
+        inst->anmSet = sh1_anm_row_cur_set(dst, toRow);
+        if (dst->hasAnm)
+            anm_bones_init(sh1_anm_set_anm(dst, inst->anmSet),
+                           inst->bones);   /* Anim_BonesInit at the load,
+                                             * chara_anim.c:226 */
+        /* the anim state re-seeds at the engine's own spawn form
+         * (controlState 0, spawn.c:107): the chara's default status +
+         * the kfStart seed (the instance-init law, sh1_chara_add) */
+        if (toRow >= 0) {
+            /* an alias-row target: the zeroed spawn state (the row's own
+             * /false entry at status 0, time 0, kf 0) */
+            inst->lower.anim.status = 0;
+            inst->upper.anim.status = 0;
+            inst->lower.anim.time = 0;
+            inst->lower.anim.keyframeIdx = 0;
+            inst->upper.anim.time = 0;
+            inst->upper.anim.keyframeIdx = 0;
+        } else {
+            inst->lower.anim.status = (uint8_t)(dst->lowerStatus >= 0
+                                                ? dst->lowerStatus : 0);
+            inst->upper.anim.status = (uint8_t)(dst->upperStatus >= 0
+                                                ? dst->upperStatus : 0);
+            if (dst->kfStart >= 0) {
+                inst->lower.anim.keyframeIdx = dst->kfStart;
+                inst->lower.anim.time = ANM_Q12((float)dst->kfStart);
+                inst->upper.anim.keyframeIdx = dst->kfStart;
+                inst->upper.anim.time = ANM_Q12((float)dst->kfStart);
+            }
+        }
+        /* W112 (the boot's own law, sh1_chara_add): EVERY scene_merge
+         * call reallocs sc->verts — re-point EVERY live instance's cached
+         * sceneVerts (the per-instance slice base is an INDEX into the
+         * array; only the raw pointer goes stale) */
+        for (int k = 0; k < g_anmInstCount; k++)
+            g_anmInsts[k].sceneVerts = sc->verts;
+        /* the OLD slice's items retire (vcount 0 draws nothing): the
+         * boot's append-only merge law keeps every room/other-chara
+         * item's vertex range OUTSIDE [oldBase, oldBase+oldSpan) — the
+         * items whose range lies inside it are the FROM's own merges. */
         for (int it = 0; it < sc->itemCount; it++) {
-            if (sc->item[it].vbase == inst->sceneVertBase) continue;
-            if (sc->item[it].vbase < vertBase &&
-                sc->item[it].vbase + sc->item[it].vcount >
-                    inst->sceneVertBase)
+            if (sc->item[it].vcount <= 0) continue;
+            if (sc->item[it].vbase >= oldBase &&
+                sc->item[it].vbase < oldBase + oldSpan)
                 sc->item[it].vcount = 0;   /* the FROM's ghost region */
         }
         n++;
     }
     return n > 0 ? 1 : 0;
+}
+
+/* ==================================================================== */
+/* W135-A5 — THE SLOT SPAWN'S ROW-KEYED INSTANCE STAGING (the              */
+/* incubator.c controller form — the god-birth sequence's live half).      */
+/*                                                                        */
+/* THE ENGINE LAW (verbatim, the no-vial god-birth, map7_s03_3.c):         */
+/*   func_800E9260(Chara_Incubator, 1)  at :5913 (case 7)  — the MODEL     */
+/*     load: Fs_CharaAnimDataAlloc(1, Chara_Incubator, FS_BUFFER_29,      */
+/*     &npcBoneCoordBuffer[0]) + WorldGfx_CharaLoad — the model REGISTERS  */
+/*     under Chara_Incubator (registeredCharaModels[charaId], draw.c:     */
+/*     1124-1196); the ANM bytes come from CHARA_FILE_INFOS[Chara_        */
+/*     Incubator].animFileIdx = MAR.ANM (chara_file_infos.c:44 — the       */
+/*     anmIn=="anm" sharer class: Incubator's animFileIdx IS the host     */
+/*     MonsterIncubator's own file, :31).                                */
+/*   func_800E9444(Chara_Incubator, &NPC_CHARA(4)) at :6007 (case 21) —   */
+/*     the SLOT SPAWN: bzero(chara, sizeof(s_SubCharacter)); chara->       */
+/*     model.charaId = Chara_Incubator; model.controlState = 0;           */
+/*     model.anim.flags |= AnimFlag_Visible.  THE RENDERER walks the NPC    */
+/*     array and draws every slot's model.charaId through the REGISTERED   */
+/*     model (npc_main.c:364 WorldGfx_CharaDraw(curNpc->model.charaId,     */
+/*     ...)) — the god renders through Chara_Incubator's registered       */
+/*     MAR.ILM exactly here.                                              */
+/*   Event_CharaAnimCmdExecute(SetState, &NPC_CHARA(4), 1/2, false) at     */
+/*     :6055/:6071 (cases 25/27) — Chara_AnimStateSet writes the          */
+/*     controller's controlState (chara_util.c:58-66); the controller     */
+/*     (Incubator_Update -> func_800D3E18, incubator.c:55-77) maps it      */
+/*     through INCUBATOR_ANIM_INFOS (IncubatorControl_1 -> anim 2/         */
+/*     inactive, _2 -> anim 3 active + the kf seed, _3 -> anim 1).        */
+/*                                                                        */
+/* THE PORT'S FORM: the renderer walks the INSTANCE list (g_anmInsts —     */
+/* sh1_chara_inst_list / anm_inst_skin_write), so the engine's "the slot's */
+/* charaId resolves the registered model" is "the live HOST instance takes */
+/* the chara's IDENTITY ROW" — the same-host row rebind sh1_anm_npc_      */
+/* rebind already carries (the Ending* model-swap class: the slice is      */
+/* the right model, the identity row + the current ANM set re-point, the   */
+/* zeroed spawn state).  This is the row-keyed rebind the W134 tail        */
+/* wanted: the swap (sh1_anm_chara_anim_file_swap) re-points the live      */
+/* instances OF THAT ROW (inst->idRow == row) — with the spawn staging      */
+/* the row's instance, the SetState writes and the swap rebinds finally    */
+/* have their target (the W134 "re-points 0 instances" close).             */
+/* A charaName that IS its host's primary is already staged (return 1 —    */
+/* the engine's own Chara_Incubator-on-MAR class resolves through the      */
+/* primary parse).  Returns 1 = the row's instance is live, 0 = the loud   */
+/* refusal (no staged chara row — the boot's load-row staging missed     */
+/* the host).                                                             */
+/* ==================================================================== */
+int sh1_anm_chara_slot_spawn(const char *charaName) {
+    if (!charaName || !charaName[0]) return 0;
+    int row = -1;
+    AnmChara *host = sh1_anm_chara_find(charaName, &row);
+    if (!host) {
+        printf("[anm-chara] slot spawn %s: no staged chara row (the boot's "
+               "load-row staging missed the host) — the engine's model "
+               "never registered either (func_800E9260's PoC twin "
+               "refuses; spawn.c:13-19)\n", charaName);
+        return 0;
+    }
+    if (row < 0) {
+        /* the host's own primary row: the staged instance IS the spawn —
+         * the engine's same-ILM class (func_800E9444's charaId resolves
+         * the registered model the host's own load staged) */
+        printf("[anm-chara] slot spawn %s: the host primary already "
+               "staged — the identity row is the primary itself\n",
+               charaName);
+        return 1;
+    }
+    /* the row-keyed rebind: the host's PRIMARY-row instances take the
+     * chara's identity row (the func_800E9444 twin: model.charaId = the
+     * row, the zeroed anim state, the row's CURRENT ANM set — the CHARA_
+     * FILE_INFOS[.animFileIdx] read the load chain walks) */
+    int ok = sh1_anm_npc_rebind(host->name, charaName);
+    if (ok)
+        printf("[anm-chara] slot spawn %s: the row-keyed rebind took the "
+               "live %s instance (the god-birth staging, func_800E9444 "
+               "map7_s03_3.c:8078-8085; incubator.c's controller form)\n",
+               charaName, host->name);
+    else
+        printf("[anm-chara] slot spawn %s: no live %s primary instance "
+               "took the row (the host never staged) — the honest "
+               "print-only\n", charaName, host->name);
+    return ok;
 }
 
 /* the charaSpawns fallback: one instance per matching spawn (COC-bearing
@@ -3007,6 +4128,19 @@ static void sh1_chara_shutdown(void) {
         free(c->anmRaw);
         c->anmRaw = NULL;
         c->anmRawSize = 0;
+        /* W134-A3 (RC-2): the alias sets' OWN parses — each Sh1Anm owns
+         * its decoded anmRaw buffer (sh1_anm_load_buf's ownership law) */
+        for (int k = 0; k < c->aliasSetCount; k++)
+            sh1_anm_free(&c->aliasSets[k].anm);
+        c->aliasSetCount = 0;
+        c->aliasRowCount = 0;
+        c->curSet = -1;
+        /* the decoded map-ANM payloads (the W113 embed's own bytes — the
+         * per-chara ASSIGNED a->mapBuf copies free through sh1_anm_free;
+         * these decoded originals are the chara's own) */
+        for (int k = 0; k < c->mapCount; k++)
+            free(c->mapBytes[k]);
+        c->mapCount = 0;
         free(c->ibm);
         free(c->bindPos);
         free(c->bindNrm);

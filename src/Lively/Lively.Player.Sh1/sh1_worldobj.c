@@ -14,36 +14,18 @@
 /* loop, where the FOGPOC_DOORHACK TEMP EXP sits — the reported one-line */
 /* wiring; see the W115 report).                                        */
 /*                                                                      */
-/*  (a) THE WorldObject_Door CONSUMPTION — the owner's ADOO gap. ADOO   */
-/*      in NURSE2 is NOT a chara: it drives g_WorldObject_Door           */
-/*      (map7_s01_2.c:559). The door law, all decomp-verbatim:          */
-/*        boot:  WorldObject_Init(&g_WorldObject_Door, "DOOR_HID",      */
-/*                182.5247f, 0.0f, -106.064f, 0,0,0)  (map7_s01_2.c:    */
-/*                2155) — the room GLB's own static DOOR_HID rows (the   */
-/*                ripper's catalog; ER04FD carries it with chunkGate     */
-/*                4,-3).                                                */
-/*        arm:  D_800E1671 = 0 at case 0 (map7_s01_2.c:419), = 1 at     */
-/*              case 6 (:458) — the step that runs when the case-5       */
-/*              Event_CutsceneTimerAdvance(60 -> 76) completes, i.e.     */
-/*              the drive arms at timer >= Q12(76.0). The MAP7_S02       */
-/*              twin driver is the same law under its own flag           */
-/*              D_800E9ECD (map7_s02_2.c:594/:692-695) — both drivers    */
-/*              load NURSE2.DMS (the only roster with an ADOO entry).   */
-/*        drive: the driver tail (map7_s01_2.c:555-560):                 */
-/*              if (D_800E1671 != 0) Dms_CharacterTransformGet(          */
-/*                  &g_WorldObject_Door.position,                        */
-/*                  &g_WorldObject_Door.rotation, "ADOOR",              */
-/*                  g_Cutscene_Timer, FS_BUFFER_11)                     */
-/*              — dms.c:54-93 (the 4-char name match; the ADOOR entry    */
-/*              of NURSE2: 26 kfs, holds [0,75]->kf0 closed and          */
-/*              [100,152]->kf25 closed, the swing 76..100 = 7.6..10.0 s, */
-/*              peak rotY ~55.9 deg at kf12).                            */
-/*        draw: WorldObjects_Add (draw.c:463-538: posX/Y/Z = Q12_TO_Q8,   */
-/*              rotX/Z = Q12_TO_Q10, rotY RAW Q12) + WorldObjects_Draw   */
-/*              (draw.c:557-579: Q10_TO_Q12 on x/z, rotY raw,            */
-/*              Math_RotMatrixZxyNeg, the Q8 translation) — the matrix    */
-/*              law sh1x_anim_apply already mirrors; this port reuses    */
-/*              it (the S*M*S glTF flip + the Q8/Q10 grids).             */
+/*  (a) THE WorldObject_Door CONSUMPTION — the owner's ADOO gap —        */
+/*      RETIRED HERE (W130): the W117 inline law at sh1x_anims_draw_     */
+/*      apply (sh1_render.c, the g_cutPlayer.dms.buf block) IS the live  */
+/*      port (sh1_dms_worldobj_sample — the k_dmsWorldObj driver table   */
+/*      with the verbatim 77.0 clamp-up latch: map7_s01_2.c:458 the      */
+/*      case-6 arm + :555-560 the `if (D_800E1671 != 0)` ADOOR query;    */
+/*      the NURSE2 roster's ADOOR entry, 26 kfs, the 76..100 swing).    */
+/*      The W115 variant (armed at the 76.0 boundary itself — the case-5 */
+/*      completion tick) was the SUPERSEDED form of the same write; a    */
+/*      second door_tick here would double-write the DOOR_HID items       */
+/*      against the W117 law's own latch boundary, so the W130 wiring    */
+/*      carries ONLY the mapdata half (the door code is retired).        */
 /*                                                                      */
 /*  (b) THE COLLISION-TRIGGER + MAP-EVENT + SPEED-ZONE CONSUMPTION —     */
 /*      the owner's list, engine-verbatim:                              */
@@ -109,114 +91,9 @@
 static int64_t wobj_frame_no = 0;   /* the TouchFacing anchor's tick    */
 static int     wobj_evt_last = -2;  /* -2 = never walked yet             */
 static int     wobj_evt_item_last = -2;
+static int     wobj_evt_setflag_last = -2;  /* the EventSetFlag fire edge */
 static int     wobj_zone_last = -1;
 static int     wobj_subject_logged = 0;
-
-/* ==================================================================== */
-/* (a) THE WorldObject_Door — the ADOO consumption                       */
-/* ==================================================================== */
-
-/* the D_800E1671 arm law: the case-6 step (map7_s01_2.c:458, the       */
-/* completion of the case-5 60->76 advance) — the drive arms at          */
-/* timer >= Q12(76.0) (311296). The MAP7_S02 twin (D_800E9ECD,            */
-/* map7_s02_2.c:594) arms at the same boundary.                          */
-#define WOBJ_DOOR_ARM_Q12 ((int32_t)(76.0f * 4096.0f))
-
-/* the door rows of the room's propAnim catalog: the static driver's      */
-/* DOOR_HID entries (the ripper's WorldObject catalog — ER04FD carries   */
-/* the map7_s01 row with the verbatim WorldObject_Init pose + chunkGate   */
-/* 4,-3). Returns the anims[] index, -1 = none.                          */
-static int wobj_door_anim_row(const Sh1x *sx) {
-    for (int k = 0; k < sx->nAnims; k++)
-        if (sx->anims[k].driver == 23 &&        /* "static" */
-            !strncmp(sx->anims[k].object, "DOOR_HID", 8))
-            return k;
-    return -1;
-}
-
-/* The door write: the ADOOR sample -> the item's model matrix. The       */
-/* engine feeds the WorldObject pose through WorldObjects_Add            */
-/* (draw.c:477-486: posX/Y/Z = pos >> 4 (Q8), rotX/Z = rot >> 2 (Q10),   */
-/* rotY RAW Q12) and WorldObjects_Draw (:557-579: Q10_TO_Q12 (<<2) on    */
-/* x/z + the Q8 translation meters) — the same law sh1x_anim_apply       */
-/* carries (the S*M*S glTF frame flip: entry (r,c) negated iff exactly   */
-/* one of r,c in {1,2}).                                                 */
-static void wobj_door_item_write(DrawItem *it,
-                                 const int32_t posQ12[3],
-                                 const int32_t rotQ12[3]) {
-    int rq[3];
-    rq[0] = rotQ12[0]; rq[1] = rotQ12[1]; rq[2] = rotQ12[2];
-    /* draw.c:479-481 rotX/rotZ -> Q12_TO_Q10 (>>2); draw.c:570-571 the   */
-    /* Q10_TO_Q12 (<<2) round-trip (the 0.3515625 deg grid); rotY        */
-    /* raw (:480, drawn unchanged :572)                                   */
-    rq[0] = (rq[0] >> 2) * 4;
-    rq[2] = (rq[2] >> 2) * 4;
-    int m9[9];
-    sh1x_rot_matrix_zxy_neg(rq, m9);
-    mat4 M;
-    memset(&M, 0, sizeof(M));
-    for (int c = 0; c < 3; c++)
-        for (int r = 0; r < 3; r++) {
-            float sgn = ((r == 1 || r == 2) ^ (c == 1 || c == 2)) ? -1.0f : 1.0f;
-            M.m[c * 4 + r] = sgn * (float)m9[r * 3 + c] / 4096.0f;
-        }
-    M.m[15] = 1.0f;
-    /* draw.c:475-477 posX = Q12_TO_Q8(pos->vx) = q12>>4; the coord       */
-    /* matrix t[] feeds the Q8 counts unchanged (:561-563) — meters =    */
-    /* (q12>>4)/256. glTF y/z negated (the standing axis map).           */
-    M.m[12] = (float)(posQ12[0] >> 4) * 16.0f / 4096.0f;
-    M.m[13] = -(float)(posQ12[1] >> 4) * 16.0f / 4096.0f;
-    M.m[14] = -(float)(posQ12[2] >> 4) * 16.0f / 4096.0f;
-    it->model = M;
-}
-
-/* the arm edge log (once per arm; the engine's case-6 step)             */
-static int wobj_door_armed = 0;
-
-static void sh1_worldobj_door_tick(Scene *sc) {
-    if (!sc) return;
-    const Sh1Dms *d = &g_cutPlayer.dms;
-    if (!d->buf) return;                 /* no cutscene armed            */
-    /* the map7 drivers' call (map7_s01_2.c:559):                         */
-    /* Dms_CharacterTransformGet(.., "ADOOR", g_Cutscene_Timer, ...) —   */
-    /* dms.c:54-93 resolves the name by the 4-char strncmp; the PoC port */
-    /* is dms_character_transform_get (sh1_dms.c:652-660). NURSE2 is the  */
-    /* only roster with an ADOO entry (the corpus scan), so this is the  */
-    /* whole domain of the law.                                           */
-    int32_t pos[3], rot[3];
-    if (!dms_character_transform_get(pos, rot, "ADOOR",
-                                     g_cutPlayer.timerQ12, d))
-        return;
-    /* the D_800E1671 gate (map7_s01_2.c:557 `if (D_800E1671 != 0)`,     */
-    /* armed :458 at the 60->76 completion): pre-arm the DOOR stays at   */
-    /* its WorldObject_Init pose — the static row the propAnim apply     */
-    /* already wrote (the ADOOR kf0 == that pose anyway: the hold        */
-    /* [0,75] -> kf0).                                                    */
-    if (g_cutPlayer.timerQ12 < WOBJ_DOOR_ARM_Q12) {
-        if (wobj_door_armed) wobj_door_armed = 0;   /* scrub-safe */
-        return;
-    }
-    if (!wobj_door_armed) {
-        wobj_door_armed = 1;
-        printf("[worldobj] door: ADOOR drive armed at t=%.2f "
-               "(D_800E1671 = 1, map7_s01_2.c:458; rotY %.2f deg)\n",
-               (double)g_cutPlayer.timerQ12 / 4096.0,
-               (double)rot[1] * 360.0 / 4096.0);
-    }
-    /* the draw: WorldObjects_Add(&g_WorldObject_Door.object, ...) at     */
-    /* the chunk (4,-3) case (map7_s01_2.c:2441-2443) — every item        */
-    /* bound to the door's static row takes the live pose. The name       */
-    /* fallback covers the pre-catalog GLBs (the TEMP EXP's own match     */
-    /* law: strncmp(name, "DOOR_HID", 8) — covers 'DOOR_HID_m0').        */
-    const Sh1x *sx = &sc->sh1x;
-    int row = wobj_door_anim_row(sx);
-    for (int i = 0; i < sc->itemCount; i++) {
-        DrawItem *it = &sc->item[i];
-        if (row >= 0 ? (it->animIdx == row)
-                     : !strncmp(it->name, "DOOR_HID", 8))
-            wobj_door_item_write(it, pos, rot);
-    }
-}
 
 /* ==================================================================== */
 /* (b) THE COLLISION-TRIGGER + MAP-EVENT + SPEED-ZONE CONSUMPTION         */
@@ -416,19 +293,29 @@ static int wobj_event_walk(const Sh1xMapData *md, int32_t posX,
     for (int k = 0; k < md->nEvents; k++) {
         const Sh1xMapEvent *ev = &md->events[k];
         int tt = (int)(ev->f4 & 0xF);
-        /* the walk terminator (events_main.c:33-36 `if (mapEvent->     */
+        /* the walk terminator (events_main.c:67-70 `if (mapEvent->     */
         /* triggerType == NO_VALUE) break` — NO_VALUE in the 4-bit       */
         /* triggerType field is 0xF; the GLB carries the record)         */
         if (tt == 15) break;
-        /* requiredFlag gate (:47-51): a fresh session carries NO        */
-        /* flags — every non-None requirement skips (engine-fresh)       */
-        if (ev->requiredFlagIdx != 0) continue;
-        /* completeFlag gate (:53-62): fresh = clear -> not skipped      */
+        /* requiredFlag gate (events_main.c:80-83 VERBATIM): a required */
+        /* flag that is not EventFlag_None and not set -> continue. The  */
+        /* W115 draft gated on `requiredFlagIdx != 0` — WRONG twice over: */
+        /* the parse maps an ABSENT token to -1 (the C table's zero-init  */
+        /* = EventFlag_None; gen_map_data emits only the written fields)  */
+        /* and a NAMED flag ("EventFlag_M2S00_...") also to -1, so EVERY  */
+        /* zero-initialized event (the MAJORITY of the table) skipped as  */
+        /* if gated and NO event ever fired — the walk had never run     */
+        /* (the wiring was missing) so the bug was invisible. The gate is */
+        /* the TOKEN: a non-empty tokReq != "EventFlag_None" = a genuine */
+        /* requirement = skipped at engine-fresh (no flags set).          */
+        if (ev->tokReq[0] != '\0' &&
+            strcmp(ev->tokReq, "EventFlag_None") != 0) continue;
+        /* completeFlag gate (:85-95): fresh = clear -> not skipped      */
         /* (the MapMark re-trigger exception is flag-state domain)      */
-        /* Tick fires immediately (:70-77) */
+        /* Tick fires immediately (:98-105) */
         if (tt == 0) return k;
-        /* Button activation needs the pad (:79-84 + the                */
-        /* WorldEnv_IsWorldLit gate :181-190) — a render engine has      */
+        /* Button activation needs the pad (:108-112 + the                */
+        /* WorldEnv_IsWorldLit gate :182-190) — a render engine has      */
         /* no pad: skipped, documented                                  */
         if (((ev->f4 >> 4) & 0xF) == 2) continue;
         const Sh1xMapPoint *pt =
@@ -439,7 +326,7 @@ static int wobj_event_walk(const Sh1xMapData *md, int32_t posX,
         int tp1 = (int)((pt->packed4 >> 24) & 0xFF);
         int hit = 0;
         switch (tt) {
-        case 1: {   /* TouchAabb (:125-140): |d| <= param * Q12(0.25)   */
+        case 1: {   /* TouchAabb (:119-140): |d| <= param * Q12(0.25)   */
             int32_t rX = (int32_t)tp0 * sh1x_q12f(0.25f);
             int32_t rZ = (int32_t)tp1 * sh1x_q12f(0.25f);
             hit = WOBJ_ABS(posX - pt->x) <= rX &&
@@ -452,18 +339,18 @@ static int wobj_event_walk(const Sh1xMapData *md, int32_t posX,
         case 3:     /* TouchObbFacing (:267-345) */
             hit = wobj_collide_obb_facing(pt, posX, posZ, rotYQ12);
             break;
-        case 4:     /* TouchObb (:349-395) */
+        case 4:     /* TouchObb (:346-395) */
             hit = wobj_collide_obb(pt, posX, posZ);
             break;
         }
         if (!hit) continue;
-        /* Exclusive activation (:158-165): the ACTIVE event holds —    */
+        /* Exclusive activation (:161-168): the ACTIVE event holds —    */
         /* the engine keeps g_MapEventData while the subject stays in   */
         /* the zone (the walk returns Invalid but the event remains the  */
         /* held one); the fire log dedupes on the same verdict           */
         if (((ev->f4 >> 4) & 0xF) == 1 && k == wobj_evt_last)
             return k;
-        /* Item activation (:167-179): registers the required item for   */
+        /* Item activation (:172-179): registers the required item for   */
         /* the inventory use — the render engine LOGS the armed trigger  */
         /* (edge-gated; the inventory use is the controller domain)     */
         if (((ev->f4 >> 4) & 0xF) == 3) {
@@ -476,9 +363,30 @@ static int wobj_event_walk(const Sh1xMapData *md, int32_t posX,
             }
             continue;
         }
-        /* the fire (:192-210): the sysState + eventParam (the           */
-        /* EventSetFlag class fires here too — the render engine logs    */
-        /* it; the savegame write is the controller domain)              */
+        /* the EventSetFlag fire (events_main.c:197-201): the engine SETS */
+        /* completeFlag and BREAKS the WHILE LOOP — the trigger switch    */
+        /* closed at :156, so the :200 break is NOT a case break; the     */
+        /* walk TERMINATES and falls to the loop-exit clear (:210-212:    */
+        /* g_MapEventData = NULL, g_MapEventSysState = SysState_Invalid,  */
+        /* eventParam = 0 — the fired set-flag does not hold the event    */
+        /* and no later event is checked this tick, the decomp's own      */
+        /* :95-97 note). The render engine LOGS the set (edge-gated; the  */
+        /* savegame write is the controller domain), stops the walk and   */
+        /* reports the clear verdict (-1), verbatim.                      */
+        if (((ev->w8 & 0x1F)) == 11) {   /* SysState_EventSetFlag */
+            if (k != wobj_evt_setflag_last) {
+                wobj_evt_setflag_last = k;
+                printf("[worldobj] event fire #%d: EventSetFlag -> set "
+                       "%s (events_main.c:197-201 + the :210-212 loop-exit "
+                       "clear; the savegame write is the controller "
+                       "domain)\n",
+                       k, ev->tokCmp[0] ? ev->tokCmp : "EventFlag_None");
+            }
+            return -1;   /* the break->clear law: no held event this tick */
+        }
+        /* the fire (:203-210): g_MapEventData/sysState/eventParam —     */
+        /* the render engine logs it; the state change is the           */
+        /* controller domain                                           */
         return k;
     }
     return -1;
@@ -625,6 +533,8 @@ static void sh1_worldobj_mapdata_tick(Scene *sc) {
 /* ==================================================================== */
 void sh1_worldobj_frame_tick(Scene *sc) {
     wobj_frame_no++;
-    sh1_worldobj_door_tick(sc);
+    /* W130: the door write is the W117 inline law (sh1x_anims_draw_apply's
+     * g_cutPlayer.dms.buf block — the 77.0 latch, the superseding form);
+     * only the mapdata walk runs here (see the header's (a) note). */
     sh1_worldobj_mapdata_tick(sc);
 }

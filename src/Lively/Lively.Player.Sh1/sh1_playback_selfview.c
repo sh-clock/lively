@@ -35,6 +35,17 @@ void vcam_cutscene_boot(const int32_t camPosQ12[3]);
 int  vcam_cutscene_booted(void);
 int  vcam_cutscene_tick(const int32_t camTgtQ12[3], const int32_t watchTgtQ12[3],
                         double dtSec, int warp, CamPose *outPose);
+/* W135-A2 (A5 D6): the bone-camera pose — Vc_SetLookAtMatFromBoneCoord's
+ * verbatim chain (sh1_vcam.c), the 5 UFO shots' view */
+int  sh1_vcam_bone_camera_pose(const int32_t camPosQ12[3], CamPose *out);
+/* W135-A2 (A5 D5/D4): the driver's per-tick camera law + the actor
+ * shift twin (sh1_dms.c — the EARLIER unity TU; the Sh1DmsPlayer type
+ * is visible there, the declarations ride here for the same
+ * discipline) */
+int  sh1_dms_camera_targets(const Sh1DmsPlayer *p, int32_t posQ12[3],
+                            int32_t lookQ12[3], int32_t *projOut);
+int  sh1_dms_bone_camera_at(const Sh1DmsPlayer *p, int32_t posQ12[3]);
+int32_t sh1_dms_actor_shift_x(const Sh1DmsPlayer *p);
 
 /* W108: the cutscene-AUDIO lifecycle (sh1_main.c — a LATER unity TU,
  * the same forward-declaration discipline as the vcam set above):
@@ -45,11 +56,6 @@ int  vcam_cutscene_tick(const int32_t camTgtQ12[3], const int32_t watchTgtQ12[3]
  * same EventState_Initialize form the fresh boot runs. */
 void sh1_cutscene_audio_end(void);
 void sh1_cutscene_audio_rearm(const char *dmsPath);
-
-/* the --cutscene-dynamics warp: armed at the boot (the map-load warp form
- * of vcSetFirstCamWork + the drivers' first vcUserCamTarget(true) tick),
- * spent on the FIRST dynamics tick — no spring-up from a stale position */
-static int s_cutDynWarp = 1;
 
 /* W96: the cutscene anim-script state (the SetState row evaluation above)
  * — the active row index (-1 = none fired yet) + the one-shot map-ANM
@@ -73,11 +79,6 @@ void sh1_cutscene_anim_script_reset(void) {
     s_cutMapAnmLoaded = 0;
     s_cutMapAnm[0] = 0;
     s_csAudioEnded = 0;   /* W108: a fresh arm replays its own audio */
-    /* B3-F4: re-arm the --cutscene-dynamics warp too — the one-tick
-     * warp spent on the FIRST dynamics tick; a re-arm without this
-     * springed the new cutscene's camera up from the PREVIOUS session's
-     * stale position (exactly the defect the warp exists to prevent) */
-    s_cutDynWarp = 1;
 }
 
 /* the DMS cutscene light's userLight takeover: the boot resolution (CLI
@@ -493,6 +494,24 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
                 }
             }
             sh1_perf_exit();   /* W128-F: ANIM_SCRIPT */
+            /* W134-A6/D1 — THE DRIVER'S PROJECTION FEED, in the engine's
+             * own tick order (game_sys_states.c:119 -> :142 -> :151: the
+             * map driver runs FIRST, the border update may OVERRIDE,
+             * then vcExecCamera/SetGeomScreen reads what stands):
+             *     vcChangeProjectionValue(Dms_CameraTargetsGet(...));
+             * (map0_s00_2.c:230 — the 43/43 DMS-driver form) — the lerped
+             * projectionDistance writes vc_work.geom_screen_dist BEFORE
+             * the border tick below can override it with the no-flag
+             * 224->377 zoom (cutscene_border.c:179-182). PURE like the
+             * compose (also runs at dt=0 — the held/boot frame carries
+             * the DMS sample at the current timer). */
+            {
+                int32_t projPos[3], projLook[3];
+                int32_t proj = dms_camera_targets_get(projPos, projLook,
+                                                      ovr->cut->timerQ12,
+                                                      &ovr->cut->dms);
+                sh1_vcam_change_projection_value(proj);
+            }
             if (!P->paused && dt > 0) {
                 /* B3-F6: TRUNCATE like the engine's own g_DeltaTime
                  * (game_main.c:292 `Q12_MULT(526, 1063) >> 12` = 136
@@ -537,31 +556,38 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
             sh1_cutscene_light_tick(ovr->cut);
             if (ovr->cutDynamics) {
                 /* W90b --cutscene-dynamics: the camera rides the engine's
-                 * scripted-camera velocity system (vcUserCamTarget/
-                 * vcUserWatchTarget -> vcExecCamera), NOT the hard-glued
-                 * apply. The DMS targets are already in the ENGINE frame
-                 * (Q12, y-down) — the vcam runs natively there. */
+                 * own per-tick law (vcUserCamTarget/vcUserWatchTarget with
+                 * warp=true EVERY tick -> vcExecCamera's warp branches
+                 * hard-glue position+angle to the DMS targets — W134-A6/D3,
+                 * the 43/43 drivers' form; the first tick's snap is the
+                 * same law, no special case). The DMS targets are already
+                 * in the ENGINE frame (Q12, y-down) — the vcam runs
+                 * natively there. */
                 int32_t camTgt[3], watchTgt[3];
-                int32_t proj = dms_camera_targets_get(camTgt, watchTgt,
-                                                      ovr->cut->timerQ12,
-                                                      &ovr->cut->dms);
+                dms_camera_targets_get(camTgt, watchTgt,
+                                       ovr->cut->timerQ12, &ovr->cut->dms);
                 if (!vcam_cutscene_booted())
                     vcam_cutscene_boot(camTgt);
                 CamPose cp;
                 memset(&cp, 0, sizeof(cp));
                 if (!vcam_cutscene_tick(camTgt, watchTgt,
                                         (!P->paused && dt > 0) ? dt : 0.0,
-                                        s_cutDynWarp, &cp)) {
+                                        1 /* W134-A6/D3: warp EVERY tick —
+                                           * the drivers' 43/43 form */,
+                                        &cp)) {
                     /* never reached (booted above); keep the pure fallback */
                     sh1_dms_player_apply(ovr->cut, ovr);
                 } else {
-                    s_cutDynWarp = 0;   /* warp on the FIRST tick only */
-                    /* the drivers' vcChangeProjectionValue(Dms_CameraTargetsGet):
-                     * projDist -> the PoC fov (2*atan(112/proj), the 224-line
-                     * progressive half-height) */
-                    cp.fovDeg = (proj > 0)
-                        ? (float)(2.0 * atan(112.0 / (double)proj) * 180.0 / M_PI)
-                        : 53.1301f;
+                    /* W134-A6/D1 — the CONSUMER: the drivers'
+                     * vcChangeProjectionValue(Dms_CameraTargetsGet(...))
+                     * wrote the base value BEFORE the border tick; the
+                     * no-flag border tick may have overridden it with
+                     * SCREEN_GEOM_DIST + Q12_MULT(377 - SCREEN_GEOM_DIST,
+                     * shade) (cutscene_border.c:179-182). The engine's
+                     * SetGeomScreen(vcWork.geom_screen_dist) (vc_main.c:
+                     * 314) renders with whatever STANDS — the live value,
+                     * fovDeg = 2*atan(112/dist). */
+                    cp.fovDeg = sh1_vcam_cutscene_projection_fov();
                     ovr->eye = cp.pos;
                     ovr->target = cp.ev.lookAt;
                     ovr->fovDeg = cp.fovDeg;
@@ -582,6 +608,19 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
             sh1_perf_enter(SH1_PERF_DMS_APPLY);   /* W128-F: the camera compose */
             sh1_dms_player_apply(ovr->cut, ovr);
             sh1_perf_exit();
+            /* W134-A6/D1 — the CONSUMER (the default render path): the
+             * engine's vcExecCamera reads the CURRENT vcWork.geom_screen_
+             * dist (SetGeomScreen, vc_main.c:314) — the DMS lerp's write
+             * (above) or the border tick's no-flag zoom override
+             * (cutscene_border.c:179-182), whichever ran last in the
+             * engine's tick order. sh1_dms_player_apply composed the fov
+             * from its own DMS sample (sh1_dms.c:3370-3372) — the live
+             * projection REPLACES it, keeping the exact fov formula
+             * (2*atan(112/projDist)) but feeding it the live value: a
+             * no-flag letterbox cutscene renders at 224+(377-224)*shade
+             * (fov breathing 53.1° -> 33.1°) instead of the DMS distance,
+             * exactly the engine's law (A5_camera.md §3.2). */
+            ovr->fovDeg = sh1_vcam_cutscene_projection_fov();
         }
         /* W94-F2: the cutscene CHARA tick - the same session tick the DMS
          * timer steps on (after it: the chara's Dms_CharacterTransformGet

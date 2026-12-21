@@ -1,0 +1,2449 @@
+/* ========================================================================== */
+/* sh1_lightning.c — THE map7_s03 FINALE LIGHTNING/STATIC FAMILY (W134-A5)    */
+/*                                                                            */
+/* THE OWNER'S BUG this closes: "the majority of the end of the [LAST5]        */
+/* cutscene doesn't play (where god is supposed to be born and lightning      */
+/* effects)" — docs/cutscene_map/A6_presentation_fx.md §6.2's missing list    */
+/* E14/E15/E16/E20-E25/E36/E37: map7_s03's OWN lightning state machine, the   */
+/* 16x6 POLY_G4 bolt mesh renderer, the strike spawners + the RNG gate, the   */
+/* static-on-Harry 400-slot sprites, the ground-static grid, the D_800ED274   */
+/* choreography and the epilogue's D_800F4820/dolly static family — a THIRD    */
+/* FX system the port had zero representation of (§6.3 root cause 3).        */
+/*                                                                            */
+/* EVERY function below is ported VERBATIM from silent-hill-decomp            */
+/* src/maps/map7_s03/map7_s03_3.c (the line cites sit on each body); the     */
+/* fixed-point kernels reproduce include/bodyprog/math/fixed_point.h's        */
+/* macros exactly (FP_MULTIPLY = (a*b)>>shift; FP_MULTIPLY_PRECISE = the     */
+/* 64-bit form; FP_FROM = >>shift; Q12_ANGLE(deg) = Q12(deg/360);             */
+/* Q12_ANGLE_NORM_U = &4095; Q12_TO_Q8 = >>4; Q8_TO_Q12 = <<4);              */
+/* Math_Sin/Math_Cos = the engine's RAW g_SineTable lookups (sh_sine_table.h  */
+/* — extracted from libkmath.s; no interpolation).                            */
+/*                                                                            */
+/* THE RODATA LAW: every table below was cut from sh1_assets/VIN/             */
+/* MAP7_S03.BIN at the W120-A1 overlay law offset (VA - 0x800C9578) — the      */
+/* law tools/dump_map_tables.py established; validated HERE byte-exact        */
+/* against the decomp's own dumped const arrays D_800CC320[8] (BIN 0x2DA8,    */
+/* 480 bytes) and D_800CC5C8[1] (BIN 0x3050, 60 bytes): both match the C      */
+/* byte-for-byte, so the base law holds through the whole overlay image.      */
+/* Each table's BIN offset is cited at its declaration.                       */
+/*                                                                            */
+/* THE RENDER SEAM (v2): the QUAD path rides the port's OWN fx-pass       */
+/* pipeline — fx_blit_gouraud_tri (sh1_lens_flare.c:428-528, the lens      */
+/* flare/water-ring gouraud blitter: the W94-A top-left coverage, the      */
+/* W130 1024x512 per-triangle oversize DROP, the W88-h dither LUT, the     */
+/* ABR-1 additive min(31,B5+F5) + ABR-2 subtractive laws) — so the fog_poc */
+/* unity build #includes this file AFTER sh1_raster.c (Frame,              */
+/* fx_tri_covers_px, quantize8) and sh1_lens_flare.c (fx_blit_gouraud_tri).*/
+/* The SPRITE path keeps the family-owned 4bpp sampler (the snow/rain/fire  */
+/* precedent — sh1_render.c's snow_blit_flake/rain_blit_streak/fire_blit_   */
+/* tri each own their sheet sampler): the ELAST POLY_FT4s are per-texel-STP */
+/* semi-transparent (the hardware rule: STP=1 blends ABR-1, STP=0 draws   */
+/* opaque, 0x0000 punches through), a law the shared sprite blitter does   */
+/* not carry — but its coverage test + the prim-grey dither modulate now   */
+/* call the port's own fx_tri_covers_px/quantize8 kernels. The fx-pass      */
+/* pixel mapping (FX_TO_PX/FX_TO_PY, sh1_fx_pass.c:212-213: X * fb->w/320  */
+/* int scale + center, Y * fb->h/224.0f float scaleYQ + center) converts   */
+/* the GTE's center-relative engine px. The world->screen projection is    */
+/* the port's gte_rtps_world law (sh1_render.c:421-470 — the 64m anchor    */
+/* split + the TR dot feed) on src/sh1_gte.c's sh1_gte_rtps (the RTPS      */
+/* instruction port = the engine's own Vw_TransformAndProjectPoint,        */
+/* vw_calc.c:196-231).                                                      */
+/*                                                                            */
+/* DOCUMENTED OPEN ITEMS (not in this pass's scope — see the report): the     */
+/* interference bank's own tick chain (func_800D7D08 -> D7BF4/D7CB4/D75D0/    */
+/* D7AD0/D77E4 — the 20-pixel faller bank func_800D5EC0 + the 49x49 noise    */
+/* grid func_800D625C behind D_800F4820's gate), and the strike bolts'         */
+/* tpage-53/clut-67 texture sheet (the UV law is ported; the sheet lives in    */
+/* VRAM this port does not carry — the pool bolts paint with the engine's     */
+/* own 0xC0C0C0 grey + 0x80808/frame decay law instead). The bolt damage     */
+/* branch (func_800DBD94's field_4E8/DBCA4 block) is structurally dead in      */
+/* the finale (the grid arms field_44=1/field_48=2, func_800DD7D0) — not      */
+/* ported.                                                                     */
+/* ========================================================================== */
+#include "sh1_lightning.h"
+#include "sh_sine_table.h"
+#include "elast_tim_data.h"
+#include "sh1_gte.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <math.h>
+
+/* ========================================================================== */
+/* 1. THE FIXED-POINT + MATH KERNELS (fixed_point.h, verbatim macro laws)     */
+/* ========================================================================== */
+#define LN_Q12_SHIFT 12
+#define LN_Q12_ONE   4096
+
+#define LN_MIN(a, b) ((a) < (b) ? (a) : (b))
+#define LN_MAX(a, b) ((a) > (b) ? (a) : (b))
+#define LN_ABS(x) ((x) < 0 ? -(x) : (x))
+#define LN_CLAMP(v, lo, hi) ((v) < (lo) ? (lo) : (v) > (hi) ? (hi) : (v))
+
+/* FP_MULTIPLY (fixed_point.h:85): (a*b)>>shift on the 32-bit C product. */
+#define LN_Q12_MULT(a, b) ((int32_t)(((int32_t)(a) * (int32_t)(b)) >> LN_Q12_SHIFT))
+/* FP_MULTIPLY_PRECISE (fixed_point.h:95): the 64-bit-intermediate form. */
+#define LN_Q12_MULT_PRECISE(a, b) \
+    ((int32_t)(((int64_t)(a) * (int64_t)(b)) >> LN_Q12_SHIFT))
+#define LN_Q12_MULT_FLOAT(a, f) LN_Q12_MULT(a, (int32_t)((f) * 4096.0f))
+#define LN_Q12_MULT_FLOAT_PRECISE(a, f) \
+    LN_Q12_MULT_PRECISE(a, (int32_t)((f) * 4096.0f))
+#define LN_Q12(x) ((int32_t)((x) * 4096.0f))
+#define LN_Q8(x) ((int32_t)((x) * 256.0f))
+#define LN_Q12_TO_Q8(x) ((x) >> 4)     /* fixed_point.h:399 */
+#define LN_Q8_TO_Q12(x) ((x) << 4)    /* fixed_point.h:359  */
+#define LN_Q12_ANGLE(deg) ((int32_t)(((deg) / 360.0f) * 4096.0f))
+#define LN_Q12_ANGLE_NORM_U(a) ((a) & 4095)          /* fixed_point.h:497 */
+#define LN_Q12_ANGLE_NORM_S(a) (((int32_t)((uint32_t)(a) << 20)) >> 20) /* :490 */
+#define LN_SHRT_MAX 0x7FFF
+
+/* Math_Sin / Math_Cos (libkmath): the RAW g_SineTable lookups, no interp. */
+static int32_t ln_sin(int32_t angle) { return kSineTable[angle & 0xFFF]; }
+static int32_t ln_cos(int32_t angle) { return kSineTable[(angle & 0xFFF) + 0x400]; }
+
+/* Math_AngleNormalizeSigned (fixed_point.h:490-496) — the signed Q3.12 wrap
+ * to [-2048, 2047]; the bolt ribbon's turn-delta law (DBD94:3303). */
+static int32_t ln_angle_norm_s(int32_t a) { return LN_Q12_ANGLE_NORM_S(a); }
+
+/* SquareRoot12 — the Q12 square root (libkmath): isqrt with one Newton
+ * refinement so the truncation matches the integer sqrt exactly. */
+static int32_t ln_sqrt12(int32_t x) {
+    if (x <= 0) return 0;
+    uint64_t v = (uint64_t)x << LN_Q12_SHIFT;
+    uint64_t r = (uint64_t)sqrt((double)v);
+    if (r == 0) return 0;
+    uint64_t s = (r + v / r) / 2;
+    if (s > 0x7FFFFFFFULL) s = 0x7FFFFFFFULL;
+    return (int32_t)s;
+}
+
+/* ratan2(y, x) — the engine's Q3.12 arctangent (libkmath.s, [-2048, 2047]).
+ * The decomp's table-driven libkmath form is unreconstructed; this carries
+ * the same range/units on atan2. */
+static int32_t ln_ratan2(int32_t y, int32_t x) {
+    if (x == 0 && y == 0) return 0;
+    double a = atan2((double)y, (double)x);
+    return LN_Q12_ANGLE_NORM_S((int32_t)(a * (4096.0 / 6.283185307179586)));
+}
+
+/* vwRetNewVelocityToTargetVal (vw_calc.c:128-172) — VERBATIM (the damped
+ * approach law every lightning beam endpoint runs each frame). */
+static int32_t ln_vel_to_target(int32_t now_spd, int32_t mv_pos,
+                                int32_t tgt_pos, int32_t accel,
+                                int32_t total_max_spd,
+                                int32_t dec_val_lim_spd, int32_t dt_q12) {
+    int32_t pos_diff = tgt_pos - mv_pos;
+    int32_t new_spd, abs_pos_diff, spd_lim, result_spd;
+
+    if (pos_diff >= 0) {
+        new_spd = LN_Q12_MULT(accel, dt_q12) + now_spd;
+    } else {
+        new_spd = now_spd - LN_Q12_MULT(accel, dt_q12);
+    }
+    new_spd = LN_CLAMP(new_spd, -total_max_spd, total_max_spd);
+    abs_pos_diff = (pos_diff < 0) ? -pos_diff : pos_diff;
+    spd_lim = LN_Q12_MULT(dec_val_lim_spd, abs_pos_diff);
+
+    if (pos_diff >= 0) {
+        result_spd = spd_lim;
+        if (result_spd >= new_spd) result_spd = new_spd;
+        new_spd = result_spd;
+    } else {
+        result_spd = -spd_lim;
+        if (result_spd < new_spd) result_spd = new_spd;
+        new_spd = result_spd;
+    }
+    return new_spd;
+}
+
+/* vwOresenHokan (vw_calc.c:878-913) — VERBATIM piecewise interpolation. */
+static int32_t ln_oresen(const int32_t *y_ary, int32_t y_suu, int32_t input_x,
+                         int32_t min_x, int32_t max_x) {
+    int32_t amari, kukan_w, kukan_no;
+    if (input_x >= max_x) return y_ary[y_suu - 1];
+    if (input_x < min_x) return y_ary[0];
+    kukan_w = (max_x - min_x) / (y_suu - 1);
+    amari = (input_x - min_x) % kukan_w;
+    kukan_no = (input_x - min_x) / kukan_w;
+    if (kukan_no >= (y_suu - 1)) return y_ary[y_suu - 1];
+    if (kukan_no < 0) return y_ary[0];
+    return ((y_ary[kukan_no] * (kukan_w - amari)) +
+            (y_ary[kukan_no + 1] * amari)) / kukan_w;
+}
+
+/* Math_DistanceCheck (map7_s03_3.c:3510-3534) — VERBATIM. */
+static int ln_distance_check(const int32_t from[3], const int32_t to[3],
+                             int32_t dist_max) {
+    int32_t dx = to[0] - from[0], dy = to[1] - from[1], dz = to[2] - from[2];
+    dx = LN_Q12_MULT(dx, dx);
+    dy = LN_Q12_MULT(dy, dy);
+    dz = LN_Q12_MULT(dz, dz);
+    return dist_max < ln_sqrt12(dx + dz + dy);
+}
+
+/* ========================================================================== */
+/* 2. THE RNG LAWS                                                             */
+/* ========================================================================== */
+/* Rng_Rand32/Rng_Rand16/Rng_GenerateInt (src/main/rng.c:5-18 + rng.h:62-91).
+ * The port already carries this law as sh_rng_next (sh1_render.c:2113-2119,
+ * "the GLOBAL engine RNG (main/rng.c verbatim; Rand16 = >>17)") — but it
+ * is a STATIC kernel of the renderer TU and carries no Rng_SetSeed seam
+ * (func_800DA774's terminator/count laws WRITE Rng_SetSeed(0),
+ * map7_s03_3.c:2535/:2556), so the module keeps its own seed handle over
+ * the SAME verbatim law — the engine's one global RNG, reproduced here
+ * 1:1 (seed 0, Rand32 = s*1664525+1013904223, Rand16 = >>17). */
+static uint32_t g_lnRngSeed = 0;    /* g_RngSeed — the engine's global RNG */
+
+static uint32_t ln_rng32(void) {
+    uint32_t nextSeed = g_lnRngSeed;
+    nextSeed = (nextSeed * 1664525) + 1013904223;
+    g_lnRngSeed = nextSeed;
+    return nextSeed;
+}
+static int32_t ln_rng16(void) { return (int32_t)(ln_rng32() >> 17); }
+static int32_t ln_rng_gen(int32_t low, int32_t high) { /* Rng_GenerateInt */
+    return (int32_t)(((uint32_t)ln_rng16() % (uint32_t)(high - low + 1)) + low);
+}
+
+/* func_800E28F4 (map7_s03_3.c:5061-5070) — THE STRIKE-GATE LCG, VERBATIM:
+ *     s1 = ((s32)(s2 * 0x7169AC35) >> 3) ^ 0xA547B39E;   (arithmetic >>)
+ *     s2 = ((u32)(s1 * 0x892D719C) >> 3) ^ 0xC65A4B97;   (logical >>)
+ *     return s1 & SHRT_MAX.
+ * The same LCG family the port already carries for TV noise (sh1_tvnoise.c's
+ * sh_tv_lcg). Initial state D_800ED73C = 0, D_800ED740 = 500000 — the
+ * .data image at BIN 0x241C4/0x241C8 (extracted, not guessed).           */
+static int32_t g_lnStrikeS1 = 0;       /* D_800ED73C */
+static int32_t g_lnStrikeS2 = 500000; /* D_800ED740 */
+
+static int32_t ln_strike_rng(int32_t dt_q12) {
+    if (dt_q12 != 0) {
+        uint32_t p = (uint32_t)g_lnStrikeS2 * 0x7169AC35u;
+        g_lnStrikeS1 = (int32_t)(((int32_t)p >> 3) ^ (int32_t)0xA547B39E);
+        uint32_t q = (uint32_t)g_lnStrikeS1 * 0x892D719Cu;
+        g_lnStrikeS2 = (int32_t)((q >> 3) ^ 0xC65A4B97u);
+    }
+    return g_lnStrikeS1 & LN_SHRT_MAX;
+}
+
+/* ========================================================================== */
+/* 3. THE EXTRACTED RODATA (VIN/MAP7_S03.BIN — offsets = VA - 0x800C9578)      */
+/* ========================================================================== */
+/* THE CHOREOGRAPHY TABLE D_800ED274 (VA 0x800ED274, size 0x4C8 —
+ * sym.map7_s03.txt:183): 18 entries of s_func_800E1FE0 (68 bytes = s32 flag
+ * + two 32-byte s_800F4B40_1C descriptors; include/maps/map7/map7_s03.h:
+ * 252-314). The descriptors' VECTOR3 pointers reference the anchors below —
+ * carried as anchor indices (the engine's own indirection law). Cut from
+ * BIN 0x23CFC; every int is the extracted value.                            */
+
+enum {
+    LN_A_BA3C8 = 0,  /* 0x800BA3C8 — g_SysWork+0x408 (inside NPC_CHARA(2)'s
+                        attack data at +0xAC): a LIVE main-program address BELOW
+                        the overlay load base 0x800C9578 — NOT in MAP7_S03.BIN,
+                        not reconstructed in the decomp, no main-EXE image in
+                        the workspace. Carried as the .bss boot value (0,0,0)
+                        (g_SysWork is .bss — the honest initial state); the
+                        rows that anchor there are rows 0/1's segA/segB's
+                        vec_8, whose beams streak off-map exactly as the
+                        shipped game's runtime behavior. */
+    LN_A_ED238,      /* 0x800ED238 (BIN 0x23CC0) */
+    LN_A_ED244,      /* 0x800ED244 (BIN 0x23CCC) — the fixed god anchor */
+    LN_A_ED250,      /* 0x800ED250 (BIN 0x23CD8) */
+    LN_A_ED25C,      /* 0x800ED25C (BIN 0x23CE4) */
+    LN_A_ED268,      /* 0x800ED268 (BIN 0x23CF0) */
+    LN_A_F4B30,      /* 0x800F4B30 — .bss: the live lightning position
+                        (the god's bone, refreshed by the states 7/8) */
+    LN_ANCHOR_COUNT
+};
+static const int32_t g_lnAnchors[LN_A_F4B30][3] = {   /* VERBATIM BIN */
+    { 0, 0, 0 },                  /* 0x800BA3C8 — see the enum note above */
+    { 572211, 0, -408780 },   /* 0x800ED238: (139.7, 0, -99.7998) */
+    { 572211, 0, -406323 },   /* 0x800ED244: (139.7, 0, -99.2) */
+    { 571801, 0, -408780 },   /* 0x800ED250: (139.5999, 0, -99.7998) */
+    { 572416, 0, -408780 },   /* 0x800ED25C: (139.75, 0, -99.7998) */
+    { 572211, 0, -410009 },   /* 0x800ED268: (139.7, 0, -100.0999) */
+};
+static int32_t g_lnLivePos[3] = { 572211, 0, -406323 };
+/* ^ D_800F4B30's runtime slot (.bss): the states 7/8 write it from the
+ * god's bone each frame (map7_s03_3.c:4688-4690/4700-4702); initial value
+ * = the god anchor's own (see ln_refresh_live_pos). */
+
+/* the anchors' VAs (the table's own pointer values — the tests print
+ * them for the BIN cross-check). */
+static const uint32_t g_lnAnchorVA[LN_ANCHOR_COUNT] = {
+    0x800BA3C8, 0x800ED238, 0x800ED244, 0x800ED250,
+    0x800ED25C, 0x800ED268, 0x800F4B30,
+};
+
+typedef struct {   /* s_800F4B40_1C (map7_s03.h:252-265) — 32 bytes */
+    int32_t anchor0;     /* VECTOR3* vec_0 (as the anchor index) */
+    int32_t field_4;     /* q19_12 — endpoint-0 y-offset */
+    int32_t anchor8;     /* VECTOR3* vec_8 (as the anchor index) */
+    int32_t field_C;     /* q19_12 — endpoint-1 y-offset */
+    int16_t pos_10;      /* the draw gate + life progress (Q12 of 0..~1.8) */
+    int16_t field_12;    /* the brightness scale (func_800E2968's arg10) */
+    int16_t field_14;    /* the brightness cap (func_800E2968's arg11) */
+    int16_t field_16;    /* the damping rate (func_800E2444's arg0) */
+    int16_t total_max_spd_18;
+    int16_t field_1A;    /* endpoint-1 lerp max speed (E22AC arg9) */
+    int16_t field_1C;    /* endpoint-0 lerp max speed (E20A4's chase arg) */
+    int16_t field_1E;
+} LnSeg;
+
+typedef struct {   /* s_func_800E1FE0 — 68 bytes */
+    int32_t flag;        /* field_0: != 0 = load the row's descriptors */
+    LnSeg   seg[2];      /* field_4[2] */
+} LnRow;
+
+/* D_800ED274[18] — VERBATIM from BIN 0x23CFC. */
+static const LnRow g_lnTable[18] = {
+    /* [0] — the idle row (state 0's load; both segs pos_10 = 0: no draw) */
+    { 1, { { LN_A_BA3C8, -1433, LN_A_BA3C8, -1433, 0, 1228, 255, 1638, 0, 0, 0, 1 },
+           { LN_A_ED244, -4096, LN_A_BA3C8, -1433, 0, 1228, 200, 1638, 0, 0, 0, 1 } } },
+    /* [1] — state 1: the birth flash #1 (func_800E4714 case 19, :5995) */
+    { 0, { { LN_A_BA3C8, -1433, LN_A_BA3C8, -4096, 6480, 5734, 255, 1638, 912, 1024, 819, 1 },
+           { LN_A_ED244, -4096, LN_A_BA3C8, -2048, 1188, 4096, 170, 1638, 992, 1024, 819, 1 } } },
+    /* [2] — state 2: the birth flash #2 (case 22 t>230, :6017) */
+    { 0, { { LN_A_ED238, -1433, LN_A_ED238, -6963, 6480, 5734, 255, 1638, 960, 819, 819, 1 },
+           { LN_A_ED244, -4096, LN_A_ED238, -2048, 1296, 2048, 170, 1638, 960, 819, 819, 1 } } },
+    /* [3]/[4] — state 3: the chained pair ([3] then 0.6 s -> [4], :4653-4669) */
+    { 0, { { LN_A_ED238, -1433, LN_A_ED238, -6963, 7344, 8192, 255, 7372, 9600, 2048, 2048, 1 },
+           { LN_A_ED244, -3276, LN_A_ED238, -3276, 1188, 0, 170, 6144, 2880, 2048, 2048, 1 } } },
+    { 0, { { LN_A_ED238, -2867, LN_A_ED238, -4096, 2720, 4505, 150, 1638, 4800, 2048, 2048, 1 },
+           { LN_A_ED244, -3276, LN_A_ED238, -3276, 1080, 0, 170, 1638, 2880, 2048, 2048, 1 } } },
+    /* [5]/[6] — states 5/6 */
+    { 0, { { LN_A_ED238, -2867, LN_A_ED238, -4915, 3520, 4915, 180, 1638, 11200, 2048, 2048, 1 },
+           { LN_A_ED244, -3276, LN_A_ED238, -3276, 1080, 0, 170, 1638, 2880, 2048, 2048, 1 } } },
+    { 1, { { LN_A_ED238, -2867, LN_A_ED238, -4915, 3520, 4915, 180, 1638, 11200, 2048, 2048, 1 },
+           { LN_A_ED244, -3276, LN_A_ED238, -3276, 1080, 0, 170, 1638, 2880, 2048, 2048, 1 } } },
+    /* [7]/[8] — states 7/8: the DEATH STRIKES (anchor = the live god bone) */
+    { 1, { { LN_A_F4B30, 1228, LN_A_F4B30, 0, 2720, 4505, 150, 1638, 4800, 2048, 2048, 1 },
+           { LN_A_F4B30, -1228, LN_A_F4B30, 0, 1080, 0, 170, 1638, 2880, 2048, 2048, 1 } } },
+    { 0, { { LN_A_F4B30, 1228, LN_A_F4B30, 0, 1440, 0, 90, 1146, 480, 2048, 2048, 1 },
+           { LN_A_F4B30, 1228, LN_A_F4B30, 409, 1080, 0, 170, 1638, 2880, 2048, 2048, 1 } } },
+    /* [9] — state 9 */
+    { 0, { { LN_A_ED238, -3686, LN_A_ED238, -4096, 1120, 0, 100, 1638, 560, 2048, 2048, 1 },
+           { LN_A_ED244, -3276, LN_A_ED238, -3276, 1080, 0, 170, 1638, 2880, 2048, 2048, 1 } } },
+    /* [10]/[11]/[12] — states 10/11/12 (state 10 = the D_800ED250 strikes) */
+    { 1, { { LN_A_ED268, -2457, LN_A_ED268, -2457, 640, 0, 210, 2867, 0, 0, 0, 1 },
+           { LN_A_ED268, -1638, LN_A_ED268, -2457, 4800, 0, 100, 1638, 2880, 2048, 2048, 1 } } },
+    { 0, { { LN_A_ED268, -1638, LN_A_ED268, -4096, 4320, 6144, 255, 6144, 4800, 12288, 12288, 1 },
+           { LN_A_ED268, -3276, LN_A_ED268, -3276, 0, 4096, 100, 8192, 9600, 12288, 2048, 1 } } },
+    { 0, { { LN_A_ED268, -1638, LN_A_ED268, -4096, 5120, 6144, 255, 6144, 320, 12288, 12288, 1 },
+           { LN_A_ED268, -3276, LN_A_ED268, -3276, 0, 4096, 100, 8192, 9600, 12288, 2048, 1 } } },
+    /* [13]-[17] — state 13 (the 4-row walk)/14/15 */
+    { 0, { { LN_A_ED25C, -1228, LN_A_ED25C, -819, 1920, 4505, 210, 6144, 4800, 28672, 28672, 1 },
+           { LN_A_ED25C, -3276, LN_A_ED25C, -3276, 0, 0, 100, 1638, 4800, 28672, 28672, 1 } } },
+    { 0, { { LN_A_ED25C, 409, LN_A_ED25C, -1433, 1440, 5324, 180, 1638, 4800, 2048, 2048, 1 },
+           { LN_A_ED25C, -3276, LN_A_ED25C, -3276, 0, 0, 100, 1638, 3200, 2048, 2048, 1 } } },
+    { 0, { { LN_A_ED25C, 409, LN_A_ED25C, -1433, 1760, 4915, 180, 1638, 4800, 2048, 2048, 1 },
+           { LN_A_ED244, -3276, LN_A_ED238, -3276, 0, 0, 120, 1638, 3200, 2048, 2048, 1 } } },
+    { 0, { { LN_A_ED25C, -819, LN_A_ED25C, -1433, 3680, 4915, 220, 1638, 480, 2048, 2048, 1 },
+           { LN_A_ED244, -3276, LN_A_ED238, -3276, 0, 0, 100, 1638, 3200, 2048, 2048, 1 } } },
+    { 0, { { LN_A_ED25C, -819, LN_A_ED25C, -1433, 1440, 0, 100, 1228, 7200, 2048, 2048, 1 },
+           { LN_A_ED244, -3276, LN_A_ED238, -3276, 0, 0, 100, 1228, 8000, 2048, 2048, 1 } } },
+};
+
+/* D_800ED744[9] (BIN 0x241CC) — the brightness envelope func_800E2968's
+ * vwOresenHokan walks (:4912): 5324..0 Q12 (1.2998 -> 0). VERBATIM. */
+static const int32_t g_lnEnvelope[9] = { 5324, 3686, 3072, 2129, 1515, 860, 532, 204, 0 };
+
+/* D_800EC770[5] (BIN 0x231F8) — the impact-flash sfx table func_800DBAE8
+ * gates on: {sfxId, vol, field_4 (the base cooldown), field_6 (the live
+ * cooldown — == field_4 in the .data image)}. VERBATIM (u16 fields). */
+static const struct { uint16_t sfxId, vol; int16_t f4, f6; } g_lnFlash[5] = {
+    { 0x690, 255, 4096, 4096 }, { 0x691, 255, 2048, 2048 },
+    { 0x692, 255, 6144, 6144 }, { 0x693, 255, 2048, 2048 },
+    { 0x692,  50, 4096, 4096 },
+};
+static int32_t g_lnFlashTimer[5];     /* D_800F3D98[5] — the elapsed timers */
+static int32_t g_lnFlashCool[5];      /* the live field_6 values */
+
+/* D_800EC798[7] (BIN 0x23220) — the sky-target VECTOR3s the bolt path
+ * builder's cases 2/6 read (func_800DC6DC:3593/:3654 — the OTHER
+ * spawner families' sky targets; dead for the finale's mode-7 bolts,
+ * carried verbatim for the family's table set). */
+__attribute__((unused)) static const int32_t g_lnSkyVec[7][3] = {
+    { 568524, -11059, -400998 }, { 572211, -13926, -398131 },
+    { 569753, -16384, -397721 }, { 572620, -16384, -397721 },
+    { 574259, -13926, -398131 }, { 575488, -11059, -400998 },
+    { 572211, -15564, -401408 },
+};
+
+/* THE STATIC SPRITE DESCRIPTORS — the s_800F3D48_0 node arrays
+ * D_800EC680 (BIN 0x23108, 9 nodes) + D_800EC6EC (BIN 0x23174, 9 nodes)
+ * with the s_800F3D48_0_0 descriptors at 0x800EC2FC (BIN 0x22D84) /
+ * 0x800EC37C (BIN 0x22E04). The engine's 16-entry flattened view
+ * (&D_800EC680[Rng_Rand16()/Q12(1.0f)] — func_800DB288:2888; the Rand16
+ * range 0..0x7FFF / 4096 = 0..7, so only set A's nodes 0..7 are ever
+ * picked there) walks the two contiguous arrays as ONE 12-byte-strided
+ * region. VERBATIM. */
+typedef struct {   /* s_800F3D48_0_0 — 16 bytes (8 x s16) */
+    int16_t u, v, w, h, tpage, clut, uExt, vExt;
+} LnTexDesc;
+static const LnTexDesc g_lnTex[16] = {
+    /* set A — tpage 0x37 (ELAST), clut 5 (the clutX=80 row): */
+    {   0,   0, 64, 96, 0x37, 0x05, 32, 96 },
+    {  64,   0, 64, 96, 0x37, 0x05, 32, 96 },
+    { 128,   0, 64, 96, 0x37, 0x05, 32, 96 },
+    { 192,   0, 63, 96, 0x37, 0x05, 32, 96 },
+    {   0,  96, 64, 96, 0x37, 0x05, 32, 96 },
+    {  64,  96, 64, 96, 0x37, 0x05, 32, 96 },
+    { 128,  96, 64, 96, 0x37, 0x05, 32, 96 },
+    { 192,  96, 63, 96, 0x37, 0x05, 32, 96 },
+    /* set B — tpage 0x38 (ELAST2), clut 6 (the clutX=96 row): */
+    {   0,   0, 32, 96, 0x38, 0x06, 16, 96 },
+    {  32,   0, 32, 96, 0x38, 0x06, 16, 96 },
+    {  64,   0, 32, 96, 0x38, 0x06, 16, 96 },
+    {  96,   0, 32, 96, 0x38, 0x06, 16, 96 },
+    { 128,   0, 32, 96, 0x38, 0x06, 16, 96 },
+    { 160,   0, 32, 96, 0x38, 0x06, 16, 96 },
+    { 192,   0, 32, 96, 0x38, 0x06, 16, 96 },
+    { 224,   0, 31, 96, 0x38, 0x06, 16, 96 },
+};
+/* the node arrays: {countdown, descriptor index (into g_lnTex), mode}. The
+ * A[8]/B[8] loop nodes' next_4 points at the array head (BIN-verbatim). */
+typedef struct { int32_t countdown; int32_t descIdx; int32_t mode; } LnNode;
+static const LnNode g_lnNodesA[9] = {
+    { 0, 0, 0 }, { 0, 1, 0 }, { 0, 2, 0 }, { 0, 3, 0 },
+    { 0, 4, 0 }, { 0, 5, 0 }, { 0, 6, 0 }, { 0, 7, 0 },
+    { 0, 0, 1 },
+};
+static const LnNode g_lnNodesB[9] = {
+    { 0, 8, 0 }, { 0, 9, 0 }, { 0, 10, 0 }, { 0, 11, 0 },
+    { 0, 12, 0 }, { 0, 13, 0 }, { 0, 14, 0 }, { 0, 15, 0 },
+    { 0, 8, 1 },
+};
+
+/* THE EPILOGUE DOLLY TABLE — D_800ED8B0[13] (BIN 0x24338): rows 6-11
+ * point at D_800CC5C8 (the decomp's own dumped const array, verified
+ * byte-exact at BIN 0x3050); every other row is NULL. D_800ED8AC = -1
+ * (BIN 0x24334). VERBATIM. */
+typedef struct {   /* s_800ED7E0_ptr — 60 bytes (map7_s03.h:52-64) */
+    int32_t pos[3];    /* field_0 (VECTOR3, Q12) */
+    int32_t field_C, field_10, field_14, field_18;
+    int32_t field_1C, field_20;
+    int32_t field_24, field_28;
+    int32_t field_2C, field_30, field_34;
+    int32_t flags_38;
+} LnDollyRow;
+static const LnDollyRow g_lnDollyRow = {  /* D_800CC5C8[1] — VERBATIM
+ * (BIN 0x3050; field_18 = 0 — the engine's own const's 4th scalar) */
+    { LN_Q12(139.7f), LN_Q12(-8.0f), LN_Q12(-104.6f) },
+    LN_Q12(2.0f), LN_Q12(10.0f), 0, 0,
+    LN_Q12(0.5f), LN_Q12(1.0f), 0, 0, 0, 0, LN_Q12(0.01f), 0,
+};
+static const LnDollyRow *const g_lnDolly[13] = {  /* D_800ED8B0[13] */
+    NULL, NULL, NULL, NULL, NULL, NULL,
+    &g_lnDollyRow, &g_lnDollyRow, &g_lnDollyRow, &g_lnDollyRow,
+    &g_lnDollyRow, &g_lnDollyRow, NULL,
+};
+static int32_t g_lnDollyPrev = -1;    /* D_800ED8AC */
+
+/* ========================================================================== */
+/* 4. THE RUNTIME STATE (the .bss law — state, not data)                      */
+/* ========================================================================== */
+/* the live beam form: the engine's s_800F4B40_1C fields + the live endpoint
+ * positions (the field_B8[8] slots' contents) + the live y-offsets. */
+typedef struct {
+    int32_t pos[2][3];   /* the live endpoints 0/1 (the field_B8 slots) */
+    int32_t yOff[2];     /* field_4/field_C — the live y-offsets */
+    int16_t pos_10, field_12, field_14, field_16;
+    int16_t total_max_spd_18, field_1A, field_1C, field_1E;
+} LnBeam;
+
+typedef struct {   /* s_800F4B40 (0x418, map7_s03.h:283-301) — live state */
+    int32_t state;         /* field_0: -1 off / 0..15 */
+    int32_t substate;      /* field_4 */
+    int32_t timer;         /* timer (Q12 s) */
+    int32_t field_C;       /* field_C: the per-state counter */
+    int32_t timer_10;      /* timer_10 (Q12 s) */
+    uint8_t colors[3];     /* field_18 = {250, 200, 150} (func_800E16FC) */
+    LnBeam  beam[2];       /* field_1C[2] — the two live beams */
+    const LnSeg *target[2];/* field_5C/field_60 — the row's descriptors */
+    LnBeam  chaser[2];     /* field_64[2] — the lerp-from snapshots */
+    int16_t velPos[2];     /* field_A4[i].now_spd_0 */
+    int16_t velE0[2][2];  /* field_A4[i].field_8/.field_6 (endpoint 0) */
+    int16_t velE1[2][2];  /* field_A4[i].field_4/.field_2 (endpoint 1) */
+} LnState;
+static LnState g_ln;
+
+/* the ground-static grid (s_D_800F48A8, map7_s03.h:147-162) */
+static struct {
+    int32_t positionX, positionZ;    /* the 64-unit snapped cell */
+    int32_t field_44, field_48;
+} g_lnGrid;
+
+/* the bolt pool (s_800F3DAC[30], 0x4F8 each — the fields the finale uses) */
+typedef struct {
+    int32_t active;          /* field_0 */
+    int32_t pathState;       /* field_10 (the func_800DC6DC state) */
+    int32_t timer, timer_C;  /* timer / timer_C (Q12 s) */
+    int32_t field_14;        /* the per-step angle clamp (Q12_ANGLE) */
+    int32_t field_18;        /* the chain length */
+    int32_t field_1C;        /* the reveal head */
+    int32_t field_20;        /* the draw tail */
+    int32_t field_4E4;       /* the spawn mode (7 = the lightning bolt) */
+    int32_t field_4E0;       /* the walk counter */
+    int32_t rotationZ;       /* rotationZ_4D8: the step length + the
+                                cross-section angle (Q12_ANGLE units) */
+    int32_t segPos[29][3];   /* mat_118[i].t — the CELL-relative Q8 xyz */
+    int32_t rot[29][3][3];   /* mat_118[i].m — the Q12 orientation (DB6D0) */
+    int32_t bright[29];      /* field_28[i] — the 0xC0C0C0 grey decay */
+    int32_t angles[29];      /* field_A0[i] — the accumulated angles */
+} LnBolt;
+static LnBolt g_lnBolts[30];
+
+/* the static-on-Harry pool (s_func_800DAD54[400] at FS_BUFFER_28).
+ * The leading {node, countdown, isB} triple is the LnWalk layout — the
+ * slot IS the walk state (the engine's field_0 ptr + field_4 countdown). */
+typedef struct {
+    const LnNode *node;      /* field_0 — the descriptor node walk */
+    int32_t countdown;      /* field_4 */
+    int32_t isB;            /* the node array side (the flattened pick) */
+    int32_t scale;          /* field_8 — the size scale (Q12) */
+    int32_t pos[3];          /* field_C — the bone offset (Q12) */
+    int32_t grey;             /* field_1C */
+    int32_t boneIdx;         /* field_24 */
+    int32_t active;          /* field_28 */
+} LnStatic;
+static LnStatic g_lnStatic[400];
+
+/* the 80-slot epilogue static system (s_800F3D48[80] at FS_BUFFER_27).
+ * The leading {node, countdown, isB} triple is the LnWalk layout. */
+typedef struct {
+    const LnNode *node;      /* ptr_0 */
+    int32_t countdown;      /* field_4.field_0 */
+    int32_t isB;            /* the node array side */
+    int32_t active;          /* field_4.field_4 */
+    int32_t pending;         /* field_4.field_6 */
+    int32_t fallSpd;         /* field_4.field_8 */
+    int32_t timer;           /* field_4.field_10 */
+    int32_t sizeScale;       /* field_4.field_14 */
+    int32_t substate;        /* field_4.field_C (the D9DF8/D9C20 case) */
+    int32_t pos[3];          /* field_4.field_18 (Q12, anchor-relative) */
+    int32_t vel[3];          /* field_4.field_28 */
+    int32_t field_38;        /* the spiral angle (func_800DA420) */
+    int32_t grey;            /* field_4.field_3C */
+    int32_t greyDecay;       /* field_4.field_40 */
+    int32_t updateMode;      /* field_4.field_44: 0 = D9DF8, 1 = D9C20 */
+    int32_t drawMode;        /* field_4.field_48: -1 none, 0 = D8D90, 1 = D8954 */
+} LnWorld;
+static LnWorld g_lnWorld[80];
+
+/* the gates (the .bss law): D_800F4828 (the ground-static overlay) and
+ * D_800F4820 (the epilogue static family). The func_800E9874 sub-gates
+ * D_800F4830/D_800F4838 (the noise-grid/TV families' gates :8246-8251)
+ * gate the open-item families — no storage this pass. */
+static int32_t g_lnOverlayStatic;    /* D_800F4828 */
+static int32_t g_lnEpilogueStatic;   /* D_800F4820 */
+static int32_t g_lnEpilogueStep;      /* the E7380 driver step (the D_800ED8B0 row idx) */
+static int32_t g_lnStaticOn;         /* the DB288 arm (the driver's call) */
+
+/* the 6-slot interference timers (D_800F2418[6] + D_800EB008/D_800EB00C —
+ * func_800D5D48/D5E78's state, VERBATIM) */
+static int32_t g_lnInterference[6];
+static int32_t g_lnInterA, g_lnInterB;   /* D_800EB008 / D_800EB00C */
+
+/* the stats probe (non-engine surface) */
+static int32_t g_lnQuads, g_lnBeamQuads, g_lnBoltQuads, g_lnSprites;
+static int32_t g_lnStrikes, g_lnFlashes;
+
+/* the D_800F3D58 anchor (both static families' world anchor) */
+static const int32_t g_lnStaticAnchor[3] = { LN_Q12(64.0f), 0, LN_Q12(-64.0f) };
+
+/* the tick locals */
+static Sh1LightningCtx *g_lnCtx;
+static int32_t g_lnDt;               /* g_DeltaTime (Q12) */
+
+/* ========================================================================== */
+/* 5. THE PAINT KERNELS (the port's blit/quad pipeline — sh1_raster.c +      */
+/* sh1_lens_flare.c; the fog_poc.c unity TU includes both BEFORE this file)  */
+/* ========================================================================== */
+/* the per-tick Frame handle (filled from the ctx in sh1_lightning_tick) —
+ * the paint target the port's blitters take. */
+static Frame g_lnFb;
+
+/* the fx-pass pixel mapping (sh1_fx_pass.c:211-213): X rides the INTEGER
+ * scale fb->w/320 (FX_TO_PX), Y the float scaleYQ fb->h/224 (FX_TO_PY,
+ * the V43 E-14-3 vertical factor) — both + the center. */
+static int g_lnScaleX = 1;
+static float g_lnScaleYQ = 1.0f;
+#define LN_TO_PX(v) ((int)((v) * g_lnScaleX) + (g_lnCtx->w / 2))
+#define LN_TO_PY(v) ((int)((v) * g_lnScaleYQ) + (g_lnCtx->h / 2))
+
+/* THE G4 BLIT — DELEGATED to the port's own gouraud blitter
+ * fx_blit_gouraud_tri (sh1_lens_flare.c:428-528): the engine's bolt quads
+ * are POLY_G4 setSemiTrans(1) + the DR_MODE ABR bits ((arg4&3)<<5 = 1 =
+ * additive) — the blitter's semi=1 law (ABR-1 min(31,B5+F5) + 5->8
+ * replication) / semi=2 (ABR-2 B5-F5). The quad splits into the GPU's own
+ * two triangles (v0,v1,v2)+(v2,v1,v3) — the swanstation quad split
+ * (gpu_sw_backend.cpp:36-38) fx_blit_sprite_quad's coverage runs — so the
+ * shared v1-v2 diagonal is owned by the W94-A top-left rule exactly once.
+ * The engine's beams (func_800E2C28: setSemiTrans + DR_MODE ABR bits = 1)
+ * and the strike bolts (tpage 53 -> ABR (53>>5)&3 = 1) both ride ABR-1. */
+static void ln_blit_g4(int x0, int y0, const int c0[3], int x1, int y1,
+                       const int c1[3], int x2, int y2, const int c2[3],
+                       int x3, int y3, const int c3[3], int semiAbr) {
+    if (!g_lnCtx || !g_lnCtx->rgb) return;
+    fx_blit_gouraud_tri(&g_lnFb,
+                        LN_TO_PX(x0), LN_TO_PY(y0), c0,
+                        LN_TO_PX(x1), LN_TO_PY(y1), c1,
+                        LN_TO_PX(x2), LN_TO_PY(y2), c2, semiAbr,
+                        g_lnCtx->ps1, g_lnCtx->dither);
+    fx_blit_gouraud_tri(&g_lnFb,
+                        LN_TO_PX(x2), LN_TO_PY(y2), c2,
+                        LN_TO_PX(x1), LN_TO_PY(y1), c1,
+                        LN_TO_PX(x3), LN_TO_PY(y3), c3, semiAbr,
+                        g_lnCtx->ps1, g_lnCtx->dither);
+    g_lnQuads++;                     /* the probe: quads blitted this tick */
+}
+
+/* THE SPRITE BLIT — the POLY_FT4 static-sprite law (func_800DADE0:2733-2826
+ * / func_800D8954:1636-1736, the twin draws): the 4bpp nibble + clut
+ * sample, the 0x0000 hole, the STP-gated ABR-1 additive blend, and the
+ * prim grey multiply ((t5 * prim) >> 7, capped 31 — the fire blit's exact
+ * form, sh1_render.c fire_blit_tri; on the ps1 path through the port's
+ * own quantize8 dither LUT — fx_blit_sprite_quad's W88-h law,
+ * sh1_lens_flare.c:379-390). The coverage test is the port's own
+ * fx_tri_covers_px (sh1_raster.c:320-339, the W94-A top-left rule); the
+ * UV window: setUV4's (u,v)..(u+w, v+h); the sheet is 256x256 texels
+ * (128 bytes/row, 4bpp). */
+static void ln_blit_sprite(int x0, int y0, int x1, int y1, int x2, int y2,
+                           int x3, int y3, const LnTexDesc *desc,
+                           int primGrey, int sheet) {
+    Sh1LightningCtx *fb = g_lnCtx;
+    if (!fb || !fb->rgb) return;
+    const unsigned char (*idxPlane)[128] =
+        (const unsigned char (*)[128])(sheet == 0 ? (const void *)g_elastIdx
+                                                   : (const void *)g_elast2Idx);
+    const unsigned short *clut = (sheet == 0) ? g_elastClut0 : g_elast2Clut0;
+    int X[4], Y[4];
+    int xs[4] = { x0, x1, x2, x3 }, ys[4] = { y0, y1, y2, y3 };
+    for (int i = 0; i < 4; i++) { X[i] = LN_TO_PX(xs[i]); Y[i] = LN_TO_PY(ys[i]); }
+    int minX = X[0], maxX = X[0], minY = Y[0], maxY = Y[0];
+    for (int i = 1; i < 4; i++) {
+        if (X[i] < minX) minX = X[i];
+        if (X[i] > maxX) maxX = X[i];
+        if (Y[i] < minY) minY = Y[i];
+        if (Y[i] > maxY) maxY = Y[i];
+    }
+    if (maxX < 0 || minX >= fb->w || maxY < 0 || minY >= fb->h) return;
+    if (minX < 0) minX = 0;
+    if (minY < 0) minY = 0;
+    if (maxX >= fb->w) maxX = fb->w - 1;
+    if (maxY >= fb->h) maxY = fb->h - 1;
+    const int u0 = desc->u, v0 = desc->v;
+    const int u1 = u0 + desc->w, v1 = v0 + desc->h;
+    double ax = (double)(X[1] - X[0]), ay = (double)(Y[1] - Y[0]);
+    double bx = (double)(X[2] - X[0]), by = (double)(Y[2] - Y[0]);
+    double det = ax * by - bx * ay;
+    if (det == 0) return;    /* zero-area: the GPU paints nothing */
+    for (int yy = minY; yy <= maxY; yy++)
+        for (int xx = minX; xx <= maxX; xx++) {
+            if (!fx_tri_covers_px(xx, yy, X[0], Y[0], X[1], Y[1], X[2], Y[2]) &&
+                !fx_tri_covers_px(xx, yy, X[2], Y[2], X[1], Y[1], X[3], Y[3]))
+                continue;
+            /* the parallelogram coords (a, b): u along V0->V1, v along
+             * V0->V2 (the affine UV solve, the V42 A-2 law) */
+            double a = ((double)xx - X[0]) * by - bx * ((double)yy - Y[0]);
+            double b = ax * ((double)yy - Y[0]) - ((double)xx - X[0]) * ay;
+            double fa = a / det, fb2 = b / det;
+            int u = u0 + (int)((double)(u1 - u0) * fa);
+            int v = v0 + (int)((double)(v1 - v0) * fb2);
+            if (u < u0 || u >= u1 || v < v0 || v >= v1) continue;
+            unsigned char byte = idxPlane[v][u >> 1];
+            int nib = (u & 1) ? (byte >> 4) : (byte & 0xF);
+            uint16_t entry = clut[nib];
+            if (entry == 0x0000) continue;    /* the transparent texel */
+            int t5r = entry & 31, t5g = (entry >> 5) & 31, t5b = (entry >> 10) & 31;
+            uint8_t *p = g_lnFb.rgb + ((size_t)yy * g_lnFb.w + xx) * 3;
+            int fr, fg, fbb;
+            if (fb->ps1) {   /* the W88-h dither modulate (fx_blit_sprite_quad) */
+                fr  = quantize8((t5r * primGrey) >> 4, fb->dither, xx, yy) >> 3;
+                fg  = quantize8((t5g * primGrey) >> 4, fb->dither, xx, yy) >> 3;
+                fbb = quantize8((t5b * primGrey) >> 4, fb->dither, xx, yy) >> 3;
+            } else {        /* the plain form ((T5*prim)>>7 — fire_blit_tri) */
+                fr = (t5r * primGrey) >> 7;
+                fg = (t5g * primGrey) >> 7;
+                fbb = (t5b * primGrey) >> 7;
+                if (fr > 31) fr = 31;
+                if (fg > 31) fg = 31;
+                if (fbb > 31) fbb = 31;
+            }
+            if (entry & 0x8000) {   /* STP set: the ABR-1 additive blend */
+                int r = (p[0] >> 3) + fr, g = (p[1] >> 3) + fg, b = (p[2] >> 3) + fbb;
+                if (r > 31) r = 31;
+                if (g > 31) g = 31;
+                if (b > 31) b = 31;
+                p[0] = (uint8_t)((r << 3) | (r >> 2));
+                p[1] = (uint8_t)((g << 3) | (g >> 2));
+                p[2] = (uint8_t)((b << 3) | (b >> 2));
+            } else {                /* STP clear: opaque (the PSX rule) */
+                p[0] = (uint8_t)((fr << 3) | (fr >> 2));
+                p[1] = (uint8_t)((fg << 3) | (fg >> 2));
+                p[2] = (uint8_t)((fbb << 3) | (fbb >> 2));
+            }
+            g_lnSprites++;
+        }
+}
+
+/* THE PROJECTION — the port's gte_rtps_world law (sh1_render.c:421-470):
+ * the ENGINE-AXES feed (pQ8 = (x, -y, -z) Q8 — the port's established
+ * world-axes conversion, sh1_render.c:427-430), the per-axis 64m anchor
+ * split, TR_i = dot(R_i, A - cam) >> 12, then the RTPS instruction
+ * (sh1_gte.c — the engine's Vw_TransformAndProjectPoint,
+ * vw_calc.c:196-231). Outputs CENTER-RELATIVE engine px (SXY2) + the Q8
+ * depth (SZ3). Returns 0 when the depth collapses to 0 (the gate the
+ * engine's flags&(1<<17) performs). The ctx's rt/camQ8 are the
+ * renderer's ShGteView fields (gte_build_view's form: camQ8 =
+ * (x, -y, -z)*256 of the world camera) — the fx pass fills them from
+ * the live view. */
+static int ln_project(const int32_t worldQ12[3], int32_t *sx, int32_t *sy,
+                      int32_t *sz) {
+    Sh1LightningCtx *c = g_lnCtx;
+    if (!c) return 0;
+    int32_t pQ8[3], aQ8[3];
+    int16_t v[3];
+    pQ8[0] = LN_Q12_TO_Q8(worldQ12[0]);
+    pQ8[1] = -LN_Q12_TO_Q8(worldQ12[1]);
+    pQ8[2] = -LN_Q12_TO_Q8(worldQ12[2]);
+    for (int i = 0; i < 3; i++) {
+        aQ8[i] = pQ8[i] & ~16383;
+        v[i] = (int16_t)(pQ8[i] - aQ8[i]);
+    }
+    int32_t TR[3];
+    for (int i = 0; i < 3; i++) {
+        int64_t dot = (int64_t)c->rt[i][0] * (aQ8[0] - c->camQ8[0]) +
+                      (int64_t)c->rt[i][1] * (aQ8[1] - c->camQ8[1]) +
+                      (int64_t)c->rt[i][2] * (aQ8[2] - c->camQ8[2]);
+        TR[i] = (int32_t)(dot >> 12);
+    }
+    int16_t outXY[2];
+    uint16_t sz3;
+    sh1_gte_rtps(v[0], v[1], v[2], c->rt, TR, (uint16_t)c->viewH, 0, 0, 0, 1,
+                 outXY, &sz3);
+    *sx = outXY[0];
+    *sy = outXY[1];
+    *sz = (int32_t)sz3;
+    return sz3 != 0;
+}
+
+/* the ctx's actor reads: the engine's NPC_CHARA(4).position (the god),
+ * NPC_CHARA(1).position (Dahlia) and the god's bone (the states 7/8). */
+static const int32_t *ln_god_pos(void) {
+    if (g_lnCtx && g_lnCtx->godPos && (g_lnCtx->godPos[0][0] | g_lnCtx->godPos[0][1] |
+                                        g_lnCtx->godPos[0][2]))
+        return g_lnCtx->godPos[0];
+    return g_lnAnchors[LN_A_ED244];    /* D_800ED244 — the fixed god anchor */
+}
+static const int32_t *ln_dahlia_pos(void) {
+    if (g_lnCtx && g_lnCtx->dahliaPos && (g_lnCtx->dahliaPos[0][0] |
+                                           g_lnCtx->dahliaPos[0][1] |
+                                           g_lnCtx->dahliaPos[0][2]))
+        return g_lnCtx->dahliaPos[0];
+    return g_lnAnchors[LN_A_ED244];
+}
+/* the states 7/8's D_800F4B30 refresh (map7_s03_3.c:4688-4690/4700-4702):
+ * the god's bone world position, Q8 -> Q12 (the Q8_TO_Q12 of the engine's
+ * workm.t read). */
+static void ln_refresh_live_pos(void) {
+    const int32_t *p = NULL;
+    if (g_lnCtx && g_lnCtx->godBonePos && (g_lnCtx->godBonePos[0][0] |
+                                            g_lnCtx->godBonePos[0][1] |
+                                            g_lnCtx->godBonePos[0][2]))
+        p = g_lnCtx->godBonePos[0];
+    if (!p) p = ln_god_pos();
+    g_lnLivePos[0] = p[0];
+    g_lnLivePos[1] = p[1];
+    g_lnLivePos[2] = p[2];
+}
+static const int32_t *ln_anchor(int32_t idx) {
+    if (idx == LN_A_F4B30) return g_lnLivePos;
+    return g_lnAnchors[idx];
+}
+
+/* ========================================================================== */
+/* 6. THE NODE WALK — func_800D88E8 (map7_s03_3.c:1578-1612), VERBATIM.        */
+/* The walk position: (array A/B, node index 0..8). The engine's &curPtr[1]   */
+/* advance runs inside ONE array (the two 9-node arrays are contiguous in     */
+/* .data); the mode-1 loop node's two-step form re-reads the HEAD and then    */
+/* advances to &head[1] — the engine's own quirk (map7_s03_3.c:1589-1595).    */
+/* ========================================================================== */
+typedef struct { const LnNode *node; int32_t countdown; int isB; } LnWalk;
+
+static const LnTexDesc *ln_node_walk(LnWalk *w, int32_t dt_q12) {
+    const LnNode *node = w->node;
+    const LnNode *head;
+    const LnTexDesc *next;
+    int32_t field8Value = node->mode;
+
+    if (field8Value == 1) {
+        /* the loop node: curPtr = curPtr->next_4 (the array head); the
+         * returned descriptor is the HEAD's next_4 (its descriptor). */
+        head = w->isB ? &g_lnNodesB[0] : &g_lnNodesA[0];
+        next = &g_lnTex[head->descIdx];
+        node = head;    /* the engine's curPtr reassignment */
+    } else {
+        head = w->isB ? &g_lnNodesB[0] : &g_lnNodesA[0];
+        next = &g_lnTex[node->descIdx];
+    }
+    if (w->countdown <= 0) {
+        if (field8Value != 2 && dt_q12 != 0) {
+            /* ptr_0 = &curPtr[1]; countdown = curPtr[1].field_0 */
+            w->node = node + 1;
+            w->countdown = (node + 1)->countdown;
+            /* the array rollover: the loop node (index 8) is the last —
+             * advancing from index 7 lands ON it; advancing FROM it lands
+             * on &head[1] (the engine's own next_4 chain) which node+1
+             * already encodes when node was reassigned to the head. */
+            if (w->node > (w->isB ? &g_lnNodesB[8] : &g_lnNodesA[8]))
+                w->node = (w->isB ? &g_lnNodesB[0] : &g_lnNodesA[0]) + 1;
+        }
+    } else {
+        w->countdown--;
+    }
+    return next;
+}
+
+/* the 16-entry region pick: &D_800EC680[rand] with rand = Rng_Rand16()/Q12(1) */
+static LnWalk ln_walk_pick(int32_t rand) {
+    LnWalk w;
+    w.isB = rand >= 9;
+    w.node = w.isB ? &g_lnNodesB[rand - 9] : &g_lnNodesA[rand];
+    w.countdown = w.node->countdown;
+    return w;
+}
+
+/* ========================================================================== */
+/* 7. THE BEAMS — the choreography consumption + the 16x6 bolt mesh renderer  */
+/* ========================================================================== */
+/* func_800E17B8 (map7_s03_3.c:4428-4440) — the descriptor copy: the scalar
+ * fields are copied, the endpoint CONTENTS come from the source's anchors.
+ * (The engine's pointer-preserving struct copy becomes the direct copy of
+ * the live endpoints into the destination's own storage.) */
+static void ln_beam_from_seg(LnBeam *dest, const LnSeg *src) {
+    const int32_t *a0 = ln_anchor(src->anchor0);
+    const int32_t *a8 = ln_anchor(src->anchor8);
+    dest->pos[0][0] = a0[0]; dest->pos[0][1] = a0[1]; dest->pos[0][2] = a0[2];
+    dest->pos[1][0] = a8[0]; dest->pos[1][1] = a8[1]; dest->pos[1][2] = a8[2];
+    dest->yOff[0] = src->field_4;
+    dest->yOff[1] = src->field_C;
+    dest->pos_10 = src->pos_10;
+    dest->field_12 = src->field_12;
+    dest->field_14 = src->field_14;
+    dest->field_16 = src->field_16;
+    dest->total_max_spd_18 = src->total_max_spd_18;
+    dest->field_1A = src->field_1A;
+    dest->field_1C = src->field_1C;
+    dest->field_1E = src->field_1E;
+}
+static void ln_beam_copy(LnBeam *dest, const LnBeam *src) {
+    *dest = *src;
+}
+
+/* func_800E1FE0 (map7_s03_3.c:4884-4905) — the ROW LOAD, VERBATIM:
+ * bzero both velocity states; field_5C/field_60 = the row's descriptors;
+ * flag != 0 -> the beams AND the chasers load the row's descriptors;
+ * flag == 0 -> only the chasers snapshot the CURRENT beams. */
+static void ln_load_row(const LnRow *row) {
+    memset(g_ln.velPos, 0, sizeof(g_ln.velPos));
+    memset(g_ln.velE0, 0, sizeof(g_ln.velE0));
+    memset(g_ln.velE1, 0, sizeof(g_ln.velE1));
+    g_ln.target[0] = &row->seg[0];
+    g_ln.target[1] = &row->seg[1];
+    if (row->flag != 0) {
+        ln_beam_from_seg(&g_ln.beam[0], &row->seg[0]);
+        ln_beam_from_seg(&g_ln.beam[1], &row->seg[1]);
+        ln_beam_from_seg(&g_ln.chaser[0], &row->seg[0]);
+        ln_beam_from_seg(&g_ln.chaser[1], &row->seg[1]);
+    } else {
+        ln_beam_copy(&g_ln.chaser[0], &g_ln.beam[0]);
+        ln_beam_copy(&g_ln.chaser[1], &g_ln.beam[1]);
+    }
+}
+
+/* func_800E2444 (map7_s03_3.c:4940-4968) — the damping approach, VERBATIM
+ * (including the engine's own result-vs-target shape). */
+static int32_t ln_damp_approach(int32_t dampingRate, int32_t current,
+                                int32_t target, int32_t dt_q12) {
+    int32_t delta = current - target;
+    int32_t step = LN_Q12_MULT_PRECISE(dampingRate, dt_q12);
+    if (step < delta) return current - step;
+    {
+        int32_t result = current + step;
+        if (delta >= -step) result = target;
+        return result;
+    }
+}
+
+/* func_800E22AC (map7_s03_3.c:4935-4939 body at 4934) — the endpoint
+ * velocity-limited lerp, VERBATIM: mv_pos -> 1 at rate Q12(2) capped by
+ * total_max_spd; the endpoint + y-offset lerp from the CHASER to the
+ * TARGET. */
+static void ln_endpoint_chase(int32_t outPos[3], int32_t *outY,
+                              int16_t *mv_pos, int16_t *now_spd,
+                              const int32_t tgtPos[3], int32_t tgtY,
+                              const int32_t chaserPos[3], int32_t chaserY,
+                              int16_t total_max_spd, int32_t dt_q12) {
+    *now_spd = (int16_t)ln_vel_to_target(*now_spd, *mv_pos, LN_Q12(1.0f),
+                                         LN_Q12(2.0f), total_max_spd,
+                                         LN_Q12(10.0f), dt_q12);
+    *mv_pos = (int16_t)(*mv_pos + LN_Q12_MULT_PRECISE(*now_spd, dt_q12));
+    *outY = chaserY + LN_Q12_MULT(*mv_pos, (tgtY - chaserY));
+    for (int i = 0; i < 3; i++)
+        outPos[i] = chaserPos[i] + LN_Q12_MULT(*mv_pos, (tgtPos[i] - chaserPos[i]));
+}
+
+/* func_800E20A4 (map7_s03_3.c:4906-4933) — the beam update, VERBATIM.
+ * (The engine never reaches a state whose sub-switch loads no row without
+ * a prior row load — the boot ticks state 0 (row 0) first; the port's
+ * standalone guard keeps a NULL target from faulting if a driver arms
+ * state 4/5 directly after reset.) */
+static void ln_beam_update(int bi) {
+    LnBeam *beam = &g_ln.beam[bi];
+    const LnSeg *tgt = g_ln.target[bi];
+    const LnBeam *chaser = &g_ln.chaser[bi];
+    int32_t dt = g_lnDt;
+    if (tgt == NULL) return;
+    int32_t var_v1 = LN_ABS((tgt->field_14 - chaser->field_14) / 15) + 1;
+
+    beam->field_1E = tgt->field_1E;
+    beam->field_12 = (int16_t)ln_damp_approach(tgt->field_16, beam->field_12,
+                                                tgt->field_12, dt);
+    if (beam->field_14 > tgt->field_14 + var_v1)
+        beam->field_14 = (int16_t)(beam->field_14 - var_v1);
+    else if (beam->field_14 < tgt->field_14 - var_v1)
+        beam->field_14 = (int16_t)(beam->field_14 + var_v1);
+    else
+        beam->field_14 = tgt->field_14;
+
+    g_ln.velPos[bi] = (int16_t)ln_vel_to_target(
+        g_ln.velPos[bi], beam->pos_10, tgt->pos_10, LN_Q12(0.586f),
+        tgt->total_max_spd_18, LN_Q12(1.9532f), dt);
+    beam->pos_10 = (int16_t)(beam->pos_10 + LN_Q12_MULT_PRECISE(g_ln.velPos[bi], dt));
+
+    ln_endpoint_chase(beam->pos[0], &beam->yOff[0], &g_ln.velE0[bi][0],
+                       &g_ln.velE0[bi][1], ln_anchor(tgt->anchor0),
+                       tgt->field_4, chaser->pos[0], chaser->yOff[0],
+                       tgt->field_1C, dt);
+    ln_endpoint_chase(beam->pos[1], &beam->yOff[1], &g_ln.velE1[bi][0],
+                       &g_ln.velE1[bi][1], ln_anchor(tgt->anchor8),
+                       tgt->field_C, chaser->pos[1], chaser->yOff[1],
+                       tgt->field_1A, dt);
+}
+
+/* func_800E2968 (map7_s03_3.c:5072-5139) — THE 16x6 BOLT MESH, VERBATIM:
+ * the grid of 16 columns x 6 rows between the two projected endpoints; the
+ * per-row brightness walks vwOresenHokan over D_800ED744 (the envelope);
+ * the color = min(Q12_MULT(arg10, Q12_MULT(color, env)), arg11); the
+ * columns ring the center line at angle (j/15)*(angle1-angle0) (the full
+ * 360-degree helical twist), radius interpolated 0 -> width. The engine
+ * writes the flat arg0[(colCount * i) + j] grid (s_800F4B40_118[6][16]) —
+ * the port's grid[i][j] indexing. */
+static void ln_build_mesh(int16_t grid[6][16][2], uint8_t gridCol[6][16][3],
+                          const int32_t sp0[2], const int32_t sp1[2],
+                          int32_t arg5, int32_t arg6, int32_t angle0,
+                          int32_t angle1, const uint8_t color[3],
+                          int32_t arg10, int32_t arg11) {
+    const int colCount = 16, rowCount = 6;
+    for (int i = 0; i < rowCount; i++) {
+        int32_t temp_lo = LN_Q12(i) / (rowCount - 1);
+        int32_t temp_v0 = ln_oresen(g_lnEnvelope, 9, temp_lo, 0, LN_Q12(1.0f));
+        int32_t temp_s5 = sp0[0] + LN_Q12_MULT(temp_lo, (sp1[0] - sp0[0]));
+        int32_t temp_s4 = sp0[1] + LN_Q12_MULT(temp_lo, (sp1[1] - sp0[1]));
+        int32_t temp_s3 = arg5 + LN_Q12_MULT(temp_lo, (arg6 - arg5));
+        uint8_t col[3];
+        for (int ch = 0; ch < 3; ch++) {
+            int32_t colorComp = LN_Q12_MULT(arg10, LN_Q12_MULT(color[ch], temp_v0));
+            col[ch] = (uint8_t)(colorComp < arg11 ? colorComp : arg11);
+        }
+        for (int j = 0; j < colCount; j++) {
+            int32_t angle2 = angle0;
+            /* FP_FROM((Q12(j)/(colCount-1)) * (angle1 - angle0), 12) */
+            angle2 += ((LN_Q12(j) / (colCount - 1)) * (angle1 - angle0)) >> LN_Q12_SHIFT;
+            grid[i][j][0] = (int16_t)(temp_s5 + LN_Q12_MULT(temp_s3, ln_cos(angle2)));
+            grid[i][j][1] = (int16_t)(temp_s4 + LN_Q12_MULT(temp_s3, ln_sin(angle2)));
+            gridCol[i][j][0] = col[0];
+            gridCol[i][j][1] = col[1];
+            gridCol[i][j][2] = col[2];
+        }
+    }
+}
+
+/* func_800E2C28 (map7_s03_3.c:5141-5183) — the mesh's POLY_G4 emit,
+ * VERBATIM law: the (row,col) quads with the 4-corner colors,
+ * setSemiTrans(1), the DR_MODE's ABR bits ((arg4&3)<<5 = 1 = additive),
+ * at OT depth 1 (the front slot — the port paints at the fx-pass
+ * position, the same layering). */
+static int ln_draw_mesh(int16_t grid[6][16][2], uint8_t gridCol[6][16][3]) {
+    int painted = 0;
+    for (int row = 0; row < 5; row++)
+        for (int col = 0; col < 15; col++) {
+            const int16_t *cd = &grid[row][col][0];
+            const uint8_t *cc = &gridCol[row][col][0];
+            int x0 = cd[0], y0 = cd[1];
+            int x1 = (cd + 2)[0], y1 = (cd + 2)[1];
+            int x2 = grid[row + 1][col][0], y2 = grid[row + 1][col][1];
+            int x3 = grid[row + 1][col + 1][0], y3 = grid[row + 1][col + 1][1];
+            const int c0[3] = { cc[0], cc[1], cc[2] };
+            const int c1[3] = { (cc + 3)[0], (cc + 3)[1], (cc + 3)[2] };
+            const int c2[3] = { gridCol[row + 1][col][0], gridCol[row + 1][col][1], gridCol[row + 1][col][2] };
+            const int c3[3] = { gridCol[row + 1][col + 1][0], gridCol[row + 1][col + 1][1], gridCol[row + 1][col + 1][2] };
+            ln_blit_g4(x0, y0, c0, x1, y1, c1, x2, y2, c2, x3, y3, c3, 1);
+            painted++;
+        }
+    return painted;
+}
+
+/* func_800E24A0 (map7_s03_3.c:4970-5006) — THE BEAM DRAW, VERBATIM:
+ * the draw gate (pos_10 != 0 && field_12 != 0 && field_14 != 0); both
+ * endpoints projected (pos0.vy carries the live y-offset);
+ * projDepth = the endpoint-0 depth * 4; the width = flat Q8(16) or the
+ * perspective Q8(16384)/MAX(projDepth, Q8(1.5)) when field_1E != 0;
+ * arg6 = Math_MulFixed(Q12_TO_Q8(pos_10), var_a1, Q12_SHIFT). */
+static void ln_beam_draw(int bi) {
+    LnBeam *beam = &g_ln.beam[bi];
+    if (beam->pos_10 == 0 || beam->field_12 == 0 || beam->field_14 == 0) return;
+    int32_t w0[3] = { beam->pos[0][0], beam->pos[0][1] + beam->yOff[0], beam->pos[0][2] };
+    int32_t w1[3] = { beam->pos[1][0], beam->pos[1][1] + beam->yOff[1], beam->pos[1][2] };
+    int32_t sx0, sy0, sz0, sx1, sy1, sz1;
+    /* the engine projects BOTH endpoints and NEVER gates on the flags
+     * (func_800E24A0:4983-4985 checks only the draw gate; the sz3=0
+     * behind-camera case rides the GTE's no-near-clip stretch — the
+     * screen coords saturate, the beam spans the screen edge, exactly
+     * the shipped behavior for the BA3C8-anchored rows) */
+    ln_project(w0, &sx0, &sy0, &sz0);
+    ln_project(w1, &sx1, &sy1, &sz1);
+    int32_t projDepth = sz0 * 4;
+    int32_t var_a1 = LN_Q8(16.0f);
+    if (beam->field_1E != 0) {
+        int32_t mx = projDepth > LN_Q8(1.5f) ? projDepth : LN_Q8(1.5f);
+        var_a1 = LN_Q8(16384.0f) / mx;
+    }
+    /* Math_MulFixed(Q12_TO_Q8(pos_10), var_a1, Q12_SHIFT) */
+    int32_t width = (LN_Q12_TO_Q8((int32_t)beam->pos_10) * var_a1) >> LN_Q12_SHIFT;
+    int16_t grid[6][16][2];
+    uint8_t gridCol[6][16][3];
+    static const uint8_t colors[3] = { 250, 200, 150 };   /* field_18 */
+    int32_t sp0[2] = { sx0, sy0 }, sp1[2] = { sx1, sy1 };
+    ln_build_mesh(grid, gridCol, sp0, sp1, 0, width, LN_Q12(0.0f),
+                  LN_Q12(1.0f), colors, beam->field_12, beam->field_14);
+    g_lnBeamQuads += ln_draw_mesh(grid, gridCol);
+}
+
+/* ========================================================================== */
+/* 8. THE BOLT POOL — the strike geometry family (func_800DCDDC/DC6DC/DB6D0)   */
+/* ========================================================================== */
+/* func_800DB6D0 (map7_s03_3.c:2924-3088) — the segment orientation builder,
+ * VERBATIM (the ratan2 heading/pitch chases with the angle clamps, the
+ * two rotation composes; vwGetViewAngle's dead read noted by the decomp).
+ * The 3x3 matrices are Q12. */
+static void ln_mul3(int32_t out[3][3], const int32_t a[3][3], const int32_t b[3][3]) {
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) {
+            int32_t s = 0;
+            for (int k = 0; k < 3; k++)
+                s += LN_Q12_MULT_PRECISE(a[i][k], b[k][j]);
+            out[i][j] = s;
+        }
+}
+static void ln_bolt_matrix(int32_t out[3][3], const int32_t rot0[3], const int32_t rot1[3],
+                           const int32_t prev[3][3], int32_t arg4) {
+    int32_t var_s4, var_s5, sp68, sp6C, sp64, var_fp, var_s1, dist, angle0, angle2;
+    int32_t sp10[3][3], sp30[3][3], tmp[3][3];
+    int32_t angle1 = arg4;
+
+    if (prev) {
+        var_s4 = -prev[2][0];  var_s5 = prev[0][0];
+        sp68   = -prev[1][2];  sp6C   = prev[1][1];
+    } else {
+        var_s4 = 0; var_s5 = LN_Q12_ONE; sp68 = 0; sp6C = LN_Q12_ONE;
+    }
+    int32_t var_s1d = rot1[0] - rot0[0];      /* dx */
+    int32_t temp_s6 = rot1[1] - rot0[1];     /* dy */
+    int32_t angle0d = rot1[2] - rot0[2];     /* dz */
+    int32_t temp_a3 = LN_Q12_MULT(var_s1d, var_s1d);
+    int32_t temp_a0 = LN_Q12_MULT(angle0d, angle0d);
+    int32_t sp5C = LN_Q12_MULT(temp_s6, temp_s6);
+    int32_t temp_s2 = ln_sqrt12(temp_a3 + temp_a0);   /* the horizontal run */
+    if (temp_s2 != 0) {
+        sp64 = LN_Q12_MULT_PRECISE(var_s1d << LN_Q12_SHIFT, temp_s2) / LN_Q12_ONE; /* Q12_DIV(dx, run) */
+        sp64 = (int32_t)(((int64_t)var_s1d << LN_Q12_SHIFT) / temp_s2);
+        var_fp = (int32_t)(((int64_t)angle0d << LN_Q12_SHIFT) / temp_s2);
+    } else {
+        sp64 = var_s4; var_fp = var_s5;
+    }
+    if (prev) {
+        angle0 = ln_ratan2(var_s4, var_s5);
+        angle2 = ln_ratan2(sp64, var_fp) - angle0;
+        angle2 = LN_Q12_ANGLE_NORM_S(angle2);
+        if (angle1 < LN_ABS(angle2)) {
+            if (angle2 <= 0) angle0 = angle0 - angle1;
+            else             angle0 = angle0 + angle1;
+            sp64 = ln_sin(angle0); var_fp = ln_cos(angle0);
+        }
+    }
+    dist = ln_sqrt12(sp5C + temp_a3 + temp_a0);
+    if (dist != 0) {
+        var_s4 = -(int32_t)(((int64_t)temp_s6 << LN_Q12_SHIFT) / dist);
+        var_s1 = (int32_t)(((int64_t)temp_s2 << LN_Q12_SHIFT) / dist);
+    } else {
+        var_s4 = sp68; var_s1 = sp6C;
+    }
+    angle1 = angle1 / 2;
+    if (prev) {
+        angle0 = ln_ratan2(sp68, sp6C);
+        angle2 = ln_ratan2(var_s4, var_s1) - angle0;
+        angle2 = LN_Q12_ANGLE_NORM_S(angle2);
+        if (angle1 < LN_ABS(angle2)) {
+            if (angle2 <= 0) angle0 = angle0 - angle1;
+            else             angle0 = angle0 + angle1;
+            var_s4 = ln_sin(angle0); var_s1 = ln_cos(angle0);
+        }
+    }
+    /* the compose (the engine's sp30 * sp10; the leading identity multiply
+     * and vwGetViewAngle's dead read are the engine's own no-ops) */
+    sp30[0][0] = var_fp; sp30[0][1] = 0;      sp30[0][2] = sp64;
+    sp30[1][0] = 0;      sp30[1][1] = LN_Q12_ONE; sp30[1][2] = 0;
+    sp30[2][0] = -sp64; sp30[2][1] = 0;      sp30[2][2] = var_fp;
+    sp10[0][0] = LN_Q12_ONE; sp10[0][1] = 0;  sp10[0][2] = 0;
+    sp10[1][0] = 0;          sp10[1][1] = var_s1; sp10[1][2] = -var_s4;
+    sp10[2][0] = 0;          sp10[2][1] = var_s4; sp10[2][2] = var_s1;
+    ln_mul3(tmp, sp30, sp10);
+    memcpy(out, tmp, sizeof(tmp));
+}
+
+/* func_800DC6DC (map7_s03_3.c:3545-3839) — the bolt path state machine.
+ * For the finale's mode-7 bolts (func_800DD738's field_4E4 = 7) the walk
+ * is: the init (field_10 == 0 -> 18) + case 18 (the "still farther than
+ * rotationZ/2 from the target" check). The other cases (2..17, 19) belong
+ * to the other spawner families (DD0EC/DD240/DD260/DD2C8/DD32C) — dead
+ * here. VERBATIM for the live path. */
+static int ln_bolt_path_state(int32_t cur[3], int32_t tgt[3], LnBolt *bolt) {
+    if (bolt->pathState == 0) {
+        switch (bolt->field_4E4) {
+            case 7: bolt->pathState = 18; break;
+            default: bolt->pathState++; break;   /* the engine's default: ++ */
+        }
+    }
+    /* case 18 (map7_s03_3.c:3811-3823): */
+    if (!ln_distance_check(cur, tgt, bolt->rotationZ / 2)) {
+        bolt->field_4E0 = 0;
+        return 0;
+    }
+    bolt->field_4E0++;
+    if (bolt->field_4E0 == 0) return ln_bolt_path_state(cur, tgt, bolt);
+    return 1;
+}
+
+/* func_800DCDDC (map7_s03_3.c:3841-3922) — the chain builder, VERBATIM:
+ * the walk builds up to 29 segments from pos0 toward pos1; each step gets
+ * the orientation matrix (DB6D0 with the angle clamp field_14), the
+ * cell-relative Q8 translation (func_800DCD94), the rotationZ advance of
+ * the current point, the 0xC0C0C0 initial grey and the accumulated angle
+ * (Rng_GenerateInt(-0x400, 0x400-1)). */
+static void ln_bolt_build(LnBolt *bolt, const int32_t pos0[3], const int32_t pos1[3]) {
+    int32_t cur[3], tgt[3];
+    int32_t randSum = 0;
+    memcpy(cur, pos0, sizeof(cur));
+    memcpy(tgt, pos1, sizeof(tgt));
+    int i = 0;
+    for (i = 0; i < 29; i++) {
+        int32_t rot[3][3];
+        int cond = ln_bolt_path_state(cur, tgt, bolt);
+        if (i == 0) ln_bolt_matrix(rot, cur, tgt, NULL, 0);
+        else        ln_bolt_matrix(rot, cur, tgt, bolt->rot[i - 1], bolt->field_14);
+        /* func_800DCD94: mat->t = Q12_TO_Q8(pos - cellPos) */
+        bolt->segPos[i][0] = LN_Q12_TO_Q8(cur[0] - g_lnGrid.positionX);
+        bolt->segPos[i][1] = LN_Q12_TO_Q8(cur[1]);
+        bolt->segPos[i][2] = LN_Q12_TO_Q8(cur[2] - g_lnGrid.positionZ);
+        memcpy(bolt->rot[i], rot, sizeof(rot));
+        /* the rotationZ advance: ApplyRotMatrix((0, 0, rotZ)) through the
+         * segment orientation, added to the current point */
+        int32_t step[3];
+        for (int k = 0; k < 3; k++)
+            step[k] = LN_Q12_MULT(rot[k][2], bolt->rotationZ);
+        cur[0] += step[0]; cur[1] += step[1]; cur[2] += step[2];
+        bolt->bright[i] = 0x00C0C0C0;
+        int32_t rand = ln_rng_gen(-0x400, 0x400 - 1);
+        randSum += rand;
+        bolt->angles[i] = randSum;
+        if (cond == 0) break;
+    }
+    bolt->field_18 = i;
+}
+
+/* func_800DD090 (map7_s03_3.c:3957-3986) — the free-slot alloc, VERBATIM. */
+static LnBolt *ln_bolt_alloc(void) {
+    for (int i = 0; i < 30; i++) {
+        LnBolt *p = &g_lnBolts[i];
+        if (p->active != 0) continue;
+        p->active = 1;
+        p->pathState = 0;
+        p->field_1C = 0;
+        p->field_4E0 = 0;
+        return p;
+    }
+    return NULL;
+}
+
+/* func_800DBABC (map7_s03_3.c:3115-3124) — the flash timers' reset
+ * (D_800F3D98[i] = Q12(1.0)) + the live cooldowns re-read from the table. */
+static void ln_flash_reset(void) {
+    for (int i = 4; i >= 0; i--) {
+        g_lnFlashTimer[i] = LN_Q12(1.0f);
+        g_lnFlashCool[i] = g_lnFlash[i].f6;
+    }
+}
+
+/* func_800DBBA0 (map7_s03_3.c:3143-3153) — the timers += dt, VERBATIM. */
+static void ln_flash_tick(void) {
+    for (int i = 0; i < 5; i++) g_lnFlashTimer[i] += g_lnDt;
+}
+
+/* func_800DBAE8 (map7_s03_3.c:3127-3140) — the impact-flash gate,
+ * VERBATIM (the cooldown law + the RNG spread). The engine's
+ * Sfx_WithFlagsPlay(D_800EC770[idx].sfxId, ...) is the AUDIO HOOK for the
+ * dms walk (the port's audio layer binds it) — counted here. */
+static void ln_flash_fire(const int32_t pos[3], int idx) {
+    (void)pos;
+    int32_t temp_s0 = g_lnFlashCool[idx];
+    if (temp_s0 < g_lnFlashTimer[idx]) {
+        temp_s0 = g_lnFlash[idx].f4;
+        g_lnFlashCool[idx] = temp_s0 +
+            (ln_rng16() / ((LN_SHRT_MAX / (temp_s0 >> 3)) + 1));
+        g_lnFlashTimer[idx] = 0;
+        g_lnFlashes++;
+    }
+}
+
+/* func_800DD738 (map7_s03_3.c:4215-4239) — THE STRIKE SPAWNER, VERBATIM:
+ * field_4E4 = 7, rotationZ/timers, field_14 = Q12_ANGLE(45), the geometry
+ * build, and the impact flash at the sky point (variant 0 if rotZ >
+ * Q12_ANGLE(108), else 4). */
+static void ln_strike_spawn(const int32_t pos0[3], const int32_t pos1[3],
+                            int32_t rotZ, int32_t timer) {
+    LnBolt *p = ln_bolt_alloc();
+    if (!p) return;
+    p->field_4E4 = 7;
+    p->rotationZ = rotZ;
+    p->timer_C = timer;
+    p->timer = timer;
+    p->field_14 = LN_Q12_ANGLE(45.0f);
+    ln_bolt_build(p, pos0, pos1);
+    if (rotZ > LN_Q12_ANGLE(108.0f)) ln_flash_fire(pos0, 0);
+    else                              ln_flash_fire(pos0, 4);
+    g_lnStrikes++;
+}
+
+/* func_800DC3EC (map7_s03_3.c:3419-3448) — the reveal law, VERBATIM:
+ * the draw tail grows 0 -> valMax over the first half-life; the head
+ * retracts valMax -> 0 over the second. */
+static void ln_bolt_reveal(LnBolt *b) {
+    int32_t valMax = b->field_18;
+    int32_t field20Val = ((b->timer_C - b->timer) * 30) / (b->timer_C / 2);
+    if (field20Val >= valMax) field20Val = valMax;
+    b->field_20 = field20Val;
+    if (b->timer < (b->timer_C / 2)) {
+        int32_t field1CVal = (((b->timer_C / 2) - b->timer) * 30) / (b->timer_C / 2);
+        if (field1CVal >= valMax) field1CVal = valMax;
+        if (field1CVal < 0) field1CVal = 0;
+        b->field_1C = field1CVal;
+    }
+}
+
+/* func_800DBD94 (map7_s03_3.c:3225-3417) — THE BOLT DRAW, VERBATIM law:
+ * the cross-section pair per segment (sin/cos of the accumulated angle at
+ * dist = 0.9*rotationZ, the +90-degree perpendicular), the consecutive
+ * pairs' ribbon quads with the engine's own >= 90-degree turn swap
+ * (Math_AngleNormalizeSigned(angle2 - var_a0), :3303-3310 — the previous
+ * pair's two screen points swap when the bolt's direction turns a quarter
+ * turn, keeping the ribbon quad convex), the grey decay 0x80808/frame
+ * applied BEFORE the quad's color store (:3373-3376 — the engine decays
+ * then draws the decayed grey), the zero-grey skip (:3357-3360), the
+ * depth-gated pair chain (either depth 0 -> skip the quad, keep the pair
+ * as the next prev — :3341-3344).
+ * The engine's tpage-53/clut-67 texture + the OT bucket ((d1+d2)/2 >> 1)
+ * are cited in the module header — the port paints the ribbon as ABR-1
+ * semi gouraud grey at the fx-pass position (the engine's POLY_FT4
+ * setSemiTrans + tpage 53's ABR bits = 1). The damage branch
+ * (field_4E8/func_800DBCA4) is structurally dead in the finale (the grid
+ * arms field_44 = 1 / field_48 = 2) — not ported. */
+static void ln_bolt_draw(LnBolt *b) {
+    if (b->field_1C >= b->field_20) return;
+    int32_t dist = LN_Q12_MULT_PRECISE(b->rotationZ, LN_Q12(0.9f));
+    int32_t cellWorld[3] = { g_lnGrid.positionX, 0, g_lnGrid.positionZ };
+    /* the first pair (the pre-loop block at i = field_1C) */
+    int32_t prevA[2] = { 0, 0 }, prevB[2] = { 0, 0 };
+    int32_t prevDepth = 0;
+    int havePrev = 0;
+    int32_t prevAngle = b->angles[b->field_1C];
+    int i = b->field_1C;
+    for (; i < b->field_20; i++) {
+        int32_t angle2 = b->angles[i];
+        int32_t angle0 = angle2 + LN_Q12_ANGLE(90.0f);
+        int32_t c0[3], c1[3];
+        /* the local cross-section pair, Q8 (the engine's SVECTORs) */
+        c0[0] = LN_Q12_TO_Q8(LN_Q12_MULT_PRECISE(ln_sin(angle2), dist));
+        c0[1] = LN_Q12_TO_Q8(LN_Q12_MULT_PRECISE(ln_cos(angle2), dist));
+        c0[2] = 0;
+        c1[0] = LN_Q12_TO_Q8(LN_Q12_MULT_PRECISE(ln_sin(angle0), dist));
+        c1[1] = LN_Q12_TO_Q8(LN_Q12_MULT_PRECISE(ln_cos(angle0), dist));
+        c1[2] = 0;
+        /* project both corners through the segment's world frame:
+         * world = cell + Q8_TO_Q12(segPos) + R * Q8_TO_Q12(local) */
+        int32_t segWorld[3] = { cellWorld[0] + LN_Q8_TO_Q12(b->segPos[i][0]),
+                                LN_Q8_TO_Q12(b->segPos[i][1]),
+                                cellWorld[2] + LN_Q8_TO_Q12(b->segPos[i][2]) };
+        int32_t wA[3], wB[3];
+        for (int k = 0; k < 3; k++) {
+            int32_t oA = LN_Q12_MULT(b->rot[i][k][0], LN_Q8_TO_Q12(c0[0])) +
+                         LN_Q12_MULT(b->rot[i][k][1], LN_Q8_TO_Q12(c0[1])) +
+                         LN_Q12_MULT(b->rot[i][k][2], LN_Q8_TO_Q12(c0[2]));
+            int32_t oB = LN_Q12_MULT(b->rot[i][k][0], LN_Q8_TO_Q12(c1[0])) +
+                         LN_Q12_MULT(b->rot[i][k][1], LN_Q8_TO_Q12(c1[1])) +
+                         LN_Q12_MULT(b->rot[i][k][2], LN_Q8_TO_Q12(c1[2]));
+            wA[k] = segWorld[k] + oA;
+            wB[k] = segWorld[k] + oB;
+        }
+        int32_t ax, ay, az, bx, by, bz;
+        int okA = ln_project(wA, &ax, &ay, &az);
+        int okB = ln_project(wB, &bx, &by, &bz);
+        if (havePrev) {
+            /* the turn swap (:3303-3310): the previous pair's points swap
+             * when the bolt turns >= 90 degrees between segments */
+            int32_t dAng = ln_angle_norm_s(angle2 - prevAngle);
+            int swap = !(LN_ABS(dAng) < LN_Q12_ANGLE(90.0f));
+            int32_t sx0 = swap ? prevB[0] : prevA[0], sy0 = swap ? prevB[1] : prevA[1];
+            int32_t sx1 = swap ? prevA[0] : prevB[0], sy1 = swap ? prevA[1] : prevB[1];
+            if (okA && okB && prevDepth != 0 && b->bright[i] != 0) {
+                if (g_lnDt != 0) b->bright[i] -= 0x80808;    /* :3373 */
+                int g = (b->bright[i] >> 16) & 0xFF;         /* the r0 store */
+                const int col[3] = { g, g, g };
+                ln_blit_g4(sx0, sy0, col, sx1, sy1, col, ax, ay, col, bx, by, col, 1);
+                g_lnBoltQuads++;
+            }
+        }
+        prevA[0] = ax; prevA[1] = ay;
+        prevB[0] = bx; prevB[1] = by;
+        prevDepth = (okA && okB) ? 1 : 0;
+        prevAngle = angle2;
+        havePrev = 1;
+    }
+}
+
+/* func_800DC544 (map7_s03_3.c:3473-3510) — the pool walk, VERBATIM:
+ * the reveal, the draw, the timer decay; the free on expiry. (The
+ * field_4F0 callback + DD4CC free-callback forms only serve the other
+ * spawner families — dead for mode 7. D_800F3DB4's damage cadence is
+ * finale-dead.) */
+static void ln_bolt_pool_walk(void) {
+    for (int i = 0; i < 30; i++) {
+        LnBolt *p = &g_lnBolts[i];
+        if (p->active == 0) continue;
+        if (p->timer > 0 || p->field_1C != p->field_18) {
+            ln_bolt_reveal(p);
+            ln_bolt_draw(p);
+            p->timer -= g_lnDt;
+        } else {
+            p->active = 0;
+        }
+    }
+    ln_flash_tick();
+}
+
+/* func_800DCFF8 (map7_s03_3.c:3925-3940) — the pool reset (the engine's
+ * buffer-swap form: 30 slots field_0 = 0 + func_800DBABC). The engine
+ * keeps three buffers (FS_BUFFER_35/30/1 via DCF94/DCFF8/DD044); the
+ * finale arms exactly this one — carried as the single pool. */
+static void ln_bolt_pool_reset(void) {
+    for (int i = 0; i < 30; i++) g_lnBolts[i].active = 0;
+    ln_flash_reset();
+}
+
+/* ========================================================================== */
+/* 9. THE STRIKE SPAWNERS — func_800E2664/E27D0 (map7_s03_3.c:5008-5058)      */
+/* ========================================================================== */
+/* the section-order forward set (the state machine calls into the later
+ * families) */
+static void ln_ground_arm(const int32_t pos[3], int variant);
+static void ln_bolt_pool_walk(void);
+
+/* func_800E2664 (:5008-5031) — the LAST5 conversation strike spawner,
+ * VERBATIM: the RNG gate (arg1 > Q12_ANGLE_NORM_U(strike_rng())), the sky
+ * ring point at radius arg0 around THE GOD (NPC_CHARA(4)), the random sky
+ * y in [-arg0, arg0) - 1 m, the belly target ring (+0.4 m), the 54-degree
+ * tilt, the 1 s bolt life. */
+static void ln_strike_conv(int32_t arg0, int32_t arg1) {
+    if (!(arg1 > LN_Q12_ANGLE_NORM_U(ln_strike_rng(g_lnDt)))) return;
+
+    const int32_t *srcPos = ln_god_pos();
+    int32_t angle = LN_Q12_ANGLE_NORM_U(ln_strike_rng(g_lnDt));
+    int32_t pos0[3], pos1[3];
+    pos0[0] = srcPos[0] + LN_Q12_MULT(ln_sin(angle), arg0);
+    pos0[2] = srcPos[2] + LN_Q12_MULT(ln_cos(angle), arg0);
+    pos0[1] = ((ln_strike_rng(g_lnDt) % (arg0 * 2)) - arg0) - LN_Q12(1.0f);
+
+    pos1[0] = srcPos[0];
+    pos1[1] = srcPos[1] - LN_Q12(1.1f);
+    pos1[2] = srcPos[2];
+    pos1[0] += LN_Q12_MULT_FLOAT(ln_sin(angle), 0.4f);
+    pos1[2] += LN_Q12_MULT_FLOAT(ln_cos(angle), 0.4f);
+
+    ln_strike_spawn(pos0, pos1, LN_Q12_ANGLE(54.0f), LN_Q12(1.0f));
+}
+
+/* func_800E27D0 (:5033-5058) — the god-barrage strike spawner, VERBATIM:
+ * the forced form (arg2 != 0: the Dahlia-anchored bolt at
+ * NPC_CHARA(1) - (0.5, 1.2, 0)) and the RNG-gated form 0 (the god-anchored
+ * sky ring at radius arg0, the sky y in [-(arg0/2), arg0/2) - arg0/4), the
+ * 180-degree tilt, the 0.5 s bolt life. The target (arg pos) is the
+ * caller's anchor (the god's belly / D_800ED250 - 3.81 m). */
+static void ln_strike_god(int32_t arg0, int32_t arg1, int32_t arg2,
+                          const int32_t pos[3]) {
+    if (!(arg2 != 0 || arg1 > LN_Q12_ANGLE_NORM_U(ln_strike_rng(g_lnDt))))
+        return;
+
+    int32_t angle = LN_Q12_ANGLE_NORM_U(ln_strike_rng(g_lnDt));
+    int32_t pos0[3];
+    if (arg2 != 0) {
+        const int32_t *srcPos = ln_dahlia_pos();
+        pos0[0] = srcPos[0] - LN_Q12(0.5f);
+        pos0[1] = srcPos[1] - LN_Q12(1.2f);
+        pos0[2] = srcPos[2];
+    } else {
+        const int32_t *srcPos = ln_god_pos();
+        pos0[0] = srcPos[0] + LN_Q12_MULT(ln_sin(angle), arg0);
+        pos0[2] = srcPos[2] + LN_Q12_MULT(ln_cos(angle), arg0);
+        pos0[1] = (ln_strike_rng(g_lnDt) % (arg0 >> 1)) - (arg0 >> 2);
+    }
+
+    ln_strike_spawn(pos, pos0, LN_Q12_ANGLE(180.0f), LN_Q12(0.5f));
+}
+
+/* ========================================================================== */
+/* 10. THE STATE MACHINE — func_800E1854 (map7_s03_3.c:4621-4882)              */
+/* ========================================================================== */
+/* The full state walk, VERBATIM: the choreography row loads (states
+ * 0..15 — each row via func_800E1FE0), the states 7/8's D_800F4B30 bone
+ * refresh, the per-frame sub-switch (cases 4/5/10: the strike spawners +
+ * the ground-static overlay), the two beam updates + draws (E20A4/E24A0),
+ * and the timer increments. The state-13 walk keeps the engine's own
+ * case-2 -> case-3 fallthrough (the decomp's "@bug Missed break" —
+ * map7_s03_3.c:4779-4781 — carried verbatim: after the 3.0 s wait the
+ * same tick runs case 3's 0.1 s check against the just-zeroed timer). */
+static void ln_state_machine(void) {
+    int32_t sp10[3], sp20[3];
+
+    switch (g_ln.state) {
+        case -1:                                    /* NO_VALUE */
+            return;
+
+        case 0:
+            ln_load_row(&g_lnTable[0]);
+            break;
+
+        case 1:
+            if (g_ln.substate == 0) {
+                g_ln.substate = 1;
+                ln_load_row(&g_lnTable[1]);
+            }
+            break;
+
+        case 2:
+            if (g_ln.substate == 0) {
+                g_ln.substate = 1;
+                ln_load_row(&g_lnTable[2]);
+            }
+            break;
+
+        case 3:
+            switch (g_ln.substate) {
+                case 0:
+                    ln_load_row(&g_lnTable[3]);
+                    g_ln.substate++;
+                    break;
+                case 1:
+                    if (g_ln.timer > LN_Q12(0.6f)) {
+                        g_ln.substate = 2;
+                        ln_load_row(&g_lnTable[4]);
+                        g_ln.timer = 0;
+                    }
+                    break;
+            }
+            break;
+
+        case 5:
+            if (g_ln.substate == 0) {
+                g_ln.substate = 1;
+                ln_load_row(&g_lnTable[5]);
+            }
+            break;
+
+        case 6:
+            if (g_ln.substate == 0) {
+                g_ln.substate = 1;
+                ln_load_row(&g_lnTable[6]);
+            }
+            break;
+
+        case 7:
+            ln_refresh_live_pos();          /* D_800F4B30 = the god bone (:4688) */
+            if (g_ln.substate == 0) {
+                g_ln.substate = 1;
+                ln_load_row(&g_lnTable[7]);
+            }
+            break;
+
+        case 8:
+            ln_refresh_live_pos();          /* :4700 */
+            if (g_ln.substate == 0 && g_ln.timer > LN_Q12(0.5f)) {
+                g_ln.substate = 1;
+                ln_load_row(&g_lnTable[8]);
+            }
+            break;
+
+        case 9:
+            if (g_ln.substate == 0) {
+                g_ln.substate = 1;
+                ln_load_row(&g_lnTable[9]);
+            }
+            break;
+
+        case 11:
+            if (g_ln.substate == 0) {
+                g_ln.substate = 1;
+                ln_load_row(&g_lnTable[10]);
+            }
+            break;
+
+        case 12:
+            switch (g_ln.substate) {
+                case 0:
+                    g_ln.substate = 1;
+                    ln_load_row(&g_lnTable[11]);
+                    break;
+                case 1:
+                    if (g_ln.timer > LN_Q12(3.5f)) {
+                        g_ln.substate = 2;
+                        ln_load_row(&g_lnTable[12]);
+                        g_ln.timer = 0;
+                    }
+                    break;
+            }
+            break;
+
+        case 13:
+            switch (g_ln.substate) {
+                case 0:
+                    ln_load_row(&g_lnTable[13]);
+                    g_ln.substate++;
+                    break;
+                case 1:
+                    if (g_ln.timer > LN_Q12(2.0f)) {
+                        ln_load_row(&g_lnTable[14]);
+                        g_ln.timer = 0;
+                        g_ln.substate++;
+                    }
+                    break;
+                case 2:
+                    if (g_ln.timer > LN_Q12(3.0f)) {
+                        g_ln.timer = 0;
+                        g_ln.substate++;
+                    }
+                    /* @bug the engine's missed break (map7_s03_3.c:4779):
+                     * falls into case 3 on the SAME tick. */
+                    /* fallthrough */
+                case 3:
+                    if (g_ln.timer > LN_Q12(0.1f)) {
+                        ln_load_row(&g_lnTable[15]);
+                        g_ln.timer = 0;
+                        g_ln.substate++;
+                    }
+                    break;
+                case 4:
+                    if (g_ln.timer > LN_Q12(0.25f)) {
+                        ln_load_row(&g_lnTable[14]);
+                        g_ln.timer = 0;
+                        g_ln.substate--;    /* back to 3: the 14/15 loop */
+                    }
+                    break;
+            }
+            break;
+
+        case 14:
+            if (g_ln.substate == 0 && g_ln.timer > LN_Q12(4.0f)) {
+                ln_load_row(&g_lnTable[16]);
+                g_ln.substate++;
+            }
+            break;
+
+        case 15:
+            if (g_ln.substate == 0) {
+                ln_load_row(&g_lnTable[17]);
+                g_ln.substate++;
+            }
+            break;
+    }
+
+    switch (g_ln.state) {
+        case 4:
+            if (g_ln.field_C == 0) {
+                g_ln.field_C = 1;
+                ln_ground_arm(g_lnAnchors[LN_A_ED244], 0);   /* DD7D0(:4241) */
+            }
+            {
+                /* the time ramp (:4814-4820): var_v0 = 0 below t=11 s,
+                 * else MIN(timer_10 - 11 s, 6 s) / 6 — the engine's RAW
+                 * integer / 6 on the Q12 seconds (0..4096 at full ramp;
+                 * the A6 doc's "245..254.5" note mis-read this — the gate
+                 * probability ramps 245/4096 -> 1473/4096, i.e. 6%->36%). */
+                int32_t var_v0;
+                if (g_ln.timer_10 < LN_Q12(11.0f))
+                    var_v0 = 0;
+                else
+                    var_v0 = LN_MIN(g_ln.timer_10 - LN_Q12(11.0f), LN_Q12(6.0f)) / 6;
+                ln_strike_conv(LN_Q12(1.8f), LN_Q12_MULT_FLOAT(var_v0, 0.3f) + 245);
+            }
+            ln_bolt_pool_walk();                    /* DD868 (:4263) */
+            break;
+
+        case 5:
+            if (g_ln.timer_10 < LN_Q12(2.0f)) {
+                const int32_t *srcPos = ln_god_pos();
+                sp10[0] = srcPos[0]; sp10[1] = srcPos[1]; sp10[2] = srcPos[2];
+                sp10[1] -= LN_Q12(1.1f);            /* the god's belly */
+
+                g_ln.field_C++;
+                if (g_ln.field_C % 2) {
+                    ln_strike_god(LN_Q12(4.0f), LN_Q12(0.4f), 1, sp10);
+                }
+                ln_strike_god(LN_Q12(3.5f), LN_Q12(1.0f), 0, sp10);
+                ln_strike_god(LN_Q12(3.5f), LN_Q12(0.5f), 0, sp10);
+                ln_bolt_pool_walk();                /* DD868 */
+            }
+            break;
+
+        case 10:
+            if (g_ln.field_C == 0) {
+                ln_ground_arm(g_lnAnchors[LN_A_ED244], 1);   /* DD8CC(:4278) */
+                g_ln.field_C++;
+            }
+            if (g_ln.timer_10 < LN_Q12(2.0f)) {
+                sp20[0] = g_lnAnchors[LN_A_ED250][0];
+                sp20[1] = g_lnAnchors[LN_A_ED250][1] - LN_Q12(3.81f);
+                sp20[2] = g_lnAnchors[LN_A_ED250][2];
+
+                g_ln.field_C++;
+                if (g_ln.field_C % 2) {
+                    ln_strike_god(LN_Q12(3.5f), LN_Q12(0.5f), 1, sp20);
+                    ln_strike_god(LN_Q12(3.5f), LN_Q12(0.5f), 1, sp20);
+                }
+                ln_strike_god(LN_Q12(3.0f), LN_Q12(1.0f), 0, sp20);
+                ln_strike_god(LN_Q12(3.0f), LN_Q12(0.5f), 0, sp20);
+                ln_bolt_pool_walk();                /* DD868 */
+            }
+            break;
+    }
+
+    ln_beam_update(0);
+    ln_beam_update(1);
+    ln_beam_draw(0);
+    ln_beam_draw(1);
+
+    g_ln.timer += g_lnDt;
+    g_ln.timer_10 += g_lnDt;
+}
+
+/* ========================================================================== */
+/* 11. THE STATIC-ON-HARRY FAMILY — func_800DAD54/DAD90/DB288/DB154/DADE0     */
+/* (map7_s03_3.c:2695-2897)                                                     */
+/* ========================================================================== */
+/* func_800DAD54 (:2695-2706) — the 400-slot free + the D_800F3D58 anchor
+ * write (64, 0, -64), VERBATIM. */
+static void ln_static_clear(void) {
+    for (int i = 0; i < 400; i++) g_lnStatic[i].active = 0;
+}
+
+/* func_800DAD90 (:2708-2731) — the free-slot alloc, VERBATIM. */
+static LnStatic *ln_static_alloc(void) {
+    for (int i = 0; i < 400; i++) {
+        LnStatic *p = &g_lnStatic[i];
+        if (p->active != 0) continue;
+        p->countdown = 0;               /* field_4 = 0 */
+        p->active = 1;
+        return p;
+    }
+    return NULL;
+}
+
+/* func_800DB288 (:2874-2897) — the arm: 17 sprites on Harry's bones 1..17,
+ * VERBATIM: a random texture node (Rng_Rand16()/Q12(1) = 0..7 — set A),
+ * the size scale (Rng_Rand16()/16 + Q12(0.5) = [0.5, 1.0)), grey 0x60,
+ * the bone index. */
+static void ln_static_arm(void) {
+    for (int i = 1; i < 18; i++) {
+        LnStatic *p = ln_static_alloc();
+        if (p == NULL) continue;
+
+        int32_t rand = ln_rng16() / LN_Q12_ONE;
+        LnWalk w = ln_walk_pick(rand);
+        p->node = w.node;
+        p->isB = w.isB;
+        p->countdown = 0;               /* DAD90's field_4 = 0 */
+
+        rand = ln_rng16() / 16;
+        p->scale = rand + LN_Q12(0.5f);
+        p->grey = 0x60;
+        p->boneIdx = i;
+    }
+}
+
+/* func_800DADE0 (:2733-2826) — the sprite draw, VERBATIM corner law:
+ * the center projection (the anchor + the bone offset), the perspective
+ * extents ((desc->w * H / 4) / depth * scale), the pull-back from the
+ * descriptor's field_C/field_E half-extents, the engine's own screen clip
+ * (x0 < -offsetX-160 || x0 > 160 || y0 < -offsetY-160 || y0 > 112), the
+ * semi-transparent POLY_FT4 with the grey * 0x10101. */
+static void ln_static_draw_slot(LnStatic *p) {
+    int32_t world[3] = {
+        g_lnStaticAnchor[0] + p->pos[0],
+        g_lnStaticAnchor[1] + p->pos[1],
+        g_lnStaticAnchor[2] + p->pos[2],
+    };
+    int32_t sx, sy, sz;
+    if (!ln_project(world, &sx, &sy, &sz) || sz == 0) return;
+
+    const LnTexDesc *desc =
+        ln_node_walk((LnWalk *)&p->node, g_lnDt);
+    int32_t temp_v0 = g_lnCtx ? g_lnCtx->viewH : 224;   /* ReadGeomScreen */
+
+    int32_t offsetX = ((desc->w * temp_v0) / 4) / sz;
+    int32_t offsetY = ((desc->h * temp_v0) / 4) / sz;
+    int32_t pullX = ((desc->uExt / 4) * temp_v0) / sz;
+    int32_t pullY = ((desc->vExt / 4) * temp_v0) / sz;
+
+    offsetX = LN_Q12_MULT_PRECISE(offsetX, p->scale);
+    offsetY = LN_Q12_MULT_PRECISE(offsetY, p->scale);
+    int32_t temp = LN_Q12_MULT_PRECISE(pullX, p->scale);
+    int32_t temp2 = LN_Q12_MULT_PRECISE(pullY, p->scale);
+
+    int32_t x0 = sx - temp;
+    int32_t y0 = sy - temp2;
+    if (x0 < (-offsetX - 160) || x0 > 160 ||
+        y0 < (-offsetY - 160) || y0 > 112) {
+        return;
+    }
+
+    ln_blit_sprite(x0, y0, x0 + offsetX, y0, x0, y0 + offsetY,
+                   x0 + offsetX, y0 + offsetY, desc, p->grey,
+                   desc->tpage == 0x38 ? 1 : 0);
+}
+
+/* func_800DB154 (:2775-2872) — the per-frame walk, VERBATIM law: the bone
+ * offsets (Vw_CoordHierarchyMatrixCompute per bone 1..17 - the anchor),
+ * the per-slot field_C refresh from the CURRENT bone offset, the draw.
+ * The engine's caller is func_800E70F0's steps 5-7 (the LAST5 driver —
+ * the port consolidates the walk into the tick whenever the family is
+ * armed by sh1_lightning_static_on). */
+static void ln_static_walk(void) {
+    if (!g_lnStaticOn) return;
+
+    int32_t boneOff[18][3];
+    for (int i = 0; i < 18; i++) {
+        if (g_lnCtx && g_lnCtx->heroBones) {
+            boneOff[i][0] = g_lnCtx->heroBones[i][0] - g_lnStaticAnchor[0];
+            boneOff[i][1] = g_lnCtx->heroBones[i][1] - g_lnStaticAnchor[1];
+            boneOff[i][2] = g_lnCtx->heroBones[i][2] - g_lnStaticAnchor[2];
+        } else {
+            /* NULL ctx bones: the engine's un-posed form (all offsets 0 —
+             * the anchor's own cell) */
+            boneOff[i][0] = boneOff[i][1] = boneOff[i][2] = 0;
+        }
+    }
+
+    for (int i = 0; i < 400; i++) {
+        LnStatic *p = &g_lnStatic[i];
+        if (p->active == 0) continue;
+        if (p->boneIdx < 1 || p->boneIdx > 17) continue;
+        p->pos[0] = boneOff[p->boneIdx][0];
+        p->pos[1] = boneOff[p->boneIdx][1];
+        p->pos[2] = boneOff[p->boneIdx][2];
+        ln_static_draw_slot(p);
+    }
+}
+
+/* ========================================================================== */
+/* 12. THE GROUND-STATIC GRID — func_800DD7D0/DD868/DD8CC (map7_s03_3.c:      */
+/* 4241-4297)                                                                   */
+/* ========================================================================== */
+/* func_800DD7D0 (:4241-4261, variant DD8CC :4278-4297) — the arm, VERBATIM:
+ * the 64-unit grid snap around the anchor, field_44 = 1 / field_48 = 2
+ * (the damage-branch arming — finale-dead), the bolt pool reset
+ * (func_800DCFF8 for DD7D0 / func_800DD044 for DD8CC — the port's single
+ * pool). The engine also stores PLAYER_CHARA().position into
+ * playerPosition_30 — only the DBCA4 damage branch reads it (finale-dead,
+ * not ported). */
+static void ln_ground_arm(const int32_t pos[3], int variant) {
+    int32_t gridX = (pos[0] / LN_Q12(64.0f)) * LN_Q12(64.0f);
+    int32_t gridZ = (pos[2] / LN_Q12(64.0f)) * LN_Q12(64.0f);
+    g_lnGrid.positionX = gridX;
+    g_lnGrid.positionZ = gridZ;
+    g_lnGrid.field_44 = 1;
+    g_lnGrid.field_48 = 2;
+    (void)variant;
+    ln_bolt_pool_reset();
+}
+
+/* func_800DD868 (:4263-4275) — the per-frame overlay, VERBATIM: the
+ * world-screen matrix at the grid cell (the port's bolts carry the cell in
+ * their world construction) + func_800DC544 (the bolt pool walk: the
+ * reveal + the draw + the timer decay + the flash timers). */
+static void ln_ground_overlay(void) {
+    ln_bolt_pool_walk();
+}
+
+/* ========================================================================== */
+/* 13. THE EPILOGUE STATIC/DOLLY FAMILY — D_800F4820 + D_800ED8B0               */
+/* (func_800E9874 :8233-8252, func_800E7380's tail :7196-7220, the            */
+/* D5D48/D5E78/D917C/DA774/DA550 chain)                                        */
+/* ========================================================================== */
+/* func_800D5D48 (:60-99) — the interference arm, VERBATIM: the 6 timers'
+ * spread counters (D_800EB008/D_800EB00C — Rng_Rand16()/21 + Q12(0.8) and
+ * /41 + Q12(0.4)), a slot armed to 2 s when fewer than 2 are active. */
+static int ln_interference_arm(void) {
+    int32_t *ptr1 = NULL;
+    int32_t var_s0 = 0;
+    for (int i = 0; i < 6; i++) {
+        int32_t *p = &g_lnInterference[i];
+        if (*p <= 0) {
+            ptr1 = p;
+        } else if (g_lnInterA < *p) {
+            var_s0 += 2;
+            g_lnInterA = ln_rng16() / 21 + LN_Q12(0.8f);
+        } else if (g_lnInterB < *p) {
+            var_s0++;
+            g_lnInterB = ln_rng16() / 41 + LN_Q12(0.4f);
+        }
+    }
+    if (var_s0 < 2 && ptr1 != NULL) {
+        *ptr1 = LN_Q12(2.0f);
+        return 1;
+    }
+    return 0;
+}
+
+/* func_800D5E78 (:101-116) — the 6-slot decay tick, VERBATIM. */
+static void ln_interference_tick(void) {
+    for (int i = 0; i < 6; i++) {
+        if (g_lnInterference[i] > 0) g_lnInterference[i] -= g_lnDt;
+    }
+}
+
+/* func_800D905C (:1827-1854) — the 80-slot world-pool alloc, VERBATIM:
+ * the alloc zeroes field_6 (the pending arm), field_C (the substate),
+ * field_8 (the fall speed), field_40 (the grey decay), field_E and
+ * field_0 (the node countdown) — field_10 (the timer) is NOT zeroed
+ * (the engine's own stale-timer-on-reuse law, carried verbatim). */
+static LnWorld *ln_world_alloc(void) {
+    for (int i = 0; i < 80; i++) {
+        LnWorld *w = &g_lnWorld[i];
+        if (w->active != 0 || w->pending != 0) continue;
+        w->pending = 1;               /* field_6 = 1 (the arm) */
+        w->substate = 0;              /* field_C = 0 */
+        w->fallSpd = 0;                /* field_8 = 0 */
+        w->greyDecay = 0;             /* field_40 = 0 */
+        w->countdown = 0;            /* field_0 = 0 */
+        return w;
+    }
+    return NULL;
+}
+
+/* func_800DA08C (:2534-2563) — the ring-area computation, VERBATIM (the
+ * engine's own 0x6486 constant — the decomp's "Unsure what 0x6486 is
+ * meant to be" note kept). */
+static int32_t ln_area(int32_t arg0, int32_t arg1, int32_t arg2) {
+    int32_t scaledArg0, scaledArg1;
+    switch (arg2) {
+        case 0:
+            if (arg1 < arg0) {
+                int32_t t = arg0; arg0 = arg1; arg1 = t;
+            }
+            scaledArg0 = LN_Q12_MULT_PRECISE(LN_Q12_MULT_PRECISE(arg0, arg0), 0x6486);
+            scaledArg1 = LN_Q12_MULT_PRECISE(LN_Q12_MULT_PRECISE(arg1, arg1), 0x6486);
+            return scaledArg1 - scaledArg0;
+        case 1:
+            return LN_Q12_MULT_PRECISE(arg0, arg1);
+        default:
+            return 0;
+    }
+}
+
+/* func_800DA178 (:2565-2588) — the count timer, VERBATIM. */
+static int32_t ln_count_timer(int32_t arg0, int32_t arg1, int32_t arg2,
+                              int32_t arg3, int32_t arg4) {
+    if (arg2 < arg1) {
+        int32_t t = arg1; arg1 = arg2; arg2 = t;
+    }
+    int32_t temp_t0 = arg2 - arg1;
+    arg0 = LN_Q12_MULT_PRECISE(arg0, arg3);
+    if (arg4 != 0 && temp_t0 != 0)
+        arg0 = LN_Q12_MULT_PRECISE(arg0, temp_t0);
+    else
+        arg0 = LN_Q12_MULT_PRECISE(arg0, g_lnDt);
+    return arg0;
+}
+
+/* func_800DA4EC (:2521-2532) — the ranged random, VERBATIM (the
+ * range == 0 case — the D_800CC5C8 row's own field_14/field_18 pair —
+ * is a DIVISION BY ZERO on the engine's R3000A: the MIPS spec leaves
+ * HI/LO UNPREDICTABLE with no trap, so the shipped game runs on garbage;
+ * the port's benign form returns min unchanged, documented). */
+static int32_t ln_rand_range(int32_t min, int32_t max) {
+    int32_t range;
+    if (max < min) {
+        range = min; min = max; max = range;
+    }
+    range = max - min;
+    if (range == 0) return min;        /* the R3000A div-0 undefined law */
+    min += ln_rng16() / ((LN_SHRT_MAX / range) + 1);
+    return min;
+}
+
+/* func_800DA420 (:2500-2510) — the spiral velocity, VERBATIM. */
+static int32_t ln_spiral_vel(int32_t out[3]) {
+    int32_t posX = LN_Q12_MULT_PRECISE(ln_sin(LN_Q12_ANGLE(15.0f)), LN_Q12(5.0f));
+    int32_t posY = LN_Q12_MULT_PRECISE(ln_cos(LN_Q12_ANGLE(15.0f)), LN_Q12(5.0f));
+    out[0] = posX;
+    out[1] = posY;
+    out[2] = 0;
+    return LN_Q12_ANGLE(15.0f);
+}
+
+/* func_800DA4B4 (:2512-2514) — the engine's own dead-literal quirk,
+ * VERBATIM: vx += (vx * vy) / vy == vx += vx. */
+static void ln_quirk_add(int32_t arg0[3], const int32_t arg1[3]) {
+    arg0[0] += (arg1[0] * arg0[1]) / arg1[1];
+}
+
+/* func_800DA1F4 case 0 (:2425-2448) — the spawn ring, VERBATIM: the
+ * ring radius between arg2 and arg3 (the 8-step rand ladder), the initial
+ * grey var_fp = (Q12(10) - temp_a0) / 320, the anchor-relative position. */
+static int32_t ln_spawn_ring(const int32_t arg0[3], int32_t arg1[3],
+                             int32_t arg2, int32_t arg3) {
+    int32_t var_fp = 0x80;
+    const int32_t *ptr = g_lnStaticAnchor;
+
+    int32_t temp_s0 = (arg3 - arg2) >> 3;
+    int32_t temp_a0 = ln_rng16() / ((LN_SHRT_MAX / temp_s0) + 1);
+    temp_a0 = temp_a0 * 8;
+    int32_t dist = arg2 + temp_a0;
+    var_fp = (LN_Q12(10.0f) - temp_a0) / 320;
+
+    int32_t randAngle = ln_rng16();
+    int32_t sinAngle = LN_Q12_MULT_PRECISE(ln_sin(randAngle), dist);
+    int32_t cosAngle = LN_Q12_MULT_PRECISE(ln_cos(randAngle), dist);
+
+    arg1[0] = (sinAngle + arg0[0]) - ptr[0];
+    arg1[1] = arg0[1] - ptr[1];
+    arg1[2] = (cosAngle + arg0[2]) - ptr[2];
+    return var_fp;
+}
+
+/* func_800DA550 (:2472-2524) — the dolly row spawn, VERBATIM for the
+ * case the D_800CC5C8 row drives (field_28 = 0: the ELAST2 faller with
+ * the spiral velocity, the D9DF8 update, the D8D90 rotating draw) + the
+ * case-1 flicker form (the D_800CC63C-family rows: the node pick, the
+ * D9C20 update, the D8954 draw). */
+static void ln_dolly_spawn(const LnDollyRow *row) {
+    LnWorld *w = ln_world_alloc();
+    if (w == NULL) return;
+
+    w->grey = ln_spawn_ring(row->pos, w->pos, row->field_C, row->field_10);
+    w->sizeScale = ln_rand_range(row->field_1C, row->field_20);
+    int32_t temp_s4 = ln_rand_range(row->field_14, row->field_18);
+
+    switch (row->field_28) {
+        case 0:
+            w->fallSpd = row->field_2C;
+            w->greyDecay = row->field_30;
+            w->field_38 = ln_spiral_vel(w->vel);
+            ln_quirk_add(w->pos, w->vel);
+            w->isB = 1;                     /* ptr_0 = &D_800EC6EC */
+            w->node = &g_lnNodesB[0];
+            w->updateMode = 0;              /* field_44 = func_800D9DF8 */
+            w->drawMode = 0;                /* field_48 = func_800D8D90 */
+            w->pos[0] += LN_Q12_MULT_PRECISE(w->vel[0], temp_s4);
+            w->pos[1] += LN_Q12_MULT_PRECISE(w->vel[1], temp_s4);
+            break;
+
+        case 1:
+            w->sizeScale *= 2;              /* field_14 *= 2 */
+            w->fallSpd = row->field_2C;
+            w->greyDecay = row->field_30;
+            {
+                int32_t rand = ln_rng16() / LN_Q12_ONE;
+                LnWalk pick = ln_walk_pick(rand);
+                w->node = pick.node;
+                w->isB = pick.isB;
+            }
+            w->updateMode = 1;              /* field_44 = func_800D9C20 */
+            w->drawMode = 1;                /* field_48 = func_800D8954 */
+            w->timer = temp_s4;             /* field_10 = temp_s4 */
+            break;
+    }
+}
+
+/* func_800DA774 (:2526-2560) — the dolly row consumption, VERBATIM: the
+ * count from the area*timer law, the fractional Rng gate, the > 50
+ * Rng_SetSeed(0), the field_28 == 99 terminator row (Rng_SetSeed(0) + the
+ * pool clear — func_800DA04C). */
+static void ln_dolly_row(const LnDollyRow *row) {
+    if (row->field_28 == 99) {
+        g_lnRngSeed = 0;                    /* Rng_SetSeed(0) */
+        for (int i = 0; i < 80; i++) {     /* func_800DA04C */
+            g_lnWorld[i].active = 0;
+            g_lnWorld[i].pending = 0;
+        }
+        return;
+    }
+
+    int32_t var_s0 = ln_count_timer(
+        ln_area(row->field_C, row->field_10, row->field_24),
+        row->field_14, row->field_18, row->field_34, row->flags_38 & (1 << 1));
+
+    int32_t count = var_s0 >> LN_Q12_SHIFT;    /* FP_FROM(x, 12) */
+    var_s0 %= LN_Q12_ONE;
+    int32_t temp_v0 = ln_rng16() % LN_Q12_ONE;
+    if (var_s0 > temp_v0) count++;
+
+    if (count > 50) g_lnRngSeed = 0;           /* Rng_SetSeed(0) */
+
+    for (int i = 0; i < count; i++) ln_dolly_spawn(row);
+}
+
+/* the E7380 tail walk (:7196-7220), VERBATIM: the D_800ED8B0[step] row
+ * chain (the do-while flags_38 & 1 chain), the flags_38 & 2 once-per-step
+ * gate (D_800ED8AC), the D_800ED8AC update. */
+static void ln_dolly_walk(void) {
+    if (!g_lnEpilogueStatic) return;
+    if (g_lnEpilogueStep < 0 || g_lnEpilogueStep >= 13) {
+        g_lnDollyPrev = g_lnEpilogueStep;
+        return;                          /* NULL rows: the engine's walk skips */
+    }
+    const LnDollyRow *ptr = g_lnDolly[g_lnEpilogueStep];
+    if (ptr != NULL) {
+        int32_t flags;
+        do {
+            if (!(ptr->flags_38 & 2) || g_lnEpilogueStep != g_lnDollyPrev) {
+                ln_dolly_row(ptr);
+            }
+            flags = ptr->flags_38;
+            ptr++;
+        } while (flags & (1 << 0));
+    }
+    g_lnDollyPrev = g_lnEpilogueStep;
+}
+
+/* func_800D9114 (:1872-1884) — the always-on decay, VERBATIM: the vz fall
+ * and the grey decay (MAX(0)). */
+static void ln_world_decay(LnWorld *w) {
+    w->pos[2] += LN_Q12_MULT_PRECISE(w->fallSpd, g_lnDt);
+    if (g_lnDt != 0) {
+        w->grey -= w->greyDecay;
+        if (w->grey < 0) w->grey = 0;
+    }
+}
+
+/* func_800D8D90's corner law (:1738-1800): the four rotated corners
+ * (the field_38 spin through the engine's D8CD4 compose), each projected.
+ * The engine's D8CD4 sets the sprite rotation to {0, viewY, -rotZ} (the
+ * camera-facing billboard + the spin) — the port composes the corner
+ * offsets as Rz(-rotZ) in the sprite's local plane, then rotates through
+ * the view matrix's transpose (rt^T * spun = the screen-plane spin — the
+ * same billboard net), then projects the four world corners. */
+static void ln_world_draw_rot(LnWorld *w) {
+    /* the node walk FIRST (the engine's D917C order: the update's
+     * D88E8 returns the descriptor, THEN field_48 draws with it) — the
+     * corners take the DESCRIPTOR's w/h (arg1->field_4/field_6), not a
+     * hard-coded patch size */
+    LnWalk walk = { w->node, w->countdown, w->isB };
+    const LnTexDesc *desc = ln_node_walk(&walk, g_lnDt);
+    w->node = walk.node; w->countdown = walk.countdown;
+
+    int32_t c = ln_cos(w->field_38), s = ln_sin(w->field_38);
+    /* the engine's corner SVECTORs are Q8 world (256 = 1 m): temp_t1 =
+     * Q12_MULT_PRECISE(arg1->field_4, field_14) lands as a Q8 magnitude
+     * (D8D90:1774-1788) — the port's world frame is Q12, so <<4. */
+    const int32_t t1 = LN_Q8_TO_Q12(LN_Q12_MULT_PRECISE(desc->w, w->sizeScale));
+    const int32_t a2 = LN_Q8_TO_Q12(LN_Q12_MULT_PRECISE(desc->h, w->sizeScale));
+    int32_t world[3] = {
+        g_lnStaticAnchor[0] + w->pos[0],
+        g_lnStaticAnchor[1] + w->pos[1],
+        g_lnStaticAnchor[2] + w->pos[2],
+    };
+    /* the 4 corners: (-t1,-a2), (t1,-a2), (-t1,a2), (t1,a2) spun by the
+     * rotZ and billboarded through the view rotation transpose */
+    static const int32_t loc[4][2] = { {-1, -1}, {1, -1}, {-1, 1}, {1, 1} };
+    int32_t corners[4][2];
+    for (int k = 0; k < 4; k++) {
+        int32_t lx = loc[k][0] * t1, ly = loc[k][1] * a2;
+        /* Rz(-field_38): [c s; -s c] on (lx, ly) — the spin */
+        int32_t rx = LN_Q12_MULT(c, lx) + LN_Q12_MULT(s, ly);
+        int32_t ry = -LN_Q12_MULT(s, lx) + LN_Q12_MULT(c, ly);
+        /* the billboard: view-space offset -> world via rt^T */
+        int32_t wx = world[0], wy = world[1], wz = world[2];
+        if (g_lnCtx) {
+            wx += LN_Q12_MULT(g_lnCtx->rt[0][0], rx) +
+                  LN_Q12_MULT(g_lnCtx->rt[1][0], ry);
+            wy += LN_Q12_MULT(g_lnCtx->rt[0][1], rx) +
+                  LN_Q12_MULT(g_lnCtx->rt[1][1], ry);
+            wz += LN_Q12_MULT(g_lnCtx->rt[0][2], rx) +
+                  LN_Q12_MULT(g_lnCtx->rt[1][2], ry);
+        } else {
+            wx += rx; wy += ry;
+        }
+        int32_t sx, sy, sz;
+        if (!ln_project((int32_t[]){wx, wy, wz}, &sx, &sy, &sz)) return;
+        corners[k][0] = sx;
+        corners[k][1] = sy;
+    }
+    int g = w->grey;
+    ln_blit_sprite(corners[0][0], corners[0][1], corners[1][0], corners[1][1],
+                   corners[2][0], corners[2][1], corners[3][0], corners[3][1],
+                   desc, g, desc->tpage == 0x38 ? 1 : 0);
+}
+
+/* func_800D8954's corner law (:1636-1736 — DADE0's twin): the centered
+ * sprite with the perspective extents and the grey = field_3C. */
+static void ln_world_draw_flat(LnWorld *w) {
+    int32_t world[3] = {
+        g_lnStaticAnchor[0] + w->pos[0],
+        g_lnStaticAnchor[1] + w->pos[1],
+        g_lnStaticAnchor[2] + w->pos[2],
+    };
+    int32_t sx, sy, sz;
+    if (!ln_project(world, &sx, &sy, &sz) || sz == 0) return;
+    LnWalk walk = { w->node, w->countdown, w->isB };
+    const LnTexDesc *desc = ln_node_walk(&walk, g_lnDt);
+    w->node = walk.node; w->countdown = walk.countdown;
+
+    int32_t temp_v0 = g_lnCtx ? g_lnCtx->viewH : 224;
+    int32_t offsetX = ((desc->w * temp_v0) / 4) / sz;
+    int32_t offsetY = ((desc->h * temp_v0) / 4) / sz;
+    int32_t pullX = ((desc->uExt / 4) * temp_v0) / sz;
+    int32_t pullY = ((desc->vExt / 4) * temp_v0) / sz;
+    offsetX = LN_Q12_MULT_PRECISE(offsetX, w->sizeScale);
+    offsetY = LN_Q12_MULT_PRECISE(offsetY, w->sizeScale);
+    int32_t x0 = sx - LN_Q12_MULT_PRECISE(pullX, w->sizeScale);
+    int32_t y0 = sy - LN_Q12_MULT_PRECISE(pullY, w->sizeScale);
+    if (x0 < (-offsetX - 160) || x0 > 160 ||
+        y0 < (-offsetY - 160) || y0 > 112) {
+        return;
+    }
+    ln_blit_sprite(x0, y0, x0 + offsetX, y0, x0, y0 + offsetY,
+                   x0 + offsetX, y0 + offsetY, desc, w->grey,
+                   desc->tpage == 0x38 ? 1 : 0);
+}
+
+/* func_800D917C (:1878-1943) + the D9DF8/D9C20 sub-walkers — the 80-slot
+ * pool walk, VERBATIM for the live laws: the case-0 faller (the velocity
+ * fall, the vy > 5 m kill, the floor landing — the port models the flat
+ * floor y=0 for the engine's Collision_SurfaceGet, documented), the
+ * landed case-1 flicker (the D9C20 sub-walk: the grey *0.9 decay in case
+ * 2, the 0.7 s timer resets, the node pick), the D9114 decay, the draws.
+ * The 5-spark landing splash (func_800D997C x5, D9DF8:2287-2291) and the
+ * noise-grid paint (func_800D7D08 behind the D_800F4838 gate) are the
+ * documented open items. */
+/* one slot's pass: the update sub-walk (D9DF8/D9C20), the D9114 decay
+ * (loop 1 only — the engine's promotion loop has no D9114 call), the
+ * timer tail, the draw. Shared by D917C's two loops. */
+static void ln_world_one(LnWorld *w, int decay) {
+    if (w->updateMode == 0) {
+        /* func_800D9DF8 (:2258-2304): case 0 the fall, case 1 the
+         * post-landing re-arm (field_C = 0, timer 5 s, field_44 =
+         * D9C20, the size doubling). */
+        if (w->substate == 0) {
+            w->pos[0] += LN_Q12_MULT_PRECISE(w->vel[0], g_lnDt);
+            w->pos[1] += LN_Q12_MULT_PRECISE(w->vel[1], g_lnDt);
+            w->pos[2] += LN_Q12_MULT_PRECISE(w->vel[2], g_lnDt);
+            if (w->pos[1] > LN_Q12(5.0f)) {
+                w->active = 0;
+                w->pending = 0;
+                return;
+            }
+            /* the floor landing (Collision_SurfaceGet -> the flat
+             * y=0 model): vy = floor, field_48 = NULL (the draw
+             * kill — D9C20's case 0 restores it next tick), the 5 s
+             * timer, substate 1 */
+            if (0 < w->pos[1]) {
+                w->pos[1] = 0;
+                w->drawMode = -1;         /* field_48 = NULL */
+                w->timer = LN_Q12(5.0f);
+                w->substate++;            /* 0 -> 1 */
+                /* the 5-spark splash (func_800D997C x5,
+                 * :2287-2291) — the documented open item */
+            }
+        } else {
+            /* D9DF8 case 1 (:2303-2310) */
+            w->substate = 0;
+            w->timer = LN_Q12(5.0f);
+            w->updateMode = 1;            /* field_44 = func_800D9C20 */
+            w->sizeScale *= 2;            /* field_14 *= 2 */
+        }
+    } else {
+        /* func_800D9C20 (:2199-2260) */
+        switch (w->substate) {
+            case 0:
+                {
+                    int32_t rand = ln_rng16() / LN_Q12_ONE;
+                    LnWalk pick = ln_walk_pick(rand);
+                    w->node = pick.node;
+                    w->isB = pick.isB;
+                }
+                w->drawMode = 1;          /* field_48 = func_800D8954 */
+                if (ln_interference_arm()) {
+                    /* Sfx_WithFlagsPlay(Sfx_Unk1692, ...) — the audio
+                     * hook for the dms walk (the port's audio layer) */
+                }
+                w->substate++;
+                /* fall through */
+            case 1:
+                if (w->timer < 0) {
+                    w->timer = LN_Q12(0.7f);
+                    w->substate++;
+                }
+                break;
+            case 2:
+                w->grey = LN_Q12_MULT_PRECISE(w->grey, LN_Q12(0.9f));
+                if (w->timer < 0) {
+                    w->active = 0;
+                    w->pending = 0;
+                }
+                break;
+        }
+    }
+
+    if (decay) ln_world_decay(w);   /* func_800D9114 — loop 1 only */
+    w->timer -= g_lnDt;             /* the update's own tail (D9C20:2248) */
+
+    if (w->active == 0) return;
+    if (w->drawMode == 0)      ln_world_draw_rot(w);
+    else if (w->drawMode == 1) ln_world_draw_flat(w);
+    else {
+        /* drawMode == -1 (the landed hold, field_48 = NULL): the engine's
+         * UPDATE still walks the node chain each tick (D9DF8's D88E8 at
+         * :2305) — the sprite stays invisible but its texture cycle
+         * keeps moving; the port runs the same walk so the re-shown
+         * sprite's cycle position matches the engine's. */
+        LnWalk hold = { w->node, w->countdown, w->isB };
+        (void)ln_node_walk(&hold, g_lnDt);
+        w->node = hold.node; w->countdown = hold.countdown;
+    }
+}
+
+/* func_800D917C (:1878-1943) — the 80-slot pool walk, VERBATIM shape:
+ * the FIRST loop walks the active slots (the update sub-walk + the D9114
+ * decay + the draw), the SECOND (:1921-1941) promotes the pending slots
+ * (field_6 != 0 -> field_4 = 1, field_6 = 0) running one update+draw on
+ * the promotion tick. */
+static void ln_world_walk(void) {
+    for (int i = 0; i < 80; i++) {
+        if (g_lnWorld[i].active == 0) continue;
+        ln_world_one(&g_lnWorld[i], 1);
+    }
+    for (int i = 0; i < 80; i++) {
+        LnWorld *w = &g_lnWorld[i];
+        if (w->pending == 0) continue;
+        w->active = 1;                    /* field_4 = 1, field_6 = 0 */
+        w->pending = 0;
+        ln_world_one(w, 0);               /* no D9114 decay on the promo */
+    }
+}
+
+/* ========================================================================== */
+/* 14. THE PUBLIC API (the driver-facing surface; the mission contract)        */
+/* ========================================================================== */
+/* sh1_lightning_state_set — func_800E1788 (map7_s03_3.c:4411-4421), VERBATIM:
+ * the re-arm only on a state CHANGE (all five progress fields reset). The
+ * finale's call sites: func_800E4714 case 19 (:5995, state 1) and case 22
+ * (:6017/:6033, states 2/3 at t>230/t>285), func_800E70F0 case 0 (:7021,
+ * state 4) and case 4 (:7043, state 5), func_800E7380 case 0 (:7111,
+ * state 7) and case 5 (:7154, state 8). */
+void sh1_lightning_state_set(int state) {
+    if (state != g_ln.state) {
+        g_ln.state = state;
+        g_ln.substate = 0;
+        g_ln.timer = 0;
+        g_ln.field_C = 0;
+        g_ln.timer_10 = 0;
+    }
+}
+
+/* sh1_lightning_static_on — the static-on-Harry family's driver surface:
+ * func_800E70F0 case 4's arm block (:7043-7045 — func_800E1788(5) +
+ * func_800DAD54 + func_800DB288) and the steps 5-7 walk (func_800DB154,
+ * :7070-7073). on=1: the clear + the 17-sprite arm; on=0: the clear. */
+void sh1_lightning_static_on(int on) {
+    g_lnStaticOn = (on != 0);
+    if (on) ln_static_arm();
+    else    ln_static_clear();
+}
+
+/* sh1_lightning_ground_static — the ground-static grid's driver surface:
+ * func_800E4714 case 25's arm (:6060-6062 — func_800DD7D0(&NPC_CHARA(1).
+ * position) + D_800F4828 = 1) + the driver tail's per-frame gate
+ * (:6105-6108 — if (D_800F4828 != 0) func_800DD868()). on=1 performs the
+ * FULL arm: the 64-unit grid snap at the Dahlia position (the ctx's live
+ * NPC_CHARA(1) position; NULL ctx = the D_800ED244 anchor fallback) + the
+ * bolt-pool reset (func_800DCFF8) + the D_800F4828 gate; on=0 clears the
+ * gate (the D_800F4828 = 0 the next E4714 boot writes, :5847). */
+void sh1_lightning_ground_static(int on) {
+    g_lnOverlayStatic = (on != 0) ? 1 : 0;     /* D_800F4828 (the .bss gate) */
+    if (on) ln_ground_arm(ln_dahlia_pos(), 0); /* func_800DD7D0 (:4241) */
+}
+
+/* sh1_lightning_epilogue — the E37 family's driver surface: func_800E7380
+ * case 5's arm (:7134-7136 — func_800D7E50 + func_800D947C + D_800F4824
+ * = 0 + D_800F4820 = 1) and the tail's D_800ED8B0[step] walk
+ * (:7196-7220). step = the driver's g_SysWork.sysStateSteps[0] (the row
+ * index; the D_800ED8B0 rows 6-11 carry the overlay). */
+void sh1_lightning_epilogue(int on, int step) {
+    g_lnEpilogueStatic = (on != 0) ? 1 : 0;   /* D_800F4820 */
+    g_lnEpilogueStep = step;
+}
+
+/* sh1_lightning_reset — func_800E16FC (map7_s03_3.c:4390-4410), VERBATIM
+ * (field_0 = NO_VALUE, timer 0, the {250, 200, 150} colors, the beam
+ * storage wiring — the port's LnBeam carries its own storage so the
+ * engine's field_1C[].vec_0 = &field_B8[k] pointer wiring is structural)
+ * + the module's own pools (the map boot's func_800D947C/DAD54 clears). */
+/* W134-W2b: the walk's frame hooks — the driver walk stores its tick dt
+ * (the engine's fx family runs on the game clock, func_800E9874's frame
+ * tick); the render bridge consumes it. active() is the render site's
+ * fast-path gate (the family is map7_s03-only — every other room's render
+ * pays one branch). */
+static double g_lnFrameDt = 1.0 / 30.0;   /* the last walk tick's dt */
+
+void sh1_lightning_set_dt(double dt) {
+    if (dt > 0.0) g_lnFrameDt = dt;
+}
+
+int sh1_lightning_active(void) {
+    return (g_ln.state > 0) | g_lnStaticOn | g_lnOverlayStatic |
+           g_lnEpilogueStatic;
+}
+
+void sh1_lightning_reset(void) {
+    g_ln.state = -1;                    /* NO_VALUE */
+    g_ln.substate = 0;
+    g_ln.timer = 0;
+    g_ln.field_C = 0;
+    g_ln.timer_10 = 0;
+    g_ln.colors[0] = 250;
+    g_ln.colors[1] = 200;
+    g_ln.colors[2] = 150;
+    memset(&g_ln.beam, 0, sizeof(g_ln.beam));
+    memset(&g_ln.chaser, 0, sizeof(g_ln.chaser));
+    /* the engine's boot law: state 0's first FX-hook tick loads row 0
+     * (field_5C/field_60 = &D_800ED274[0].field_4[0..1]) — the reset
+     * wires the same row so a driver may arm state 4/5 directly */
+    g_ln.target[0] = &g_lnTable[0].seg[0];
+    g_ln.target[1] = &g_lnTable[0].seg[1];
+    memset(g_ln.velPos, 0, sizeof(g_ln.velPos));
+    memset(g_ln.velE0, 0, sizeof(g_ln.velE0));
+    memset(g_ln.velE1, 0, sizeof(g_ln.velE1));
+
+    g_lnLivePos[0] = g_lnAnchors[LN_A_ED244][0];
+    g_lnLivePos[1] = g_lnAnchors[LN_A_ED244][1];
+    g_lnLivePos[2] = g_lnAnchors[LN_A_ED244][2];
+
+    sh1_lightning_state_set(0);        /* func_800E1788(0) — the idle row */
+
+    ln_bolt_pool_reset();              /* the map boot's pool clears */
+    ln_static_clear();                 /* func_800DAD54 */
+    for (int i = 0; i < 80; i++) {     /* func_800D947C's pool clear */
+        g_lnWorld[i].active = 0;
+        g_lnWorld[i].pending = 0;
+    }
+    memset(g_lnInterference, 0, sizeof(g_lnInterference));
+    g_lnInterA = g_lnInterB = 0;
+    g_lnOverlayStatic = 0;             /* D_800F4828 = 0 */
+    g_lnEpilogueStatic = 0;            /* D_800F4820 = 0 */
+    g_lnEpilogueStep = 0;
+    g_lnStaticOn = 0;
+    g_lnDollyPrev = -1;                /* D_800ED8AC = -1 (BIN 0x24334) */
+    g_lnQuads = g_lnBeamQuads = g_lnBoltQuads = g_lnSprites = 0;
+    g_lnStrikes = g_lnFlashes = 0;
+    g_lnGrid.positionX = g_lnGrid.positionZ = 0;
+    g_lnGrid.field_44 = g_lnGrid.field_48 = 0;
+}
+
+/* sh1_lightning_tick — the per-frame FX hook, func_800E9874
+ * (map7_s03_3.c:8233-8252) + the drivers' per-frame family calls
+ * consolidated: the state machine (func_800E1854 — unconditional, the
+ * cases 4/5/10 carry their own DD868 pool walks), the E4714 driver tail's
+ * D_800F4828 gate (:6105-6108 — the ground-static overlay when armed),
+ * the E70F0 steps 5-7 static walk (func_800DB154) and the E9874's
+ * D_800F4820 block (D5E78 + D917C + the E7380 tail's dolly walk).
+ * func_800D7D08 (the 20-pixel faller bank + the 49x49 noise grid behind
+ * the D_800F4838 gate) is the documented open item. */
+void sh1_lightning_tick(float dt, void *renderctx) {
+    /* W134-W2b: the render bridge passes dt=0 — the family runs on the
+     * WALK's stored game clock (sh1_lightning_set_dt); the module's own
+     * direct callers keep their explicit dt */
+    if (dt <= 0.0f) dt = (float)g_lnFrameDt;
+    g_lnCtx = (Sh1LightningCtx *)renderctx;
+    g_lnDt = (int32_t)(dt * 4096.0f + 0.5f);    /* g_DeltaTime (Q12 s) */
+
+    /* the paint handle: the ctx's raster fields become the port's Frame
+     * for the delegated blitters (fx_blit_gouraud_tri et al). */
+    if (g_lnCtx && g_lnCtx->rgb) {
+        g_lnFb.w = g_lnCtx->w;
+        g_lnFb.h = g_lnCtx->h;
+        g_lnFb.rgb = g_lnCtx->rgb;
+        g_lnFb.z = NULL;                 /* the blitters never read z */
+        g_lnScaleX = g_lnCtx->w / 320 > 0 ? g_lnCtx->w / 320 : 1;
+        g_lnScaleYQ = (float)g_lnCtx->h / 224.0f;
+    } else {
+        g_lnFb.rgb = NULL;
+    }
+
+    g_lnQuads = g_lnBeamQuads = g_lnBoltQuads = g_lnSprites = 0;
+
+    ln_state_machine();                           /* func_800E1854 */
+
+    if (g_lnOverlayStatic) {                      /* the E4714 tail gate */
+        ln_ground_overlay();                      /* func_800DD868 */
+    }
+
+    ln_static_walk();                             /* func_800DB154 */
+
+    if (g_lnEpilogueStatic) {                     /* func_800E9874's block */
+        ln_interference_tick();                   /* func_800D5E78 */
+        /* func_800D7D08 — the noise-grid paint: the open item */
+        ln_world_walk();                          /* func_800D917C */
+        ln_dolly_walk();                          /* the E7380 tail */
+    }
+}
+
+/* the stats probe (the non-engine surface the tests + the report use). */
+int sh1_lightning_stats(int which) {
+    switch (which) {
+        case SH1_LN_STAT_QUADS:         return g_lnQuads;
+        case SH1_LN_STAT_BEAM_QUADS:     return g_lnBeamQuads;
+        case SH1_LN_STAT_BOLT_QUADS:     return g_lnBoltQuads;
+        case SH1_LN_STAT_STATIC_SPRITES: return g_lnSprites;
+        case SH1_LN_STAT_STRIKES:        return g_lnStrikes;
+        case SH1_LN_STAT_FLASHES:        return g_lnFlashes;
+        case SH1_LN_STAT_STATE:          return g_ln.state;
+        case SH1_LN_STAT_BOLTS_ACTIVE: {
+            int n = 0;
+            for (int i = 0; i < 30; i++) n += (g_lnBolts[i].active != 0);
+            return n;
+        }
+        default: return 0;
+    }
+}

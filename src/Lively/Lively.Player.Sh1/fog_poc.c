@@ -101,6 +101,22 @@
                           * and sh1_water.c (the collect). */
 #include "sh1_raster.c"
 #include "sh1_lens_flare.c"
+#include "sh1_lightning.c" /* W134-A5 (lightning): the map7_s03 finale's OWN
+                          * lightning/static family (map7_s03_3.c's
+                          * func_800E1854 state machine + the 16x6 bolt mesh
+                          * + the strike spawners + the static families + the
+                          * D_800ED274 choreography extracted from
+                          * MAP7_S03.BIN) — a THIRD FX system. AFTER
+                          * sh1_raster.c + sh1_lens_flare.c (the QUAD path
+                          * calls the port's own fx_blit_gouraud_tri
+                          * blitter directly; the Frame + the W94-A coverage
+                          * + the quantize8 kernels; only sh1_gte.h's RTPS
+                          * seam + the guarded sh_sine_table.h LUT + the
+                          * ELAST sheets shared otherwise). BEFORE
+                          * sh1_render.c (the module is standalone — it does
+                          * not read the Renderer). The driver wiring is NOT
+                          * in this pass (the sh1_dms.c hook points are in
+                          * the W134-A5 report). */
 #include "sh1_render.c"
 #include "sh1_anm.c"       /* W94-F2 (ANM playback): the .ANM skeletal
                             * system (the verbatim anim.c port: BonesInit,

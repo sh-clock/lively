@@ -2116,10 +2116,23 @@ static void vc_renewal_cam_mat_ang(VcWork *w_p, const VcWatchMvParam *watch_mv_p
  * R2_NS_*); the s16 matrix element store truncates like the engine    */
 #define vc_cam_mat_noise(noise_w, spd1, spd2, t) r2_cam_mat_noise((noise_w), (spd1), (spd2), (t))
 /* vcSetDataToVwSystem (vc_main.c:2888-2932, 0x80085884) — the PoC has no
- * look-at bone/matrix hooks (updateLookAtPoint/Mat never set)           */
+ * look-at bone/matrix hooks (updateLookAtPoint/Mat never set)
+ * W135-A2 (D6): updateLookAtMat IS now settable — the 5 bone-camera shots
+ * (Vc_SetLookAtMatFromBoneCoord, the walk's rows) arm it + the branch
+ * order is the engine's own (:2894-2905): updateLookAtPoint first (the
+ * HIDDEN1 item-screen form — the port has no entou compose: the honest
+ * tail), then updateLookAtMat (the lookAtMat pushed DIRECTLY, one-shot),
+ * then the SELF_VIEW noise, else the cam_mat. */
 static void vc_set_data_to_vw_system(VcWork *w_p, int32_t cam_mv_type) {
     VcMatrix noise_cam_mat, noise_mat;
     VcSVec noise_ang;
+    if (w_p->updateLookAtMat) {
+        /* vc_main.c:2901-2905: vwSetViewInfoDirectMatrix(NULL, &w_p->
+         * lookAtMat) — the view IS the bone mat (the one-shot consume) */
+        w_p->updateLookAtMat = 0;
+        w_p->view_mat = w_p->lookAtMat;
+        return;
+    }
     if (cam_mv_type == VC_MV_SELF_VIEW) {
         vc_self_view_timer += g_vc_delta_time;
         noise_ang.vx = vc_s16(vc_cam_mat_noise(4, R2_NS1_VX, R2_NS2_VX, vc_self_view_timer));
@@ -2306,6 +2319,40 @@ static Sh1Vcam g_vcam;
  * the write is the ONLY carrier, exactly the engine's law. */
 void sh1_vcam_change_projection_value(int32_t scr_y) {
     vc_work.geom_screen_dist = vc_s16(scr_y);
+}
+
+/* ---- W134-A6/D1: THE CUTSCENE PROJECTION CONSUMER ----------------------
+ * The engine's vcExecCamera reads the CURRENT projection once per tick:
+ *     SetGeomScreen(vcWork.geom_screen_dist);            (vc_main.c:314)
+ * vcWork.geom_screen_dist is the ONE carrier the whole tick writes into --
+ * the map driver's DMS feed first (vcChangeProjectionValue(Dms_Camera-
+ * TargetsGet(...)), map0_s00_2.c:230 -- the 43/43 DMS-driver form), then
+ * the border tick's no-flag override (cutscene_border.c:179-182: SCREEN_
+ * GEOM_DIST + Q12_MULT(377 - SCREEN_GEOM_DIST, shade) -- the letterbox
+ * zoom that DISCARDS the DMS projectionDistance at full shade, fov
+ * 53.1 -> 33.1 deg), in that tick order (game_sys_states.c:119 -> :142 ->
+ * :151). The PoC writes both (sh1_playback_selfview.c's DMS feed +
+ * sh1_raster.c's border tick) but the DEFAULT cutscene render path never
+ * read the value back (sh1_dms.c:3370-3372 composed the fov from its own
+ * DMS sample; sh1_preview.c:172 carried ovr->fovDeg) -- the border zoom
+ * was computed and dead. These readers close that: the cutscene render
+ * path now consumes the live projection exactly where the engine's
+ * render does.                                                             */
+int32_t sh1_vcam_cutscene_projection(void) {
+    return vc_work.geom_screen_dist;
+}
+
+float sh1_vcam_cutscene_projection_fov(void) {
+    /* fovDeg = 2*atan(112/projDist) -- the 224-line NTSC progressive
+     * half-height (sh1_dms.c:3370-3372's own conversion; the DMS
+     * projectionDistance goes to SetGeomScreen VERBATIM in the engine).
+     * projDist <= 0 never occurs in the rip (corpus min 127, AMUSE2) but
+     * a stale/zero carrier (the pre-first-tick boot frame) must not go
+     * NaN -- the 53.1301 deg NTSC default is the documented fallback.   */
+    int32_t proj = vc_work.geom_screen_dist;
+    return (proj > 0)
+        ? (float)(2.0 * atan(112.0 / (double)proj) * 180.0 / M_PI)
+        : 53.1301f;
 }
 
 /* the GLB's area tag + overlay name -> Map_TypeGet()'s MAP_INFOS index
@@ -2931,23 +2978,23 @@ void vcam_set_far_chara(float x, float y, float z) {
  *   vcUserWatchTarget(&lookT, NULL, true); the watch target, warp = true
  * then vcExecCamera (via the game tick) runs. With warp=true EVERY tick
  * (the drivers' form) VC_WARP_CAM_F|VC_WARP_WATCH_F are re-armed per tick
+ * (they were one-shot: vcExecCamera clears them at its END, vc_main.c:360)
  * and the camera HARD-GLUES to the DMS targets — the velocity system never
  * runs (vcRenewalCamData's warp branch). That is the DEFAULT --cutscene
  * behavior (sh1_dms_player_apply, the W80 path).
  *
- * The --cutscene-dynamics OPT-IN rides the engine's own scripted-camera
- * velocity machinery — the Event_CameraPosSet/Event_CameraLookAtSet form
- * (events_util.c:570-713): those pass warp only on their START tick and
- * default every movement parameter to cam_mv_prm_user {accel_xz 10,
- * accel_y 3, max_spd_xz 6, max_spd_y 2} / deflt_watch_mv_prm {ang_accel_x
- * 1.2, ang_accel_y 2.2, max_ang_spd_x 0.22, max_ang_spd_y 0.7} (the
- * params vcUserCamTarget/vcUserWatchTarget install when passed NULL —
- * vc_main.c:200-220). WARP ON THE FIRST TICK ONLY: the boot snaps the
- * camera to the DMS start pose (no spring-up from a stale position),
- * afterwards VC_USER_CAM_F|VC_USER_WATCH_F drive vcExecCamera's
- * vcRenewalCamData spring + the vcRetNewAngSpdToTargetAng aim smoothing —
- * the "camera rides the cam_mv_prm_user / deflt_watch_mv_prm velocity
- * system" the DMS target stream feeds.
+ * W134-A6/D3 — THE WARP LAW CORRECTION: the engine re-arms warp=true
+ * EVERY tick at ALL 43 DMS-driver sites (the A5 census: 42 literal `true`
+ * + 1 variable; the ~19 `warp=false` Event_CameraPosSet sites are the
+ * engine's *scripted-blend* family — deliberate camera MOVES with custom
+ * accel/max-speed, NOT DMS shots). The old comment here documented "WARP
+ * ON THE FIRST TICK ONLY" as the drivers' form — that was the W90b
+ * approximation (a boot snap + the cam_mv_prm_user {10, 3, 6, 2} /
+ * deflt_watch_mv_prm {1.2, 2.2, 0.22, 0.7} spring ride afterwards): a
+ * moving DMS shot LAGGED the track. The dynamics tick now re-arms warp
+ * every tick like the drivers do — the mode is the engine's exact
+ * per-tick law (position = DMS target, angle = the lookAt direction,
+ * roll 0), run through the real vcExecCamera fixed-point machinery.
  * ==================================================================== */
 
 /** vcUserCamTarget (vc_main.c:200-220, 0x80080CBC) — VERBATIM (the NULL
@@ -2992,10 +3039,16 @@ void vcam_cutscene_boot(const int32_t camPosQ12[3])
     g_cutDynBooted = 1;
 }
 
-/** One cutscene tick: set the DMS camera + watch targets (warp only on the
- *  first tick), run vcExecCamera, and return the view as a CamPose. The
- *  fovDeg stays the fixed 53.1301 — the caller overrides it from the DMS
- *  projectionDistance (the drivers' own vcChangeProjectionValue).
+/** One cutscene tick: set the DMS camera + watch targets (W134-A6/D3:
+ *  warp=true EVERY tick — the drivers' own 43/43 form; VC_WARP_CAM_F|
+ *  VC_WARP_WATCH_F are one-shot per vcExecCamera (cleared at its END,
+ *  vc_main.c:360) and the setters re-arm them each tick), run
+ *  vcExecCamera, and return the view as a CamPose. The fovDeg stays the
+ *  fixed 53.1301 (the hard-coded value in vcam_pose_from_matrix) — the
+ *  caller overrides it from the LIVE projection (vc_work.geom_screen_
+ *  dist — the DMS lerp's write + the border's no-flag zoom override,
+ *  W134-A6/D1), exactly where the engine's SetGeomScreen reads it
+ *  (vc_main.c:314).
  *  W103-C: dtSec routes the tick's delta through the engine's own
  *  g_DeltaTime law (vcam_set_step_dt — MainLoop's Q12_MULT(vCount, 1063)
  *  with the 1052-hblank cap, game_main.c:287-293); the caller passes the
@@ -3014,4 +3067,102 @@ int vcam_cutscene_tick(const int32_t camTgtQ12[3], const int32_t watchTgtQ12[3],
 }
 
 int vcam_cutscene_booted(void) { return g_cutDynBooted; }
-void vcam_cutscene_end(void)  { g_cutDynBooted = 0; }
+
+/* ==================================================================== */
+/* W135-A2 (A5 D6): THE BONE-CAMERA SHOTS — Vc_SetLookAtMatFromBoneCoord  */
+/* (vc_main.c:149-162, 0x80080B58) VERBATIM:                             */
+/*   vcWork.updateLookAtMat = true;                                      */
+/*   Vw_CoordHierarchyMatrixCompute(boneCoord, &vcWork.lookAtMat);        */
+/*   Math_RotMatrixZxyNeg(rotOffset, &rotMat);                           */
+/*   MulMatrix(&vcWork.lookAtMat, &rotMat);                              */
+/*   vcWork.lookAtMat.t[i] = Q12_TO_Q8(camPos->v[i]);                    */
+/* — the head bone's WORLD matrix (the same GsGetLws product the PoC's   */
+/* sh1_anm_player_bone_world(2,...) computes — bone 2 = HarryBone_Head,  */
+/* harry.h:83) carries the ROTATION; the translation is REPLACED by the */
+/* pinned scripted position. The rotOffset is SVECTOR3_Zero at all 5     */
+/* sites (UFO1-5, map1_s03.c:1532 / map4_s05.c:420 / map5_s01.c:889 /    */
+/* map6_s01_2.c:791 / map6_s02_2.c:494) — the identity multiply (the     */
+/* ported MulMatrix with the identity rotMat is the exact no-op the      */
+/* engine's s16 store discipline makes it). The engine's own            */
+/* vcSetDataToVwSystem updateLookAtMat branch (vc_main.c:2901-2905) then */
+/* pushes the lookAtMat DIRECTLY (one-shot — the whole base/ofs cam     */
+/* path is bypassed for that tick: the DMS targets still write but the  */
+/* VIEW is the bone mat).                                                */
+/* Reading the bone at the walk's tick = the engine's own one-frame-old  */
+/* law: the driver (A) runs BEFORE Player_Update (D) in the game tick    */
+/* (game_sys_states.c:110-161) — the bone coords the case body reads     */
+/* were composed on the PREVIOUS frame; the PoC's playback runs the      */
+/* walk before sh1_chara_tick in the same iteration (the same order).    */
+/* ==================================================================== */
+int sh1_vcam_bone_camera_pose(const int32_t camPosQ12[3], CamPose *out)
+{
+    int32_t R[9], t[3];
+    if (!sh1_anm_player_bone_world(2 /* HarryBone_Head, harry.h:83 */,
+                                    R, t))
+        return 0;
+    /* the arm + the hierarchy matrix (the Q12 rotation, s16-stored like
+     * the PSYQ MATRIX the engine's compose writes into) */
+    vc_work.updateLookAtMat = 1;
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            vc_work.lookAtMat.m[i][j] = vc_s16(R[i * 3 + j]);
+    /* Math_RotMatrixZxyNeg(&SVECTOR3_Zero) = the identity; the MulMatrix
+     * through the identity is the exact no-op — kept in the verbatim
+     * form so a future non-zero rotOffset site ports the same way */
+    {
+        VcMatrix rotMat, tmp;
+        memset(&rotMat, 0, sizeof(rotMat));
+        rotMat.m[0][0] = rotMat.m[1][1] = rotMat.m[2][2] = 4096;
+        rotMat.t[0] = rotMat.t[1] = rotMat.t[2] = 0;
+        tmp = vc_work.lookAtMat;
+        vc_mul_matrix(&tmp, &rotMat, &vc_work.lookAtMat);
+    }
+    /* the translation REPLACED by the pinned position (Q12_TO_Q8: >>4,
+     * fixed_point.h:399) */
+    vc_work.lookAtMat.t[0] = camPosQ12[0] >> 4;
+    vc_work.lookAtMat.t[1] = camPosQ12[1] >> 4;
+    vc_work.lookAtMat.t[2] = camPosQ12[2] >> 4;
+    /* vcSetDataToVwSystem's updateLookAtMat branch — the one-shot
+     * direct-matrix push (vc_main.c:2901-2905), then the pose extract
+     * (the same matrix->CamPose the dynamics path reads) */
+    vc_set_data_to_vw_system(&vc_work, VC_MV_CHASE);
+    if (out)
+        *out = vcam_pose_from_matrix(NULL);
+    return 1;
+}
+
+/** vcReturnPreAutoCamWork (vc_main.c:259-270, 0x80080ED0) — VERBATIM.
+ *  The cutscene EXIT law every driver's default step runs (the warp
+ *  form, e.g. map0_s00_2.c:218, map5_s01.c:1028; the non-warp variant
+ *  map7_s03_3.c:4387 hands over smoothly):
+ *      if (warp_f) {
+ *          vcWork.flags |= VC_WARP_CAM_F | VC_WARP_WATCH_F | VC_WARP_CAM_TGT_F;
+ *      }
+ *      vcWork.flags         &= ~(VC_USER_CAM_F | VC_USER_WATCH_F);
+ *      vcWork.geom_screen_dist = SCREEN_GEOM_DIST;      // the projection resets
+ *  The auto camera's next tick warps to the map road camera's ideal
+ *  position (a SNAP back, not a blend). */
+void vcam_return_pre_auto_cam_work(int warp_f)
+{
+    if (warp_f) {
+        vc_work.flags |= VC_WARP_CAM_F | VC_WARP_WATCH_F | VC_WARP_CAM_TGT_F;
+    }
+    vc_work.flags &= (uint32_t)~(VC_USER_CAM_F | VC_USER_WATCH_F);
+    vc_work.geom_screen_dist = vc_s16(VC_SCREEN_GEOM_DIST);
+}
+
+/* W134-A6/D7: the exit/restore stack. The engine's cutscene end is
+ * vcReturnPreAutoCamWork(true) (the drivers' default-step form): the user
+ * flags clear, the warp flags re-arm (the auto camera SNAPS to the map
+ * road camera's ideal position on the first post-cutscene tick), and the
+ * projection resets to SCREEN_GEOM_DIST (224) — the border zoom's low
+ * end. The old form only dropped the booted flag: no warp re-arm, no
+ * projection reset (a session continuing past the cutscene kept the
+ * last DMS/border projection). The disarm (sh1_main.c live_cutscene_
+ * disarm) calls this; the pre-arm camera pose the disarm already restores
+ * is the PoC-side half of the same handoff. */
+void vcam_cutscene_end(void)
+{
+    vcam_return_pre_auto_cam_work(1);   /* the drivers' warp form */
+    g_cutDynBooted = 0;
+}
