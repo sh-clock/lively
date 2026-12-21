@@ -360,9 +360,16 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
                                  bounded ? tr->arcMinDeg : 0, bounded ? tr->arcMaxDeg : 0,
                                  tr->loopMode);
         double rad = th * CAM_DEG;
-        ev.pos.x = tr->center.x + tr->radiusX * (float)cos(rad);
+        /* W132: compute in double (the JS's own op order) and cast ONCE
+         * at the store — the old (float)cos/(float)sin cast rounded the
+         * trig value to float32 BEFORE the product, adding a second
+         * rounding the reference never performs (the spiral branch below
+         * already keeps this rule). On the editor grid this flips a Q12
+         * yaw step: circle r=13.75, start 19 deg, t=0 -> JS rot.vy -808,
+         * the old C -807. */
+        ev.pos.x = (float)((double)tr->center.x + (double)tr->radiusX * cos(rad));
         ev.pos.y = tr->center.y;
-        ev.pos.z = tr->center.z + tr->radiusZ * (float)sin(rad);
+        ev.pos.z = (float)((double)tr->center.z + (double)tr->radiusZ * sin(rad));
         /* W117: the bounded pingPong RETURN leg — cam_angle_at reflects
          * the sweep on odd k (max->min), so the travel direction flips
          * and the tangent must flip with it (the same `returning` law
@@ -552,9 +559,12 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
         double th = cam_angle_at(time, tr->startAngleDeg, fabs((double)tr->speedDegS), dir,
                                  1, aMin, aMax, tr->loopMode);
         double rad = th * CAM_DEG;
-        ev.pos.x = tr->center.x + tr->semiX * (float)sin(rad);
+        /* W132: the same double-then-cast rule as the circle/spiral (the
+         * JS's Math.sin is double; the old (float)sin pre-rounding added
+         * a second rounding the reference never performs). */
+        ev.pos.x = (float)((double)tr->center.x + (double)tr->semiX * sin(rad));
         ev.pos.y = tr->center.y;
-        ev.pos.z = tr->center.z + tr->semiZ * (float)sin(2.0 * rad);
+        ev.pos.z = (float)((double)tr->center.z + (double)tr->semiZ * sin(2.0 * rad));
         if (tr->lookMode == LOOK_CENTER) {
             ev.lookAt = tr->center;
             ev.hasLookAt = 1;

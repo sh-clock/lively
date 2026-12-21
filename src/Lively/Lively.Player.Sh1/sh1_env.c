@@ -92,7 +92,7 @@ typedef struct {
  *   [14] rust/brown flashlight (0x38)  [15] dark red flashlight (0xC4)
  *   [16] dim flashlight (1.4)          [17] THICK fog room (6.5m)
  *   [18] bright spotlight (2.5)        [19] blue night (fog 15m)
- *   [20] map1_s06 flashlight (0.8)
+ *   [20] map4_s03 flashlight (0.8)
  *   (v9 correction: [16..20] re-ordered to the decomp source order — see
  *   the LOUD comment at the table tail + MODES_GUIDE.md)                 */
 static const ShEffectsInfo SH_MAP_EFFECTS_INFOS[21] = {
@@ -164,7 +164,7 @@ static const ShEffectsInfo SH_MAP_EFFECTS_INFOS[21] = {
      * v8 had the last five entries ROTATED one slot (its [16..20] read
      * THICK, spotlight, blue-night, s06, dim). The decomp source order
      * (map_info.c raw lines 262..341) is [16]=dim(1.4) [17]=THICK(6.5m)
-     * [18]=spotlight(2.5) [19]=blue-night(15m) [20]=s06(0.8) — proven by
+     * [18]=spotlight(2.5) [19]=blue-night(15m) [20]=map4_s03(0.8) — proven by
      * the entry order AND the call-site literals: {16,16} at
      * map3_s02_2.c:267 / map6_s01_2.c:190, {18,18} at map7_s03_3.c:953,
      * {17,17} blends at map7_s03_3.c:3083/3185/3395, {19,4} at

@@ -190,6 +190,7 @@ static void user_light_aim(LiveApp *A, int axis, float d) {
 #ifndef _WIN32
 #include <dirent.h>   /* W95-P4b: the .DMS enumeration (opendir/readdir)   */
 #endif
+#include "sh1_anm.h"  /* W134-A3: the ANM runtime's public API (the alias/finale-swap surface — the boot's --anm-swap/--anm-restore debug twins call it; the sh1_dms.c driver wires the same face) */
 
 /* ==================================================================== */
 /* W95-P4b — THE CUTSCENE MODE (the user-facing surface)                   */
@@ -350,13 +351,28 @@ static void cutscene_xa_voices_register(const char *glbPath) {
         if (!p || p->type != JV_OBJ) continue;    /* the data-only line */
         const char *b64 = jstr(p, "wav44", NULL);
         if (!b64) b64 = jstr(p, "wav", NULL);
-        if (!b64 || !b64[0]) continue;
+        /* W124-B4: the raw-xa-only form — the b4-corpus rows carry the
+         * byte-exact XA sound-group payload (the PS1-faithful form; the
+         * C-side SwanStation decode registers it exactly like the wav44
+         * rows). */
+        const char *xab64 = NULL;
+        if (!b64 || !b64[0]) {
+            xab64 = jstr(p, "xaBytes", NULL);
+            if (!xab64 || !xab64[0]) continue;
+        }
         int sfxId = jint(v, "sfxId", 0);
-        if (sh1_audio_xa_register(sfxId, b64))
+        if (sfxId <= 0) continue;
+        int ok = 0;
+        if (xab64)
+            ok = sh1_audio_xa_register_raw(sfxId, xab64);
+        else
+            ok = sh1_audio_xa_register(sfxId, b64);
+        if (ok)
             printf("[audio] chara voiceline registered from %s: sfxId %d "
-                   "(%s, %s, %.1f s)\n", glbPath, sfxId,
+                   "(%s, %s, %.1f s)%s\n", glbPath, sfxId,
                    jstr(v, "sfxEnum", "?"), jstr(v, "speaker", "?"),
-                   jnum(v, "durationSec", 0.0));
+                   jnum(v, "durationSec", 0.0),
+                   xab64 ? " [the raw-xa form]" : "");
     }
     glb_close(&g);
 }
@@ -531,30 +547,63 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
                    ok ? "render" : "skip the glyph pass (timing exact)");
         }
     }
-    /* W96: the map0_s00 case-0 boot VERBATIM (MapEvent_CutsceneOpening,
-     * map0_s00_2.c:108-131): CutsceneBorder_ForceShow() — the letterbox
-     * SNAPS to full shade (pitch-black bars at once, color0=color1=255;
-     * the OLD CutsceneBorders FadeInStart armed the WRONG variant: a 1.0 s
-     * bar fade the opening never runs) + Screen_FadeTimestepReset() +
-     * SysFlag_CutsceneActive, then step 2's Event_ScreenFadeCmd(Start,
-     * fadeOut=false, ScreenFadeType_Black, Q12(3.0)) — the black fade-in
-     * at timestep 3.0 (full reveal in 1/3 s at the empty file queue). */
-    sh1_cutscene_border_force_show();
-    sh1_screen_fade_timestep_reset();
-    /* the engine's own load gap: the driver sits in ResetTimestep for the
-     * async Fs_QueueStartRead ticks and Screen_FadeUpdate runs each one —
-     * the FIRST tick clears the timestep and parks the fade at FULL
-     * (progress 1.0, FadeInStart's fallthrough, fade.c:111-115). The PoC
-     * boot is synchronous, so the ONE tick is taken here (idempotent —
-     * further ticks hold at FadeOutComplete). Without it the fade-in
-     * would decrement from progress 0 and never darken the boot. */
-    sh1_screen_fade_tick(0, 0);
-    sh1_cutscene_event_fade_cmd(1, 0, 0 /*Black*/, 3 * 4096 /*Q12(3.0)*/);
+    /* W134-A6/D2 — the PER-CUTSCENE LETTERBOX CLASS boot (replaces the
+     * unconditional map0_s00 form): the drivers arm three different entry
+     * presentations (the VERIFIED decomp sweep, tools/gen_cutscene_border_
+     * tab.py -> src/sh1_cutscene_border_tab.h — the A5 open-Q1 per-driver
+     * walk, flag writes matched in BOTH idioms: symbolic
+     * `|= SysFlag_CutsceneActive` and the raw bit `|= 1 << 3`, the same
+     * flag, game.h:78):
+     *   - ForceShow + the flag (the map0_s00 case-0 form, map0_s00_2.c:
+     *     111-114 — 35/44 DMS files incl. the finale chain, whose handoffs
+     *     re-arm it: map7_s03_3.c:5301-5303): bars snap on, the flag
+     *     suppresses the border zoom, the DMS projection stands; the
+     *     black-fade boot chain below is the family's own form
+     *     (Screen_FadeTimestepReset + the load-gap park tick + step 2's
+     *     Event_ScreenFadeCmd(Start, fadeOut=false, Black, Q12(3.0)) —
+     *     map0_s00_2.c:112/:116-131 verbatim).
+     *   - FadeInStart + the flag (the type-3 entry fade, events_util.c:
+     *     249-254 — CAFE2/LOCKER/PARK/UFO1-5; PARK's own case-0 is the
+     *     map6_s04_2.c:1968-1971 pair: ForceShow+flag, then a type-2
+     *     re-arm): the bars FADE IN over 1 s; no screen fade is started
+     *     (the border ramp IS the entry).
+     *   - NONE (NURSE2 — no CutsceneBorder arm, no flag anywhere in the
+     *     driver, func_800D7A60; its entry is the black reveal
+     *     Event_ScreenFadeCmd(Start, false, 0, Q12(0.0)),
+     *     map7_s01_2.c:429): no bars at all.
+     * The flag VERDICT of the sweep: 43/44 letterboxed entries SET the
+     * flag — HIDDEN1's raw-bit `g_SysWork.sysFlags |= 1 << 3` sits right
+     * next to its ForceShow (map7_s02_2.c:1836-1837), so the A5 "31
+     * ScreenBorders sites + bare ForceShow sites run the zoom" census
+     * resolves (per-driver) to room-entry fades + non-DMS scripted
+     * cutscenes, NOT DMS entries. The no-flag zoom law (cutscene_border.c:
+     * 179-182) stays WIRED anyway (the class flag + the W134-A6/D1
+     * consumer): a no-flag row — or a mid-cutscene flag clear — renders
+     * at 224+(377-224)*shade exactly where the engine's does. */
+    sh1_cutscene_presentation_boot(dmsPath);
     if (ovr->useFixed)
         printf("note: --cutscene overrides --cam/--fixcam\n");
     ovr->cutDynamics = dynamics;
     ovr->useFixed = 1;
     ovr->cut = &g_cutPlayer;
+    /* W134-A6/D1 — the boot frame's projection carrier: the driver's own
+     * first DMS-feed tick (vcChangeProjectionValue(Dms_CameraTargetsGet(
+     * ...)) at timer 0, map0_s00_2.c:230) writes vc_work.geom_screen_dist
+     * BEFORE the border tick can override it. The PoC's first output
+     * frame renders BEFORE the first playback_step tick, so the arm
+     * writes the row-0 sample here — the pre-tick frame carries the DMS
+     * projection (the border's zoom lands at the first real tick,
+     * exactly like the engine's first Screen_CutsceneCameraStateUpdate
+     * pass) and the render path's live read (sh1_preview.c) has a valid
+     * carrier instead of a stale/zero one. */
+    {
+        int32_t bootPos[3], bootLook[3];
+        int32_t bootProj = dms_camera_targets_get(bootPos, bootLook,
+                                                  g_cutPlayer.timerQ12,
+                                                  &g_cutPlayer.dms);
+        sh1_vcam_change_projection_value(bootProj);
+        ovr->fovDeg = sh1_vcam_cutscene_projection_fov();
+    }
     /* W106: the cutscene's OWN audio program (extras.SH1X.audio.
      * cutscenes[NAME]) — the ACTIVE overlay's song + the driver's SFX
      * timeline, swapped in at the arm (the map0_s00 case-0 form: the
@@ -606,8 +655,8 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
             g_cutPlayer.driver ? " [driver script: the per-step rates]" :
             (g_cutPlayer.tabIdx >= 0 ? " [table schedule: the file's own "
             "decomp-proven rates]" : ""),
-            dynamics ? ", dynamics (cam_mv_prm_user/deflt_watch, "
-            "warp first tick only)" : "");
+            dynamics ? ", dynamics (the real vcExecCamera, warp every "
+            "tick)" : "");
 }
 
 /* the runtime arm (the Z key / the browser rows): load the file into the
@@ -647,6 +696,17 @@ static int live_cutscene_arm(LiveApp *A, const char *path, const char *name) {
  * chara actors fall back to their charaSpawns automatically (the DMS TRS
  * read is gated on the cut pointer, sh1_chara_tick).                      */
 static void live_cutscene_disarm(LiveApp *A) {
+    /* W134-A6/D7 — the engine's cutscene-exit restore stack
+     * (vcReturnPreAutoCamWork(true), vc_main.c:259-270 — the drivers'
+     * default-step form, e.g. map0_s00_2.c:218): the user flags clear,
+     * the warp flags re-arm (the auto camera SNAPS to the map road
+     * camera's ideal position on the first post-cutscene tick), and the
+     * projection resets to SCREEN_GEOM_DIST (224 — the last DMS/border
+     * projection must not leak into the post-cutscene session; the
+     * --cutscene-dynamics runtime leaves its user flags armed without
+     * this). The pre-arm camera POSE restore below is the PoC-side half
+     * of the same handoff. */
+    vcam_cutscene_end();
     sh1_cutscene_ui_reset();
     sh1_cutscene_anim_script_reset();
     /* W96: the player's anim status returns to the standing default
@@ -727,6 +787,29 @@ static void sh1_dms_scrub(Sh1DmsPlayer *p, double dirS) {
         if (dEnd < end) end = dEnd;
         int row = sh1_dms_driver_row(p, p->timerQ12);
         if (row >= 0) rate = p->driver->rates[row].rateQ12;
+    } else if (p->glbRows && p->glbRowCount > 0) {
+        /* W132-A2: the GLB-EMBEDDED table schedule (W114-R2/W118-P0) — the
+         * step's own glbRows arm (sh1_dms.c: sh1_dms_tab_row_step(p,
+         * p->glbRows, p->glbRowCount, &p->glbRow, ...) + dEnd = the LAST
+         * glb row's cap) mirrored into the scrub: the old scrub fell
+         * through to the fallback rate/totalFrames end for an embed. The
+         * same law as the tabIdx arm below: the last row's cap clamped to
+         * the end, the current cursor's rate, the cursor re-derived as the
+         * first row whose [from, cap] covers the scrubbed timer. (The
+         * count guard: a W127/F12 rows[]-EMPTY embed carries no row to
+         * read — the compiled/legacy arms stand.) */
+        const Sh1DmsTabRow *rows = p->glbRows;
+        int count = p->glbRowCount;
+        int32_t dEnd = rows[count - 1].capQ12;
+        if (dEnd < end) end = dEnd;
+        int row = p->glbRow;
+        if (row >= count) row = count - 1;
+        rate = rows[row].rateQ12;
+        int cand = count - 1;
+        for (int i = 0; i < count; i++)
+            if (p->timerQ12 >= rows[i].fromQ12 &&
+                p->timerQ12 <= rows[i].capQ12) { cand = i; break; }
+        p->glbRow = cand;
     } else if (p->tabIdx >= 0) {
         const Sh1DmsTabFile *tf = &k_dmsTabFiles[p->tabIdx];
         const Sh1DmsTabRow *rows = &k_dmsTabRows[tf->first];
@@ -743,6 +826,25 @@ static void sh1_dms_scrub(Sh1DmsPlayer *p, double dirS) {
                 p->timerQ12 <= rows[i].capQ12) { cand = i; break; }
         p->tabRow = cand;
     }
+    /* W132-A1 (amended W133): the rate ladder's SCALE on the scrub's
+     * selected rate too (the K_UP/K_DOWN contract above — "the scale
+     * applies in sh1_dms_player_step + the scrub"; the step scales the
+     * row rate in every branch: the driver/fallback at sh1_dms.c's
+     * !tabWalk arm and the table rows inside sh1_dms_tab_row_step).
+     * The old scrub stepped the UNscaled rate: at x2 a +1 s scrub
+     * advanced only 0.5 s of schedule time.
+     * THE GATE (the hostile audit's find, W133): the step stands DOWN
+     * under the semantics walk — sh1_dms.c:2992-2995 semWalk owns the
+     * timer with the row's own verbatim rate (the W122-A4 law: the
+     * walk's per-step Event_CutsceneTimerAdvance law is engine-verbatim
+     * and carries no viewer scale).  The scrub mirrors the SAME gate:
+     * under semWalk the scrub steps the schedule's own seconds, and
+     * the scale must NOT apply or the scrub diverges from the running
+     * walk (the exact class this PR fixes). */
+    int semWalk = (p->semMsgsN > 0 || p->semTimersN > 0 ||
+                   p->semStatesN > 0);
+    if (!semWalk)
+        rate = DMS_Q12_MULT_PRECISE(rate, p->rateScaleQ12);
     p->timerQ12 += (int32_t)(dirS * (double)rate);
     if (p->timerQ12 >= end) { p->timerQ12 = end; }
     if (p->timerQ12 < 0) p->timerQ12 = 0;
@@ -944,10 +1046,11 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
              * a refusal restores the room program (the arm contract). */
             sh1_cutscene_audio_rearm(A->ovr.cut->dms.path);
             sh1_cutscene_light_restore();   /* the LIGH boot snapshot */
-            sh1_cutscene_border_force_show();
-            sh1_screen_fade_timestep_reset();
-            sh1_screen_fade_tick(0, 0);
-            sh1_cutscene_event_fade_cmd(1, 0, 0 /*Black*/, 3 * 4096);
+            /* W134-A6/D2: the restart re-arms the cutscene's OWN letterbox
+             * class (cutscene_arm_loaded's presentation boot — the
+             * fresh-session contract; the old form always re-ran the
+             * map0_s00 ForceShow+flag chain) */
+            sh1_cutscene_presentation_boot(A->ovr.cut->dms.path);
         }
         /* v41-ENGFX bug 3a: the room-reload weather sync — the engine's
          * WeatherParticle_SystemUpdate case 0 / NO_VALUE arm (particle.c:
@@ -1010,7 +1113,8 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
          * by construction (low 16 = the recipe packing above, high 16 =
          * the drawCase merge bits, both unchanged since boot) — the
          * re-assert makes the equality hold by assignment. rainGravity
-         * stays as-is (invariant 30 across every PoC writer — benign).  */
+         * stays as-is (the sewer overlays' own E32D4=3 — particle.c:384-
+         * 390 — every writer honors the overlay-true value, W133).  */
         {
             int bclass = (int)((g_bootWeatherBits >> 14) & 3u);
             int bwind  = (int)((g_bootWeatherBits >> 12) & 1u);
@@ -1315,7 +1419,12 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
          * switching live during the ramps. */
         A->snow.nextWeather = (A->snow.nextWeather + 1) % 9;
         particle_environment_set(&A->snow, 2, 127);   /* map6_s00.c:184   */
-        A->snow.rainGravity = 30;      /* E32D4 (case-0 arm, particle.c:388) */
+        A->snow.rainGravity = A->snow.sewerRain ? 3 : 30;
+        /* W133 (the hostile audit's find): E32D4 is the RAIN-COMPILE
+         * constant (particle.c:384-390: `#if defined(MAP5_S00) ||
+         * defined(MAP6_S03)` -> 3, `#else` -> 30) — the K_W case-0 arm
+         * writes the SAME overlay-true value the boot arms do; the old
+         * hardcoded 30 jumped a sewer room's gravity 3 -> 30. */
         A->snow.snowTypeEnable = 1;    /* DD592 (case-0 arm, particle.c:393) */
         A->snow.weatherTick = 0;       /* DD598 = 0 (particle.c:402)         */
         A->snow.transitionLock = 1;    /* field_234A = true (particle.c:409) */
@@ -1438,6 +1547,20 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
                 live_cutscene_arm(A, A->cutDmsPaths[e], A->cutDmsNames[e]);
             }
             /* header rows (0 / 22 / the CUTSCENES header): nothing */
+        } else if (A->ovr.cut) {
+            /* W135-A1: the SKIP bind — the engine's Pad_ButtonClickedBind
+             * (skip) is the START button in ALL THREE default controller
+             * configs (settings_reset.c:46/:62/:78 — .skip =
+             * ControllerFlag_Start); the keyboard's Enter is the START
+             * twin. The cutscene driver's own pre-switch block consumes
+             * the click BEFORE the switch every tick (map7_s01_2.c:223-
+             * 227; sh1_dms.c's sem_skip_gate). Only with the browser
+             * closed + a cutscene armed — the menu's Enter keeps its own
+             * row-apply law above. */
+            sh1_dms_skip_click();
+            printf("[cutscene] the skip bind clicked (the START button — "
+                   "Pad_ButtonClickedBind(skip), joy.h:162-166 + settings_"
+                   "reset.c:46)\n");
         }
         break;
     case K_D0: case K_D1: case K_D2: case K_D3: case K_D4:
@@ -4404,6 +4527,12 @@ int main(int argc, char **argv) {
      * straight on from the door at V m/s).                                 */
     int farWatchOn = 0, farWatchHeld = 0, doorRailOn = 0, doorRailIdx = 0, doorRailWalkMps = 0;
     double farWatchAt = 0.0;
+    /* W130: --vcam-walk V (the SCRIPTED WALK — Harry walks straight on from
+     * the boot spot at V m/s along the boot facing, WITHOUT the through-door
+     * rail; the per-tick gate's driver), --vcam-trace FILE (the per-tick
+     * eye/watch/target dump — one line per vcExecCamera tick)          */
+    int vcamWalkMps = 0;
+    char vcamTracePath[512] = "";
     /* W103-A: --far-chara X,Y,Z — force ONE far chara (GLB metres) into the
      * camera's nearest-enemy scan (vcSetNearestEnemyDataInVC_WORK's analog),
      * the debug proof of the far-watch enemy branch; pairs with --far-watch 1
@@ -4457,6 +4586,32 @@ int main(int argc, char **argv) {
     float anmRotX = 0, anmRotY = 0, anmRotZ = 0;          /* --chara-rot   */
     const char *anmDumpPath = NULL;                     /* --anm-dump F   */
     const char *charaVertDumpPath = NULL;               /* --chara-vert-dump F (W97) */
+    /* W134-A3: the finale's runtime animFileIdx swap — the
+     * func_800E94C0 debug twin (--anm-swap CHARA:STEM, up to 4 rows —
+     * the engine's own four: EndingCybil:SBL_LAST,
+     * BloodyIncubator:BAR_LAST, EndingKaufmann:KAU_LAST,
+     * Incubator:MAR_LAST) + the func_800E94F4 restore twin
+     * (--anm-restore, applied after the swaps). Calls ONLY the public
+     * src/sh1_anm.h API — the same face the sh1_dms.c driver wires. */
+    char anmSwapRows[4][72]; int anmSwapCount = 0;      /* --anm-swap C:S */
+    int anmRestore = 0;                                 /* --anm-restore   */
+    /* W134-A3: the SetState twin (--anm-setstate CHARA:STATUS — the
+     * Event_CharaAnimCmdExecute(CharaAnimCmd_SetState, &NPC, state)
+     * face, events_util.c:97-113, the NPC branch ->
+     * Chara_AnimStateSet -> the controller's
+     * Model_AnimStatusKeyframeSet write; the packed status form is the
+     * port's own k_dmsNpcSetStateFiles idiom) + the Chara_Load twin
+     * (--anm-rebind FROM:TO — the spawn.c:13-20 load law's re-bind:
+     * the engine's finale Chara_Load(Chara_EndingCybil) form). The
+     * fc48 TIME SEED proof rides the SetState twin (RC-5). */
+    char anmSetStateRows[8][72]; int anmSetStateCount = 0; /* C:STATUS */
+    char anmRebindRows[8][72];  int anmRebindCount = 0;    /* F:T       */
+    /* W135-A3: the GameFs_WeaponInfoUpdate twin (--anm-weapon NAME —
+     * the AttackType enum name / the HB_WEP file / the stem; up to 4
+     * rows: the arm + the FS_BUFFER_12 read per weapon, in CLI order).
+     * Calls ONLY the public src/sh1_anm.h API (the same face the map
+     * loader and the sh1_dms.c driver wire). */
+    char anmWeaponRows[4][72]; int anmWeaponCount = 0;      /* NAME      */
     (void)anmCharaAnmSet;
 
     for (int i = 1; i < argc; i++) {
@@ -5542,6 +5697,27 @@ int main(int argc, char **argv) {
             farCharaX = x; farCharaY = y; farCharaZ = z;
             farCharaSet = 1;
         }
+        else if (!strcmp(a, "--vcam-walk") && i + 1 < argc) {
+            /* W130: the SCRIPTED WALK — Harry walks straight on from the
+             * boot pose at V m/s along the boot facing (the --vcam-face
+             * bearing or the -Z default) WITHOUT arming the through-door
+             * rail: the engine's own per-tick position integration (the
+             * same law --door-rail-walk runs), the driver of the per-tick
+             * gate's scripted walk (tools/tests/camera_pertick_gate.py). */
+            double v;
+            if (!cli_dbl(argv[++i], &v) || v < 0.0 || v > 20.0) {
+                fprintf(stderr, "bad --vcam-walk (m/s 0..20)\n");
+                return 1;
+            }
+            vcamWalkMps = (int)(v * 1000.0 + 0.5);
+        }
+        else if (!strcmp(a, "--vcam-trace") && i + 1 < argc) {
+            /* W130: the per-tick trajectory dump — one line per vcExecCamera
+             * tick (eye/watch/target in the engine's raw q19.12, the decomp
+             * frame); the per-tick gate asserts this trace against its own
+             * decomp-integrated reference.                              */
+            snprintf(vcamTracePath, sizeof(vcamTracePath), "%s", argv[++i]);
+        }
         else if (!strcmp(a, "--door-rail")) {
             /* W84: arm the THROUGH-DOOR rail at the boot — the room event's
              * setCameraRail (game_sys_states.c:646-653 -> SysFlag_SetCameraRail
@@ -5699,10 +5875,17 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(a, "--anm-status") && i + 1 < argc) {
             /* the player's LOWER-body packed status (the HARRY_BASE_ANIM_
-             * INFOS table index; 4 = WalkForward-blend, 5 = the loop) */
+             * INFOS table index; 4 = WalkForward-blend, 5 = the loop).
+             * W135-A3: the gate 0..55 -> 0..155 — the table's full extent
+             * (slots 56..75 = the weapon rows, 76+ = the armed map rows);
+             * the engine's own `&animInfos[animStatus]` is UNBOUNDED
+             * (anim.c:181-203) — the port's bound is the table, the
+             * unarmed rows refuse loudly at playback (anm_playback_
+             * exec's no-row skip) exactly like the engine's uncopied
+             * gap */
             if (!cli_int(argv[++i], &anmStatus) || anmStatus < 0 ||
-                anmStatus > 55) {
-                fprintf(stderr, "bad --anm-status %s (0..55)\n", argv[i]);
+                anmStatus > 155) {
+                fprintf(stderr, "bad --anm-status %s (0..155)\n", argv[i]);
                 return 1;
             }
         }
@@ -5711,10 +5894,33 @@ int main(int argc, char **argv) {
              * drives bones 11..17, pass 2 bones 0..10, player_control.c:
              * 1250-1260); defaults to --anm-status */
             if (!cli_int(argv[++i], &anmStatusUpper) || anmStatusUpper < 0 ||
-                anmStatusUpper > 55) {
-                fprintf(stderr, "bad --anm-status-upper %s (0..55)\n", argv[i]);
+                anmStatusUpper > 155) {
+                fprintf(stderr, "bad --anm-status-upper %s (0..155)\n", argv[i]);
                 return 1;
             }
+        }
+        else if (!strcmp(a, "--anm-weapon") && i + 1 < argc) {
+            /* W135-A3: the GameFs_WeaponInfoUpdate twin (player_control.c:
+             * 8306-8468) — arms the weapon's 20 HARRY_WEAPON_ANIM_INFOS
+             * rows at slots 56..75 (:8409-8412) + reads its HB_WEP file
+             * into the FS_BUFFER_12 mirror (kf 568, :8427-8464). Applied
+             * AFTER the chara adds (the player instance must exist); the
+             * paired --anm-status 57..75 fires the weapon statuses (the
+             * gameplay equip/attack class — NO cutscene driver row fires
+             * them, the A3 census). */
+            if (strlen(argv[i + 1]) >= (int)sizeof(anmWeaponRows[0])) {
+                fprintf(stderr, "bad --anm-weapon %s (too long)\n", argv[i + 1]);
+                return 1;
+            }
+            if (anmWeaponCount >= (int)(sizeof(anmWeaponRows) /
+                                       sizeof(anmWeaponRows[0]))) {
+                fprintf(stderr, "too many --anm-weapon rows (max %d)\n",
+                        (int)(sizeof(anmWeaponRows) /
+                              sizeof(anmWeaponRows[0])));
+                return 1;
+            }
+            snprintf(anmWeaponRows[anmWeaponCount++],
+                     sizeof(anmWeaponRows[0]), "%s", argv[++i]);
         }
         else if (!strcmp(a, "--anm-kf") && i + 1 < argc) {
             /* the synthetic NPC keyframe range START:END:RATE (PlayLoop,
@@ -5754,6 +5960,93 @@ int main(int argc, char **argv) {
              * the LOCAL Anim_BonesUpdate products (t Q8, m Q12) - the
              * numeric-vs-independent-decoder proof's engine side */
             anmDumpPath = argv[++i];
+        }
+        else if (!strcmp(a, "--anm-swap") && i + 1 < argc) {
+            /* W134-A3: the finale's runtime animFileIdx swap — the
+             * func_800E94C0 debug twin (map7_s03_3.c:8106-8117):
+             * CHARA:STEM rewrites that chara row's resolved anim set to
+             * the named alias set (SBL_LAST for EndingCybil, BAR_LAST for
+             * BloodyIncubator, KAU_LAST for EndingKaufmann, MAR_LAST for
+             * Incubator). Applied at the chara boot (after the adds, the
+             * first tick) — the same public API the sh1_dms.c driver
+             * wires at the finale's Chara_Load steps. */
+            const char *arg = argv[++i];
+            const char *colon = strchr(arg, ':');
+            if (!colon || colon == arg || !colon[1] ||
+                strlen(arg) >= sizeof(anmSwapRows[0])) {
+                fprintf(stderr, "bad --anm-swap %s (need CHARA:STEM, e.g. "
+                        "EndingCybil:SBL_LAST)\n", arg);
+                return 1;
+            }
+            if (anmSwapCount >= 4) {
+                fprintf(stderr, "too many --anm-swap rows (max 4 — the "
+                        "engine's own func_800E94C0 rewrite count)\n");
+                return 1;
+            }
+            snprintf(anmSwapRows[anmSwapCount++],
+                     sizeof(anmSwapRows[0]), "%s", arg);
+        }
+        else if (!strcmp(a, "--anm-restore")) {
+            /* W134-A3: the func_800E94F4 twin (map7_s03_3.c:8122-8140) —
+             * every swapped row returns to its static animFileIdx file;
+             * applied after the --anm-swap rows (a boot can prove the
+             * swap redirect AND the return in one run) */
+            anmRestore = 1;
+        }
+        else if (!strcmp(a, "--anm-setstate") && i + 1 < argc) {
+            /* W134-A3: the SetState debug twin — the NPC branch of
+             * Event_CharaAnimCmdExecute (events_util.c:97-113):
+             * CHARA:STATUS drives sh1_anm_npc_set_status (the
+             * name-keyed write: the primary row OR an alias row —
+             * EndingCybil/EndingDahlia/EndingKaufmann/Incubator). The
+             * write seeds anim.time = Q12(row kfStart) wherever the
+             * row resolves a start kf (Model_AnimStatusKeyframeSet,
+             * model.h:129-136 — the fc48 law). */
+            const char *arg = argv[++i];
+            const char *colon = strchr(arg, ':');
+            int st = -1;
+            if (!colon || colon == arg || !colon[1] ||
+                !cli_int(colon + 1, &st) || st < 0 ||
+                strlen(arg) >= sizeof(anmSetStateRows[0])) {
+                fprintf(stderr, "bad --anm-setstate %s (need "
+                        "CHARA:STATUS, e.g. EndingCybil:5)\n", arg);
+                return 1;
+            }
+            if (anmSetStateCount >= (int)(sizeof(anmSetStateRows) /
+                                         sizeof(anmSetStateRows[0]))) {
+                fprintf(stderr, "too many --anm-setstate rows (max %d)\n",
+                        (int)(sizeof(anmSetStateRows) /
+                              sizeof(anmSetStateRows[0])));
+                return 1;
+            }
+            snprintf(anmSetStateRows[anmSetStateCount++],
+                     sizeof(anmSetStateRows[0]), "%s", arg);
+        }
+        else if (!strcmp(a, "--anm-rebind") && i + 1 < argc) {
+            /* W134-A3: the Chara_Load debug twin (spawn.c:13-20's
+             * Fs_CharaAnimDataAlloc read through the row's CURRENT
+             * animFileIdx cell — the engine's finale
+             * Chara_Load(0, Chara_EndingCybil, ...) form,
+             * map7_s03_3.c:8052-8067): FROM:TO re-points a live
+             * instance's identity row (an Ending* row shares the
+             * host's ILM — chara_file_infos.c:34/:35). */
+            const char *arg = argv[++i];
+            const char *colon = strchr(arg, ':');
+            if (!colon || colon == arg || !colon[1] ||
+                strlen(arg) >= sizeof(anmRebindRows[0])) {
+                fprintf(stderr, "bad --anm-rebind %s (need FROM:TO, e.g. "
+                        "Cybil:EndingCybil)\n", arg);
+                return 1;
+            }
+            if (anmRebindCount >= (int)(sizeof(anmRebindRows) /
+                                        sizeof(anmRebindRows[0]))) {
+                fprintf(stderr, "too many --anm-rebind rows (max %d)\n",
+                        (int)(sizeof(anmRebindRows) /
+                              sizeof(anmRebindRows[0])));
+                return 1;
+            }
+            snprintf(anmRebindRows[anmRebindCount++],
+                     sizeof(anmRebindRows[0]), "%s", arg);
         }
         else if (!strcmp(a, "--chara-vert-dump") && i + 1 < argc) {
             /* W97: the post-skin WORLD vertex audit CSV - one row per
@@ -5983,6 +6276,17 @@ int main(int argc, char **argv) {
                    "                     start at feet - 1.95, then the per-map-type slide\n"
                    "  --door-rail-walk V W84: walk Harry on from the door at V m/s (the rail\n"
                    "                     ends 2.3 m from its start)                    \n"
+                   "  --vcam-walk V      W130: the SCRIPTED WALK — Harry walks straight on\n"
+                   "                     from the boot pose at V m/s along the boot facing\n"
+                   "                     (the --vcam-face bearing or the -Z default),\n"
+                   "                     WITHOUT arming the through-door rail: the\n"
+                   "                     engine's own per-tick position integration — the\n"
+                   "                     per-tick gate's driver\n"
+                   "                     (tools/tests/camera_pertick_gate.py)      \n"
+                   "  --vcam-trace FILE W130: the per-tick trajectory dump — one line per\n"
+                   "                     vcExecCamera tick (the raw q19.12 eye / watch /\n"
+                   "                     target, the decomp frame), asserted by the gate\n"
+                   "                     against its decomp-integrated reference     \n"
                    "  --map-data-debug   W80: the SH1X.mapData overlay — the collision\n"
                    "                     trigger rects, the speed zones (the run-cap\n"
                    "                     hints), the map points + event trigger shapes,\n"
@@ -6031,9 +6335,21 @@ int main(int argc, char **argv) {
                    "  --chara-count N  the instance count (default: the room's spawn census)\n"
                    "  --anm-status N   the player's lower-body packed anim status (the\n"
                    "                   HARRY_BASE_ANIM_INFOS index; 4 = the WalkForward blend,\n"
-                   "                   5 = the loop; default 4)\n"
+                   "                   5 = the loop; default 4; W135-A3: 57..75 = the WEAPON\n"
+                   "                   rows — pair with --anm-weapon, 76+ = the armed map\n"
+                   "                   rows)\n"
                    "  --anm-status-upper N  the upper-body status (the two-pass bone mask,\n"
                    "                   player_control.c:1250-1260; default = --anm-status)\n"
+                   "  --anm-weapon NAME\n"
+                   "                   W135-A3: the GameFs_WeaponInfoUpdate twin (player_control.\n"
+                   "                   c:8306-8468) — arm NAME's 20 HARRY_WEAPON_ANIM_INFOS rows\n"
+                   "                   at the table's slots 56..75 (:8409-8412) + read its HB_WEP\n"
+                   "                   file's raw keyframes into the FS_BUFFER_12 mirror at\n"
+                   "                   kf 568 (:8427-8464), from the player chara GLB's own\n"
+                   "                   extras.chara.mapAnims (no disk). NAME = the AttackType\n"
+                   "                   (Handgun), the file (HB_WEP4.ANM) or the stem (HB_WEP4);\n"
+                   "                   up to 4 rows (the last arm wins — the engine's own\n"
+                   "                   one-equipped-weapon law)\n"
                    "  --anm-kf S:E:R   the synthetic NPC keyframe range START:END:RATE\n"
                    "                   (PlayLoop; default 94:<last>:30 - the Creeper spawn\n"
                    "                   seed Chara_AnimSet(creeper, Idle, 94), creeper.c:69)\n"
@@ -6041,6 +6357,22 @@ int main(int argc, char **argv) {
                    "  --chara-rot RX,RY,RZ  the actor rotation override (deg)\n"
                    "  --anm-dump F     the bone-matrix audit CSV (one row per tick x chara x\n"
                    "                   bone: the LOCAL Anim_BonesUpdate products, Q8 t Q12 m)\n"
+                   "  --anm-swap C:S   W134-A3: the finale's runtime animFileIdx swap (the\n"
+                   "                   func_800E94C0 debug twin, map7_s03_3.c:8106-8117) —\n"
+                   "                   rewrite the CHARA row's resolved anim set to the\n"
+                   "                   named alias set STEM (EndingCybil:SBL_LAST,\n"
+                   "                   BloodyIncubator:BAR_LAST, EndingKaufmann:KAU_LAST,\n"
+                   "                   Incubator:MAR_LAST; up to 4 rows)\n"
+                   "  --anm-restore    the func_800E94F4 twin (:8122-8140) — every swapped\n"
+                   "                   row returns to its static animFileIdx file\n"
+                   "  --anm-rebind F:T W134-A3: the Chara_Load twin (spawn.c:13-20 — the\n"
+                   "                   Fs_CharaAnimDataAlloc read through the row's CURRENT cell,\n"
+                   "                   the finale's Chara_Load(Chara_EndingCybil) form) — re-point\n"
+                   "                   a live instance's identity row FROM:TO (Cybil:EndingCybil)\n"
+                   "  --anm-setstate C:S\n"
+                   "                   W134-A3: the SetState twin (events_util.c:97-113 NPC branch)\n"
+                   "                   — CHARA:PACKEDSTATUS writes through the row's own\n"
+                   "                   anim-info table + the fc48 time seed (model.h:129-136)\n"
                    "  --cutscene-rate R  the event-step rate (playback frames / s; the\n"
                    "                   real drivers' 10x/8x/5x/4x on their steps —\n"
                    "                   map0_s00_2.c:142+; default 1.0)\n"
@@ -6903,6 +7235,90 @@ int main(int argc, char **argv) {
                            roster[a], roster[a]);
             }
         }
+        /* ---- W130: THE LOAD-ROW STAGING (the "roster ∪ spawns" law) ----
+         * The engine's Chara_Load/Chara_Spawn rows name charas the DMS
+         * roster never names (NURSE1's Chara_Load(1, Chara_BloodyLisa) at
+         * map7_s01_2.c:344 — the roster is HERO+LISA only; CAFE's
+         * Chara_Load(0, Chara_AirScreamer) at map0_s01_events.c:427); the
+         * engine registers those models for their LATER spawns (spawn.c:
+         * 13-19 + draw.c:1124-1196), and the PoC stages the same GLBs so
+         * the driver's own spawns render and sh1_anm_npc_rebind has its
+         * TO chara (the W127/F10 re-bind was print-only in practice: the
+         * TO chara was never staged). The staged-chara set: the roster's
+         * resolved names (above) + this loop's additions. */
+        {
+            char staged[24][24];
+            int nStaged = 0;
+            for (int a = 0; a < n && nStaged < 24; a++) {
+                const char *cn = sh1_anm_dms_chara_name(roster[a]);
+                if (!cn) continue;
+                int dup = 0;
+                for (int k = 0; k < nStaged && !dup; k++)
+                    if (!strcmp(staged[k], cn)) dup = 1;
+                if (!dup) snprintf(staged[nStaged++], 24, "%s", cn);
+            }
+            char spawnCharas[24][24];
+            int nSpawnCharas = sh1_dms_sem_spawn_charas(
+                &g_cutPlayer, spawnCharas, 24);
+            for (int s = 0; s < nSpawnCharas && anmCharaCount < 6; s++) {
+                const char *cn = spawnCharas[s];
+                int dup = 0;
+                for (int k = 0; k < nStaged && !dup; k++)
+                    if (!strcmp(staged[k], cn)) dup = 1;
+                /* W135-A5: the STEM dedupe — a spawns2 charaId may be a
+                 * SHARED-ILM alias row (Incubator on MAR.ILM,
+                 * chara_file_infos.c:44; the roster staged the host
+                 * primary "MonsterIncubator" already, the ANM_DMS_NAMES
+                 * "MAR" row).  A name-only dup check double-staged the
+                 * SAME host GLB (two registry entries, two render
+                 * instances); the engine's model registry is PER-CHARAID
+                 * with the sharers resolving the ONE registered model
+                 * (draw.c:1124-1196 registeredCharaModels[]) — the stem
+                 * compare is the port's own of that one-model law. */
+                const char *cstem = sh1_anm_chara_glb_stem(cn);
+                if (!dup && cstem)
+                    for (int k = 0; k < nStaged && !dup; k++) {
+                        const char *sk =
+                            sh1_anm_chara_glb_stem(staged[k]);
+                        if (sk && !strcmp(sk, cstem)) dup = 1;
+                    }
+                if (dup) continue;
+                if (!cstem) {
+                    printf("[cutscene] load-row chara %s: no staged stem "
+                           "(the ANM_CHARA_STEMS map) — skipped\n", cn);
+                    continue;
+                }
+                const char *dirs2[4] = { "glbs_chara", "input",
+                                        g_cutGlbDir[0] ? g_cutGlbDir : NULL,
+                                        NULL };
+                char cand2[600];
+                int found2 = 0;
+                for (int d = 0; dirs2[d] && !found2; d++) {
+                    snprintf(cand2, sizeof(cand2), "%s/%s.glb",
+                             dirs2[d], cstem);
+                    FILE *f = fopen(cand2, "rb");
+                    if (f) { fclose(f); found2 = 1; }
+                }
+                if (found2) {
+                    snprintf(anmCharaGlbs[anmCharaCount],
+                             sizeof(anmCharaGlbs[0]), "%.511s", cand2);
+                    if (!anmCharaCountSet)
+                        anmCharaCounts[anmCharaCount] = -1;
+                    anmCharaCount++;
+                    snprintf(staged[nStaged < 24 ? nStaged : 23], 24,
+                             "%s", cn);
+                    if (nStaged < 24) nStaged++;
+                    printf("[cutscene] load-row chara %s -> %s (the "
+                           "driver's own Chara_Load/Chara_Spawn row — "
+                           "spawn.c:13-19; the engine registers the model "
+                           "for the later spawn, the PoC stages the GLB)\n",
+                           cn, cand2);
+                } else {
+                    printf("[cutscene] load-row chara %s: no staged GLB "
+                           "(glbs_chara/%s.glb) — skipped\n", cn, cstem);
+                }
+            }
+        }
     }
     /* ---- W94-F2: the ANM chara boot (--chara F.GLB ...) ----
      * The LAST scene merges of the boot: the per-instance skin slices
@@ -6951,6 +7367,78 @@ int main(int argc, char **argv) {
             sh1_anm_dump_open(anmDumpPath);
         if (charaVertDumpPath)
             sh1_anm_vert_dump_open(charaVertDumpPath);
+        /* W134-A3: the finale's runtime animFileIdx swap/restore — the
+         * func_800E94C0/94F4 debug twins, applied HERE (the instances are
+         * live, before the first tick) through the public src/sh1_anm.h
+         * API — the same surface the sh1_dms.c driver wires at the
+         * finale's Chara_Load steps (map7_s03_3.c:8052-8067's
+         * swap -> Fs_CharaAnimDataAlloc -> restore window; the engine's
+         * four rows: EndingCybil->SBL_LAST, BloodyIncubator->BAR_LAST,
+         * EndingKaufmann->KAU_LAST, Incubator->MAR_LAST). A reject is
+         * the runtime's own loud print (the driver's row not staged / the
+         * alias set not embedded in the GLB) — never fatal. */
+        for (int k = 0; k < anmSwapCount; k++) {
+            char row[72];
+            memcpy(row, anmSwapRows[k], sizeof(row));   /* the parse-time
+                                                         * validation guarantees the ':' */
+            char *colon = strchr(row, ':');
+            if (!colon) continue;
+            *colon = 0;
+            (void)sh1_anm_chara_anim_file_swap(row, colon + 1);
+        }
+        if (anmRestore)
+            sh1_anm_chara_anim_file_restore();
+        /* W134-A3: the Chara_Load debug twins (spawn.c:13-20's
+         * Fs_CharaAnimDataAlloc read through the row's CURRENT cell) —
+         * applied AFTER the swaps so a load inside the 94C0 window
+         * bakes the swapped set exactly like the engine's
+         * func_800E9260 case-4/5 flow (map7_s03_3.c:8052-8067), and
+         * AFTER the restore so the port's synchronous restore (which
+         * re-points the live instances) does not undo the load. The
+         * same public API the sh1_dms.c driver wires at its
+         * Chara_Load steps; the engine's own form re-binds the DMS
+         * slot's spawned chara (sh1_dms.c:2496's twin). */
+        for (int k = 0; k < anmRebindCount; k++) {
+            char row[72];
+            memcpy(row, anmRebindRows[k], sizeof(row));
+            char *colon = strchr(row, ':');
+            if (!colon) continue;
+            *colon = 0;
+            (void)sh1_anm_npc_rebind(row, colon + 1);
+        }
+        /* W134-A3: the SetState debug twins (the NPC branch of
+         * Event_CharaAnimCmdExecute, events_util.c:97-113) — the
+         * driver's own command, applied AFTER the loads so the write
+         * resolves the row's own anim-info table and seeds
+         * anim.time = Q12(row kfStart) on the CURRENT set (the fc48
+         * law, model.h:129-136 — the RC-5 proof). The sh1_dms.c
+         * driver's k_dmsNpcSetStateRows fire the same write at the
+         * cutscene timer. */
+        for (int k = 0; k < anmSetStateCount; k++) {
+            char row[72];
+            memcpy(row, anmSetStateRows[k], sizeof(row));
+            char *colon = strchr(row, ':');
+            if (!colon) continue;
+            *colon = 0;
+            sh1_anm_npc_set_status(row, atoi(colon + 1));
+        }
+        /* W135-A3: the WEAPON twin (GameFs_WeaponInfoUpdate,
+         * player_control.c:8306-8468) — applied AFTER the chara adds
+         * and the SetState twins so the --anm-status 57..75 write is
+         * already on the instance when the arm lands (the engine's own
+         * order: the gameplay equip arms the rows, the attack states
+         * then resolve through them; the port's boot-time write is the
+         * Model_AnimStatusSet status-only form either way). Each row
+         * arms the weapon's 20 rows at slots 56..75 + reads its HB_WEP
+         * file's raw keyframes into the FS_BUFFER_12 mirror (kf 568)
+         * from the player chara GLB's own extras.chara.mapAnims (the
+         * owner's GLB-alone law — no disk probe). A reject is the
+         * runtime's own loud print, never fatal. */
+        for (int k = 0; k < anmWeaponCount; k++) {
+            char row[72];
+            memcpy(row, anmWeaponRows[k], sizeof(row));
+            (void)sh1_anm_player_weapon_load_glb(row);
+        }
         /* W110 (the owner's embed law): every staged chara GLB's XA
          * VOICELINES register with the audio program — the WAV payload
          * rides in the chara's own GLB extras (the owner: "embed them
@@ -7304,6 +7792,15 @@ int main(int argc, char **argv) {
         V->viewHeld         = farWatchHeld;
         V->viewHeldFromTick = farWatchOn ? (int)(farWatchAt * 30.0 + 0.5) : 0;
         V->doorRailWalk     = doorRailWalkMps;
+        /* W130: the scripted walk (--vcam-walk V) — Harry walks straight on
+         * from the boot pose at V m/s along the boot facing (fwd above —
+         * the --vcam-face bearing or the -Z default), the engine's own
+         * per-tick position integration WITHOUT the through-door rail.  */
+        V->walkMps = vcamWalkMps;
+        V->walkFwd = fwd;
+        /* W130: the per-tick trace (--vcam-trace FILE) */
+        if (vcamTracePath[0])
+            vcam_trace_open(V, vcamTracePath);
         /* W103-A: the forced far chara (the debug proof of the enemy branch).
          * With --chara staged instances the scan keys off those too — the
          * forced one is the no-chara-GLB proof path                          */
@@ -7739,7 +8236,7 @@ int main(int argc, char **argv) {
          * an ON light in an identical-pair (day) scene is the engine's own
          * auto-off/unavailable state — the blend, the mesh light and the FX
          * pass all refuse per the preset gates, never the user block.   */
-        if (cd.hasLight) {
+        if (cd.hasLight && !camdatAuto && !camdatEnvOff) {
             if (!g_userLightCLI) {
                 g_userLightMode = cd.lightFollow ? 1 : 0;
                 if (cd.lightFollow == 1) {
@@ -7950,6 +8447,14 @@ int main(int argc, char **argv) {
 
     /* ---- engine snow/rain particles (map0_s00 / maps/particle.c 1:1) ---- */
     snow_init(&A.snow, &sc, track);
+    /* W132-C1: the per-overlay SEWER rain compile (particle.c:384-390 —
+     * E32D4 = 3 for the MAP5_S00/MAP6_S03 overlays, 30 for every other;
+     * particle.c:705-709 — the SnowInit density 1 / 10 on the same pair).
+     * The room's overlay is the GLB's SH1X.env.overlay (sc.sh1x.envOverlay);
+     * the DR* sewer rooms (field17=5, the rain compile) are the pair. */
+    const int sewerRain =
+        !strcmp(sc.sh1x.envOverlay, "MAP5_S00") ||
+        !strcmp(sc.sh1x.envOverlay, "MAP6_S03");
     /* v8: --weather N — the map-load recipe (Particle_EnvironmentSet(N,
      * field_16) + the SystemUpdate case-0 sync + SnowInitialize): the
      * INSTANT boot weather. (The W key runs the engine's full runtime
@@ -7974,7 +8479,8 @@ int main(int argc, char **argv) {
         A.snow.weatherSettings = (uint16_t)(A.snow.weatherBits >> 12);
         A.snow.weatherCurrent = A.snow.weatherBits;
         A.snow.weatherTarget = A.snow.weatherBits;
-        A.snow.rainGravity = 30;
+        A.snow.sewerRain = sewerRain;   /* W132-C1 (particle.c:384-390/705-709) */
+        A.snow.rainGravity = sewerRain ? 3 : 30;
         A.snow.snowTypeEnable = 1;
         A.snow.weatherTick = 0;
         snow_reset(&A.snow);
@@ -8007,7 +8513,8 @@ int main(int argc, char **argv) {
         A.snow.weatherSettings = (uint16_t)(A.snow.weatherBits >> 12);
         A.snow.weatherCurrent = A.snow.weatherBits;
         A.snow.weatherTarget = A.snow.weatherBits;
-        A.snow.rainGravity = 30;
+        A.snow.sewerRain = sewerRain;   /* W132-C1 (particle.c:384-390/705-709) */
+        A.snow.rainGravity = sewerRain ? 3 : 30;
         A.snow.snowTypeEnable = 1;
         A.snow.weatherTick = 0;
         A.snow.transitionLock = 1;
@@ -8058,7 +8565,8 @@ int main(int argc, char **argv) {
         A.snow.weatherSettings = (uint16_t)(A.snow.weatherBits >> 12);
         A.snow.weatherCurrent = A.snow.weatherBits;
         A.snow.weatherTarget = A.snow.weatherBits;
-        A.snow.rainGravity = 30;
+        A.snow.sewerRain = sewerRain;   /* W132-C1 (particle.c:384-390/705-709) */
+        A.snow.rainGravity = sewerRain ? 3 : 30;
         A.snow.snowTypeEnable = 1;
         A.snow.weatherTick = 0;
         A.snow.transitionLock = 1;
@@ -8536,6 +9044,13 @@ int main(int argc, char **argv) {
             Vr.inD = Vr.headPitch > tgtPitchQ;
             r2view_tick(&Vr, &cp);
             if (Vr.active || Vr.returning) cp = r2view_pose(&Vr, &cp);
+            /* W132-C3: the zone-driven lens flare — the --shot stills loop's
+             * own per-tick resolve (the else-if (lensFlareFollowZone) arm
+             * below, W94-E) on the r2shot walk too: the old loop painted
+             * the boot flare type for the whole walk while --shot resolved
+             * the zone. */
+            if (!vcamOn && lensFlareFollowZone)
+                Es.lensFlareType = vcam_zone_flare_follow(sc.sh1x.camZones, cp.pos);
             if (Ss.enabled) {
                 if (ovr.useFixed)
                     snow_sync_live(&Ss, P.t, ovr.eye,
@@ -8706,10 +9221,12 @@ int main(int argc, char **argv) {
             sh1_dms_driver_attach(&g_cutPlayer);
             sh1_cutscene_ui_reset();
             sh1_cutscene_anim_script_reset();
-            sh1_cutscene_border_force_show();
-            sh1_screen_fade_timestep_reset();
-            sh1_screen_fade_tick(0, 0);
-            sh1_cutscene_event_fade_cmd(1, 0, 0 /*Black*/, 3 * 4096 /*Q12(3.0)*/);
+            /* W134-A6/D2: the per-shot fresh state re-arms the cutscene's
+             * OWN letterbox class (cutscene_arm_loaded's presentation boot —
+             * the old form always re-ran the map0_s00 ForceShow+flag chain,
+             * so a NONE/FADEIN/no-flag cutscene's shots re-armed the wrong
+             * presentation) */
+            sh1_cutscene_presentation_boot(g_cutPlayer.dms.path);
         }
         /* v41 (audit A-3): re-run the map-load ripple spawn AFTER the
          * seed reset — a fresh process consumed the 49 draws at scene
@@ -8866,13 +9383,20 @@ int main(int argc, char **argv) {
         sh1x_anims_sync((Sh1x *)&R.sc->sh1x, tSim, &cp.pos); /* v43: hold at the final session time (the in-loop call is post-advance, live parity; the V44 C-6 3rd arg kept) */
         if (getenv("FOGPOC_ENVRENDERDBG"))
             fprintf(stderr, "[envrenderdbg] tSim=%.6f ticksDone=%d fi=%d on=%d spot=%d "
-                    "L28=(%d,%d,%d) Lpos=(%d,%d,%d) DQA=%d lensFlare=%d pairBoot=(%d,%d)\n",
+                    "L28=(%d,%d,%d) Lpos=(%d,%d,%d) DQA=%d lensFlare=%d pairBoot=(%d,%d) "
+                    "Ldir=(%d,%d,%d)\n",
                     tSim, Es.ticksDone, Es.flashlightIntensity, Es.isFlashlightOn,
                     Es.cur.effectsInfo.spotLightIntensity,
                     Es.light.field_28[0], Es.light.field_28[1], Es.light.field_28[2],
                     Es.light.pos[0], Es.light.pos[1], Es.light.pos[2], Es.light.dqa,
                     Es.lensFlareType, Es.env84[0].effectsInfo.spotLightIntensity,
-                    Es.env84[1].effectsInfo.spotLightIntensity);
+                    Es.env84[1].effectsInfo.spotLightIntensity,
+                    /* W130 (the lens-flare gate): the light DIRECTION —
+                     * the func_8003F4DC product the zone's flare type
+                     * drives in Directional rooms (the preset rot math,
+                     * sh1_billboard.c:364-390; asserted verbatim by
+                     * tools/tests/w130_lens_flare_gate.py). */
+                    Es.light.dir[0], Es.light.dir[1], Es.light.dir[2]);
         render_frame(&fb, &R, &cp);
         char out[1024];
         if (cli_path_is_abs(shots[i].file)) snprintf(out, sizeof(out), "%s", shots[i].file);
@@ -8892,6 +9416,10 @@ int main(int argc, char **argv) {
     if (fpDump) fclose(fpDump);
     if (snowDump) fclose(snowDump);
     if (g_lightDump) { fclose(g_lightDump); g_lightDump = NULL; }
+    /* W130: the per-tick trace — closed at the deterministic-shot exit
+     * (the trace lines were flushed per tick, so the file is complete
+     * even on an abnormal path)                                        */
+    if (vcamOn) vcam_trace_close(vcam_global());
     /* v27.2 (ASAN exit-teardown): the deterministic-shot path returns
      * without the realtime window — free the shot frame + the live-app
      * frame buffers it owns (A.fb/A.argb were allocated for the app

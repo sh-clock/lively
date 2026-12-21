@@ -123,6 +123,12 @@ typedef struct {
     int       transitionLock;   /* 800DD597-area: g_SysWork.field_234A   */
     int       snowDensitySel;   /* g_SysWork.field_2349                  */
     int32_t   prevPosY;         /* g_Particle_PrevPosition.vy           */
+    /* W132-C1: the per-overlay SEWER rain compile (particle.c:384-390 the
+     * E32D4 gravity 3 / :705-709 the SnowInit density 1 for MAP5_S00 +
+     * MAP6_S03, else 30 / 10) — set by the boot from the room's overlay
+     * (sc.sh1x.envOverlay); the rain walk reads the gravity, the warm-up
+     * (snow_reset_seed) the density. */
+    int       sewerRain;
 
     /* ---- ground probe (Collision_SurfaceGet equivalent) --------------
      * The engine queries the IPD collision mesh per flake (particle.c

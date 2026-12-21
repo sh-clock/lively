@@ -87,6 +87,12 @@
 #include <string.h>
 #include <math.h>      /* W105: sin() — the --audio-test beep synth */
 
+/* W134-A9: the SFX dispatch API surface (src/sh1_audio_sfx.h) — this TU
+ * includes its own header so the compiler enforces the signatures; the
+ * primary's walk wiring point (sh1_dms.c's SD_Call dispatch) is the
+ * header's own banner contract. */
+#include "sh1_audio_sfx.h"
+
 /* This TU is compiled as part of the unity build (fog_poc.c includes
  * sh1_json.c + sh1_scene.c BEFORE this file): the JValue API
  * (jget/jat/jarr/jint/jnum/jstr/jcount) and sh_b64_decode are visible
@@ -394,6 +400,9 @@ typedef struct {
     int sfxId;
     int bootPlay;
     int weatherDependent;
+    int loopVerdict;   /* W134-A9: the row's own loop classification (the
+                         * ripper's decomp play/stop evidence — the runtime
+                         * SFX dispatch's loop verdict consult)          */
     int voiceIdx[SH1_AUDIO_MAX_VOICES];
     int voiceCount;
 } Sh1AudioBedRow;
@@ -439,15 +448,25 @@ static void vab_payload_free(void) {
 const char *sh1_main_glb_dir(void);
 
 /* the _VabBank header law (ipd2gltf.py:3095-3145): the pVAB/pBAV
- * magic, VabHdr ps@0x12 ts@0x14 vs@0x16 mvol@0x18, fsize@0x0C, and
- * the size-table closure sum(size[1..vs])*8 == fsize - (0xA20 +
- * ps*0x200) — the ripper's own validity gate. Takes ownership of raw
- * on success (frees on failure). */
-static int vab_bank_parse(unsigned char *raw, int n) {
+ * magic, VabHdr ps@0x12 ts@0x14 vs@0x16 mvol@0x18 pan@0x19, fsize@
+ * 0x0C, and the size-table closure sum(size[1..vs])*8 == fsize - (0xA20
+ * + ps*0x200) — the ripper's own validity gate. parse_into takes
+ * ownership of raw on success (frees on failure); vab_bank_parse (the
+ * W118 ambient-bank wrapper) copies the fields into the globals. */
+/* ---- the bank descriptor (the parse's own struct form) ---- */
+typedef struct {
+    unsigned char *raw;    /* owned on success */
+    int size;
+    int ps, ts, vs, mvol, pan, fsize;
+} Sh1VabBankDb;
+
+/* vab_bank_parse's own core: validate + fill, taking ownership of raw on
+ * success (freeing it on failure). The vab_bank_parse wrapper below
+ * keeps the W118 ambient globals untouched. */
+static int vab_bank_parse_into(unsigned char *raw, int n, Sh1VabBankDb *b) {
     if (n < 0x20) { free(raw); return 0; }
     if (memcmp(raw, "pVAB", 4) != 0 && memcmp(raw, "pBAV", 4) != 0) {
-        free(raw);
-        return 0;
+        free(raw); return 0;
     }
     int fsize = raw[0x0C] | (raw[0x0D] << 8) | (raw[0x0E] << 16) |
                 ((int)raw[0x0F] << 24);
@@ -455,21 +474,29 @@ static int vab_bank_parse(unsigned char *raw, int n) {
     int ts = raw[0x14] | (raw[0x15] << 8);
     int vs = raw[0x16] | (raw[0x17] << 8);
     int mvol = raw[0x18];
+    int pan = raw[0x19];
     int vh = 0xA20 + ps * 0x200;              /* smf_snd.c:558 */
     if (fsize <= 0 || fsize > n || vs < 1 || vs > 255 || ps < 0 ||
         ps > 127 || vh > n) { free(raw); return 0; }
-    /* the size table: u16[256] at 0x820 + ps*0x200 (== vh - 0x200);
-     * the closure law (smf_snd.c:1428-33 — the ripper's own gate,
-     * ipd2gltf.py:3140-3145): sum(size[1..vs])*8 == fsize - vh */
     const unsigned char *sz = raw + 0x820 + ps * 0x200;
     long long body = 0;
     for (int i = 1; i <= vs; i++)
         body += (long long)(sz[i * 2] | (sz[i * 2 + 1] << 8)) * 8;
     if (body != (long long)fsize - vh) { free(raw); return 0; }
-    g_vabRaw = raw;
-    g_vabRawSize = n;
-    g_vabPs = ps; g_vabTs = ts; g_vabVs = vs;
-    g_vabMvol = mvol; g_vabFsize = fsize;
+    b->raw = raw; b->size = n;
+    b->ps = ps; b->ts = ts; b->vs = vs;
+    b->mvol = mvol; b->pan = pan; b->fsize = fsize;
+    return 1;
+}
+
+/* the ambient-bank wrapper (the W118 globals) */
+static int vab_bank_parse(unsigned char *raw, int n) {
+    Sh1VabBankDb b;
+    if (!vab_bank_parse_into(raw, n, &b)) return 0;
+    g_vabRaw = b.raw;
+    g_vabRawSize = b.size;
+    g_vabPs = b.ps; g_vabTs = b.ts; g_vabVs = b.vs;
+    g_vabMvol = b.mvol; g_vabFsize = b.fsize;
     return 1;
 }
 
@@ -678,6 +705,13 @@ void sh1_bgm_stop(void);
 void sh1_bgm_mix(int *acc, int nOut);   /* W110: the wide accumulator */
 void sh1_bgm_tick(double dt);
 int  sh1_bgm_playing(void);
+/* W135-A6: the crossfade / new-song surface (sh1_bgm.c — the pending
+ * song + the two Bgm_* laws) */
+int  sh1_bgm_pending_parse(const JValue *aud);
+int  sh1_bgm_pending_is(const char *track);
+void sh1_bgm_crossfade_begin(void);
+void sh1_bgm_new_song_now(void);
+const char *sh1_bgm_track(void);
 void sh1_audio_beep_start(double seconds);
 
 /* ------------------------------------------------------------------ */
@@ -773,6 +807,16 @@ static int bed_rows_parse(const JValue *bed) {
         r->sfxId = jint(row, "sfxId", 0);
         r->bootPlay = jintb(row, "bootPlay", 0);
         r->weatherDependent = jintb(row, "weatherDependent", 0);
+        /* W134-A9: the row's loop verdict for the runtime SFX dispatch —
+         * loop:true with no ONE-SHOT classification is the LOOPED form
+         * (the driver's Sd_SfxStop stops it later); everything else is
+         * the one-shot family (the W110-B verdict, see bed_rows_parse's
+         * own one-shot law below) */
+        {
+            const char *cls0 = jstr(row, "classification", "");
+            int rowLoop0 = jint(row, "loop", -1);
+            r->loopVerdict = (rowLoop0 == 1 && !strstr(cls0, "ONE-SHOT")) ? 1 : 0;
+        }
         const JValue *vs = jarr(row, "voices");
         int nv = jcount(vs);
         int poolWarned = 0;
@@ -1029,6 +1073,985 @@ static void adsr_selfcheck(void) {
     }
 }
 
+
+/* ==================================================================== */
+/* W134-A9: THE SFX RUNTIME DISPATCH — the SdVoKeyOn law (the ~420-id   */
+/* family the PoC retained the VAB banks for but never played: doors,   */
+/* footsteps, weapons, one-shots, the cutscene sfxCalls — the owner's   */
+/* "sound effects are not here").                                       */
+/*                                                                      */
+/* THE ENGINE LAW (silent-hill-decomp, every line cited at its site):    */
+/*   SD_Call(task) (sd_call.c:105-149): the task map — case 0 the load/  */
+/*   control family, case 5/6 [1280,1791] Sd_SfxPlay(task, Q7(0), Q7(0)),*/
+/*   case 7/8 [1792,2303] Sd_SfxStopStep(task - 0x200), case 11/12      */
+/*   [2816,3327] Sd_LastSfxStop, case 16..22 the XA family.             */
+/*   Sd_SfxPlay (sd_call.c:406-500): audioIdx = sfxId - Sfx_Base;       */
+/*   typeIdx = vabProgIdx >> 8; progIdx = vabProgIdx & 0xFF; the volume */
+/*   chain targetVol = volumeSe(127) + volumeMin, then                   */
+/*   targetVol -= (targetVol*vol)/255 (the vol arg is SUBTRACTED         */
+/*   attenuation); the stereo balance takes (L*|balance|)>>7 off the     */
+/*   opposite channel (:433-443); the clamps (:446-453); then           */
+/*   SdVoKeyOn(vabProgIdx, noteIdx*0x100, Sd_SeVolumeGet(L),            */
+/*   Sd_SeVolumeGet(R)) with Sd_SeVolumeGet = Q7_MULT(v, 127)            */
+/*   (:1175-1178, the boot globalVolumeSe 127 :315).                    */
+/*   SdVoKeyOn (smf_snd.c:1217-1295): prog = vab_pro & 0x7F; vabid =    */
+/*   vab_pro >> 8 (the TYPE SLOT the bank was loaded into — 0 base, 1   */
+/*   weapon, 2 ambient, 3 music keys, sd_dat.c:4-9); the compacted-c    */
+/*   count (programs with tones != 0 before prog, :1240-46); every tone */
+/*   of the program whose key range covers the note fires (:1250-1257 — */
+/*   the ALL-TONES-IN-RANGE law); the allocation is the first SPU_OFF   */
+/*   voice, else the first voice not owned by the MIDI sequencer         */
+/*   (:1259-1285) — the port's documented substitute is the W104-F      */
+/*   voice pool (SH1_AUDIO_VOICE_POOL) with the loud drop note, and the */
+/*   port fires every matching tone exactly as the engine does.         */
+/*   SdUtKeyOnV (smf_snd.c:1371-1450): the VAG address law — the size   */
+/*   table u16[256] at VH + 0x820 + (ps<<9); vag_offset = sum(size[0..  */
+/*   vag)) then *8 (:1428-1441); the ADSR pair written VERBATIM from     */
+/*   VagAtr (:1443-1446); the volume chain (the pan law :1468-1498,     */
+/*   mvol entering twice — the decomp's own quirk); the mono collapse    */
+/*   (l+r)>>1 (sd_mono_st_flag, :1508-1511 — the PoC's mono bus is the  */
+/*   engine's own mono form); the pitch = Note2Pitch(note, fine,        */
+/*   VagAtr.center, VagAtr.shift) (:1512).                              */
+/*                                                                      */
+/* THE BANK-IN-SCOPE LAW: the port retains ONE bank per room — the GLB's */
+/* own embedded vabBytes (W118, the ambient slot 2) — plus the engine's  */
+/* boot slot-0 BASE.VAB probed once from the staged disk (the engine     */
+/* loads task 160 at GameState_Init, game_main.c:36-41). The weapon      */
+/* (equip-time, player_control.c:8470-8506) and music-keys (KDT-paired) */
+/* slots are outside the port's bank scope — those ids REJECT with a    */
+/* print (the engine's own failed-task form: no crash). The BaseAudio    */
+/* fallback: with no BASE.VAB staged, the ripper's OWN cross-type       */
+/* resolution law serves the row from the retained ambient bank (the     */
+/* emitted bed rows' law — e.g. CAFE2's radio rows resolved against      */
+/* MAP001.VAB), keeping the dispatch and the ripper's data in          */
+/* agreement.                                                           */
+/* ==================================================================== */
+/* ==================================================================== */
+/* g_Vab_InfoTable[420] VERBATIM — silent-hill-decomp/src/bodyprog/
+ * sound/sd_dat.c:815+ (s_VabInfo, sd_call.h:252-259):
+ *   { u8 audioVabIdx (the TONE index — the radio/Sd_SfxWithPitchPlay
+ *     forms use it as the direct tone, sd_call.c:457/:465/:608), s8
+ *     __pad_1, u16 vabProgIdx = TYPE_AND_PROG_SFX(type,prog) =
+ *     (type<<8)+prog (sd_call.h:78-79), u8 noteIdx, q0_7 volumeMin }.
+ * Row i == sfxId 1280+i (Sfx_Base = 1280, sfx_ids.h:7).  The dispatch
+ * resolution law is Sd_SfxPlay sd_call.c:406-500: audioIdx = sfxId -
+ * Sfx_Base (:419); typeIdx = vabProgIdx >> 8; progIdx = vabProgIdx &
+ * 0xFF (:423-424).  Type census: 349 Ambient / 49 BaseAudio / 21
+ * Weapon / 1 zero row (Sfx_Base itself — NO_VALUE, sd_call.c:414-417).
+ * ==================================================================== */
+typedef struct {
+    unsigned char tone;       /* audioVabIdx — the tone index        */
+    unsigned short progType;  /* (type<<8)|prog — the vabProgIdx     */
+    unsigned char note;      /* noteIdx — the MIDI key             */
+    signed char volMin;      /* volumeMin — the base-volume term    */
+} Sh1VabInfoRow;
+static const Sh1VabInfoRow SH1_VAB_INFO[420] = {
+    {   0, 0x0000,   0,    0 }, /* 1280 Sfx_Base */
+    {   0, 0x0200,  48,  -30 }, /* 1281 Sfx_MenuStartGame */
+    {   1, 0x0200,  48,  -30 }, /* 1282  */
+    {   0, 0x0100,  48,    0 }, /* 1283 Sfx_Unk1283 */
+    {   1, 0x0100,  49,    0 }, /* 1284 Sfx_Unk1284 */
+    {   2, 0x0100,  50,    0 }, /* 1285 Sfx_Unk1285 */
+    {   3, 0x0100,  51,    0 }, /* 1286 Sfx_Unk1286 */
+    {   0, 0x0100,  48,    0 }, /* 1287 Sfx_Unk1287 */
+    {   1, 0x0100,  49,    0 }, /* 1288 Sfx_Unk1288 */
+    {   2, 0x0100,  50,    0 }, /* 1289 Sfx_Unk1289 */
+    {   0, 0x0100,  48,    0 }, /* 1290 Sfx_Unk1290 */
+    {   1, 0x0100,  49,    0 }, /* 1291 Sfx_Unk1291 */
+    {   2, 0x0100,  50,    0 }, /* 1292 Sfx_Unk1292 */
+    {   0, 0x0100,  48,    0 }, /* 1293 Sfx_Unk1293 */
+    {   1, 0x0100,  49,    0 }, /* 1294 Sfx_Unk1294 */
+    {   2, 0x0100,  50,    0 }, /* 1295 Sfx_Unk1295 */
+    {   3, 0x0100,  51,  -50 }, /* 1296 Sfx_Unk1296 */
+    {   4, 0x0100,  52,    0 }, /* 1297 Sfx_Unk1297 */
+    {   5, 0x0100,  53,    0 }, /* 1298 Sfx_Unk1298 */
+    {   0, 0x0100,  48,  -40 }, /* 1299 Sfx_Unk1299 */
+    {   0, 0x0100,  48,  -50 }, /* 1300 Sfx_GasWeaponContact */
+    {   1, 0x0100,  49,    0 }, /* 1301 Sfx_ChainsawRun */
+    {   1, 0x0100,  49,    0 }, /* 1302 Sfx_RockDrillStart */
+    {   2, 0x0100,  50,    0 }, /* 1303 Sfx_RockDrillRun */
+    {   0, 0x0000,  48,    0 }, /* 1304 Sfx_MenuError */
+    {   1, 0x0000,  49,  -10 }, /* 1305 Sfx_MenuMove */
+    {   2, 0x0000,  50,  -10 }, /* 1306 Sfx_MenuCancel */
+    {   3, 0x0000,  51,    0 }, /* 1307 Sfx_MenuConfirm */
+    {   4, 0x0000,  52,    0 }, /* 1308 Sfx_MenuMap */
+    {   5, 0x0000,  53,    0 }, /* 1309 Sfx_DoorOpen0 */
+    {   6, 0x0000,  54,  -20 }, /* 1310 Sfx_DoorClose0 */
+    {   7, 0x0000,   5,    0 }, /* 1311 Sfx_FootstepConcrete */
+    {   8, 0x0000,  15,  -40 }, /* 1312 Sfx_FootstepGrass */
+    {   9, 0x0000,  25,  -50 }, /* 1313 Sfx_Unk1313 */
+    {  10, 0x0000,  58,    0 }, /* 1314 Sfx_Stumble0 */
+    {  11, 0x0000,  59,    0 }, /* 1315  */
+    {  14, 0x0000,  62,    0 }, /* 1316 Sfx_Unk1316 */
+    {  15, 0x0000,  63,    0 }, /* 1317 Sfx_HarryFallGasp */
+    {   0, 0x0001,  48,  -40 }, /* 1318 Sfx_Unk1318 */
+    {   1, 0x0001,  49,  -60 }, /* 1319 Sfx_Unk1319 */
+    {   2, 0x0001,  50,  -40 }, /* 1320 Sfx_HarryHeavyBreath */
+    {   3, 0x0001,  51, -100 }, /* 1321 Sfx_RadioInterferenceLoop */
+    {   4, 0x0001,  52,  -80 }, /* 1322 Sfx_RadioStaticLoop */
+    {   6, 0x0001,  54,  -70 }, /* 1323 Sfx_DoorOpenM2S01 */
+    {   7, 0x0001,  55,  -70 }, /* 1324 Sfx_DoorCloseM2S01 */
+    {   8, 0x0001,  56,  -60 }, /* 1325 Sfx_MenuHealthItemUse */
+    {   9, 0x0001,  57,    0 }, /* 1326 Sfx_Unk1326 */
+    {  10, 0x0001,  58,    0 }, /* 1327 Sfx_Unk1327 */
+    {  11, 0x0001,  59,    0 }, /* 1328 Sfx_Unk1328 */
+    {  12, 0x0001,  60,    0 }, /* 1329 Sfx_Unk1329 */
+    {  13, 0x0001,  15,  -80 }, /* 1330 Sfx_FootstepUnk1330 */
+    {  12, 0x0000,  95,  -30 }, /* 1331 Sfx_FootstepUnk1331 */
+    {   5, 0x0001,   5,  -60 }, /* 1332 Sfx_FootstepMetal */
+    {  13, 0x0000,  60,    0 }, /* 1333 Sfx_Stumble1 */
+    {  14, 0x0001,  72,    0 }, /* 1334 Sfx_DoorJammed */
+    {  15, 0x0001,  73,    0 }, /* 1335 Sfx_UseKey */
+    {   0, 0x0002,  48,    0 }, /* 1336 Sfx_DoorOpenM7S01 */
+    {   1, 0x0002,  49,    0 }, /* 1337 Sfx_DoorCloseM7S01 */
+    {   2, 0x0002,  50,    0 }, /* 1338 Sfx_DoorOpenUnk1338 */
+    {   3, 0x0002,  51,    0 }, /* 1339 Sfx_DoorCloseUnk1339 */
+    {   4, 0x0002,  52,  -20 }, /* 1340 Sfx_DoorOpenUnk1340 */
+    {   5, 0x0002,  53,    0 }, /* 1341 Sfx_DoorCloseUnk1341 */
+    {   6, 0x0002,  54,    0 }, /* 1342 Sfx_DoorUnlocked */
+    {   7, 0x0002,  55,    0 }, /* 1343 Sfx_DoorPuzzleUnlocked */
+    {   8, 0x0002,  56,  -50 }, /* 1344 Sfx_DoorLocked */
+    {   9, 0x0002,  57,    0 }, /* 1345  */
+    {  10, 0x0002,  75,  -20 }, /* 1346 Sfx_FootstepMetal1 */
+    {  11, 0x0002,  84,    0 }, /* 1347  */
+    {  12, 0x0002,  85,    0 }, /* 1348  */
+    {  13, 0x0002,  86,    0 }, /* 1349 Sfx_DoorLocked1 */
+    {  14, 0x0002,  87,    0 }, /* 1350 Sfx_DoorLocked2 */
+    {   9, 0x0002,  57,    0 }, /* 1351 Sfx_DoorOpenUnk1351 */
+    {  15, 0x0002,  58,    0 }, /* 1352 Sfx_DoorCloseUnk1352 */
+    {   2, 0x0200,   5,  -60 }, /* 1353 Sfx_CherylFootstep */
+    {   3, 0x0200,  51,  -20 }, /* 1354 Sfx_Unk1354 */
+    {   4, 0x0200,  52,  -20 }, /* 1355 Sfx_Unk1355 */
+    {   5, 0x0200,  53,    0 }, /* 1356 Sfx_Unk1356 */
+    {   6, 0x0200,  54,    0 }, /* 1357 Sfx_Unk1357 */
+    {   9, 0x0200,  57,    0 }, /* 1358 Sfx_Unk1358 */
+    {  10, 0x0200,  58, -100 }, /* 1359 Sfx_Unk1359 */
+    {  12, 0x0200,  60,    0 }, /* 1360 Sfx_Unk1360 */
+    {  13, 0x0200,  61,  -20 }, /* 1361 Sfx_Unk1361 */
+    {   0, 0x0203,  48,    0 }, /* 1362  */
+    {   1, 0x0203,  49,    0 }, /* 1363 Sfx_Unk1363 */
+    {   2, 0x0203,  50,    0 }, /* 1364 Sfx_Unk1364 */
+    {   3, 0x0203,  51,    0 }, /* 1365 Sfx_Unk1365 */
+    {   4, 0x0203,  52,    0 }, /* 1366 Sfx_Unk1366 */
+    {   5, 0x0203,  53,    0 }, /* 1367  */
+    {   0, 0x0200,  48,    0 }, /* 1368 Sfx_Unk1368 */
+    {   1, 0x0200,  49,    0 }, /* 1369 Sfx_Unk1369 */
+    {   2, 0x0200,  50,    0 }, /* 1370 Sfx_Unk1370 */
+    {   5, 0x0200,  53,    0 }, /* 1371  */
+    {   7, 0x0200,  55,    0 }, /* 1372  */
+    {   8, 0x0200,  56,    0 }, /* 1373 Sfx_Unk1373 */
+    {  11, 0x0200,  59,    0 }, /* 1374 Sfx_Unk1374 */
+    {  14, 0x0200,  62,    0 }, /* 1375 Sfx_Unk1375 */
+    {   0, 0x0202,  48,    0 }, /* 1376  */
+    {   1, 0x0202,  49,    0 }, /* 1377  */
+    {   2, 0x0202,  50,    0 }, /* 1378  */
+    {   3, 0x0202,  51,    0 }, /* 1379  */
+    {   4, 0x0202,  55,    0 }, /* 1380  */
+    {   5, 0x0202,  52,    0 }, /* 1381  */
+    {   6, 0x0202,  54,    0 }, /* 1382  */
+    {   7, 0x0202,  53,  -30 }, /* 1383  */
+    {   8, 0x0202,  56,    0 }, /* 1384 Sfx_Unk1384 */
+    {   9, 0x0200,  57,    0 }, /* 1385 Sfx_Unk1385 */
+    {  15, 0x0200,  63,    0 }, /* 1386 Sfx_Unk1386 */
+    {   0, 0x0200,  48,  -50 }, /* 1387 Sfx_Unk1387 */
+    {   8, 0x0200,  95,  -80 }, /* 1388 Sfx_Unk1388 */
+    {   9, 0x0200, 105,    0 }, /* 1389 Sfx_Unk1389 */
+    {  11, 0x0200,  59,    0 }, /* 1390 Sfx_Unk1390 */
+    {  14, 0x0200,  62,    0 }, /* 1391 Sfx_Unk1391 */
+    {   0, 0x0201,  48,    0 }, /* 1392 Sfx_Unk1392 */
+    {   1, 0x0201,  49,    0 }, /* 1393 Sfx_Unk1393 */
+    {   2, 0x0201,  50,    0 }, /* 1394 Sfx_Unk1394 */
+    {   1, 0x0200,  49,    0 }, /* 1395  */
+    {   3, 0x0201,  51,    0 }, /* 1396 Sfx_Unk1396 */
+    {   4, 0x0201,  52,    0 }, /* 1397 Sfx_Unk1397 */
+    {   5, 0x0201,  53,    0 }, /* 1398 Sfx_Unk1398 */
+    {   6, 0x0201,  54,    0 }, /* 1399 Sfx_Unk1399 */
+    {   9, 0x0202,  57,    0 }, /* 1400 Sfx_Unk1400 */
+    {  10, 0x0202,  58,    0 }, /* 1401 Sfx_Unk1401 */
+    {  11, 0x0202,  59,    0 }, /* 1402 Sfx_Unk1402 */
+    {  12, 0x0202,  60,    0 }, /* 1403 Sfx_Unk1403 */
+    {  13, 0x0202,  61,    0 }, /* 1404 Sfx_Unk1404 */
+    {  14, 0x0202,  15,  -80 }, /* 1405 Sfx_RomperFootstep */
+    {   0, 0x0203,  48,    0 }, /* 1406 Sfx_Unk1406 */
+    {   1, 0x0203,  49,    0 }, /* 1407  */
+    {   2, 0x0203,  50,    0 }, /* 1408  */
+    {   3, 0x0203,  51,    0 }, /* 1409 Sfx_Unk1409 */
+    {   4, 0x0203,  52,    0 }, /* 1410 Sfx_Unk1410 */
+    {   6, 0x0203,  54,    0 }, /* 1411 Sfx_Unk1411 */
+    {   7, 0x0203,  55,    0 }, /* 1412  */
+    {   8, 0x0203,  25,  -30 }, /* 1413 Sfx_GroanerFootstep */
+    {   9, 0x0203,  56,    0 }, /* 1414 Sfx_Unk1414 */
+    {   2, 0x0200,  49,    0 }, /* 1415  */
+    {   3, 0x0200,  51,    0 }, /* 1416 Sfx_Unk1416 */
+    {   4, 0x0200,  52,    0 }, /* 1417 Sfx_Unk1417 */
+    {   5, 0x0200,  53,  -50 }, /* 1418 Sfx_Unk1418 */
+    {   6, 0x0200,  54,  -10 }, /* 1419 Sfx_Unk1419 */
+    {   7, 0x0200,  55,    0 }, /* 1420 Sfx_Unk1420 */
+    {  12, 0x0200,  60,  -30 }, /* 1421 Sfx_Unk1421 */
+    {  13, 0x0200,  38,    0 }, /* 1422 Sfx_Unk1422 */
+    {  14, 0x0200,  25,    0 }, /* 1423 Sfx_Unk1423 */
+    {   0, 0x0204,  48,    0 }, /* 1424 Sfx_Unk1424 */
+    {   1, 0x0204,  49,    0 }, /* 1425 Sfx_Unk1425 */
+    {   2, 0x0204,  50,    0 }, /* 1426 Sfx_Unk1426 */
+    {   3, 0x0204,  51,    0 }, /* 1427 Sfx_Unk1427 */
+    {   4, 0x0204,  52,    0 }, /* 1428  */
+    {   7, 0x0204,  55,    0 }, /* 1429 Sfx_Unk1429 */
+    {   8, 0x0200,  56,    0 }, /* 1430 Sfx_Unk1430 */
+    {  12, 0x0201,  82,  -20 }, /* 1431 Sfx_Unk1431 */
+    {  13, 0x0201,  83,  -20 }, /* 1432 Sfx_Unk1432 */
+    {   2, 0x0200,  50,    0 }, /* 1433 Sfx_Unk1433 */
+    {   7, 0x0200,  55,    0 }, /* 1434 Sfx_Unk1434 */
+    {   8, 0x0200,  56,  -20 }, /* 1435 Sfx_Unk1435 */
+    {   9, 0x0200,  57,    0 }, /* 1436 Sfx_Unk1436 */
+    {  15, 0x0200,  72,    0 }, /* 1437 Sfx_Unk1437 */
+    {   0, 0x0201,  48,    0 }, /* 1438 Sfx_Unk1438 */
+    {   1, 0x0201,  51,    0 }, /* 1439 Sfx_Unk1439 */
+    {   2, 0x0201,  52,    0 }, /* 1440 Sfx_Unk1440 */
+    {   3, 0x0201,  53,    0 }, /* 1441 Sfx_Unk1441 */
+    {   4, 0x0201,  54,    0 }, /* 1442 Sfx_Unk1442 */
+    {   5, 0x0201,  56,    0 }, /* 1443 Sfx_Unk1443 */
+    {   6, 0x0201,  59,    0 }, /* 1444 Sfx_Unk1444 */
+    {   7, 0x0201,  61,    0 }, /* 1445 Sfx_Unk1445 */
+    {   8, 0x0201,  62,    0 }, /* 1446 Sfx_Unk1446 */
+    {   5, 0x0200,  35, -120 }, /* 1447 Sfx_CatMeow */
+    {   9, 0x0201,  63,    0 }, /* 1448 Sfx_Unk1448 */
+    {  10, 0x0201,  64,    0 }, /* 1449 Sfx_Unk1449 */
+    {  15, 0x0202,  84,    0 }, /* 1450 Sfx_Unk1450 */
+    {   1, 0x0200,  36,    0 }, /* 1451 Sfx_Unk1451 */
+    {   4, 0x0200,  37,    0 }, /* 1452 Sfx_Unk1452 */
+    {   5, 0x0200,  38,    0 }, /* 1453 Sfx_Unk1453 */
+    {   6, 0x0200,  39,    0 }, /* 1454 Sfx_Unk1454 */
+    {  13, 0x0200,  61,    0 }, /* 1455 Sfx_Unk1455 */
+    {   0, 0x0201,  75,  -70 }, /* 1456 Sfx_Unk1456 */
+    {   1, 0x0201,  76,  -70 }, /* 1457 Sfx_Unk1457 */
+    {  14, 0x0201,  84,  -40 }, /* 1458 Sfx_Unk1458 */
+    {  15, 0x0201,  85,  -40 }, /* 1459 Sfx_Unk1459 */
+    {   2, 0x0200,  50,    0 }, /* 1460 Sfx_Unk1460 */
+    {   1, 0x0200,  74,  -30 }, /* 1461 Sfx_Unk1461 */
+    {   4, 0x0200,  72,  -40 }, /* 1462 Sfx_Unk1462 */
+    {   5, 0x0200,  73,  -30 }, /* 1463 Sfx_Unk1463 */
+    {   8, 0x0201,  56,    0 }, /* 1464 Sfx_Unk1464 */
+    {   6, 0x0200,  52,  -20 }, /* 1465 Sfx_Unk1465 */
+    {  10, 0x0200,  76,    0 }, /* 1466 Sfx_Unk1466 */
+    {  15, 0x0201,  84, -110 }, /* 1467 Sfx_Unk1467 */
+    {   2, 0x0202,  49,    0 }, /* 1468 Sfx_Unk1468 */
+    {   4, 0x0202,  50,    0 }, /* 1469  */
+    {   6, 0x0202,  51,    0 }, /* 1470  */
+    {   0, 0x0200,  36,    0 }, /* 1471 Sfx_Unk1471 */
+    {   1, 0x0200,   5,  -30 }, /* 1472 Sfx_Unk1472 */
+    {   2, 0x0200,  37,    0 }, /* 1473 Sfx_Unk1473 */
+    {   4, 0x0200,  39,    0 }, /* 1474 Sfx_Unk1474 */
+    {   5, 0x0200,  40,    0 }, /* 1475 Sfx_Unk1475 */
+    {   6, 0x0200,  41,  -80 }, /* 1476 Sfx_Unk1476 */
+    {   7, 0x0200,  42,    0 }, /* 1477 Sfx_Unk1477 */
+    {   8, 0x0200,  43,    0 }, /* 1478 Sfx_Unk1478 */
+    {   9, 0x0200,  44,    0 }, /* 1479 Sfx_Unk1479 */
+    {  15, 0x0200,  65,    0 }, /* 1480 Sfx_Unk1480 */
+    {   1, 0x0200,  49,    0 }, /* 1481 Sfx_Unk1481 */
+    {   2, 0x0200,  50,    0 }, /* 1482 Sfx_Unk1482 */
+    {   5, 0x0200,  53,    0 }, /* 1483 Sfx_Unk1483 */
+    {   6, 0x0200,  54,    0 }, /* 1484 Sfx_Unk1484 */
+    {   7, 0x0200,  55,    0 }, /* 1485 Sfx_Unk1485 */
+    {  10, 0x0200,  56,    0 }, /* 1486 Sfx_Unk1486 */
+    {  15, 0x0200,  63,  -80 }, /* 1487 Sfx_Unk1487 */
+    {  11, 0x0200,  59,  -30 }, /* 1488 Sfx_Unk1488 */
+    {   7, 0x0201,  85,  -70 }, /* 1489 Sfx_Unk1489 */
+    {   8, 0x0201,  55,  -20 }, /* 1490 Sfx_Unk1490 */
+    {   9, 0x0201,  56,  -20 }, /* 1491 Sfx_Unk1491 */
+    {   2, 0x0200,  50,    0 }, /* 1492 Sfx_Unk1492 */
+    {   2, 0x0200,  50,  -90 }, /* 1493 Sfx_Unk1493 */
+    {   4, 0x0200,  52,    0 }, /* 1494 Sfx_Unk1494 */
+    {   5, 0x0200,  53,    0 }, /* 1495 Sfx_Unk1495 */
+    {   6, 0x0200,  54,  -40 }, /* 1496 Sfx_Unk1496 */
+    {   7, 0x0200,  72,    0 }, /* 1497 Sfx_Unk1497 */
+    {   9, 0x0200,  56,    0 }, /* 1498 Sfx_Unk1498 */
+    {  10, 0x0200,  57,    0 }, /* 1499 Sfx_Unk1499 */
+    {  12, 0x0200,  59,    0 }, /* 1500 Sfx_Unk1500 */
+    {  13, 0x0200,  58,    0 }, /* 1501 Sfx_Unk1501 */
+    {  11, 0x0200,  60,  -30 }, /* 1502 Sfx_Unk1502 */
+    {   0, 0x0201,  48,  -30 }, /* 1503 Sfx_Unk1503 */
+    {   2, 0x0201,  49,    0 }, /* 1504 Sfx_Unk1504 */
+    {   3, 0x0201,  50,    0 }, /* 1505 Sfx_Unk1505 */
+    {   0, 0x0203,  48,    0 }, /* 1506  */
+    {   1, 0x0203,  49,    0 }, /* 1507  */
+    {   2, 0x0203,  50,    0 }, /* 1508  */
+    {   3, 0x0203,  51,  -30 }, /* 1509  */
+    {   4, 0x0203,  52,    0 }, /* 1510  */
+    {   5, 0x0203,  53,    0 }, /* 1511  */
+    {   6, 0x0203,  35,  -80 }, /* 1512  */
+    {   7, 0x0203,  54,    0 }, /* 1513  */
+    {   8, 0x0203,  55,    0 }, /* 1514  */
+    {   9, 0x0203,  56,    0 }, /* 1515  */
+    {  10, 0x0203,  57,  -30 }, /* 1516  */
+    {  11, 0x0203,  58,    0 }, /* 1517  */
+    {  12, 0x0203,  59,    0 }, /* 1518  */
+    {  13, 0x0203,  60,    0 }, /* 1519  */
+    {  14, 0x0200,  84,    0 }, /* 1520 Sfx_Unk1520 */
+    {   0, 0x0200,  48,    0 }, /* 1521 Sfx_Unk1521 */
+    {  14, 0x0200,  68, -110 }, /* 1522 Sfx_Unk1522 */
+    {   4, 0x0200,  52,    0 }, /* 1523 Sfx_Unk1523 */
+    {   2, 0x0200,  50,    0 }, /* 1524 Sfx_Unk1524 */
+    {   4, 0x0200,  52,  -20 }, /* 1525 Sfx_Unk1525 */
+    {   3, 0x0200,  51,  -40 }, /* 1526 Sfx_Unk1526 */
+    {   5, 0x0200,  53,  -20 }, /* 1527 Sfx_Unk1527 */
+    {   0, 0x0202,  48,    0 }, /* 1528 Sfx_Unk1528 */
+    {  15, 0x0200, 105,  -80 }, /* 1529 Sfx_Unk1529 */
+    {   0, 0x0201,  48,    0 }, /* 1530 Sfx_Unk1530 */
+    {   2, 0x0200,  50,  -70 }, /* 1531 Sfx_Unk1531 */
+    {   6, 0x0200,  54,    0 }, /* 1532 Sfx_Unk1532 */
+    {  14, 0x0200,  55,    0 }, /* 1533 Sfx_Unk1533 */
+    {  15, 0x0200,  73,  -20 }, /* 1534 Sfx_Unk1534 */
+    {   1, 0x0200,  49,    0 }, /* 1535 Sfx_Unk1535 */
+    {   3, 0x0200,  51,  -70 }, /* 1536 Sfx_Unk1536 */
+    {   1, 0x0201,  49,    0 }, /* 1537 Sfx_Unk1537 */
+    {   2, 0x0200,  49,    0 }, /* 1538 Sfx_Unk1538 */
+    {   4, 0x0200,  52,    0 }, /* 1539 Sfx_Unk1539 */
+    {   5, 0x0200,  53,    0 }, /* 1540 Sfx_Unk1540 */
+    {   6, 0x0200,  54,    0 }, /* 1541 Sfx_Unk1541 */
+    {   1, 0x0200,  49,  -30 }, /* 1542 Sfx_Unk1542 */
+    {   2, 0x0200,  35,  -90 }, /* 1543 Sfx_Unk1543 */
+    {   1, 0x0202,  49,    0 }, /* 1544  */
+    {   2, 0x0202,  50,    0 }, /* 1545  */
+    {   3, 0x0202,  51,    0 }, /* 1546  */
+    {   4, 0x0202,  55,    0 }, /* 1547  */
+    {   5, 0x0202,  52,  -30 }, /* 1548  */
+    {   6, 0x0202,  54,  -30 }, /* 1549  */
+    {   7, 0x0202,  53,  -30 }, /* 1550  */
+    {   8, 0x0202,  56,    0 }, /* 1551  */
+    {   2, 0x0200,  49,  -60 }, /* 1552 Sfx_Unk1552 */
+    {   4, 0x0200,  52,  -60 }, /* 1553 Sfx_Unk1553 */
+    {   5, 0x0200,  53,    0 }, /* 1554 Sfx_Unk1554 */
+    {   6, 0x0200,  54,    0 }, /* 1555 Sfx_Unk1555 */
+    {   7, 0x0200,  55,    0 }, /* 1556 Sfx_Unk1556 */
+    {  12, 0x0200,  25,  -90 }, /* 1557 Sfx_Unk1557 */
+    {   1, 0x0200,  56,  -20 }, /* 1558  */
+    {   8, 0x0200,  57,  -20 }, /* 1559 Sfx_Unk1559 */
+    {   9, 0x0200,  58,  -20 }, /* 1560  */
+    {  10, 0x0200,  59,  -20 }, /* 1561  */
+    {  11, 0x0200,  60,  -20 }, /* 1562  */
+    {  13, 0x0200,  61,  -80 }, /* 1563 Sfx_Unk1563 */
+    {  14, 0x0200,  61,  -80 }, /* 1564 Sfx_Unk1564 */
+    {   3, 0x0200,  15,  -60 }, /* 1565 Sfx_Unk1565 */
+    {   0, 0x0200,  48,  -20 }, /* 1566  */
+    {  15, 0x0200,  62,  -20 }, /* 1567 Sfx_Unk1567 */
+    {   0, 0x0201,  48,    0 }, /* 1568 Sfx_Unk1568 */
+    {   1, 0x0201,  49,    0 }, /* 1569 Sfx_Unk1569 */
+    {   2, 0x0201,  50,    0 }, /* 1570 Sfx_Unk1570 */
+    {   3, 0x0201,  51,    0 }, /* 1571 Sfx_Unk1571 */
+    {   4, 0x0201,  52,    0 }, /* 1572 Sfx_Unk1572 */
+    {   5, 0x0201,  53,    0 }, /* 1573 Sfx_Unk1573 */
+    {  13, 0x0200,  67,    0 }, /* 1574 Sfx_Unk1574 */
+    {   2, 0x0200,  50,    0 }, /* 1575 Sfx_Unk1575 */
+    {  15, 0x0200,  84,    0 }, /* 1576 Sfx_Unk1576 */
+    {   1, 0x0200,  49,    0 }, /* 1577 Sfx_Unk1577 */
+    {   0, 0x0202,  35,  -20 }, /* 1578 Sfx_Unk1578 */
+    {   1, 0x0202,  48,  -30 }, /* 1579 Sfx_Unk1579 */
+    {   2, 0x0202,  49,  -30 }, /* 1580 Sfx_Unk1580 */
+    {   3, 0x0200,  51,  -20 }, /* 1581 Sfx_Unk1581 */
+    {   4, 0x0200,  52,  -20 }, /* 1582 Sfx_Unk1582 */
+    {   3, 0x0202,  50,    0 }, /* 1583 Sfx_Unk1583 */
+    {   4, 0x0202,  51,  -30 }, /* 1584 Sfx_Unk1584 */
+    {   5, 0x0202,  52,    0 }, /* 1585 Sfx_Unk1585 */
+    {   2, 0x0200,  50,    0 }, /* 1586 Sfx_Unk1586 */
+    {   4, 0x0200,  52,    0 }, /* 1587 Sfx_Unk1587 */
+    {   8, 0x0200,  56,    0 }, /* 1588 Sfx_Unk1588 */
+    {   9, 0x0200,  57,    0 }, /* 1589 Sfx_Unk1589 */
+    {   0, 0x0200,  48,    0 }, /* 1590 Sfx_Unk1590 */
+    {   5, 0x0200,  53,    0 }, /* 1591 Sfx_Unk1591 */
+    {   6, 0x0200,  54,    0 }, /* 1592 Sfx_Unk1592 */
+    {   7, 0x0200,  55,    0 }, /* 1593 Sfx_Unk1593 */
+    {   1, 0x0200,  49,    0 }, /* 1594 Sfx_Unk1594 */
+    {   2, 0x0200,  50,    0 }, /* 1595 Sfx_Unk1595 */
+    {   0, 0x0200,  48,  -60 }, /* 1596 Sfx_Unk1596 */
+    {   1, 0x0200,  49,  -20 }, /* 1597 Sfx_Unk1597 */
+    {   3, 0x0200,  51,  -10 }, /* 1598 Sfx_Unk1598 */
+    {   2, 0x0200,  50,    0 }, /* 1599 Sfx_Unk1599 */
+    {   4, 0x0200,  15,  -30 }, /* 1600 Sfx_Unk1600 */
+    {   6, 0x0200,  54,  -20 }, /* 1601 Sfx_Unk1601 */
+    {   7, 0x0200,  55,  -20 }, /* 1602 Sfx_Unk1602 */
+    {   8, 0x0200,  56,    0 }, /* 1603  */
+    {  12, 0x0200,  82,  -40 }, /* 1604 Sfx_Unk1604 */
+    {  13, 0x0200,  83,  -40 }, /* 1605 Sfx_Unk1605 */
+    {   1, 0x0200,  35,  -50 }, /* 1606 Sfx_Unk1606 */
+    {   2, 0x0200,  95,  -50 }, /* 1607 Sfx_Unk1607 */
+    {   5, 0x0200, 105,  -50 }, /* 1608 Sfx_Unk1608 */
+    {  14, 0x0200,  84,  -20 }, /* 1609 Sfx_Unk1609 */
+    {  15, 0x0200,  85,  -20 }, /* 1610 Sfx_Unk1610 */
+    {   5, 0x0200,  53,    0 }, /* 1611 Sfx_Unk1611 */
+    {   0, 0x0200,  48,    0 }, /* 1612 Sfx_Unk1612 */
+    {   1, 0x0200,  49,    0 }, /* 1613 Sfx_Unk1613 */
+    {  13, 0x0201,  83,    0 }, /* 1614 Sfx_Unk1614 */
+    {   1, 0x0200,  49,  -30 }, /* 1615 Sfx_Unk1615 */
+    {   2, 0x0200,  50,  -80 }, /* 1616 Sfx_Unk1616 */
+    {   4, 0x0200,  52,  -60 }, /* 1617 Sfx_Unk1617 */
+    {   5, 0x0200,  53,    0 }, /* 1618 Sfx_Unk1618 */
+    {   6, 0x0200,  54,    0 }, /* 1619 Sfx_Unk1619 */
+    {   7, 0x0200,  55,    0 }, /* 1620 Sfx_Unk1620 */
+    {   8, 0x0200,  56,    0 }, /* 1621 Sfx_Unk1621 */
+    {   0, 0x0200,  48,    0 }, /* 1622 Sfx_Unk1622 */
+    {   3, 0x0200,  51,    0 }, /* 1623 Sfx_Unk1623 */
+    {   9, 0x0200,  57,    0 }, /* 1624 Sfx_Unk1624 */
+    {  10, 0x0200,  58,    0 }, /* 1625 Sfx_Unk1625 */
+    {  11, 0x0200,  59,    0 }, /* 1626 Sfx_Unk1626 */
+    {  12, 0x0200,  60,    0 }, /* 1627 Sfx_Unk1627 */
+    {  13, 0x0200,  61,    0 }, /* 1628 Sfx_Unk1628 */
+    {  14, 0x0200,  62,    0 }, /* 1629 Sfx_Unk1629 */
+    {   0, 0x0201,  48,    0 }, /* 1630 Sfx_Unk1630 */
+    {   1, 0x0201,  49,    0 }, /* 1631 Sfx_Unk1631 */
+    {   2, 0x0201,  50,    0 }, /* 1632 Sfx_Unk1632 */
+    {   3, 0x0201,  51,    0 }, /* 1633 Sfx_Unk1633 */
+    {   4, 0x0201,  52,    0 }, /* 1634 Sfx_Unk1634 */
+    {   5, 0x0201,  53,  -60 }, /* 1635 Sfx_Unk1635 */
+    {   6, 0x0201,  54,  -50 }, /* 1636 Sfx_Unk1636 */
+    {   7, 0x0201,  55,  -20 }, /* 1637 Sfx_Unk1637 */
+    {  15, 0x0200,  63,    0 }, /* 1638 Sfx_Unk1638 */
+    {   2, 0x0200,  50,  -50 }, /* 1639 Sfx_Unk1639 */
+    {  14, 0x0200,  72,    0 }, /* 1640 Sfx_Unk1640 */
+    {   0, 0x0200,  48,    0 }, /* 1641  */
+    {   2, 0x0200,  50,  -30 }, /* 1642 Sfx_Unk1642 */
+    {   4, 0x0200,  52,    0 }, /* 1643 Sfx_Unk1643 */
+    {   5, 0x0200,  53,    0 }, /* 1644 Sfx_Unk1644 */
+    {   6, 0x0200,  54,    0 }, /* 1645 Sfx_Unk1645 */
+    {   7, 0x0200,  55,    0 }, /* 1646 Sfx_Unk1646 */
+    {   0, 0x0201,  48,  -30 }, /* 1647 Sfx_Unk1647 */
+    {   1, 0x0201,  49,    0 }, /* 1648 Sfx_Unk1648 */
+    {   2, 0x0201,  50,    0 }, /* 1649 Sfx_Unk1649 */
+    {   3, 0x0201,  51,    0 }, /* 1650 Sfx_Unk1650 */
+    {   4, 0x0201,  52,    0 }, /* 1651 Sfx_Unk1651 */
+    {   5, 0x0201,  53,    0 }, /* 1652 Sfx_Unk1652 */
+    {   6, 0x0201,  54,  -30 }, /* 1653 Sfx_Unk1653 */
+    {   7, 0x0201,  55,    0 }, /* 1654 Sfx_Unk1654 */
+    {   9, 0x0201,  57,    0 }, /* 1655 Sfx_Unk1655 */
+    {  10, 0x0201,  58,    0 }, /* 1656 Sfx_Unk1656 */
+    {  11, 0x0201,  59,    0 }, /* 1657 Sfx_Unk1657 */
+    {   8, 0x0200,  61,    0 }, /* 1658 Sfx_Unk1658 */
+    {   1, 0x0200,  49,    0 }, /* 1659  */
+    {   3, 0x0200,  51,    0 }, /* 1660 Sfx_Unk1660 */
+    {  14, 0x0200,  72,    0 }, /* 1661 Sfx_Unk1661 */
+    {   2, 0x0200,  50,  -20 }, /* 1662 Sfx_Unk1662 */
+    {   6, 0x0200,  54,    0 }, /* 1663 Sfx_Unk1663 */
+    {   1, 0x0200,  49,    0 }, /* 1664 Sfx_Unk1664 */
+    {  14, 0x0200,  73,    0 }, /* 1665 Sfx_Unk1665 */
+    {  12, 0x0201,  60,    0 }, /* 1666 Sfx_Unk1666 */
+    {  13, 0x0201,  61,    0 }, /* 1667 Sfx_Unk1667 */
+    {  14, 0x0201,  62,    0 }, /* 1668 Sfx_Unk1668 */
+    {  15, 0x0200,  75,    0 }, /* 1669 Sfx_Unk1669 */
+    {   1, 0x0200,  49,    0 }, /* 1670 Sfx_Unk1670 */
+    {   2, 0x0200,  50,    0 }, /* 1671 Sfx_Unk1671 */
+    {   3, 0x0200,  51,    0 }, /* 1672 Sfx_Unk1672 */
+    {   5, 0x0200,  53,    0 }, /* 1673 Sfx_Unk1673 */
+    {   6, 0x0200,  54,    0 }, /* 1674 Sfx_Unk1674 */
+    {   7, 0x0200,  55,    0 }, /* 1675 Sfx_Unk1675 */
+    {   8, 0x0200,  56,  -20 }, /* 1676  */
+    {   9, 0x0200,  57,    0 }, /* 1677  */
+    {  10, 0x0200,  58,  -60 }, /* 1678  */
+    {  11, 0x0200,  59,  -60 }, /* 1679  */
+    {  12, 0x0200,  60,  -10 }, /* 1680  */
+    {  13, 0x0200,  61,  -10 }, /* 1681  */
+    {  14, 0x0200,  62,  -20 }, /* 1682  */
+    {  15, 0x0200,  63,  -20 }, /* 1683  */
+    {   0, 0x0201,  48,  -30 }, /* 1684  */
+    {   1, 0x0201,  49,  -30 }, /* 1685  */
+    {   2, 0x0201,  50,  -30 }, /* 1686  */
+    {   3, 0x0201,  51,  -30 }, /* 1687  */
+    {   4, 0x0201,  52,  -50 }, /* 1688 Sfx_Unk1688 */
+    {   5, 0x0201,  52,  -50 }, /* 1689 Sfx_Unk1689 */
+    {   6, 0x0201,  53,  -50 }, /* 1690 Sfx_Unk1690 */
+    {   7, 0x0201,  53,  -50 }, /* 1691  */
+    {   0, 0x0202,  48,  -80 }, /* 1692 Sfx_Unk1692 */
+    {   1, 0x0202,  49,  -60 }, /* 1693  */
+    {   2, 0x0202,  50,  -60 }, /* 1694 Sfx_Unk1694 */
+    {   3, 0x0202,  51,  -60 }, /* 1695 Sfx_Unk1695 */
+    {   4, 0x0202,  52,  -60 }, /* 1696  */
+    {   5, 0x0202,  53,  -60 }, /* 1697  */
+    {   6, 0x0202,  54,  -60 }, /* 1698  */
+    {   8, 0x0201,  54,  -30 }, /* 1699 Sfx_Unk1699 */
+};
+
+/* PitchTbl[12][128] VERBATIM — silent-hill-decomp/src/bodyprog/libsd/
+ * smf_tables.h:31-44: the Note2Pitch law's own table (smf_io.c:29-
+ * 57: row = (final_note - sample_note) % 12, col = the cent offset).
+ * SdUtKeyOnV's key-on writes s_attr.pitch = Note2Pitch(note, fine,
+ * VagAtr.center, VagAtr.shift) — smf_snd.c:1512.  */
+static const unsigned short SH1_PITCH_TBL[12][128] = {
+    {0x1000, 0x1001, 0x1003, 0x1005, 0x1007, 0x1009, 0x100B, 0x100C, 0x100E, 0x1010, 0x1012, 0x1014, 0x1016, 0x1018, 0x1019, 0x101B, 0x101D, 0x101F, 0x1021, 0x1023, 0x1025, 0x1027, 0x1028, 0x102A, 0x102C, 0x102E, 0x1030, 0x1032, 0x1034, 0x1035, 0x1037, 0x1039, 0x103B, 0x103D, 0x103F, 0x1041, 0x1043, 0x1044, 0x1046, 0x1048, 0x104A, 0x104C, 0x104E, 0x1050, 0x1052, 0x1054, 0x1055, 0x1057, 0x1059, 0x105B, 0x105D, 0x105F, 0x1061, 0x1063, 0x1065, 0x1066, 0x1068, 0x106A, 0x106C, 0x106E, 0x1070, 0x1072, 0x1074, 0x1076, 0x1078, 0x1079, 0x107B, 0x107D, 0x107F, 0x1081, 0x1083, 0x1085, 0x1087, 0x1089, 0x108B, 0x108D, 0x108E, 0x1090, 0x1092, 0x1094, 0x1096, 0x1098, 0x109A, 0x109C, 0x109E, 0x10A0, 0x10A2, 0x10A4, 0x10A5, 0x10A7, 0x10A9, 0x10AB, 0x10AD, 0x10AF, 0x10B1, 0x10B3, 0x10B5, 0x10B7, 0x10B9, 0x10BB, 0x10BD, 0x10BF, 0x10C0, 0x10C2, 0x10C4, 0x10C6, 0x10C8, 0x10CA, 0x10CC, 0x10CE, 0x10D0, 0x10D2, 0x10D4, 0x10D6, 0x10D8, 0x10DA, 0x10DC, 0x10DE, 0x10E0, 0x10E1, 0x10E3, 0x10E5, 0x10E7, 0x10E9, 0x10EB, 0x10ED, 0x10EF, 0x10F1},
+    {0x10F3, 0x10F5, 0x10F7, 0x10F9, 0x10FB, 0x10FD, 0x10FF, 0x1101, 0x1103, 0x1105, 0x1107, 0x1109, 0x110B, 0x110D, 0x110F, 0x1111, 0x1113, 0x1114, 0x1116, 0x1118, 0x111A, 0x111C, 0x111E, 0x1120, 0x1122, 0x1124, 0x1126, 0x1128, 0x112A, 0x112C, 0x112E, 0x1130, 0x1132, 0x1134, 0x1136, 0x1138, 0x113A, 0x113C, 0x113E, 0x1140, 0x1142, 0x1144, 0x1146, 0x1148, 0x114A, 0x114C, 0x114E, 0x1150, 0x1152, 0x1154, 0x1156, 0x1158, 0x115A, 0x115C, 0x115E, 0x1160, 0x1162, 0x1164, 0x1166, 0x1168, 0x116A, 0x116C, 0x116E, 0x1170, 0x1172, 0x1174, 0x1176, 0x1178, 0x117A, 0x117C, 0x117E, 0x1180, 0x1182, 0x1184, 0x1186, 0x1188, 0x118A, 0x118D, 0x118F, 0x1191, 0x1193, 0x1195, 0x1197, 0x1199, 0x119B, 0x119D, 0x119F, 0x11A1, 0x11A3, 0x11A5, 0x11A7, 0x11A9, 0x11AB, 0x11AD, 0x11AF, 0x11B1, 0x11B3, 0x11B5, 0x11B7, 0x11B9, 0x11BB, 0x11BD, 0x11BF, 0x11C2, 0x11C4, 0x11C6, 0x11C8, 0x11CA, 0x11CC, 0x11CE, 0x11D0, 0x11D2, 0x11D4, 0x11D6, 0x11D8, 0x11DA, 0x11DC, 0x11DE, 0x11E0, 0x11E2, 0x11E5, 0x11E7, 0x11E9, 0x11EB, 0x11ED, 0x11EF, 0x11F1, 0x11F3},
+    {0x11F5, 0x11F7, 0x11F9, 0x11FB, 0x11FD, 0x11FF, 0x1202, 0x1204, 0x1206, 0x1208, 0x120A, 0x120C, 0x120E, 0x1210, 0x1212, 0x1214, 0x1216, 0x1219, 0x121B, 0x121D, 0x121F, 0x1221, 0x1223, 0x1225, 0x1227, 0x1229, 0x122B, 0x122D, 0x1230, 0x1232, 0x1234, 0x1236, 0x1238, 0x123A, 0x123C, 0x123E, 0x1240, 0x1243, 0x1245, 0x1247, 0x1249, 0x124B, 0x124D, 0x124F, 0x1251, 0x1253, 0x1256, 0x1258, 0x125A, 0x125C, 0x125E, 0x1260, 0x1262, 0x1264, 0x1267, 0x1269, 0x126B, 0x126D, 0x126F, 0x1271, 0x1273, 0x1275, 0x1278, 0x127A, 0x127C, 0x127E, 0x1280, 0x1282, 0x1284, 0x1287, 0x1289, 0x128B, 0x128D, 0x128F, 0x1291, 0x1293, 0x1296, 0x1298, 0x129A, 0x129C, 0x129E, 0x12A0, 0x12A2, 0x12A5, 0x12A7, 0x12A9, 0x12AB, 0x12AD, 0x12AF, 0x12B2, 0x12B4, 0x12B6, 0x12B8, 0x12BA, 0x12BC, 0x12BE, 0x12C1, 0x12C3, 0x12C5, 0x12C7, 0x12C9, 0x12CC, 0x12CE, 0x12D0, 0x12D2, 0x12D4, 0x12D6, 0x12D9, 0x12DB, 0x12DD, 0x12DF, 0x12E1, 0x12E3, 0x12E6, 0x12E8, 0x12EA, 0x12EC, 0x12EE, 0x12F1, 0x12F3, 0x12F5, 0x12F7, 0x12F9, 0x12FC, 0x12FE, 0x1300, 0x1302, 0x1304},
+    {0x1306, 0x1309, 0x130B, 0x130D, 0x130F, 0x1311, 0x1314, 0x1316, 0x1318, 0x131A, 0x131D, 0x131F, 0x1321, 0x1323, 0x1325, 0x1328, 0x132A, 0x132C, 0x132E, 0x1330, 0x1333, 0x1335, 0x1337, 0x1339, 0x133C, 0x133E, 0x1340, 0x1342, 0x1344, 0x1347, 0x1349, 0x134B, 0x134D, 0x1350, 0x1352, 0x1354, 0x1356, 0x1359, 0x135B, 0x135D, 0x135F, 0x1361, 0x1364, 0x1366, 0x1368, 0x136A, 0x136D, 0x136F, 0x1371, 0x1373, 0x1376, 0x1378, 0x137A, 0x137C, 0x137F, 0x1381, 0x1383, 0x1385, 0x1388, 0x138A, 0x138C, 0x138E, 0x1391, 0x1393, 0x1395, 0x1397, 0x139A, 0x139C, 0x139E, 0x13A1, 0x13A3, 0x13A5, 0x13A7, 0x13AA, 0x13AC, 0x13AE, 0x13B0, 0x13B3, 0x13B5, 0x13B7, 0x13BA, 0x13BC, 0x13BE, 0x13C0, 0x13C3, 0x13C5, 0x13C7, 0x13CA, 0x13CC, 0x13CE, 0x13D0, 0x13D3, 0x13D5, 0x13D7, 0x13DA, 0x13DC, 0x13DE, 0x13E0, 0x13E3, 0x13E5, 0x13E7, 0x13EA, 0x13EC, 0x13EE, 0x13F1, 0x13F3, 0x13F5, 0x13F7, 0x13FA, 0x13FC, 0x13FE, 0x1401, 0x1403, 0x1405, 0x1408, 0x140A, 0x140C, 0x140F, 0x1411, 0x1413, 0x1416, 0x1418, 0x141A, 0x141D, 0x141F, 0x1421, 0x1423, 0x1426},
+    {0x1428, 0x142A, 0x142D, 0x142F, 0x1431, 0x1434, 0x1436, 0x1438, 0x143B, 0x143D, 0x143F, 0x1442, 0x1444, 0x1447, 0x1449, 0x144B, 0x144E, 0x1450, 0x1452, 0x1455, 0x1457, 0x1459, 0x145C, 0x145E, 0x1460, 0x1463, 0x1465, 0x1467, 0x146A, 0x146C, 0x146E, 0x1471, 0x1473, 0x1476, 0x1478, 0x147A, 0x147D, 0x147F, 0x1481, 0x1484, 0x1486, 0x1489, 0x148B, 0x148D, 0x1490, 0x1492, 0x1494, 0x1497, 0x1499, 0x149C, 0x149E, 0x14A0, 0x14A3, 0x14A5, 0x14A7, 0x14AA, 0x14AC, 0x14AF, 0x14B1, 0x14B3, 0x14B6, 0x14B8, 0x14BB, 0x14BD, 0x14BF, 0x14C2, 0x14C4, 0x14C7, 0x14C9, 0x14CB, 0x14CE, 0x14D0, 0x14D3, 0x14D5, 0x14D7, 0x14DA, 0x14DC, 0x14DF, 0x14E1, 0x14E3, 0x14E6, 0x14E8, 0x14EB, 0x14ED, 0x14F0, 0x14F2, 0x14F4, 0x14F7, 0x14F9, 0x14FC, 0x14FE, 0x1500, 0x1503, 0x1505, 0x1508, 0x150A, 0x150D, 0x150F, 0x1511, 0x1514, 0x1516, 0x1519, 0x151B, 0x151E, 0x1520, 0x1523, 0x1525, 0x1527, 0x152A, 0x152C, 0x152F, 0x1531, 0x1534, 0x1536, 0x1539, 0x153B, 0x153D, 0x1540, 0x1542, 0x1545, 0x1547, 0x154A, 0x154C, 0x154F, 0x1551, 0x1554, 0x1556, 0x1559},
+    {0x155B, 0x155D, 0x1560, 0x1562, 0x1565, 0x1567, 0x156A, 0x156C, 0x156F, 0x1571, 0x1574, 0x1576, 0x1579, 0x157B, 0x157E, 0x1580, 0x1583, 0x1585, 0x1588, 0x158A, 0x158D, 0x158F, 0x1592, 0x1594, 0x1597, 0x1599, 0x159C, 0x159E, 0x15A1, 0x15A3, 0x15A6, 0x15A8, 0x15AB, 0x15AD, 0x15B0, 0x15B2, 0x15B5, 0x15B7, 0x15BA, 0x15BC, 0x15BF, 0x15C1, 0x15C4, 0x15C6, 0x15C9, 0x15CB, 0x15CE, 0x15D0, 0x15D3, 0x15D5, 0x15D8, 0x15DA, 0x15DD, 0x15DF, 0x15E2, 0x15E4, 0x15E7, 0x15E9, 0x15EC, 0x15EF, 0x15F1, 0x15F4, 0x15F6, 0x15F9, 0x15FB, 0x15FE, 0x1600, 0x1603, 0x1605, 0x1608, 0x160A, 0x160D, 0x1610, 0x1612, 0x1615, 0x1617, 0x161A, 0x161C, 0x161F, 0x1621, 0x1624, 0x1627, 0x1629, 0x162C, 0x162E, 0x1631, 0x1633, 0x1636, 0x1638, 0x163B, 0x163E, 0x1640, 0x1643, 0x1645, 0x1648, 0x164A, 0x164D, 0x1650, 0x1652, 0x1655, 0x1657, 0x165A, 0x165D, 0x165F, 0x1662, 0x1664, 0x1667, 0x1669, 0x166C, 0x166F, 0x1671, 0x1674, 0x1676, 0x1679, 0x167C, 0x167E, 0x1681, 0x1683, 0x1686, 0x1689, 0x168B, 0x168E, 0x1690, 0x1693, 0x1696, 0x1698, 0x169B, 0x169E},
+    {0x16A0, 0x16A3, 0x16A5, 0x16A8, 0x16AB, 0x16AD, 0x16B0, 0x16B2, 0x16B5, 0x16B8, 0x16BA, 0x16BD, 0x16C0, 0x16C2, 0x16C5, 0x16C7, 0x16CA, 0x16CD, 0x16CF, 0x16D2, 0x16D5, 0x16D7, 0x16DA, 0x16DD, 0x16DF, 0x16E2, 0x16E4, 0x16E7, 0x16EA, 0x16EC, 0x16EF, 0x16F2, 0x16F4, 0x16F7, 0x16FA, 0x16FC, 0x16FF, 0x1702, 0x1704, 0x1707, 0x170A, 0x170C, 0x170F, 0x1712, 0x1714, 0x1717, 0x171A, 0x171C, 0x171F, 0x1722, 0x1724, 0x1727, 0x172A, 0x172C, 0x172F, 0x1732, 0x1734, 0x1737, 0x173A, 0x173C, 0x173F, 0x1742, 0x1744, 0x1747, 0x174A, 0x174D, 0x174F, 0x1752, 0x1755, 0x1757, 0x175A, 0x175D, 0x175F, 0x1762, 0x1765, 0x1768, 0x176A, 0x176D, 0x1770, 0x1772, 0x1775, 0x1778, 0x177A, 0x177D, 0x1780, 0x1783, 0x1785, 0x1788, 0x178B, 0x178E, 0x1790, 0x1793, 0x1796, 0x1798, 0x179B, 0x179E, 0x17A1, 0x17A3, 0x17A6, 0x17A9, 0x17AC, 0x17AE, 0x17B1, 0x17B4, 0x17B6, 0x17B9, 0x17BC, 0x17BF, 0x17C1, 0x17C4, 0x17C7, 0x17CA, 0x17CC, 0x17CF, 0x17D2, 0x17D5, 0x17D7, 0x17DA, 0x17DD, 0x17E0, 0x17E2, 0x17E5, 0x17E8, 0x17EB, 0x17ED, 0x17F0, 0x17F3, 0x17F6},
+    {0x17F9, 0x17FB, 0x17FE, 0x1801, 0x1804, 0x1806, 0x1809, 0x180C, 0x180F, 0x1812, 0x1814, 0x1817, 0x181A, 0x181D, 0x181F, 0x1822, 0x1825, 0x1828, 0x182B, 0x182D, 0x1830, 0x1833, 0x1836, 0x1839, 0x183B, 0x183E, 0x1841, 0x1844, 0x1847, 0x1849, 0x184C, 0x184F, 0x1852, 0x1855, 0x1857, 0x185A, 0x185D, 0x1860, 0x1863, 0x1866, 0x1868, 0x186B, 0x186E, 0x1871, 0x1874, 0x1876, 0x1879, 0x187C, 0x187F, 0x1882, 0x1885, 0x1887, 0x188A, 0x188D, 0x1890, 0x1893, 0x1896, 0x1898, 0x189B, 0x189E, 0x18A1, 0x18A4, 0x18A7, 0x18AA, 0x18AC, 0x18AF, 0x18B2, 0x18B5, 0x18B8, 0x18BB, 0x18BE, 0x18C0, 0x18C3, 0x18C6, 0x18C9, 0x18CC, 0x18CF, 0x18D2, 0x18D4, 0x18D7, 0x18DA, 0x18DD, 0x18E0, 0x18E3, 0x18E6, 0x18E9, 0x18EB, 0x18EE, 0x18F1, 0x18F4, 0x18F7, 0x18FA, 0x18FD, 0x1900, 0x1902, 0x1905, 0x1908, 0x190B, 0x190E, 0x1911, 0x1914, 0x1917, 0x191A, 0x191D, 0x191F, 0x1922, 0x1925, 0x1928, 0x192B, 0x192E, 0x1931, 0x1934, 0x1937, 0x193A, 0x193D, 0x193F, 0x1942, 0x1945, 0x1948, 0x194B, 0x194E, 0x1951, 0x1954, 0x1957, 0x195A, 0x195D, 0x1960, 0x1963},
+    {0x1965, 0x1968, 0x196B, 0x196E, 0x1971, 0x1974, 0x1977, 0x197A, 0x197D, 0x1980, 0x1983, 0x1986, 0x1989, 0x198C, 0x198F, 0x1992, 0x1995, 0x1998, 0x199B, 0x199D, 0x19A0, 0x19A3, 0x19A6, 0x19A9, 0x19AC, 0x19AF, 0x19B2, 0x19B5, 0x19B8, 0x19BB, 0x19BE, 0x19C1, 0x19C4, 0x19C7, 0x19CA, 0x19CD, 0x19D0, 0x19D3, 0x19D6, 0x19D9, 0x19DC, 0x19DF, 0x19E2, 0x19E5, 0x19E8, 0x19EB, 0x19EE, 0x19F1, 0x19F4, 0x19F7, 0x19FA, 0x19FD, 0x1A00, 0x1A03, 0x1A06, 0x1A09, 0x1A0C, 0x1A0F, 0x1A12, 0x1A15, 0x1A18, 0x1A1B, 0x1A1E, 0x1A21, 0x1A24, 0x1A27, 0x1A2A, 0x1A2D, 0x1A30, 0x1A33, 0x1A36, 0x1A39, 0x1A3C, 0x1A3F, 0x1A42, 0x1A45, 0x1A48, 0x1A4B, 0x1A4E, 0x1A51, 0x1A55, 0x1A58, 0x1A5B, 0x1A5E, 0x1A61, 0x1A64, 0x1A67, 0x1A6A, 0x1A6D, 0x1A70, 0x1A73, 0x1A76, 0x1A79, 0x1A7C, 0x1A7F, 0x1A82, 0x1A85, 0x1A88, 0x1A8B, 0x1A8F, 0x1A92, 0x1A95, 0x1A98, 0x1A9B, 0x1A9E, 0x1AA1, 0x1AA4, 0x1AA7, 0x1AAA, 0x1AAD, 0x1AB0, 0x1AB3, 0x1AB7, 0x1ABA, 0x1ABD, 0x1AC0, 0x1AC3, 0x1AC6, 0x1AC9, 0x1ACC, 0x1ACF, 0x1AD2, 0x1AD5, 0x1AD9, 0x1ADC, 0x1ADF, 0x1AE2, 0x1AE5},
+    {0x1AE8, 0x1AEB, 0x1AEE, 0x1AF1, 0x1AF5, 0x1AF8, 0x1AFB, 0x1AFE, 0x1B01, 0x1B04, 0x1B07, 0x1B0A, 0x1B0E, 0x1B11, 0x1B14, 0x1B17, 0x1B1A, 0x1B1D, 0x1B20, 0x1B23, 0x1B27, 0x1B2A, 0x1B2D, 0x1B30, 0x1B33, 0x1B36, 0x1B39, 0x1B3D, 0x1B40, 0x1B43, 0x1B46, 0x1B49, 0x1B4C, 0x1B4F, 0x1B53, 0x1B56, 0x1B59, 0x1B5C, 0x1B5F, 0x1B62, 0x1B66, 0x1B69, 0x1B6C, 0x1B6F, 0x1B72, 0x1B75, 0x1B79, 0x1B7C, 0x1B7F, 0x1B82, 0x1B85, 0x1B89, 0x1B8C, 0x1B8F, 0x1B92, 0x1B95, 0x1B98, 0x1B9C, 0x1B9F, 0x1BA2, 0x1BA5, 0x1BA8, 0x1BAC, 0x1BAF, 0x1BB2, 0x1BB5, 0x1BB8, 0x1BBC, 0x1BBF, 0x1BC2, 0x1BC5, 0x1BC8, 0x1BCC, 0x1BCF, 0x1BD2, 0x1BD5, 0x1BD8, 0x1BDC, 0x1BDF, 0x1BE2, 0x1BE5, 0x1BE9, 0x1BEC, 0x1BEF, 0x1BF2, 0x1BF5, 0x1BF9, 0x1BFC, 0x1BFF, 0x1C02, 0x1C06, 0x1C09, 0x1C0C, 0x1C0F, 0x1C13, 0x1C16, 0x1C19, 0x1C1C, 0x1C20, 0x1C23, 0x1C26, 0x1C29, 0x1C2D, 0x1C30, 0x1C33, 0x1C36, 0x1C3A, 0x1C3D, 0x1C40, 0x1C43, 0x1C47, 0x1C4A, 0x1C4D, 0x1C51, 0x1C54, 0x1C57, 0x1C5A, 0x1C5E, 0x1C61, 0x1C64, 0x1C67, 0x1C6B, 0x1C6E, 0x1C71, 0x1C75, 0x1C78, 0x1C7B, 0x1C7E},
+    {0x1C82, 0x1C85, 0x1C88, 0x1C8C, 0x1C8F, 0x1C92, 0x1C96, 0x1C99, 0x1C9C, 0x1C9F, 0x1CA3, 0x1CA6, 0x1CA9, 0x1CAD, 0x1CB0, 0x1CB3, 0x1CB7, 0x1CBA, 0x1CBD, 0x1CC1, 0x1CC4, 0x1CC7, 0x1CCB, 0x1CCE, 0x1CD1, 0x1CD5, 0x1CD8, 0x1CDB, 0x1CDF, 0x1CE2, 0x1CE5, 0x1CE9, 0x1CEC, 0x1CEF, 0x1CF3, 0x1CF6, 0x1CF9, 0x1CFD, 0x1D00, 0x1D03, 0x1D07, 0x1D0A, 0x1D0D, 0x1D11, 0x1D14, 0x1D17, 0x1D1B, 0x1D1E, 0x1D22, 0x1D25, 0x1D28, 0x1D2C, 0x1D2F, 0x1D32, 0x1D36, 0x1D39, 0x1D3D, 0x1D40, 0x1D43, 0x1D47, 0x1D4A, 0x1D4D, 0x1D51, 0x1D54, 0x1D58, 0x1D5B, 0x1D5E, 0x1D62, 0x1D65, 0x1D69, 0x1D6C, 0x1D6F, 0x1D73, 0x1D76, 0x1D7A, 0x1D7D, 0x1D80, 0x1D84, 0x1D87, 0x1D8B, 0x1D8E, 0x1D91, 0x1D95, 0x1D98, 0x1D9C, 0x1D9F, 0x1DA3, 0x1DA6, 0x1DA9, 0x1DAD, 0x1DB0, 0x1DB4, 0x1DB7, 0x1DBB, 0x1DBE, 0x1DC1, 0x1DC5, 0x1DC8, 0x1DCC, 0x1DCF, 0x1DD3, 0x1DD6, 0x1DDA, 0x1DDD, 0x1DE0, 0x1DE4, 0x1DE7, 0x1DEB, 0x1DEE, 0x1DF2, 0x1DF5, 0x1DF9, 0x1DFC, 0x1E00, 0x1E03, 0x1E06, 0x1E0A, 0x1E0D, 0x1E11, 0x1E14, 0x1E18, 0x1E1B, 0x1E1F, 0x1E22, 0x1E26, 0x1E29, 0x1E2D, 0x1E30},
+    {0x1E34, 0x1E37, 0x1E3B, 0x1E3E, 0x1E42, 0x1E45, 0x1E49, 0x1E4C, 0x1E50, 0x1E53, 0x1E57, 0x1E5A, 0x1E5E, 0x1E61, 0x1E65, 0x1E68, 0x1E6C, 0x1E6F, 0x1E73, 0x1E76, 0x1E7A, 0x1E7D, 0x1E81, 0x1E84, 0x1E88, 0x1E8B, 0x1E8F, 0x1E93, 0x1E96, 0x1E9A, 0x1E9D, 0x1EA1, 0x1EA4, 0x1EA8, 0x1EAB, 0x1EAF, 0x1EB2, 0x1EB6, 0x1EB9, 0x1EBD, 0x1EC1, 0x1EC4, 0x1EC8, 0x1ECB, 0x1ECF, 0x1ED2, 0x1ED6, 0x1ED9, 0x1EDD, 0x1EE1, 0x1EE4, 0x1EE8, 0x1EEB, 0x1EEF, 0x1EF2, 0x1EF6, 0x1EFA, 0x1EFD, 0x1F01, 0x1F04, 0x1F08, 0x1F0C, 0x1F0F, 0x1F13, 0x1F16, 0x1F1A, 0x1F1D, 0x1F21, 0x1F25, 0x1F28, 0x1F2C, 0x1F2F, 0x1F33, 0x1F37, 0x1F3A, 0x1F3E, 0x1F42, 0x1F45, 0x1F49, 0x1F4C, 0x1F50, 0x1F54, 0x1F57, 0x1F5B, 0x1F5E, 0x1F62, 0x1F66, 0x1F69, 0x1F6D, 0x1F71, 0x1F74, 0x1F78, 0x1F7B, 0x1F7F, 0x1F83, 0x1F86, 0x1F8A, 0x1F8E, 0x1F91, 0x1F95, 0x1F99, 0x1F9C, 0x1FA0, 0x1FA4, 0x1FA7, 0x1FAB, 0x1FAF, 0x1FB2, 0x1FB6, 0x1FBA, 0x1FBD, 0x1FC1, 0x1FC5, 0x1FC8, 0x1FCC, 0x1FD0, 0x1FD3, 0x1FD7, 0x1FDB, 0x1FDE, 0x1FE2, 0x1FE6, 0x1FE9, 0x1FED, 0x1FF1, 0x1FF4, 0x1FF8, 0x1FFC}
+};
+
+/* ---- the engine's boot slot-0 bank (BASE.VAB) ---- */
+/* g_baseVabAudiosTaskId = { 160, 162, 0 } (game_main.c:36-41): task 160
+ * = 1ST/BASE.VAB into the type-0 slot BEFORE anything else, and the
+ * slot PERSISTS for the whole session (menu beeps, doors, Harry's
+ * footsteps all resolve there during gameplay). The port's twin: probed
+ * ONCE per process from the staged disk candidates (the W118 disk
+ * fallback law's own three dirs); kept across room re-parses (never
+ * freed — the ambient slot alone is per-room). */
+static Sh1VabBankDb g_vabBase;
+static int g_vabBaseTried = 0;
+
+static void sfx_base_bank_load(void) {
+    if (g_vabBaseTried) return;
+    g_vabBaseTried = 1;
+    const char *dir0 = sh1_main_glb_dir();
+    const char *cands[3] = { "input/SND", "input", dir0 };
+    for (int pc = 0; pc < 3 && !g_vabBase.raw; pc++) {
+        if (!cands[pc] || !cands[pc][0]) continue;
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/BASE.VAB", cands[pc]);
+        long len = 0;
+        unsigned char *buf = read_whole_file(path, &len);
+        if (!buf) continue;
+        /* the engine's own file-size law (the W118 disk fallback's): the
+         * bank is the first fsize bytes — the disc pads past it */
+        int fsz = (int)len;
+        int hdr_fsz = buf[0x0C] | (buf[0x0D] << 8) | (buf[0x0E] << 16) |
+                      ((int)buf[0x0F] << 24);
+        if (hdr_fsz > 0 && hdr_fsz <= fsz) fsz = hdr_fsz;
+        unsigned char *raw = (unsigned char *)malloc((size_t)fsz);
+        if (raw) {
+            memcpy(raw, buf, (size_t)fsz);
+            Sh1VabBankDb b;
+            if (vab_bank_parse_into(raw, fsz, &b)) {
+                g_vabBase = b;
+                printf("[sfx] BASE.VAB retained from %s (ps=%d ts=%d vs=%d "
+                       "mvol=%d pan=%d) — the engine's boot slot-0 law, "
+                       "task 160 (game_main.c:36-41), kept for the session\n",
+                       path, b.ps, b.ts, b.vs, b.mvol, b.pan);
+            }
+        }
+        free(buf);
+    }
+    if (!g_vabBase.raw)
+        printf("[sfx] BASE.VAB not staged (probed input/SND, input, the "
+               "GLB dir) — the BaseAudio rows fall back to the retained "
+               "ambient bank (the ripper's own cross-type law)\n");
+}
+
+/* ---- Note2Pitch (smf_io.c:29-57, verbatim on PitchTbl) ---- */
+static unsigned sh1_note2pitch(int note, int cent, int sampleNote,
+                               int sampleCent) {
+    int totalCent = cent + sampleCent;
+    int pitchSteps = (totalCent < 0) ? (totalCent + 127) : totalCent;
+    pitchSteps = (pitchSteps >> 7);
+    int finalNote = note + pitchSteps;
+    int centOffset = totalCent - (pitchSteps << 7);
+    /* the engine's own arithmetic keeps cent in range for u8 bank fields;
+     * a hostile value clamps (the reject-not-crash contract) */
+    if (centOffset < 0) centOffset = 0;
+    if (centOffset > 127) centOffset = 127;
+    int noteDiff = finalNote - sampleNote;
+    if (noteDiff >= 0)
+        return (unsigned short)(SH1_PITCH_TBL[noteDiff % 12][centOffset]
+                                << (noteDiff / 12));
+    int absDiff = -noteDiff;
+    return (unsigned short)(SH1_PITCH_TBL[(12 - (absDiff % 12)) % 12]
+                            [centOffset] >> ((absDiff + 11) / 12));
+}
+
+/* ---- the SdUtKeyOnV volume chain (smf_snd.c:1468-1511, verbatim) ---- */
+/* Returns the register-domain mono level (the port's mono bus IS the
+ * engine's sd_mono_st_flag collapse (l+r)>>1, smf_snd.c:1508-1511). */
+static int sfx_keyon_volume(const Sh1VabBankDb *bank, int prog,
+                             const unsigned char *atr, int voll, int volr) {
+    int bankMvol = bank->mvol;                       /* VabHdr.mvol @0x18 */
+    int bankPan = bank->pan;                         /* VabHdr.pan  @0x19 */
+    const unsigned char *pa = bank->raw + 0x20 + prog * 16;   /* ProgAtr */
+    int progMvol = pa[1];                            /* ProgAtr.mvol */
+    int progMpan = pa[4];                            /* ProgAtr.mpan */
+    int toneVol = atr[2];                            /* VagAtr.vol   */
+    int tonePan = atr[3];                             /* VagAtr.pan   */
+    int pan = (bankPan + progMpan + tonePan) - 0x80;  /* smf_snd.c:1468 */
+    if (pan < 0) pan = 0;
+    if (pan > 0x7F) pan = 0x7F;
+    int m = (bankMvol * progMvol * toneVol) >> 7;    /* :1473-1475 */
+    int l, r;
+    if (pan >= 0x40) {                                /* :1479-1482 */
+        r = m;
+        l = ((0x40 - (pan & 0x3F)) * (r * 2)) >> 7;
+    } else {                                          /* :1483-1487 */
+        l = m;
+        r = pan;
+        r = (r * (l * 2)) >> 7;
+    }
+    l = (l * bankMvol) >> 7;                          /* :1492/:1497 */
+    r = (r * bankMvol) >> 7;
+    int lv = (l * voll) >> 7;                         /* :1493/:1498 */
+    int rv = (r * volr) >> 7;
+    int mono = (lv + rv) >> 1;                         /* :1508-1511 */
+    if (mono < 0) mono = 0;
+    if (mono > 0x3FFF) mono = 0x3FFF;  /* the SPU voice vol register domain */
+    return mono;
+}
+
+/* ---- the fired-SFX bookkeeping: g_Sd_AudioPlayingIdxList's twin ---- */
+/* sd_call.c:477-484: the engine clears the prior list entries of the
+ * same sfxId (the voices keep sounding — only the tracking drops) and
+ * records the new voice. The stop family (Sd_SfxStopStep -> SdVoKeyOff,
+ * sd_call.c:663-678) keys off the voices bound to the id. */
+#define SH1_AUDIO_MAX_SFX_BIND 96
+static struct { int sfxId; int voiceIdx; } g_sfxBind[SH1_AUDIO_MAX_SFX_BIND];
+static int g_sfxBindN = 0;
+static int g_sfxLastId = 0;      /* Sd_LastSfxStop's target (voice 23's twin) */
+
+/* the W123 SFX extension: the cutscene bed rows suppressed because the
+ * W122 walk fires the same sfxId (the double-fire law, sh1_dms.c) */
+static int g_csSup[SH1_AUDIO_MAX_BED];
+
+static void sfx_bind_reset(void) { g_sfxBindN = 0; g_sfxLastId = 0; }
+
+static void sfx_bind_record(int sfxId, int voiceIdx) {
+    for (int i = 0; i < g_sfxBindN; i++)
+        if (g_sfxBind[i].sfxId == sfxId) g_sfxBind[i].voiceIdx = -1;
+    if (g_sfxBindN >= SH1_AUDIO_MAX_SFX_BIND) return;   /* the cap */
+    g_sfxBind[g_sfxBindN].sfxId = sfxId;
+    g_sfxBind[g_sfxBindN].voiceIdx = voiceIdx;
+    g_sfxBindN++;
+    g_sfxLastId = sfxId;
+}
+
+/* the row's loop verdict — the ripper's own classification (the decomp
+ * play/stop evidence): a bed row of the same sfxId carrying loop:true
+ * and no ONE-SHOT class is the LOOPED form (Sd_SfxStop stops it later);
+ * everything else is the one-shot family (the W110-B verdict: the VAG
+ * tail loop dies with the natural end — sh1_audio.c bed_rows_parse's
+ * own law). */
+static int sfx_loop_verdict(int sfxId) {
+    for (int i = 0; i < g_bedCount; i++)
+        if (g_bed[i].sfxId == sfxId) return g_bed[i].loopVerdict;
+    return 0;
+}
+
+/* ---- the dispatch core: Sd_SfxPlay -> SdVoKeyOn -> SdUtKeyOnV ---- */
+static int sfx_keyon_dispatch(int sfxId, int sdVol, int balance) {
+    if (g_disabled) return -1;
+    if (sfxId == 1280) {   /* Sfx_Base — NO_VALUE (sd_call.c:414-417) */
+        printf("[sfx] %d REJECT: Sfx_Base itself — NO_VALUE (sd_call.c:414-417)\n", sfxId);
+        return -1;
+    }
+    int idx = sfxId - 1280;                       /* sd_call.c:419 */
+    if (idx < 0 || idx >= 420) {
+        /* the table's own domain: 420 rows (ids 1280..1699). The engine
+         * would read past g_Vab_InfoTable — the port rejects. */
+        printf("[sfx] %d REJECT: id out of the 420-row g_Vab_InfoTable "
+               "domain (1280..1699, sd_dat.c:815)\n", sfxId);
+        return -1;
+    }
+    const Sh1VabInfoRow *row = &SH1_VAB_INFO[idx];
+    int type = row->progType >> 8;                 /* sd_call.c:423 */
+    int prog = row->progType & 0x7F;               /* sd_call.c:424 */
+    int note = row->note;
+
+    /* ---- the bank-in-scope law (see the section banner) ---- */
+    Sh1VabBankDb bankView;
+    const Sh1VabBankDb *bank = NULL;
+    const char *bankTag = "";
+    if (type == 2) {                                /* the ambient slot */
+        if (g_vabRaw) {
+            bankView.raw = g_vabRaw; bankView.size = g_vabRawSize;
+            bankView.ps = g_vabPs; bankView.ts = g_vabTs; bankView.vs = g_vabVs;
+            bankView.mvol = g_vabMvol; bankView.pan = g_vabRaw[0x19];
+            bankView.fsize = g_vabFsize;
+            bank = &bankView; bankTag = "ambient slot 2 (the room bank)";
+        }
+    } else if (type == 0) {                         /* the boot slot-0 */
+        if (g_vabBase.raw) {
+            bank = &g_vabBase; bankTag = "base slot 0 (BASE.VAB, the boot law)";
+        } else if (g_vabRaw) {
+            bankView.raw = g_vabRaw; bankView.size = g_vabRawSize;
+            bankView.ps = g_vabPs; bankView.ts = g_vabTs; bankView.vs = g_vabVs;
+            bankView.mvol = g_vabMvol; bankView.pan = g_vabRaw[0x19];
+            bankView.fsize = g_vabFsize;
+            bank = &bankView;
+            bankTag = "ambient fallback (the ripper's cross-type law — "
+                      "BASE.VAB not staged)";
+        }
+    } else if (type == 1 || type == 3) {
+        printf("[sfx] %d REJECT: the %s slot's bank is not loaded by the "
+               "port (the %s VAB loads at %s — outside the port's bank "
+               "scope; the engine's failed-task form)\n",
+               sfxId, type == 1 ? "Weapon" : "MusicKeys",
+               type == 1 ? "weapon" : "music-keys",
+               type == 1 ? "equip (player_control.c:8470-8506)"
+                         : "the KDT pairing (sd_call.c:1554-1573)");
+        return -1;
+    }
+    if (!bank) {
+        printf("[sfx] %d REJECT: no VAB bank in scope for the row's type "
+               "%d (the room carries no retained bank — the engine's "
+               "failed-task form)\n", sfxId, type);
+        return -1;
+    }
+    int vh = 0xA20 + bank->ps * 0x200;
+    if (prog > 127 || 0x20 + prog * 16 + 5 > vh) {
+        printf("[sfx] %d REJECT: prog %d out of the bank's program table\n",
+               sfxId, prog);
+        return -1;
+    }
+    const unsigned char *pa = bank->raw + 0x20 + prog * 16;
+    int tones = pa[0];                              /* ProgAtr.tones */
+    if (tones <= 0) {
+        printf("[sfx] %d REJECT: program %d carries no tones in %s\n",
+               sfxId, prog, bankTag);
+        return -1;
+    }
+
+    /* ---- the Sd_SfxPlay volume law (sd_call.c:427-453) ---- */
+    int targetVol = 127 + row->volMin;              /* volumeSe = Q7_CLAMPED(1.0) = 127 */
+    targetVol -= (targetVol * sdVol) / 255;        /* :428 (the SD_Call form vol=0) */
+    int volL = targetVol, volR = targetVol;        /* Sd_SharedVolSet :385-390 */
+    if (balance < 0)      volR -= (volL * (-balance)) >> 7;   /* :437 */
+    else if (balance > 0) volL -= (volL * balance) >> 7;      /* :441 */
+    if (volL < 0) volL = 0;                        /* :446-453 */
+    if (volR < 0) volR = 0;
+    int voll = (volL * 127) >> 7;                  /* Sd_SeVolumeGet :1175-1178 */
+    int volr = (volR * 127) >> 7;
+
+    /* ---- the compacted-c count (smf_snd.c:1240-1246) ---- */
+    int c = 0;
+    for (int pc = 0; pc < prog; pc++)
+        if (bank->raw[0x20 + pc * 16] != 0) c++;
+
+    /* ---- the tone walk (the ALL-TONES-IN-RANGE law, :1250-1257) ---- */
+    const unsigned char *szTab = bank->raw + 0x820 + bank->ps * 0x200;
+    int nVagAtr = bank->ps * 16;
+    int loopVerdict = sfx_loop_verdict(sfxId);
+    int fired = 0;
+    printf("[sfx] %d fires (SdVoKeyOn: type %d prog %d note %d volMin %d, "
+           "%s): walking the program's %d tone(s)%s\n",
+           sfxId, type, prog, note, row->volMin, bankTag, tones,
+           loopVerdict ? " [the LOOPED form — the bed-row verdict]" : "");
+    for (int tone = 0; tone < tones; tone++) {
+        /* the engine's positional gate: vag_atr[(c*16)+tone] (the
+         * compacted index — smf_snd.c:1252) */
+        int gateI = c * 16 + tone;
+        if (gateI < 0 || gateI >= nVagAtr) continue;
+        const unsigned char *gateAtr = bank->raw + 0x820 + gateI * 32;
+        int gvag = gateAtr[22] | (gateAtr[23] << 8);
+        int gmin = gateAtr[6], gmax = gateAtr[7];
+        if (gvag == 0 || gmin > note || gmax < note) continue;   /* :1254 */
+        /* SdUtKeyOnV's OWN direct form: vag_atr[(prog*16)+tone]
+         * (smf_snd.c:1411 — the engine's two indices coincide on the
+         * well-formed banks: all programs before the target carry tones,
+         * c == prog; the quirk is ported verbatim) */
+        int playI = prog * 16 + tone;
+        if (playI < 0 || playI >= nVagAtr) continue;
+        const unsigned char *atr = bank->raw + 0x820 + playI * 32;
+        int vag = atr[22] | (atr[23] << 8);
+        if (vag <= 0 || vag > 255) continue;
+
+        /* ---- the VAG address law (smf_snd.c:1428-1441) ---- */
+        unsigned vagOff = 0;
+        for (int i = 0; i < vag; i++)
+            vagOff += (unsigned)(szTab[i * 2] | (szTab[i * 2 + 1] << 8));
+        unsigned vagAddr = vagOff * 8;              /* :1439 */
+        int vagLen = (szTab[vag * 2] | (szTab[vag * 2 + 1] << 8)) * 8;
+        if ((long long)vagAddr + vagLen > (long long)bank->size - vh) {
+            printf("[sfx]   tone %d REJECT: VAG %d runs past the bank body\n",
+                   tone, vag);
+            continue;
+        }
+
+        /* ---- the pool voice (W104-F's bound — the engine's 24-voice
+         * first-SPU_OFF allocation is the port's documented pool
+         * substitute, §6.2 divergence #4) ---- */
+        if (g_voiceCount >= SH1_AUDIO_VOICE_POOL) {
+            fprintf(stderr, "sh1_audio: voice pool full (%d) — SFX %d "
+                    "tone %d dropped\n", SH1_AUDIO_VOICE_POOL, sfxId, tone);
+            break;
+        }
+        Sh1AudioVoice *v = &g_voices[g_voiceCount];
+        memset(v, 0, sizeof(*v));
+        if (!vag_bytes_decode(bank->raw + vh + vagAddr, vagLen, v)) {
+            printf("[sfx]   tone %d REJECT: VAG %d undecodable (%d B)\n",
+                   tone, vag, vagLen);
+            continue;
+        }
+        /* the SdUtKeyOnV attr writes (:1435-1512) */
+        int mono = sfx_keyon_volume(bank, prog, atr, voll, volr);
+        v->gain = (float)mono / 16383.0f;           /* the register/FS domain */
+        unsigned pitch = sh1_note2pitch(note, 0, atr[4], atr[5]);
+        if (pitch > 0x3FFF) pitch = 0x3FFF;         /* spu.cpp:1400 */
+        v->pitch = pitch;
+        v->rate = (int)((44100LL * (long long)pitch + 0x800LL) / 0x1000LL);
+        sh1_adsr_set_regs(&v->adsr,
+                          atr[16] | (atr[17] << 8),
+                          atr[18] | (atr[19] << 8));
+        if (!loopVerdict) v->looping = 0;           /* the W110-B one-shot */
+        v->counter = 0;                             /* spu.cpp:975 */
+        v->playing = 1;
+        sh1_adsr_key_on(&v->adsr);                  /* spu.cpp:986 */
+        g_active = 1;
+        sfx_bind_record(sfxId, g_voiceCount);
+        g_voiceCount++;
+        fired++;
+        printf("[sfx]   tone %d: VAG %d @ vh+%u len %d -> %d frames, "
+               "pitch 0x%X, gain %.3f, adsr 0x%X/0x%X, loop %d\n",
+               tone, vag, vagAddr, vagLen, v->frames, v->pitch,
+               (double)v->gain, v->adsr.adsr1, v->adsr.adsr2, v->looping);
+    }
+    if (!fired)
+        printf("[sfx] %d REJECT: no tone of program %d covers note %d "
+               "in %s (the key-range gate, smf_snd.c:1254)\n",
+               sfxId, prog, note, bankTag);
+    else
+        printf("[sfx] %d: %d voice(s) fired (Sd_SfxPlay sd_call.c:406-500;"
+               " the port's pool law — SH1_AUDIO_VOICE_POOL)\n", sfxId, fired);
+    return fired;
+}
+
+/* ---- the public surface (the Sd_Sfx* family) ---- */
+/* sh1_audio_sfx_play: SD_Call's own form — sdVol is Sd_SfxPlay's q0_8
+ * THIRD arg (the SUBTRACTED attenuation: 0 = full volume, 255 = silent;
+ * SD_Call dispatches vol = Q7(0) = 0, sd_call.c:124), balance the q0_7
+ * stereo arg. Returns the voices fired (the engine returns the voice
+ * index — the port fires every in-range tone). */
+int sh1_audio_sfx_play(int sfxId, int sdVol, int balance) {
+    return sfx_keyon_dispatch(sfxId, sdVol, balance);
+}
+
+/* the positional form — Sfx_WithFlagsPlay (sfx.c:151-204): the 2^-x
+ * distance attenuation (Sfx_DistanceAttenuatedVolumeGet, sfx.c:98-149)
+ * then the ~adjVol u8 complement into Sd_SfxPlay's subtraction arg
+ * (sfx.c:202). volQ8 is the source volume in the engine's loudness
+ * domain (255 = 1.0). The PoC's listener is the camera (no player
+ * chara) so the engine's camera-to-player term collapses to its own
+ * >= 1.0 clamp (sfx.c:116-119); the source term carries the law. */
+static const int SH1_SFX_POW2NEG[33] = { 4096, 4045, 3922, 3838, 3756, 3675, 3596, 3519, 3443, 3370, 3298, 3228, 3158, 3090, 3024, 2959, 2896, 2834, 2773, 2714, 2655, 2598, 2544, 2488, 2435, 2384, 2332, 2282, 2233, 2185, 2138, 2092, 2048 };
+
+static int sfx_pow2neg(int xQ12) {
+    /* Math_Pow2Neg (sfx.c:29-79) — verbatim, with the negative-shift
+     * carried in 64 bits (the engine's s32 << is UB at the extremes;
+     * the clamp law below owns the result either way) */
+    int fracPart = xQ12 & 0xFFF;                    /* Q12_FRACT */
+    int intPart = xQ12 >> 12;                      /* FP_FROM */
+    if (intPart >= 12) return 0;                   /* :41-44 */
+    if (intPart < -20) return 0x7FFFFFFF;           /* :45-48 */
+    int alpha = (xQ12 & 0x7F) << 5;                /* :50 — the engine's
+                                                    * own mixed-domain quirk
+                                                    * (alpha from the RAW
+                                                    * word's low bits) */
+    int idx = fracPart >> 7;                       /* :51 */
+    if (idx < 0) idx = 0;
+    if (idx > 31) idx = 31;
+    long long tableVal = SH1_SFX_POW2NEG[idx];
+    if (intPart > 0) tableVal >>= intPart;
+    else if (intPart < 0) tableVal <<= -intPart;
+    if (alpha != 0) {
+        long long nextVal = SH1_SFX_POW2NEG[idx + 1 <= 32 ? idx + 1 : 32];
+        if (intPart > 0) nextVal >>= intPart;
+        else if (intPart < 0) nextVal <<= -intPart;
+        tableVal = ((tableVal * (4096 - alpha)) >> 12) +
+                   ((nextVal * alpha) >> 12);       /* Q12_MULT_PRECISE :75 */
+    }
+    return (int)tableVal;
+}
+
+static int sfx_pow2neg_clamped(int xQ12) {
+    int v = sfx_pow2neg(xQ12);                     /* sfx.c:81-96 */
+    if (v > 4 * 4096) v = 4 * 4096;                /* Q12(4.0) */
+    else if (v < 0) v = 0;
+    return v;
+}
+
+int sh1_audio_sfx_play_at(int sfxId, int volQ8, double x, double y,
+                           double z) {
+    if (volQ8 < 0) volQ8 = 0;                      /* sfx.c:172-179 */
+    if (volQ8 > 255) volQ8 = 255;
+    int camAtten = 4096;   /* the listener == the camera: the engine's own
+                            * clamp law (sfx.c:116-119) caps the
+                            * camera-to-player curve at Q12(1.0) */
+    long long dQ12 = (long long)(sqrt(x * x + y * y + z * z) * 4096.0 + 0.5);
+    int srcAtten = sfx_pow2neg_clamped(
+        (int)((dQ12 - 6 * 4096) / 4));             /* sfx.c:124-126 */
+    long long adjVol = (camAtten * (long long)srcAtten) >> 12;  /* :128 */
+    if (adjVol > 32 * 256) adjVol = 32 * 256;      /* :129-132 (Q8(32)) */
+    else if (adjVol < 0) adjVol = 0;
+    adjVol = (volQ8 * adjVol) >> 12;               /* :138 */
+    if (adjVol > 255) adjVol = 255;                 /* :139-146 */
+    else if (adjVol < 0) adjVol = 0;
+    int sdVol = (int)(255 - adjVol);                /* ~adjVol through the
+                                                     * q0_8 u8 param (sfx.c:202) */
+    return sfx_keyon_dispatch(sfxId, sdVol, 0);    /* mono: balance 0 (the
+                                                     * engine's own mono form) */
+}
+
+/* the stop family — Sd_SfxStopStep (sd_call.c:663-678): SdVoKeyOff by
+ * the row's (vab, prog, note) — the port's binds were created from
+ * exactly that row, so the stop is the bound voices' Release. */
+void sh1_audio_sfx_stop(int sfxId) {
+    int stopped = 0;
+    for (int i = 0; i < g_sfxBindN; i++) {
+        if (g_sfxBind[i].sfxId != sfxId) continue;
+        int vi = g_sfxBind[i].voiceIdx;
+        if (vi < 0 || vi >= g_voiceCount) continue;
+        Sh1AudioVoice *v = &g_voices[vi];
+        if (!v->playing) continue;
+        if (v->adsr.on && v->adsr.phase != SH1_ADSR_OFF) {
+            sh1_adsr_key_off(&v->adsr);
+            if (v->adsr.phase == SH1_ADSR_OFF) v->playing = 0;
+        } else {
+            v->playing = 0;
+            v->counter = 0;
+        }
+        stopped++;
+    }
+    printf("[sfx] SFX %d stop: %d voice(s) released (Sd_SfxStopStep, "
+           "sd_call.c:663-678)\n", sfxId, stopped);
+}
+
+/* Sd_LastSfxStop (sd_call.c:653-656) = SdUtKeyOffV(23) — the radio
+ * static's reserved voice. The port's twin: the LAST fired sfxId's binds
+ * (the engine's voice 23 is exactly the last radio loop's hard-bind). */
+void sh1_audio_sfx_stop_last(void) {
+    if (g_sfxLastId > 0)
+        sh1_audio_sfx_stop(g_sfxLastId);
+    else
+        printf("[sfx] last-sfx stop: nothing fired (Sd_LastSfxStop, "
+               "sd_call.c:653-656)\n");
+}
+
+/* Sd_AllSfxWithRRStop (sd_call.c:690-698): every SPU voice keyed off —
+ * the port's pool twin over every playing voice EXCEPT the serial-XA
+ * dialogue lines (the engine's XA rides the CD serial input, not an SPU
+ * voice — the distinction is exact). */
+void sh1_audio_sfx_stop_all(void) {
+    int stopped = 0;
+    for (int i = 0; i < g_voiceCount; i++) {
+        Sh1AudioVoice *v = &g_voices[i];
+        if (!v->playing || v->serialXa) continue;
+        if (v->adsr.on && v->adsr.phase != SH1_ADSR_OFF) {
+            sh1_adsr_key_off(&v->adsr);
+            if (v->adsr.phase == SH1_ADSR_OFF) v->playing = 0;
+        } else {
+            v->playing = 0;
+            v->counter = 0;
+        }
+        stopped++;
+    }
+    printf("[sfx] stop-all: %d voice(s) released (Sd_AllSfxWithRRStop, "
+           "sd_call.c:690-698)\n", stopped);
+}
+
+/* the W134-A9 self-test harness (the FOGPOC_ADSRDUMP/MAPEVENT preced-
+ * ent): FOGPOC_SFXTEST="id,id,..." fires each id through the dispatch
+ * (the boot-time surface — the prints are the test's law lines);
+ * FOGPOC_SFXXA=<id> prints the dialogue XA length query. Defined AFTER
+ * the XA registry (it reads g_xa) — forward-declared here, called from
+ * sh1_audio_parse. */
+static void sfx_dispatch_selftest(void);
+static void sfx_room_events_eager(const JValue *aud);
+static void cs_xa_corpus_scan(void);   /* defined below (the XA section) */
+
 /* ==================================================================== */
 /* W117: the armed map-event machine's rows — the state variables live    */
 /* HERE (before sh1_audio_free, which disarms the machine with the pool); */
@@ -1068,6 +2091,10 @@ int sh1_audio_parse(const JValue *json) {
      * as the fallback (never a requirement). */
     vab_payload_load(aud);
     vab_payload_dump();
+    /* W134-A9: the engine's boot slot-0 bank (BASE.VAB, task 160 —
+     * game_main.c:36-41) — probed once per process, kept for the
+     * session (the BaseAudio rows: the menu/door/footstep family) */
+    sfx_base_bank_load();
     const JValue *bed = jarr(aud, "bed");
     /* W99-G: the KDT BGM rides the SAME parse (the w99-bgm-1 block of
      * the same audio dict — the event stream + the VAG payload table);
@@ -1075,6 +2102,14 @@ int sh1_audio_parse(const JValue *json) {
     sh1_bgm_parse(aud);
     bed_rows_parse(bed);
     adsr_selfcheck();   /* W111: FOGPOC_ADSRDUMP — the envelope proof   */
+    /* W134-A9: the room-side eager speaker pass — the room's audio.
+     * events[] XA rows with an unregistered payload pull the corpus
+     * scan NOW (the boot), never mid-playback (the A4 root-cause-D
+     * freeze family; the cutscene arm runs the same pass over the
+     * walk's ids below) */
+    sfx_room_events_eager(aud);
+    /* W134-A9: FOGPOC_SFXTEST / FOGPOC_SFXXA — the dispatch harness */
+    sfx_dispatch_selftest();
     /* W117: the map-event state-machine XA playback port — FOGPOC_MAPEVENT
      * names the machine (the '!' suffix forces; FOGPOC_MAPEVENT_DUMP
      * prints the law table).  Runs AFTER the bed parse (the machine rows
@@ -1097,6 +2132,11 @@ void sh1_audio_free(void) {
     vab_payload_free();   /* W118: the retained SFX bank dies with the bed */
     g_meArmed = 0;          /* W117: the machine dies with the pool */
     g_meXaCount = 0;
+    /* W134-A9: the SFX binds + the suppression flags die with the pool
+     * (the BASE.VAB slot-0 bank PERSISTS — the engine's own boot law,
+     * game_main.c:36-41: the slot is loaded once and never reloaded) */
+    sfx_bind_reset();
+    memset(g_csSup, 0, sizeof(g_csSup));
     sh1_bgm_free();     /* W99-G: the BGM block frees with the bed */
 }
 
@@ -1111,6 +2151,8 @@ void sh1_audio_bed_start(int weatherRain) {
     for (int i = 0; i < g_bedCount; i++) {
         Sh1AudioBedRow *r = &g_bed[i];
         if (!r->bootPlay) continue;
+        if (g_csSup[i]) continue;   /* W134-A9: the walk fires this row's
+                                     * site — the W123 double-fire law */
         if (r->weatherDependent && !g_rainNow) continue;
         for (int k = 0; k < r->voiceCount; k++) {
             Sh1AudioVoice *v = &g_voices[r->voiceIdx[k]];
@@ -1125,6 +2167,15 @@ void sh1_audio_bed_start(int weatherRain) {
         }
     }
     g_active = started > 0;
+    /* W134-A9: a fired SFX voice (the boot-time dispatch or the walk's
+     * fires) keeps the mix gate live — g_active is "something is
+     * sounding", and the engine's own SFX key-on has no bed coupling
+     * (the SPU voice just plays).  Without this, the room boot's
+     * bed_start collapsed the gate to 0 over the fired one-shot's
+     * whole life (bed rows=0 -> started=0) and the SFX never mixed. */
+    if (!g_active)
+        for (int i = 0; i < g_voiceCount && !g_active; i++)
+            if (g_voices[i].playing) g_active = 1;
 }
 
 void sh1_audio_bed_stop(void) {
@@ -1247,6 +2298,11 @@ static void cs_pool_reset(void) {
     g_voiceCount = 0;
     g_bedCount = 0;
     g_active = 0;
+    /* W134-A9: the fired-SFX binds die with the pool (a stale bind's
+     * voice index would alias the re-parsed pool — the engine's own
+     * cutscene switch kills the SFX program the same way) */
+    sfx_bind_reset();
+    memset(g_csSup, 0, sizeof(g_csSup));
     /* W117: the map-event machine dies with the pool (its bound voices
      * are pool slots; the cutscene arm's reset replaces the program — the
      * engine's own SysState switch kills the map-event machine too) */
@@ -1607,6 +2663,183 @@ int sh1_audio_xa_info(int i, int *sfxId, int *frames, int *rate) {
     if (frames) *frames = g_xa[i].frames;
     if (rate) *rate = g_xa[i].rate;
     return 1;
+}
+
+/* ==================================================================== */
+/* W134-A9: THE DIALOGUE XA LENGTH QUERY — the message-page gate's own    */
+/* law.  The engine gates a page on the XA row's own audioLength field  */
+/* (gSDXATable, sd_call.h:262-270 — the VBlank stopwatch auto-stops at   */
+/* audioLength + 32 VBlanks, sd_call.c:967/:1732-1797); the PoC's        */
+/* twin is the PAYLOAD's own decoded duration — frames/rate are         */
+/* populated at REGISTRATION time (xa_wav_parse / xa_raw_decode fill     */
+/* both before the row ever enters the registry — never lazily           */
+/* mid-cutscene).  Returns the duration in seconds, 0.0 when the line    */
+/* is data-only / absent (the caller's own gate treats 0 as             */
+/* "no length evidence — keep the extracted ~J seconds").                */
+/* ==================================================================== */
+static int xa_payload_frames(int sfxId, int *framesOut, int *rateOut) {
+    for (int i = 0; i < g_xaCount; i++) {
+        if (g_xa[i].sfxId != sfxId) continue;
+        if (g_xa[i].frames <= 0 || g_xa[i].rate <= 0) return 0;
+        if (framesOut) *framesOut = g_xa[i].frames;
+        if (rateOut) *rateOut = g_xa[i].rate;
+        return 1;
+    }
+    return 0;
+}
+
+double sh1_audio_dialogue_xa_length(int sfxId) {
+    int frames = 0, rate = 0;
+    if (g_disabled || sfxId <= 0) return 0.0;
+    if (!xa_payload_frames(sfxId, &frames, &rate)) return 0.0;
+    return (double)frames / (double)rate;
+}
+
+/* the room-side EAGER speaker pass: the room's audio.events[] XA rows
+ * with an unregistered payload pull the corpus scan at the room BOOT
+ * (the A4 root-cause-D family — the same law the cutscene arm runs
+ * over the walk's ids; the shipped corpus carries empty room events
+ * so this pass is the future-proofing no-op) */
+static void sfx_room_events_eager(const JValue *aud) {
+    if (!aud || aud->type != JV_OBJ) return;
+    const JValue *evs = jarr(aud, "events");
+    int nEv = jcount(evs);
+    int missing = 0;
+    for (int i = 0; i < nEv && !missing; i++) {
+        const JValue *ev = jat(evs, i);
+        if (!ev || ev->type != JV_OBJ) continue;
+        const char *kind = jstr(ev, "kind", "");
+        if (!kind || strcmp(kind, "xa")) continue;
+        int id = jint(ev, "sfxId", 0);
+        if (id < 4096) continue;             /* the SFX family (not XA) */
+        int have = 0;
+        for (int k = 0; k < g_xaCount; k++)
+            if (g_xa[k].sfxId == id) { have = 1; break; }
+        if (!have) missing = 1;
+    }
+    if (missing) {
+        printf("[audio] the eager speaker pass: the ROOM's events[] XA "
+               "row carries no staged payload — the corpus scan runs NOW "
+               "(the room BOOT, never mid-playback; the A4 root-cause-D "
+               "freeze family)\n");
+        cs_xa_corpus_scan();
+    }
+}
+
+/* sh1_audio_sd_call: THE SD_Call TASK MAP'S OWN TWIN (sd_call.c:105-149)
+ * — one surface for the walk, the harness, and any future caller: the
+ * XA stop task 19, the XA play family [4096,5887] (case 16..22 — the
+ * HIGH-byte switch, sd_call.c:141-149), the SFX play family case 5/6
+ * [1280,1791] (Sd_SfxPlay(task, Q7(0), Q7(0)), sd_call.c:128-131), the
+ * stop family case 7/8 [1792,2303] (the target sfxId = task - 0x200,
+ * sd_call.c:134-137), the last-sfx stop case 11/12 [2816,3327], and
+ * the raw small tasks 16/17 (case 0 -> SD_BranchCTRL: 16 = AllSfxStop
+ * + LastSfxStop, 17 = AllSfxWithRRStop + LastSfxStop, sd_call.c:194-
+ * 229 — the port's stop_all IS the RR form, so both route to it, each
+ * with the engine's own LastSfxStop tail).  The load/control/BGM
+ * families are outside the SFX dispatch (the BGM lives in sh1_bgm.c). */
+int  sh1_audio_dialogue_xa_fire(int sfxId);   /* defined below (W122) */
+void sh1_audio_dialogue_xa_stop(void);         /* defined below (W122) */
+void sh1_audio_sd_call(int task) {
+    if (task == 19)
+        sh1_audio_dialogue_xa_stop();
+    else if (task >= 4096)
+        sh1_audio_dialogue_xa_fire(task);
+    else if (task >= 1280 && task < 1792)
+        sh1_audio_sfx_play(task, 0, 0);
+    else if (task >= 1792 && task < 2304)
+        sh1_audio_sfx_stop(task - 0x200);
+    else if (task >= 2816 && task < 3328)
+        sh1_audio_sfx_stop_last();
+    else if (task == 16 || task == 17) {
+        sh1_audio_sfx_stop_all();
+        sh1_audio_sfx_stop_last();
+    }
+}
+
+/* W135-A6: THE BGM CROSSFADE / NEW-SONG ROW FIRE (the walk's
+ * sem_enter_step site routes here). The engine's verbatim laws:
+ *   Bgm_CrossfadeToTrack (bgm_utils.c:24-65) — case 0: Sd_ActiveBgmCheck
+ *     (song_control.c:0x800358A8 — `bgmIdx != g_GameWork.bgmIdx`) is
+ *     FALSE when the target IS the active song -> the sub-machine jumps
+ *     straight to case 3: NOTHING fires; otherwise the mute request +
+ *     SD_Call(23) fade, then Sd_BgmSet at the pool drain;
+ *   Bgm_NewSongPlay (bgm_utils.c:14-22) — the same already-active
+ *     reject, else the IMMEDIATE Sd_BgmSet.
+ * The port: the armed bed's identity (sh1_bgm_track) is the compare;
+ * the target's payload is sh1_bgm's pending slot (staged at the arm);
+ * a row without a payload fires as the trace-only event. */
+void sh1_audio_bgm_track_switch(const char *track, int law) {
+    if (!track || !track[0]) return;
+    const char *fn = law ? "Bgm_NewSongPlay" : "Bgm_CrossfadeToTrack";
+    const char *cur = sh1_bgm_track();
+    if (cur && cur[0] && strcmp(cur, track) == 0) {
+        printf("[bgm] %s(%s) — the ALREADY-ACTIVE branch (Sd_ActiveBgm"
+               "Check false, %s): the target IS this segment's armed "
+               "song — no switch\n", fn, track,
+               law ? "bgm_utils.c:16-19" : "bgm_utils.c:34-38");
+        return;
+    }
+    if (!sh1_bgm_pending_is(track)) {
+        printf("[bgm] %s(%s) — the target's payload is not staged (the "
+               "data-only row: no crossfades[].bgm embed for this boot) "
+               "— the trace-only fire\n", fn, track);
+        return;
+    }
+    if (law)
+        sh1_bgm_new_song_now();
+    else
+        sh1_bgm_crossfade_begin();
+}
+
+/* the W134-A9 dispatch harness (the FOGPOC_ADSRDUMP/FOGPOC_MAPEVENT
+ * precedent): FOGPOC_SFXTEST="id,id,.." dispatches each task through
+ * sh1_audio_sd_call at the room boot (the prints are the law lines the
+ * gate asserts); FOGPOC_SFXXA=<id> prints the dialogue XA length query
+ * (the page-gate API surface). */
+static void sfx_dispatch_selftest(void) {
+    const char *e = getenv("FOGPOC_SFXTEST");
+    if (e && e[0]) {
+        char list[256];
+        snprintf(list, sizeof(list), "%s", e);
+        char *cur = list;
+        while (*cur) {
+            char *end = NULL;
+            long id = strtol(cur, &end, 10);
+            if (end == cur) break;
+            cur = end;
+            while (*cur == ',' || *cur == ' ') cur++;
+            if (id <= 0) continue;
+            sh1_audio_sd_call((int)id);
+        }
+    }
+    /* the positional form's own proof arm (Sfx_WithFlagsPlay — the 2^-x
+     * distance attenuation, sfx.c:151-204): FOGPOC_SFXAT="id,x,y,z"
+     * fires at full source volume from the position */
+    const char *at = getenv("FOGPOC_SFXAT");
+    if (at && at[0]) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%s", at);
+        int id = 0;
+        double x = 0, y = 0, z = 0;
+        char *p = strtok(buf, ",");
+        if (p) { id = atoi(p); p = strtok(NULL, ","); }
+        if (p) { x = atof(p); p = strtok(NULL, ","); }
+        if (p) { y = atof(p); p = strtok(NULL, ","); }
+        if (p) { z = atof(p); }
+        if (id > 0)
+            sh1_audio_sfx_play_at(id, 255, x, y, z);
+    }
+    const char *x = getenv("FOGPOC_SFXXA");
+    if (x && x[0]) {
+        long id = strtol(x, NULL, 10);
+        int frames = 0, rate = 0;
+        double len = sh1_audio_dialogue_xa_length((int)id);
+        (void)xa_payload_frames((int)id, &frames, &rate);
+        printf("[xa] length query sfxId %ld: %.6f s (%d frames @ %d Hz)%s\n",
+               id, len, frames, rate,
+               len > 0.0 ? "" : " — data-only / not staged");
+    }
 }
 
 /* ==================================================================== */
@@ -2088,6 +3321,78 @@ void sh1_audio_cutscene_xa_resolve(void) {
                    g_csXa[i].sfxId, g_csXa[i].at);
 }
 
+/* W123/W134-A9: the WALK-COVERED id set — the W122 driver-semantics
+ * walk's own sites (msgs[].audioCmds + sfxCalls[]), collected from the
+ * room GLB's cutscenes[NAME].driver block. ONE authority: a row the
+ * walk covers (an events[] XA row OR — the W134-A9 extension — a BED
+ * row of the same sfxId) is the same site's duplicate and is
+ * suppressed; the walk is the sole firer.  The W123-b walk-armed gate
+ * (semAny) is verbatim: the walk arms on its OWN data (msgs/timerSteps/
+ * charaStates); rows[] is the OLD timer-row walk's separate surface and
+ * may be EMPTY (the not-yet-extracted files: HIDDEN1/KITCHEN1/LAST12 —
+ * sh1_dms.c's arming decoupling; their semantics load and the legacy
+ * rows the walk covers suppress — the walk is the SOLE authority; an
+ * uncovered row (a follow-on map-event fn site) keeps firing). */
+static int cs_walk_covered_ids(const JValue *rootJson, const char *want,
+                                int *semCov) {
+    int semCovN = 0;
+    if (!rootJson || rootJson->type != JV_OBJ) return 0;
+    const JValue *scenes = jarr(rootJson, "scenes");
+    const JValue *sceneDef = jat(scenes, jint(rootJson, "scene", 0));
+    const JValue *ex = sceneDef ? jget(sceneDef, "extras") : NULL;
+    const JValue *sh = ex ? jget(ex, "SH1X") : NULL;
+    const JValue *csTree = sh ? jget(sh, "cutscenes") : NULL;
+    const JValue *dnode = NULL;
+    if (csTree && csTree->type == JV_OBJ) {
+        dnode = jget(csTree, want);               /* the exact key */
+        if (!dnode && want[0]) {                  /* the @-suffix twin */
+            for (int k = 0; k < csTree->count && !dnode; k++) {
+                const JValue *kv = csTree->items[k];
+                if (kv && kv->type == JV_OBJ && kv->key && kv->key[0]
+                    && !strncmp(kv->key, want, strlen(want))
+                    && kv->key[strlen(want)] == '@')
+                    dnode = kv;
+            }
+        }
+    }
+    const JValue *drv = dnode ? jget(dnode, "driver") : NULL;
+    if (drv && drv->type == JV_OBJ) {
+        int semAny = jcount(jarr(drv, "msgs")) > 0 ||
+                     jcount(jarr(drv, "timerSteps")) > 0 ||
+                     jcount(jarr(drv, "charaStates")) > 0;
+        if (!semAny)
+            drv = NULL;      /* the walk stands down — collect NOTHING */
+    }
+    if (drv && drv->type == JV_OBJ) {
+        const JValue *msgsJ = jarr(drv, "msgs");
+        for (int i = 0; i < jcount(msgsJ); i++) {
+            const JValue *mv = jat(msgsJ, i);
+            const JValue *cmds = jarr(mv, "audioCmds");
+            for (int c = 0; c < jcount(cmds); c++) {
+                /* the audioCmds elements are raw u16 numbers — the same
+                 * accessor law sh1_dms.c's sem parse uses */
+                const JValue *e = jat(cmds, c);
+                int id = (e && e->type == JV_NUM) ? (int)e->num : 0;
+                if (id <= 0 || semCovN >= SH1_AUDIO_MAX_XA) continue;
+                int dup = 0;
+                for (int t = 0; t < semCovN; t++)
+                    if (semCov[t] == id) dup = 1;
+                if (!dup) semCov[semCovN++] = id;
+            }
+        }
+        const JValue *sfJ = jarr(drv, "sfxCalls");
+        for (int i = 0; i < jcount(sfJ); i++) {
+            int id = jint(jat(sfJ, i), "sfxId", 0);
+            if (id <= 0 || semCovN >= SH1_AUDIO_MAX_XA) continue;
+            int dup = 0;
+            for (int t = 0; t < semCovN; t++)
+                if (semCov[t] == id) dup = 1;
+            if (!dup) semCov[semCovN++] = id;
+        }
+    }
+    return semCovN;
+}
+
 int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
                             const char *csName) {
     if (g_disabled || !aud || aud->type != JV_OBJ) return 0;
@@ -2151,9 +3456,37 @@ int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
     /* the cutscene's bed rows ride the SAME voice-pool law */
     const JValue *bed = jarr(node, "bed");
     bed_rows_parse(bed);
+    /* W134-A9: the walk-covered id set — collected BEFORE the bed
+     * arming (the SFX-family suppression must precede the first at<=0
+     * row's immediate fire; the events[] XA suppression reuses it) */
+    int semCov[SH1_AUDIO_MAX_XA];   /* the walk's covered sfxIds      */
+    int semCovN = cs_walk_covered_ids(rootJson, want, semCov);
     g_csArmed = 1;
     for (int i = 0; i < g_bedCount && i < SH1_AUDIO_MAX_BED; i++) {
         const JValue *row = jat(bed, i);
+        /* W134-A9 (the W123 double-fire law, SFX extension): a bed row
+         * whose sfxId the walk covers is the SAME driver site the walk
+         * replays — the walk's sh1_audio_sfx_play fire is the authority;
+         * arming both double-fires the waveform into DAC saturation
+         * (the W123 measured family).  The row's loop verdict still
+         * feeds the walk's fire (sfx_loop_verdict consults g_bed). */
+        {
+            int coveredSfx = 0;
+            if (g_bed[i].sfxId > 0)
+                for (int t = 0; t < semCovN; t++)
+                    if (semCov[t] == g_bed[i].sfxId) coveredSfx = 1;
+            if (coveredSfx) {
+                g_csSup[i] = 1;
+                g_csAt[i] = 1e30;      /* never on the timeline */
+                g_csStop[i] = -1.0;
+                g_csRepeat[i] = 0.0;
+                printf("[audio] cutscene bed row sfxId %d (%s) suppressed "
+                       "— the W122 walk fires the same site (the W123 "
+                       "double-fire law's W134-A9 SFX extension)\n",
+                       g_bed[i].sfxId, g_bed[i].sfx);
+                continue;
+            }
+        }
         g_csAt[i]     = jnum(row, "at", 0.0);
         g_csStop[i]   = jnum(row, "stopAt", -1.0);
         g_csRepeat[i] = 0.0;
@@ -2182,91 +3515,56 @@ int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
     sh1_bgm_parse(node);
     sh1_bgm_start();
     g_csBgm = sh1_bgm_playing() != 0;
-    /* W123 (THE DOUBLE-FIRE LAW): the driver's SD_Call XA sites have
-     * ONE authority — the W122 driver-semantics walk (sh1_dms.c's
-     * sem walk: msgs[].audioCmds fire on each message Finish +
-     * sfxCalls[] at their steps).  These W110 events[] rows are the
-     * SAME sites' flat-timer approximation (the ripper's
-     * gen_cutscene_audio.py driver sweep extracts them from the same
-     * decomp driver functions the walk replays).  Arming BOTH
-     * double-fires every covered line — two pool voices carrying the
-     * same payload sum to 2x the waveform and saturate the DAC
-     * (measured live: NURSE1's 4664 fired via the walk AND its
-     * events[] row at t=97 — the mix clipped +-32768 for 201 samples
-     * over t=37..41, the owner's "heavily distorted voices").  A row
-     * whose sfxId the walk covers (msgs[].audioCmds or sfxCalls[])
-     * is the same site's duplicate — suppressed.  An UNCOVERED row
-     * (a follow-on map-event fn's site, outside the driver corpus)
-     * keeps firing — the walk does not replay those functions.  A
-     * pre-W122 embed without semantics keeps every row (back-compat).*/
-    int semCov[SH1_AUDIO_MAX_XA];   /* the walk's covered sfxIds      */
-    int semCovN = 0;
-    if (rootJson && rootJson->type == JV_OBJ) {
-        const JValue *scenes = jarr(rootJson, "scenes");
-        const JValue *sceneDef = jat(scenes, jint(rootJson, "scene", 0));
-        const JValue *ex = sceneDef ? jget(sceneDef, "extras") : NULL;
-        const JValue *sh = ex ? jget(ex, "SH1X") : NULL;
-        const JValue *csTree = sh ? jget(sh, "cutscenes") : NULL;
-        const JValue *dnode = NULL;
-        if (csTree && csTree->type == JV_OBJ) {
-            dnode = jget(csTree, want);           /* the exact key */
-            if (!dnode && want[0]) {              /* the @-suffix twin */
-                for (int k = 0; k < csTree->count && !dnode; k++) {
-                    const JValue *kv = csTree->items[k];
-                    if (kv && kv->type == JV_OBJ && kv->key && kv->key[0]
-                        && !strncmp(kv->key, want, strlen(want))
-                        && kv->key[strlen(want)] == '@')
-                        dnode = kv;
-                }
-            }
+    /* W135-A6: the cutscene's CROSSFADE rows (the ending family's Bgm_*
+     * driver calls, ipd2gltf's embed): each row whose target's payload
+     * the ripper resolved (the crossfades[].bgm node — the KDT event
+     * stream of the TARGET track) is staged into sh1_bgm's ONE pending
+     * slot HERE, at the arm (the EAGER parse — the same W134-A9
+     * never-mid-cutscene law; the GLB JSON is freed after this arm, so
+     * the payload must be parsed NOW). The rows without a payload stay
+     * the data-only trace (the engine's own already-active no-op branch
+     * — e.g. ENDAA's crossfade TO its own armed Track35 — or a row the
+     * ripper could not resolve). */
+    {
+        const JValue *xf = jarr(node, "crossfades");
+        int nXf = jcount(xf);
+        for (int i = 0; i < nXf; i++) {
+            const JValue *row = jat(xf, i);
+            if (!row || row->type != JV_OBJ) continue;
+            const JValue *pay = jget(row, "bgm");
+            if (!pay || pay->type != JV_OBJ) continue;
+            /* the parse reads jget(row, "bgm") itself (the SAME
+             * sh1_bgm_parse contract as the armed song one call above) */
+            if (!sh1_bgm_pending_parse(row))
+                continue;   /* the loud reject already printed */
         }
-        const JValue *drv = dnode ? jget(dnode, "driver") : NULL;
-        if (drv && drv->type == JV_OBJ) {
-            /* W123-b: THE WALK-ARMED GATE — the suppression is lawful
-             * ONLY when the walk ACTUALLY arms for this cutscene.
-             * W127/F12: the walk arms on its OWN data (msgs/timerSteps/
-             * charaStates) — rows[] is the OLD timer-row walk's separate
-             * surface and may be EMPTY (the not-yet-extracted files:
-             * HIDDEN1/KITCHEN1/LAST12 — sh1_dms.c's arming decoupling;
-             * their semantics load and the legacy rows the walk covers
-             * suppress — the walk is the SOLE authority; an uncovered row
-             * (a follow-on map-event fn site) keeps firing). */
-            int semAny = jcount(jarr(drv, "msgs")) > 0 ||
-                         jcount(jarr(drv, "timerSteps")) > 0 ||
-                         jcount(jarr(drv, "charaStates")) > 0;
-            if (!semAny) {
-                /* the walk stands down — collect NOTHING; the legacy
-                 * rows keep firing (KITCHEN1's 4731 rides the events[]
-                 * row alone) */
-                drv = NULL;
-            }
+    }
+    /* W134-A9 (A4 root cause D — THE EAGER SPEAKER REGISTRATION): the
+     * walk's own XA ids (the msgs[].audioCmds fires + the sfxCalls XA
+     * rows — the ids NOT carried by the events[] data-only rows) get
+     * their payload check HERE, at the cutscene BOOT, so the chara-GLB
+     * corpus sweep (38 GLBs / 266 MB of JSON — the W128-F measured 827
+     * ms freeze, and the OOM class on memory-tight targets) NEVER runs
+     * mid-cutscene at the first dialogue fire (the LAST5 skip family:
+     * the EndingCybil line binds via the corpus scan because the
+     * speaker is staged hard-coded, outside the DMS roster).  The scan
+     * is once-per-process (s_xaCorpusScanned); this pass makes its
+     * FIRST run happen at the arm. */
+    {
+        int missing = 0;
+        for (int t = 0; t < semCovN && !missing; t++) {
+            if (semCov[t] < 4096) continue;      /* the SFX family */
+            int have = 0;
+            for (int k = 0; k < g_xaCount; k++)
+                if (g_xa[k].sfxId == semCov[t]) { have = 1; break; }
+            if (!have) missing = 1;
         }
-        if (drv && drv->type == JV_OBJ) {
-            const JValue *msgsJ = jarr(drv, "msgs");
-            for (int i = 0; i < jcount(msgsJ); i++) {
-                const JValue *mv = jat(msgsJ, i);
-                const JValue *cmds = jarr(mv, "audioCmds");
-                for (int c = 0; c < jcount(cmds); c++) {
-                    /* the audioCmds elements are raw u16 numbers — the
-                     * same accessor law sh1_dms.c's sem parse uses */
-                    const JValue *e = jat(cmds, c);
-                    int id = (e && e->type == JV_NUM) ? (int)e->num : 0;
-                    if (id <= 0 || semCovN >= SH1_AUDIO_MAX_XA) continue;
-                    int dup = 0;
-                    for (int t = 0; t < semCovN; t++)
-                        if (semCov[t] == id) dup = 1;
-                    if (!dup) semCov[semCovN++] = id;
-                }
-            }
-            const JValue *sfJ = jarr(drv, "sfxCalls");
-            for (int i = 0; i < jcount(sfJ); i++) {
-                int id = jint(jat(sfJ, i), "sfxId", 0);
-                if (id <= 0 || semCovN >= SH1_AUDIO_MAX_XA) continue;
-                int dup = 0;
-                for (int t = 0; t < semCovN; t++)
-                    if (semCov[t] == id) dup = 1;
-                if (!dup) semCov[semCovN++] = id;
-            }
+        if (missing) {
+            printf("[audio] the eager speaker pass: a walk-fired XA id "
+                   "carries no staged payload — the corpus scan runs NOW "
+                   "(the cutscene BOOT, never mid-playback; the A4 "
+                   "root-cause-D freeze family)\n");
+            cs_xa_corpus_scan();
         }
     }
     /* W110: the XA VOICELINE events (the ripper's data-only rows — the

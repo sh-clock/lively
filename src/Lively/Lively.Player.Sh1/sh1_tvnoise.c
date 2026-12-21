@@ -1398,15 +1398,58 @@ static void fx_light_anchor(const Sh1x *sx, const CamPose *cam) {
  * the walk assumes the bounds-visible branch — the engine's own steady
  * state for a static light once the VRAM feedback stabilises (frame 2+:
  * the white TILE reads the PREVIOUS frame's identical position). */
-static void fx_lens_exec(Frame *fb, const Renderer *R, const CamPose *cam);
+static int fx_lens_exec(Frame *fb, const Renderer *R, const CamPose *cam);
 /* W102 A2: the vcam chase-kill read (lens_flare.c:199) — defined in
  * sh1_vcam.c, later in the unity TU (the sh1_preview.c declaration
  * pattern for the vcam accessors). */
 int vcam_flare_chase_kill(void);
 
-static void fx_flare_walk_tick(const Renderer *R, const CamPose *cp) {
-    fx_lens_exec(NULL, R, cp);
-    int add = g_flaresys.tgtEffRate - g_flaresys.nowEffRate;
+static int fx_flare_walk_tick(const Renderer *R, const CamPose *cp) {
+    /* W130: fx_lens_exec returns the flare branch's Gate-2 verdict —
+     * the engine's own exec->draw pairing within one frame: the exec
+     * (WorldGfx_2dEffectsDraw) runs first, the draw (shLensFlareDraw,
+     * game_main.c:222 — one call per MainLoop iteration) then consumes
+     * lfl_sync_draw_func_exec_f and CLEARS it (lens_flare.c:176-179:
+     * `if (!flag) return;` then `flag = false`). When the exec's flare
+     * branch did not run this tick (lightMode != Spot / flareInhibit /
+     * the Gate-2 vz <= 112 early return) the flag the draw reads is
+     * the one the PREVIOUS frame's draw cleared = 0 -> the draw returns
+     * BEFORE the easing: the rate is FROZEN, not decayed. The twin's
+     * return reproduces exactly that (the flag stays for the final
+     * paint's own draw half — the paint's probe/ease contract is
+     * untouched; only the WALK's per-tick easing is the engine's). */
+    int ran = fx_lens_exec(NULL, R, cp);
+    if (!ran) return 0;
+    /* W130 (the law's missing half): the centerVisible BRANCH —
+     * shLensFlareDraw lens_flare.c:190-199 VERBATIM:
+     *   center_visible_f = shLensFlareLightCenterIsVisible();
+     *   add_rate = center ? (tgt - now) : (-now);
+     *   now += DIV_FAST(add_rate, 2);
+     * The readback's own verdict is the TILE-DRAWN gate: the 1x1 white
+     * TILE is AddPrim'd ONLY when check_screen_bounds passes
+     * (lens_flare.c:124/:136-146: in-screen vx/vy + vz >= 0 +
+     * ang_z >= Q12(75deg)) — otherwise the DR_MOVE at org[5] copies the
+     * STALE scratch (rect 784,113, :157-165) and the readback is NOT
+     * 0x7FFF -> NOT visible -> the DECAY branch. The walk twin uses
+     * exactly that gate (syncDrawExecF == the Gate-2 pass; the vz >= 0
+     * term is subsumed by Gate 2's vz > 112 Q8); the fb->z OCCLUSION
+     * half of the paint-time probe stays the documented frame-2+
+     * steady-state approximation (the W60 note) — a static occluded
+     * light can over-hold the rate on the walk path only.
+     * The OLD form always eased TOWARD tgt — a not-visible light (the
+     * DRU0100 sewer's 21deg ahead-beam, engine-true < 75deg) held
+     * now ~= tgt FOREVER instead of the engine's decay-to-0 fade-out
+     * (the rate-scaled core-3/ghosts/streaks never faded: measured
+     * now=972 tgt=973 at t=2.0 where the engine's 60 ticks decay
+     * 973 -> 0). */
+    int visible = g_flaresys.scrLPos[0] >= -160 &&
+                  g_flaresys.scrLPos[0] <=  160 &&
+                  g_flaresys.scrLPos[1] >= -112 &&
+                  g_flaresys.scrLPos[1] <=  112 &&
+                  g_flaresys.scrLPos[2] >=    0 &&
+                  g_flaresys.scrLAngZ >= fx_q12_angle(75.0f);
+    int add = visible ? g_flaresys.tgtEffRate - g_flaresys.nowEffRate
+                      : -g_flaresys.nowEffRate;
     g_flaresys.nowEffRate += fx_div_fast(add, 2);
     /* W102 A2: the shLensFlareDraw chase-kill (lens_flare.c:197-203) —
      * AFTER the ease, exactly the engine order (`now += DIV_FAST(add,2)`
@@ -1416,12 +1459,13 @@ static void fx_flare_walk_tick(const Renderer *R, const CamPose *cp) {
      * frame; fx_pass consumes + clears it. */
     g_flaresys.chaseKill = vcam_flare_chase_kill();
     if (g_flaresys.chaseKill) g_flaresys.nowEffRate = 0;
+    return 1;
 }
 
-static void fx_lens_exec(Frame *fb, const Renderer *R, const CamPose *cam) {
+static int fx_lens_exec(Frame *fb, const Renderer *R, const CamPose *cam) {
     const Sh1x *sx = &R->sc->sh1x;
     const ShEnv *env = R->env;
-    if (!env) return;
+    if (!env) return 0;
     /* ---- GATE 1 (shLensFlareExec trigger, bodyprog_80055028.c:102-106):
      * lightMode == Spot AND lensFlareIntensity != 0 — this gates the
      * WHOLE shLensFlareExec call: the flare branch AND the water shimmer
@@ -1434,6 +1478,7 @@ static void fx_lens_exec(Frame *fb, const Renderer *R, const CamPose *cam) {
                  (env->cur.flashlightLensFlareIntensity != 0);
     int spotOn = execOn && !g_flaresys.flareInhibit;
     int skipWater = 0;
+    int ranFlare = 0;   /* W130: the flare branch's Gate-2 verdict */
 
     /* the light = the engine anchor (Game_FlashlightAttribsSet effects.c:
      * 210-218 — the verbatim Harry anchor; the M5 no-pitch note and the
@@ -1561,6 +1606,10 @@ static void fx_lens_exec(Frame *fb, const Renderer *R, const CamPose *cam) {
                 g_flaresys.scrLPos[2] = scrLPos[2];
                 g_flaresys.scrLAngXY = scrAngXY;
                 g_flaresys.scrLAngZ = scrAngZ;
+                /* W130: the return value = the flare branch's Gate-2 pass
+                 * (the exec ran + the seed/tgt were set) — the walk twin's
+                 * per-tick draw-half pairing key. */
+                ranFlare = 1;
                 /* shLensFlareMakeEffectTargetRate — C2: the pow input is
                  * ONLY the blended EnableLensFlare flag
                  * (effects.c:476-478 -> Gfx_FlashlightPositionUpdate arg1
@@ -1582,6 +1631,7 @@ static void fx_lens_exec(Frame *fb, const Renderer *R, const CamPose *cam) {
     }
     g_flaresys.skipWater = skipWater;
     (void)execOn; (void)spotOn;
+    return ranFlare;
 }
 
 /* v43 — THE WATER SHIMMER COLLECT (func_8008E794 glint + func_8008EA68

@@ -403,6 +403,42 @@ static inline const uint8_t *tex_sample_engine(const uint8_t *tex, int tw, int t
     return tex + ((size_t)iv * tw + iu) * 4;
 }
 
+/* ---- W130: THE TEXWINDOW REGISTER SEMANTICS (gpu.cpp:1480-1499 verbatim) ----
+ * SetTextureWindow(value) — the GP0(0xE3)/DR_TWIN decode law the W103 twin
+ * masks are DERIVED from (swanstation gpu.cpp, the register setter the
+ * command handler calls at gpu_commands.cpp:249-256):
+ *   value &= TEXTURE_WINDOW_MASK (0xFFFFF);
+ *   mask_x   = value & 0x1F;          offset_x = (value>>10) & 0x1F;
+ *   mask_y   = (value>>5) & 0x1F;     offset_y = (value>>15) & 0x1F;
+ *   and_x = ~(mask_x * 8);            (u8 truncated)
+ *   and_y = ~(mask_y * 8);
+ *   or_x  = (offset_x & mask_x) * 8;  — the offset is ANDed with the mask
+ *   or_y  = (offset_y & mask_y) * 8;    BEFORE the shift (gpu.cpp:1488-1496)
+ * i.e. the window is a 5-bit mask/offset pair per axis, in units of 8
+ * texels (the TW register's block granularity — one "1-stbpp stride" step
+ * = 8 u8 texel rows/cols): the mask CLEARS the selected 8-texel blocks of
+ * the u8 texel coordinate and the offset ORs its own masked blocks back in
+ * — the coordinate FOLDS into the window, it never bends through a
+ * modulo-tw wrap. The power-on default (value 0, gpu.cpp:121) is the
+ * identity window and=0xFF/or=0. The game NEVER queues a DR_TWIN (no
+ * SetTexWindow call in the decomp — W103's finding), so every shipped GLB
+ * carries reg 0; this port makes the ENGINE derive the masks from the
+ * register word itself (the GLB's rawTex.twin.reg field, ipd2gltf.py's
+ * emission) instead of trusting hand-written and/or fields.            */
+void sh1_gpu_texwindow(uint32_t value,
+                       uint8_t *andX, uint8_t *orX,
+                       uint8_t *andY, uint8_t *orY) {
+    value &= 0xFFFFFu;                          /* gpu.cpp:1482            */
+    const uint8_t mask_x   = (uint8_t)(value & 0x1Fu);
+    const uint8_t mask_y   = (uint8_t)((value >> 5) & 0x1Fu);
+    const uint8_t offset_x = (uint8_t)((value >> 10) & 0x1Fu);
+    const uint8_t offset_y = (uint8_t)((value >> 15) & 0x1Fu);
+    *andX = (uint8_t)~(uint8_t)(mask_x * 8);    /* gpu.cpp:1493            */
+    *andY = (uint8_t)~(uint8_t)(mask_y * 8);
+    *orX  = (uint8_t)((offset_x & mask_x) * 8u); /* gpu.cpp:1495 — the      */
+    *orY  = (uint8_t)((offset_y & mask_y) * 8u); /* masked-offset AND law   */
+}
+
 /* W103 — THE GPU'S OWN TEXEL PIPELINE (the runtime CLUT decode + the
  * texture-window mask law), verbatim from swanstation's software backend
  * (gpu_sw_backend.cpp:87-124, ShadePixel's texture step):
@@ -648,6 +684,10 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
     int64_t ddaX0 = 0, ddaY0 = 0;
     double ddaKX = 0.0, ddaKY = 0.0;
     int ddaValid = 0;
+    /* W125-R4: the six gouraud planes (vcol rgb + the folded veil ocol rgb)
+     * ride the SAME truncated integer DDA — see the init in the block.     */
+    uint32_t ddaCsx[6] = {0}, ddaCsy[6] = {0}, ddaC0[6] = {0};
+    int ddaCValid = 0;
     if (!persp && tex && tw > 0 && th > 0 && tw <= 256 && th <= 256 &&
         engScaleX > 0.5f && engScaleY > 0.5f) {
         /* engine-space integer vertex coords: the PoC's sx/sy are the GTE
@@ -752,6 +792,44 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
             ddaKX = 4096.0 / (double)engScaleX; /* output px -> Q12 engine px */
             ddaKY = 4096.0 / (double)engScaleY;
             ddaValid = 1;
+            /* W125-R4: the six gouraud planes (vcol rgb + the folded veil
+             * ocol rgb — the engine's separate fog G4 rides the same corners
+             * and the same split, so its color plane is the same DDA with
+             * other corner values) take the GPU's own interpolator, not the
+             * exact float barycentric: swanstation derives r/g/b with
+             * CalcIDeltas' TRUNCATING s32 quotients (gpu_sw_backend.cpp:
+             * 300-307 — the same CALCIS(attr,y)/CALCIS(x,attr) numerators and
+             * the same denom as the UVs), initializes ig.r/g/b at the core
+             * vertex with the same +2048 Q12 half-unit bias (:495-500) and
+             * reads ig.r >> 24 per pixel (:389-392, uint8_t). The exact
+             * plane + 0.5f rounding this replaces differs wherever the
+             * truncated step times the lever arm carries the accumulator
+             * across a level boundary: on a 280x190 gradient triangle
+             * 801/873/402 channel samples flip one 8-bit level and 254
+             * final 5-bit modulated channels differ
+             * (tools/tests/w125_raster_lens_harness.c FINDING 4 — 0/0/0 and 0
+             * with this DDA, i.e. bit-exact). The corner colors are the
+             * packet's u8 values (gte_dpcl_fc0 clamps 0..255, sh1_env.c:
+             * 381-398), so the (uint8_t) init cast is lossless. Same gating
+             * as the UV DDA (ps1/affine + textured + native scale); the
+             * untextured and modern paths keep the float form. */
+            {
+                int chan[6][3];
+                for (int c = 0; c < 3; c++) {
+                    chan[c][0] = V0.vcol[c]; chan[c][1] = V1.vcol[c]; chan[c][2] = V2.vcol[c];
+                    chan[3 + c][0] = V0.ocol[c]; chan[3 + c][1] = V1.ocol[c]; chan[3 + c][2] = V2.ocol[c];
+                }
+                for (int c = 0; c < 6; c++) {
+                    int32_t det_cx = (chan[c][1] - chan[c][0]) * (ey[2] - ey[1])
+                                   - (chan[c][2] - chan[c][1]) * (ey[1] - ey[0]); /* det(c,y) = dc/dx num */
+                    int32_t det_cy = (ex[1] - ex[0]) * (chan[c][2] - chan[c][1])
+                                   - (ex[2] - ex[1]) * (chan[c][1] - chan[c][0]); /* det(x,c) = dc/dy num */
+                    ddaCsx[c] = (uint32_t)(int32_t)((int64_t)det_cx * 4096 / det) << 12;
+                    ddaCsy[c] = (uint32_t)(int32_t)((int64_t)det_cy * 4096 / det) << 12;
+                    ddaC0[c] = ((uint32_t)(uint8_t)chan[c][core] << 24) + (2048u << 12);
+                }
+                ddaCValid = 1;
+            }
         }
     }
 
@@ -842,17 +920,39 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
              * rounding bias stays (it is the GPU's own init bias).
              * Coverage keeps the pixel-center test here; E-10-1's
              * fill-rule fix lands the integer sample position for
-             * coverage and then shares these same weights.             */
-            float gx = (float)x, gy = (float)y;
-            float gw0 = ((x1 - gx) * (y2 - gy) - (x2 - gx) * (y1 - gy)) * inv;
-            float gw1 = ((x2 - gx) * (y0 - gy) - (x0 - gx) * (y2 - gy)) * inv;
-            float gw2 = 1.0f - gw0 - gw1;
-            int vr = (int)(gw0 * V0.vcol[0] + gw1 * V1.vcol[0] + gw2 * V2.vcol[0] + 0.5f);
-            int vg = (int)(gw0 * V0.vcol[1] + gw1 * V1.vcol[1] + gw2 * V2.vcol[1] + 0.5f);
-            int vb = (int)(gw0 * V0.vcol[2] + gw1 * V1.vcol[2] + gw2 * V2.vcol[2] + 0.5f);
-            int orr = (int)(gw0 * V0.ocol[0] + gw1 * V1.ocol[0] + gw2 * V2.ocol[0] + 0.5f);
-            int og = (int)(gw0 * V0.ocol[1] + gw1 * V1.ocol[1] + gw2 * V2.ocol[1] + 0.5f);
-            int ob = (int)(gw0 * V0.ocol[2] + gw1 * V1.ocol[2] + gw2 * V2.ocol[2] + 0.5f);
+             * coverage and then shares these same weights.
+             *
+             * W125-R4: on the DDA path the colors are no longer the exact
+             * float barycentric + 0.5f — they are the GPU's own truncated
+             * color DDA (the block init above), read out at the same Q12
+             * displacement from the same core-vertex anchor as the UVs.
+             * The float form stays for the paths without the DDA
+             * (untextured / modern / non-native scale).                     */
+            int64_t dxq = (int64_t)(x * ddaKX) - ddaX0;
+            int64_t dyq = (int64_t)(y * ddaKY) - ddaY0;
+            int vr, vg, vb, orr, og, ob;
+            if (ddaCValid) {
+                int cout[6];
+                for (int c = 0; c < 6; c++) {
+                    int64_t csum = (int64_t)ddaC0[c]
+                                 + (((int64_t)(int32_t)ddaCsx[c] * dxq) >> 12)
+                                 + (((int64_t)(int32_t)ddaCsy[c] * dyq) >> 12);
+                    cout[c] = (int)((uint32_t)csum >> 24) & 0xFF;
+                }
+                vr = cout[0]; vg = cout[1]; vb = cout[2];
+                orr = cout[3]; og = cout[4]; ob = cout[5];
+            } else {
+                float gx = (float)x, gy = (float)y;
+                float gw0 = ((x1 - gx) * (y2 - gy) - (x2 - gx) * (y1 - gy)) * inv;
+                float gw1 = ((x2 - gx) * (y0 - gy) - (x0 - gx) * (y2 - gy)) * inv;
+                float gw2 = 1.0f - gw0 - gw1;
+                vr = (int)(gw0 * V0.vcol[0] + gw1 * V1.vcol[0] + gw2 * V2.vcol[0] + 0.5f);
+                vg = (int)(gw0 * V0.vcol[1] + gw1 * V1.vcol[1] + gw2 * V2.vcol[1] + 0.5f);
+                vb = (int)(gw0 * V0.vcol[2] + gw1 * V1.vcol[2] + gw2 * V2.vcol[2] + 0.5f);
+                orr = (int)(gw0 * V0.ocol[0] + gw1 * V1.ocol[0] + gw2 * V2.ocol[0] + 0.5f);
+                og = (int)(gw0 * V0.ocol[1] + gw1 * V1.ocol[1] + gw2 * V2.ocol[1] + 0.5f);
+                ob = (int)(gw0 * V0.ocol[2] + gw1 * V1.ocol[2] + gw2 * V2.ocol[2] + 0.5f);
+            }
 
             /* ---- the texel sample: W103's TWO SOURCES ----------------------
              * rt (the material's raw payload) = the GPU's own texel pipeline
@@ -873,8 +973,6 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
                  * lattice IS the engine grid, its natural extension when
                  * the presentation supersamples it. All adds wrap in u32
                  * exactly like the hardware stepper.                            */
-                int64_t dxq = (int64_t)(x * ddaKX) - ddaX0;
-                int64_t dyq = (int64_t)(y * ddaKY) - ddaY0;
                 /* (int32_t) re-widens the u32-wrapped gradients with their
                  * TWO'S-COMPLEMENT SIGN — DuckStation accumulates them in
                  * u32 modular arithmetic, where the wrapped bit pattern of a
@@ -1611,13 +1709,22 @@ int32_t sh1_cutscene_border_tick(int32_t dtQ12)
     /* the engine's plain-ScreenBorders projection zoom (cutscene_border.c:
      * 179-182): while a border is drawn WITHOUT the cutscene flag, the
      * projection distance lerps SCREEN_GEOM_DIST -> 377 by the shade.
-     * The --cutscene boot arms the CutsceneBorders variant (the flag set),
-     * so the DMS projection stands — mirrored here for the audits only. */
-    if (!g_SysWork_sysFlags_CutsceneActive)
+     * W133: APPLIED — vcChangeProjectionValue (vc_main.c:222-225) writes
+     * vcWork.geom_screen_dist (the PoC's sh1_vcam_change_projection_value);
+     * the next tick's vc_pre_set_data_in_vc_work recomputes the half-angles
+     * and the LIM_UP far-watch adjust reads it. W134-A6/D2: the --cutscene
+     * boot arms the PER-CUTSCENE letterbox class (sh1_cutscene_presentation_
+     * boot -> the sweep table) — the class's flag column gates this branch
+     * exactly like the driver's own flag write does in the engine; the
+     * W134-A6/D1 consumer (sh1_vcam_cutscene_projection_fov) renders with
+     * whatever this tick leaves in the carrier. */
+    if (!g_SysWork_sysFlags_CutsceneActive) {
         g_Cut_ProjDistNoFlag = CUT_GEOM_DIST +
             (int32_t)(((int64_t)(377 - CUT_GEOM_DIST) * (int64_t)g_Screen_BlackBorderShade) >> 12);
-    else
+        sh1_vcam_change_projection_value(g_Cut_ProjDistNoFlag);
+    } else {
         g_Cut_ProjDistNoFlag = 0;   /* not applied */
+    }
     return g_Screen_BlackBorderShade;
 }
 
@@ -1776,12 +1883,101 @@ void sh1_cutscene_event_fade_cmd(int cmdStart, int fadeOut, int fadeType,
         else                    CutsceneBorder_FadeOutStart();
     }
 }
-/* the boot form the drivers' case-0 uses most: the letterbox snaps on
- * (CutsceneBorder_ForceShow, e.g. map3_s00_2.c:158, map7_s01_2.c:139)    */
-void sh1_cutscene_border_force_show(void)
+/* ---- W134-A6/D2: the per-cutscene letterbox class ----------------------
+ * The engine arms the entry presentation per DRIVER (A5_camera.md 3.2):
+ * the map0_s00 case-0 form (ForceShow + the flag, map0_s00_2.c:111-114),
+ * the type-2/3 entry fade (CutsceneBorder_FadeInStart; events_util.c:
+ * 249-269 arms the border for both, sets the flag ONLY for type 3), and
+ * the no-border entries (NURSE2: no CutsceneBorder arm, no flag -- its
+ * entry is the black reveal Event_ScreenFadeCmd(Start, false, 0, Q12(0.0)),
+ * map7_s01_2.c:429). The VERIFIED per-driver sweep (tools/gen_cutscene_
+ * border_tab.py -- the A5 open-Q1 walk, the flag matched in BOTH idioms:
+ * symbolic `|= SysFlag_CutsceneActive` and the raw bit `|= 1 << 3`, the
+ * same flag, game.h:78): 43/44 letterboxed DMS entries SET the flag
+ * (HIDDEN1's own raw-bit write sits next to its ForceShow,
+ * map7_s02_2.c:1837) -- for this corpus the DMS projectionDistance
+ * stands at every letterboxed entry exactly like the engine. The
+ * no-flag zoom law (cutscene_border.c:179-182) stays WIRED through the
+ * flag column + the W134-A6/D1 consumer: the engine's no-flag border
+ * sites (the 31 ScreenBorders census) are room-entry fades + non-DMS
+ * scripted cutscenes, which this DMS corpus never boots.               */
+#include "sh1_cutscene_border_tab.h"
+
+/** Resolve one .DMS path's letterbox class row (NULL = not in the corpus:
+ *  the map0_s00 form stands -- the PoC's pre-W134 default, so a corrupt or
+ *  custom file keeps the old boot). The match is the file's base name
+ *  (OPEN.DMS / open.dms -> OPEN), case-insensitive. */
+const Sh1CutsceneBorderRow *sh1_cutscene_border_row(const char *dmsPath)
 {
-    CutsceneBorder_ForceShow();
-    g_SysWork_sysFlags_CutsceneActive = 1;
+    if (!dmsPath || !dmsPath[0]) return NULL;
+    char base[64];
+    size_t n = 0;
+    const char *slash = strrchr(dmsPath, '/');
+    const char *dot   = strrchr(dmsPath, '.');
+    const char *bn   = slash ? slash + 1 : dmsPath;
+#ifdef _WIN32
+    { const char *bs = strrchr(dmsPath, '\\'); if (bs && (!slash || bs > slash)) bn = bs + 1; }
+#endif
+    while (bn[n] && bn + n != dot && n < sizeof(base) - 1) {
+        char c = bn[n];
+        base[n] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+        n++;
+    }
+    base[n] = 0;
+    for (int i = 0; k_cutsceneBorderTab[i].dms; i++)
+        if (!strcmp(base, k_cutsceneBorderTab[i].dms))
+            return &k_cutsceneBorderTab[i];
+    return NULL;
+}
+
+/** The presentation boot the three arm/restart/reset sites run (W134-A6/D2):
+ *  arm the driver's own letterbox class + the black-fade chain the class
+ *  calls for. The flag write mirrors the driver's own `g_SysWork.sysFlags
+ *  |= SysFlag_CutsceneActive` (map0_s00_2.c:114 / the type-3 fade's
+ *  events_util.c:253; HIDDEN1's raw-bit `|= 1 << 3` form, map7_s02_2.c:
+ *  1837, is the SAME flag -- game.h:78); while the border draws WITHOUT
+ *  it the border tick runs the 224->377 zoom (cutscene_border.c:179-182)
+ *  and the W134-A6/D1 consumer renders the live projection -- a no-flag
+ *  row (or a mid-cutscene flag clear) lands in the zoom blend exactly
+ *  where the engine's does; the verified 44-DMS sweep found every
+ *  letterboxed entry flag-set, so for this corpus the DMS projection
+ *  stands, exactly like the engine (A5 open Q1's own answer).
+ *  The black-fade boot chain (Screen_FadeTimestepReset + the one park
+ *  tick + the Q12(3.0) black reveal -- the map0_s00 case-0 family form,
+ *  kept verbatim from the pre-W134 boot) rides the ForceShow-family and
+ *  the no-border rows; the FADEIN rows skip it -- the engine's type-2/3
+ *  entry fade starts NO screen fade (events_util.c:232-255 touches the
+ *  fade machine only for types 0/1), the border ramp IS the entry.     */
+void sh1_cutscene_presentation_boot(const char *dmsPath)
+{
+    const Sh1CutsceneBorderRow *r = sh1_cutscene_border_row(dmsPath);
+    int arm  = r ? r->arm : CUTBORDER_FORCESHOW;
+    int flag = r ? (int)r->flag : 1;
+    /* the loud class line (the repo's data-failures-are-loud discipline):
+     * which of the engine's entry forms THIS cutscene boots with + the
+     * decomp cite the sweep pinned it to (unknown file -> the map0_s00
+     * default, the pre-W134 behavior). For arm NONE the flag is MOOT --
+     * the border never draws, the zoom gate is unreachable. */
+    printf("[cutscene] letterbox: %s%s (%s)\n",
+           arm == CUTBORDER_NONE ? "NONE (no bars)" :
+           arm == CUTBORDER_FADEIN ? "FadeIn (the type-2/3 entry ramp)" :
+           "ForceShow (the snap)",
+           arm == CUTBORDER_NONE ? " -- the border never draws, no zoom" :
+           (flag ? " + the flag (the zoom law suppressed -- the DMS projection stands)"
+                 : " NO flag (the 224->377 zoom law runs)"),
+           r ? r->cite : "the pre-W134 default (not in the sweep's 44-DMS corpus)");
+    switch (arm) {
+        case CUTBORDER_FORCESHOW: CutsceneBorder_ForceShow(); break;
+        case CUTBORDER_FADEIN:    CutsceneBorder_FadeInStart(); break;
+        default: break;                    /* NONE: no bars at the entry */
+    }
+    g_SysWork_sysFlags_CutsceneActive = flag;
+    if (arm != CUTBORDER_FADEIN) {
+        /* the black-fade boot chain (map0_s00_2.c:112/:116-131's form)   */
+        sh1_screen_fade_timestep_reset();
+        sh1_screen_fade_tick(0, 0);
+        sh1_cutscene_event_fade_cmd(1, 0, 0 /*Black*/, 3 * 4096 /*Q12(3.0)*/);
+    }
 }
 
 /* ---- the UI-OT draw (bucket 4 border, then bucket 5 fade) -------------- */

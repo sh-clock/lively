@@ -6,6 +6,15 @@
 #include <stdlib.h>
 #include <time.h>
 
+#ifdef _WIN32
+/* W130-A1: the Zig Windows cross target carries no clock_gettime/CLOCK_  */
+/* MONOTONIC (POSIX) — the monotonic law moves to QueryPerformanceCounter  */
+/* (the native Windows monotonic clock; zig cc links kernel32 by default   */
+/* — the same clock MSVC's std::chrono steady_clock rides).                */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 /* the zone registry (SH1_PERF_ZONE_N rows, in enum order)                  */
 static struct {
     const char *name;
@@ -52,9 +61,21 @@ static double    g_perfFrameMax = 0.0;
 static long long g_perfFrameMaxAt = -1;
 
 static double perf_now(void) {
+#ifdef _WIN32
+    /* W130-A1: QueryPerformanceCounter — monotonic on every Windows since  */
+    /* XP; the frequency is fixed at boot, fetched once (thread-safe: the  */
+    /* stale zero just re-fetches on the racing first callers).             */
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER now;
+    if (freq.QuadPart == 0)
+        QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart / (double)freq.QuadPart;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
 }
 
 void sh1_perf_init(void) {

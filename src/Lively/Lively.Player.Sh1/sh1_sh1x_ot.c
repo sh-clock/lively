@@ -18,6 +18,14 @@
 /* scene-level SH1X container — WorldMap_Draw verbatim for ANY room.    */
 /* ==================================================================== */
 
+/* W130: the TEXWINDOW register decode lives in sh1_raster.c (below this
+ * component in the unity TU) — the forward seam so the rawTex parse can
+ * DERIVE the twin masks from the register word (sh1_gpu_texwindow — the
+ * verbatim SetTextureWindow port, gpu.cpp:1480-1499).                     */
+void sh1_gpu_texwindow(uint32_t value,
+                       uint8_t *andX, uint8_t *orX,
+                       uint8_t *andY, uint8_t *orY);
+
 /* func_800571D0 — verbatim base table (kept: the extras fallback for
  * pre-SH1X GLBs reconstructs base from field_B_1 when present) */
 static int sh_ot_base_of_field(int fieldB1) {
@@ -335,15 +343,45 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
                          * .cpp:156) dead on the raw path; jintb accepts
                          * the bool (the v27 waterLive/waterAdd class) */
                         rt->stp = jintb(rtx, "stp", 0);
-                        /* the GPU texture-window mask: the extras carry
-                         * the engine's own register state (the power-on
-                         * default identity 255/0); absent fields keep
-                         * the same default — a hand-trimmed block cannot
-                         * smuggle in a different wrap law unnoticed   */
+                        /* W130: the GPU texture-window mask, DERIVED FROM
+                         * THE REGISTER WORD when the extras carry it — the
+                         * verbatim SetTextureWindow decode (sh1_raster.c
+                         * sh1_gpu_texwindow, swanstation gpu.cpp:1480-1499:
+                         * mask_x = reg&0x1F, and_x = ~(mask_x*8),
+                         * or_x = (offset_x & mask_x)*8 — the offset ANDed
+                         * with the mask before the 8-texel shift). The
+                         * converter emits twin.reg verbatim (ipd2gltf.py
+                         * "reg": 0 — the engine never queues a DR_TWIN, so
+                         * the register holds the power-on default); a
+                         * hand-written and/or pair that DISAGREES with the
+                         * decoded register is a hostile/stale field — the
+                         * REGISTER is the GPU's own state and wins, with
+                         * a loud note. Absent reg keeps the W103 contract
+                         * (the and/or fields, default identity 255/0). */
+                        int regTwin = jint(tw, "reg", -1);
                         rt->andX = (uint8_t)jint(tw, "andX", 255);
                         rt->orX  = (uint8_t)jint(tw, "orX", 0);
                         rt->andY = (uint8_t)jint(tw, "andY", 255);
                         rt->orY  = (uint8_t)jint(tw, "orY", 0);
+                        if (regTwin >= 0) {
+                            uint8_t dAndX, dOrX, dAndY, dOrY;
+                            sh1_gpu_texwindow((uint32_t)regTwin,
+                                              &dAndX, &dOrX, &dAndY, &dOrY);
+                            if (rt->andX != dAndX || rt->orX != dOrX ||
+                                rt->andY != dAndY || rt->orY != dOrY) {
+                                if (!quiet)
+                                    fprintf(stderr, "sh1x: rawTex: twin "
+                                                    "{%d,%d,%d,%d} disagrees "
+                                                    "with reg 0x%x decode "
+                                                    "{%d,%d,%d,%d} — the "
+                                                    "register law wins\n",
+                                            rt->andX, rt->orX, rt->andY,
+                                            rt->orY, regTwin,
+                                            dAndX, dOrX, dAndY, dOrY);
+                            }
+                            rt->andX = dAndX; rt->orX = dOrX;
+                            rt->andY = dAndY; rt->orY = dOrY;
+                        }
                         s->mat[i].hasRawTex = 1;
                     }
                 }

@@ -34,41 +34,47 @@ static const char *SH_MODE_NAMES[21] = {
     "THICK fog room",                  /* fog 6.5m {108,100,100}        */
     "bright spotlight",                /* spot 2.5                      */
     "blue night",                      /* fog 15m, tint 0.5/0.88/1.25   */
-    "map1_s06 flashlight"             /* spot 0.8                      */
+    "map4_s03 flashlight"             /* spot 0.8 (map_info.c:373; the
+                                     * only call site: map4_s03.c:1830)*/
 };
 
 /* The engine's authentic env PAIRS — every one is a real call site in
- * the decompilation (world_effects.c D_800A9F80..A4 map-default table +
- * every Gfx_MapEnvSet / Gfx_MapEnvUpdate(PrimitiveType_S32,...) across
- * the src/maps sources). kind: 0 = map-default pair, 1 = direct event
- * Gfx_MapEnvSet, 2 = load-screen blend TARGET (Gfx_MapEnvUpdate with
- * PrimitiveType_S32 — the engine ramps into it via func_8003F6F0).     */
+ * the decompilation (world/effects.c D_800A9F80..A4 map-default table +
+ * every WorldEnv_PresetsSet / WorldEnv_TransitionStart(PrimitiveType_
+ * S32, ...) across the src/maps sources — world/effects.c:301/:335).
+ * kind: 0 = map-default pair, 1 = direct event WorldEnv_PresetsSet,
+ * 2 = load-screen blend TARGET (WorldEnv_TransitionStart with
+ * PrimitiveType_S32 — the engine ramps into it via func_8003F6F0).
+ * W126-A: the cite line numbers below drifted with the decomp tree
+ * (the pre-rename Gfx_* names included); every row re-verified
+ * line-by-line against the current master this session.  {6,20}'s
+ * map4_s03.c:1830 was already exact.                                  */
 typedef struct { int p0, p1; const char *name; const char *cite; int kind; } ShPairInfo;
 static const ShPairInfo SH_PAIR_LIST[] = {
     { 1,  1, "day street",              "D_800A9F80 WorldEnv default",   0 },
-    { 2,  2, "interior day (enum-2)",   "D_800A9F84; map3_s01.c:401",    0 },
-    { 6,  3, "night street",            "D_800A9F88; map0_s01_ev:920",   0 },
-    { 7,  4, "nightmare street",        "D_800A9F8C; map0_s02_ev:102",   0 },
+    { 2,  2, "interior day (enum-2)",   "D_800A9F84; map3_s01.c:428",    0 },
+    { 6,  3, "night street",            "D_800A9F88; map0_s01_events.c:979",   0 },
+    { 7,  4, "nightmare street",        "D_800A9F8C; map0_s02_events.c:118",   0 },
     { 6, 10, "night + lighter",         "D_800A9F90",                    0 },
     { 6,  5, "night + dynamic fog",     "D_800A9F94 (field_E=3)",        0 },
-    { 9,  9, "nowheres rust",           "D_800A9F98; map7_s03_3.c:3109", 0 },
-    { 6,  6, "pure night",              "D_800A9F9C; map2_s00.c:1352",   0 },
+    { 9,  9, "nowheres rust",           "D_800A9F98; map7_s03_3.c:7481", 0 },
+    { 6,  6, "pure night",              "D_800A9F9C; map2_s00.c:1429",   0 },
     { 3,  3, "flashlight pair",         "D_800A9FA0",                    0 },
     { 5,  5, "dynamic-fog pair",        "D_800A9FA4",                    0 },
-    { 18, 18, "bright spotlight pair",  "map7_s03_3.c:953",              1 },
-    { 4,  4, "nightmare flashlight",    "map6_s02_2.c:1061 map3_s01:412",1 },
-    { 16, 16, "dim flashlight pair",     "map3_s02_2:267 map6_s01_2:190",1 },
-    { 13, 13, "dusk street",            "map0_s02_ev:173 map2_s00:2337", 1 },
-    { 6, 12, "night + interior fl",     "map4_s05.c:511",                1 },
-    { 15, 15, "dark red flashlight",    "map4_s04_2.c:262",              1 },
-    { 19,  4, "blue night + nightmare fl","map1_s06.c:68",                 1 },
-    { 6, 20, "night + s06 flashlight",  "map4_s03.c:1830",               1 },
-    { 14, 14, "rust/brown flashlight",  "map4_s01_2.c:1077",             1 },
-    { 11, 11, "red darkness",           "map4_s01_2.c:744 (blend)",      2 },
-    { 17, 17, "THICK fog room",         "map7_s03_3.c:3083 (blend)",     2 },
-    { 10, 10, "lighter-equipped",       "map0_s00_2.c:1022 (blend)",     2 },
-    { 7,  9,  "thick -> rust mix",      "map3_s05.c:414 (blend)",        2 },
-    { 7,  7, "night THICK pair",        "map3_s02_2.c:309 (blend)",      2 },
+    { 18, 18, "bright spotlight pair",  "map7_s03_3.c:5274",              1 },
+    { 4,  4, "nightmare flashlight",    "map6_s02_2.c:1087 map3_s01.c:439",1 },
+    { 16, 16, "dim flashlight pair",     "map3_s02_2.c:330 map6_s01_2.c:268",1 },
+    { 13, 13, "dusk street",            "map0_s02_events.c:183 map2_s00.c:2346", 1 },
+    { 6, 12, "night + interior fl",     "map4_s05.c:526",                1 },
+    { 15, 15, "dark red flashlight",    "map4_s04_2.c:335",              1 },
+    { 19,  4, "blue night + nightmare fl","map1_s06.c:92",                 1 },
+    { 6, 20, "night + map4_s03 fl",  "map4_s03.c:1830",               1 },
+    { 14, 14, "rust/brown flashlight",  "map4_s01_2.c:1185",             1 },
+    { 11, 11, "red darkness",           "map4_s01_2.c:854 (blend)",      2 },
+    { 17, 17, "THICK fog room",         "map7_s03_3.c:7452 (blend)",     2 },
+    { 10, 10, "lighter-equipped",       "map0_s00_2.c:934 (blend)",     2 },
+    { 7,  9,  "thick -> rust mix",      "map3_s05.c:443 (blend)",        2 },
+    { 7,  7, "night THICK pair",        "map3_s02_2.c:372 (blend)",      2 },
 };
 #define SH_PAIR_COUNT ((int)(sizeof(SH_PAIR_LIST) / sizeof(SH_PAIR_LIST[0])))
 
@@ -298,8 +304,14 @@ static void live_draw_overlay(LiveApp *A) {
                 int k = r - 1;
                 const ShEffectsInfo *p = &SH_MAP_EFFECTS_INFOS[k];
                 if (native) {
-                    /* <= 37 cols: idx + name + the two key numbers    */
-                    snprintf(line, sizeof(line), "%s%2d %-13s %5.1fm %4.2f",
+                    /* <= 37 cols: idx + name + the two key numbers.
+                     * W126-A: %-21.21s TRUNCATES — the old %-13s padded
+                     * but never truncated, so the 30/25/32-char names
+                     * (k=2/3/5) ran 46/41/48 cols and the fog/spot
+                     * numbers clipped off the 320-px grid (x=12 + 38.5
+                     * drawable cols) — the exact defect this v23 comment
+                     * claims was fixed.  1+2+1+21+1+6+1+4 = 37 cols.    */
+                    snprintf(line, sizeof(line), "%s%2d %-21.21s %5.1fm %4.2f",
                              isSel ? ">" : " ", k, SH_MODE_NAMES[k],
                              p->fogDistance / 4096.0,
                              p->spotLightIntensity / 4096.0);
@@ -401,7 +413,15 @@ static void live_draw_overlay(LiveApp *A) {
     const ShEffectsInfo *cur = &A->env.cur.effectsInfo;
     /* comparator: all fields EXCEPT fogDistance — the field_E=3 dynamic-fog
      * tick legitimately rewrites env84[slot].fogDistance (= 491), and the
-     * live distance is printed from cur anyway (see l2).                    */
+     * live distance is printed from cur anyway (see l2).
+     * W126-A: the skip is GATED on field_E==3 (the FollowLight rewrite
+     * class — only that tick rewrites env84's fogDistance).  The old
+     * blanket skip collapsed presets 6/7, which are identical in every
+     * compared field and differ ONLY in fogDistance (57344 = 14 m vs
+     * 38092 = 9.29987 m — map_info.c): every preset-7 state reported
+     * "ENV{6,6} pure night" and the {7,4}/{7,7}/{7,9} pairs read as
+     * "mixed".  For field_E!=3 rows fogDistance is a stable preset
+     * field and IS compared.                                            */
     int a = -1, b = -1;
     for (int k = 0; k < SH_PRESET_COUNT; k++) {
         const ShEffectsInfo *p = &SH_MAP_EFFECTS_INFOS[k];
@@ -417,7 +437,9 @@ static void live_draw_overlay(LiveApp *A) {
             p->field_E == A->env.env84[0].effectsInfo.field_E &&
             p->fogColor[0] == A->env.env84[0].effectsInfo.fogColor[0] &&
             p->fogColor[1] == A->env.env84[0].effectsInfo.fogColor[1] &&
-            p->fogColor[2] == A->env.env84[0].effectsInfo.fogColor[2])
+            p->fogColor[2] == A->env.env84[0].effectsInfo.fogColor[2] &&
+            (p->field_E == 3 ||   /* W126-A: the FollowLight rewrite — skip  */
+             p->fogDistance == A->env.env84[0].effectsInfo.fogDistance))
             a = k;
         if (b < 0 &&
             p->flags[0] == A->env.env84[1].effectsInfo.flags[0] &&
@@ -431,7 +453,9 @@ static void live_draw_overlay(LiveApp *A) {
             p->field_E == A->env.env84[1].effectsInfo.field_E &&
             p->fogColor[0] == A->env.env84[1].effectsInfo.fogColor[0] &&
             p->fogColor[1] == A->env.env84[1].effectsInfo.fogColor[1] &&
-            p->fogColor[2] == A->env.env84[1].effectsInfo.fogColor[2])
+            p->fogColor[2] == A->env.env84[1].effectsInfo.fogColor[2] &&
+            (p->field_E == 3 ||   /* W126-A: the FollowLight rewrite — skip  */
+             p->fogDistance == A->env.env84[1].effectsInfo.fogDistance))
             b = k;
     }
     int e0 = (a >= 0 && b >= 0) ? live_pair_entry_of(a, b) : -1;

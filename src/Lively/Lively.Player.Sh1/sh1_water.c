@@ -205,6 +205,28 @@ static void fx_water_static_tile(int sel, int mesh,
             out[y][x] = pal[g_bldRippleIdx[sel * 32 + y][x]];
 }
 
+/* W129-C: the GPU drops an OVERSIZED primitive instead of clipping it:
+ * swanstation gpu_sw_backend.cpp:452-455 returns when any pairwise
+ * |dx| >= MAX_PRIMITIVE_WIDTH (1024) or the y-sorted top-to-bottom span
+ * >= MAX_PRIMITIVE_HEIGHT (512). raster_tri and fire_blit_tri carry this
+ * law; the water blitters clipped to the framebuffer and painted a
+ * cropped additive quad where the console draws nothing. The test is in
+ * ENGINE pixels (fb->w/320 x fb->h/224), on the triangle's own three
+ * corners (the GPU sorts them by y; this helper does the same). */
+static int fx_tri_gpu_oversize(const Frame *fb, int x0, int y0,
+                               int x1, int y1, int x2, int y2) {
+    const float sX = (float)fb->w / 320.0f;
+    const float sY = (float)fb->h / 224.0f;
+    const float ex0 = (float)x0 / sX, ex1 = (float)x1 / sX,
+                ex2 = (float)x2 / sX;
+    const float eyTop = fminf((float)y0, fminf((float)y1, (float)y2)) / sY;
+    const float eyBot = fmaxf((float)y0, fmaxf((float)y1, (float)y2)) / sY;
+    return fabsf(ex1 - ex0) >= 1024.0f ||
+           fabsf(ex2 - ex1) >= 1024.0f ||
+           fabsf(ex2 - ex0) >= 1024.0f ||
+           (eyBot - eyTop) >= 512.0f;
+}
+
 /* the water quad rasterizer: a world-space POLY_FT4 sampling a 32x32
  * 15-bit tile (raw CLUT halfwords; 0x0000 = the PSX transparent hole)
  * through an affine UV map. The prim color modulation = the snow
@@ -247,19 +269,43 @@ static void fx_blit_water_quad(Frame *fb, const int sx[4], const int sy[4],
      * PS1's own screen-space linear interpolation along the quad EDGES
      * (a POLY_FT4 interpolates u along corner0->corner1 and v along
      * corner0->corner2 whatever their screen orientation — the ripple
-     * setters, map5_s00.c:165-168/226-231, give the four corners
+     * setters, map5_s00.c:160-163/227-230, give the four corners
      * independent UVs). The old solve took u from screen-x and v from
      * screen-y (axis-aligned) — correct only when edge 0->1 is
      * horizontal and 0->2 vertical; under the oblique sewer camera the
      * +x edge (u) and the -z edge (v) project to arbitrary headings
      * and the tile sheared. Same contract as before:
      * (u0,v0)->corner0, (u1,v0)->corner1, (u0,v1)->corner2.          */
-    double ax1 = (double)sx[1] - sx[0], ay1 = (double)sy[1] - sy[0];
-    double ax2 = (double)sx[2] - sx[0], ay2 = (double)sy[2] - sy[0];
-    double det = ax1 * ay2 - ax2 * ay1;
-    if (fabs(det) < 1e-9) return;            /* degenerate quad          */
-    double ia =  ay2 / det, ib = -ax2 / det; /* inv [[ax1 ax2][ay1 ay2]] */
-    double ic = -ay1 / det, id2 =  ax1 / det;
+    /* W129-B: the GPU solves the affine UV map PER TRIANGLE, not once for
+     * the whole quad (swanstation gpu_sw_backend.cpp:36-38 splits
+     * (v0,v1,v2)+(v2,v1,v3) and :286-322 CalcIDeltas runs for each). The
+     * old single P0-basis map is only exact for the first triangle; on the
+     * second (A=v2, B=v1, C=v3) it shears the v plane and rejects the near
+     * corner (a trapezoid's corner 3 is not P1+P2-P0). Port the same
+     * per-triangle solve fx_blit_wsheet_q4 carries (:459-472): A=v0/v2,
+     * B=v1, C=v2/v3; cu={u0,u1,u0,u1}, cv={v0,v0,v1,v1}. */
+    const int cu[4] = { u0, u1, u0, u1 };
+    const int cv[4] = { v0, v0, v1, v1 };
+    int triOK[2];
+    int tAi[2], tCi[2];
+    double tAx[2], tAy[2];
+    double tIa[2], tIb[2], tIc[2], tId[2];
+    for (int t = 0; t < 2; t++) {
+        const int ai = (t == 0) ? 0 : 2;
+        const int ci = (t == 0) ? 2 : 3;   /* B is corner 1 in both     */
+        tAi[t] = ai; tCi[t] = ci;
+        tAx[t] = (double)sx[ai]; tAy[t] = (double)sy[ai];
+        double e1x = (double)sx[1] - sx[ai], e1y = (double)sy[1] - sy[ai];
+        double e2x = (double)sx[ci] - sx[ai], e2y = (double)sy[ci] - sy[ai];
+        double det = e1x * e2y - e2x * e1y;
+        triOK[t] = (fabs(det) >= 1e-9);
+        if (!triOK[t]) continue;
+        tIa[t] =  e2y / det; tIb[t] = -e2x / det;
+        tIc[t] = -e1y / det; tId[t] =  e1x / det;
+        if (fx_tri_gpu_oversize(fb, sx[ai], sy[ai], sx[1], sy[1],
+                                sx[ci], sy[ci])) triOK[t] = 0;
+    }
+    if (!triOK[0] && !triOK[1]) return;    /* fully degenerate quad     */
     for (int py = mny; py <= mxy; py++) {
         for (int px = mnx; px <= mxx; px++) {
             /* W94-A (item 3): point-in-quad via the fx_tri_covers_px
@@ -280,22 +326,24 @@ static void fx_blit_water_quad(Frame *fb, const int sx[4], const int sy[4],
              * floor read one texel lower on every pixel whose exact
              * plane value had frac < 0.5, roughly half the covered
              * pixels).                                                    */
-            int inside = 0;
-            for (int t = 0; t < 2 && !inside; t++) {
-                const int ai = (t == 0) ? 0 : 2;
-                const int ci = (t == 0) ? 2 : 3;
-                inside = fx_tri_covers_px(px, py, sx[ai], sy[ai],
-                                          sx[1], sy[1], sx[ci], sy[ci]);
+            int t = -1;
+            for (int ts = 0; ts < 2; ts++) {
+                if (!triOK[ts]) continue;
+                if (fx_tri_covers_px(px, py, (int)tAx[ts], (int)tAy[ts],
+                                     sx[1], sy[1],
+                                     sx[tCi[ts]], sy[tCi[ts]])) { t = ts; break; }
             }
-            if (!inside) continue;
-            double rx = (double)px - sx[0], ry = (double)py - sy[0];
-            double ua = ia * rx + ib * ry;   /* along edge 0->1 (u axis)  */
-            double vb = ic * rx + id2 * ry;  /* along edge 0->2 (v axis)  */
+            if (t < 0) continue;
+            double rx = (double)px - tAx[t], ry = (double)py - tAy[t];
+            double a = tIa[t] * rx + tIb[t] * ry;   /* along A->B (u axis) */
+            double b = tIc[t] * rx + tId[t] * ry;   /* along A->C (v axis) */
+            const int ai = tAi[t], ci = tCi[t];
             /* B5-F1: +0.5 = the GPU DDA's half-TEXEL init bias — the
-             * hardware samples floor(plane + 0.5), not floor(plane).
-             * (u0/v0 are integers, so u0 + floor(x+0.5) == floor(u0+x+0.5).) */
-            int u = u0 + (int)((u1 - u0) * ua + 0.5);
-            int v = v0 + (int)((v1 - v0) * vb + 0.5);
+             * hardware samples floor(plane + 0.5), not floor(plane). */
+            int u = (int)((double)cu[ai] + (double)(cu[1] - cu[ai]) * a +
+                          (double)(cu[ci] - cu[ai]) * b + 0.5);
+            int v = (int)((double)cv[ai] + (double)(cv[1] - cv[ai]) * a +
+                          (double)(cv[ci] - cv[ai]) * b + 0.5);
             if (u < 0 || u > 31 || v < 0 || v > 31) continue;
             size_t pi = (size_t)py * fb->w + px;
             /* flat FT4 modulation (the snow rule), then the ABR blend;
@@ -445,6 +493,8 @@ static void fx_blit_wsheet_q4(Frame *fb, const int sx[4], const int sy[4],
         if (!triOK[t]) continue;
         tIa[t] =  e2y / det; tIb[t] = -e2x / det;
         tIc[t] = -e1y / det; tId[t] =  e1x / det;
+        if (fx_tri_gpu_oversize(fb, sx[ai], sy[ai], sx[1], sy[1],
+                                sx[ci], sy[ci])) triOK[t] = 0;
     }
     if (!triOK[0] && !triOK[1]) return;    /* fully degenerate quad     */
     for (int py = mny; py <= mxy; py++) {
@@ -3219,10 +3269,18 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                 if (var_s1 < 2) var_s1 = 2;                   /* MAX(var_s1, 2)  */
                 int hc = (var_s1 + 1) >> 1;                  /* halfSizeCeil    */
                 int hf = -(var_s1 >> 1);                      /* halfSizeFloor   */
-                int c0x = 160 + rx + hc, c0y = 112 + ry + hc;   /* x0: (+ceil, +ceil)  */
-                int c1x = 160 + rx + hf, c1y = 112 + ry + hc;   /* x1: (+floor, +ceil) */
-                int c2x = 160 + rx + hc, c2y = 112 + ry + hf;   /* x2: (+ceil, +floor) */
-                int c3x = 160 + rx + hf, c3y = 112 + ry + hf;   /* x3: (+floor, +floor)*/
+                /* fire.c:309-312 packed-s32 corner additions: a low-16-bit
+                 * vx carry/borrow propagates +/-1 into high-16-bit vy when
+                 * rx + dx crosses 0 (func_68 uses separate setXY*Fast). */
+                uint32_t base = (uint32_t)(uint16_t)rx | ((uint32_t)(uint16_t)ry << 16);
+                uint32_t p0 = base + (uint32_t)hc + ((uint32_t)hc << 16);
+                uint32_t p1 = base + (uint32_t)hf + ((uint32_t)hc << 16);
+                uint32_t p2 = base + (uint32_t)hc + ((uint32_t)hf << 16);
+                uint32_t p3 = base + (uint32_t)hf + ((uint32_t)hf << 16);
+                int c0x = 160 + (int16_t)(p0 & 0xFFFFu), c0y = 112 + (int16_t)(p0 >> 16);
+                int c1x = 160 + (int16_t)(p1 & 0xFFFFu), c1y = 112 + (int16_t)(p1 >> 16);
+                int c2x = 160 + (int16_t)(p2 & 0xFFFFu), c2y = 112 + (int16_t)(p2 >> 16);
+                int c3x = 160 + (int16_t)(p3 & 0xFFFFu), c3y = 112 + (int16_t)(p3 >> 16);
                 fd->x0 = (int)floorf((float)c0x * scaleX); fd->y0 = (int)floorf((float)c0y * scaleY);
                 fd->x1 = (int)floorf((float)c1x * scaleX); fd->y1 = (int)floorf((float)c1y * scaleY);
                 fd->x2 = (int)floorf((float)c2x * scaleX); fd->y2 = (int)floorf((float)c2y * scaleY);
@@ -4343,8 +4401,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
      * AFTER the walk = ON TOP of the water floor (the octagonal blob
      * 'lens effect above the water'). */
     fx_lens_exec(fb, R, cam);
-    fx_water_zone_collect(fb, R, cam, post, &nPost, &seq,
-                          nQuadMax + SNOW_COUNT_MAX + 65 + 112);
+    fx_water_zone_collect(fb, R, cam, post, &nPost, &seq, nPostCap);
 
     /* OT walk: bucket DESC (far -> near), LIFO within a bucket (seq DESC) */
     qsort(post, (size_t)nPost, sizeof(PostEnt), postent_cmp);
@@ -4765,6 +4822,46 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
     sh1_perf_enter(SH1_PERF_CUT_UI);   /* W128-F: border + fade + mapmsg */
     sh1_cutscene_ui_draw(fb, R->dither);   /* B7-1: the border's DTE gate; the fade TILE never dithers */
     sh1_perf_exit();
+    /* W134-W2b: THE LIGHTNING/STATIC FAMILY'S RENDER BRIDGE — the engine's
+     * func_800E9874 fx hook runs on the game frame, AFTER the 3D OT and
+     * UNDER the fade tile/border/text (the bolts ride the world's own OT
+     * layers; the PoC's post-scene paint = the same stacking). The bridge
+     * is a NO-OP unless the walk armed the family (sh1_lightning_active,
+     * map7_s03-only) — every other room pays one branch. The ctx: the
+     * gte view registers (the same G the per-item compose uses), the live
+     * actor positions (the god NPC4 / Dahlia NPC1 — the AnmChara inst
+     * list by e_CharaId), and Harry's 18 bone worlds (the static family's
+     * node walk). */
+    if (sh1_lightning_active()) {
+        Sh1LightningCtx lnCtx;
+        static int32_t lnPos[8][3];       /* the inst list's Q12 worlds */
+        static int32_t lnHero[18][3];     /* HarryBone_Count == 18 */
+        int lnIds[8];
+        int lnN = sh1_chara_inst_list(8, lnPos, lnIds);
+        const int32_t (*god)[3] = NULL, (*dah)[3] = NULL;
+        for (int i = 0; i < lnN; i++) {
+            /* e_CharaId (chara.h:98-117): Incubator=36 / MonsterIncubator=23
+             * (the god — NPC_CHARA(4)'s spawned row) and EndingDahlia=31
+             * (NPC_CHARA(1)) */
+            if (!god && (lnIds[i] == 36 || lnIds[i] == 23)) god = &lnPos[i];
+            if (!dah && lnIds[i] == 31) dah = &lnPos[i];
+        }
+        int32_t heroR[9], heroT[3];
+        for (int b = 0; b < 18; b++)
+            if (sh1_anm_player_bone_world(b, heroR, heroT))
+                memcpy(lnHero[b], heroT, sizeof(heroT));
+        memset(&lnCtx, 0, sizeof(lnCtx));
+        lnCtx.rgb = fb->rgb;  lnCtx.w = fb->w;  lnCtx.h = fb->h;
+        memcpy(lnCtx.rt, gteView.rt, sizeof(lnCtx.rt));
+        memcpy(lnCtx.camQ8, gteView.camQ8, sizeof(lnCtx.camQ8));
+        lnCtx.viewH = gteView.h;
+        lnCtx.dither = R->dither;
+        lnCtx.ps1 = R->opts.ps1;
+        lnCtx.godPos = god;
+        lnCtx.dahliaPos = dah;
+        lnCtx.heroBones = (const int (*)[3])lnHero;
+        sh1_lightning_tick(0.0f, &lnCtx);   /* dt: the walk's stored clock */
+    }
     /* ---- W80 (MapDataRun): the SH1X.mapData debug overlay ----------------
      * ON TOP of everything (a debug layer — the trigger rects / speed
      * zones / map points / spawn instances at the decomp world positions;

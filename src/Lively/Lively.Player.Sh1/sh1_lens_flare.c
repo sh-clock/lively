@@ -116,6 +116,18 @@ typedef struct {
 
 static LensFlareWork g_flaresys;
 static int g_fxLightPos[3];   /* v26: the engine-anchored FX light pos (Q12, glTF) */
+
+/* W135-A4: LensFlare_LensFlareEnable — lens_flare.c:41-44 VERBATIM
+ * (`g_LensFlareWork.flare_inhibit_f = false`). The drivers' END restore
+ * stack runs it (AMUSE2's own default, map6_s04_2.c:3164; NURSE2's
+ * map7_s01_2.c:539; the class list A1 §2.5 #5) after the case-0 boot's
+ * LensFlare_LensFlareDisable (:2767) held the flare off for the whole
+ * cutscene. Public for the walk's sem_end chain (the unity TU's
+ * sh1_dms.c rides before this file). */
+void sh1_lens_flare_enable(void)
+{
+    g_flaresys.flareInhibit = 0;
+}
 /* v45 (N1-F1): the tick-fired easing gate. The ENGINE eases the rate
  * once per 30 Hz MainLoop iteration (shLensFlareDraw inside the single
  * while(true) body, game_main.c:222 — one iteration = one displayed
@@ -200,6 +212,39 @@ static void fx_blit_sprite_quad(
         if (ys[i] < minY) minY = ys[i];
         if (ys[i] > maxY) maxY = ys[i];
     }
+    /* W130: THE GPU PRIMITIVE SIZE LIMITS (gpu_sw_backend.cpp:452-455,
+     * the constants gpu_types.h:16 — the law raster_tri (w77),
+     * fire_blit_tri (W76-a5) and the w129 water blitters (PR #557's
+     * fx_tri_gpu_oversize) carry): an oversized triangle is DROPPED,
+     * not clipped. The GPU splits the quad (v0,v1,v2)+(v2,v1,v3)
+     * (gpu_sw_backend.cpp:36-38) and each DrawTriangle runs its OWN
+     * size test — so the drop is PER TRIANGLE: a quad with one
+     * oversized half still paints the other. In ENGINE pixels on the
+     * UNCLAMPED corners (fb px / the engine scale fb->w/320,
+     * fb->h/224 — the PR #557 form). The A2c axis-aligned CONTROL
+     * VARIANT below is untouched (its byte-identity contract stands —
+     * in-limit quads take the same path as before).                    */
+    int triOver[2] = { 0, 0 };
+    {
+        const float sX = (float)fb->w / 320.0f;
+        const float sY = (float)fb->h / 224.0f;
+        for (int t = 0; t < 2; t++) {
+            const int ai = (t == 0) ? 0 : 2;   /* (v0,v1,v2)+(v2,v1,v3) */
+            const int ci = (t == 0) ? 2 : 3;   /* corner 1 shared       */
+            const float exa = (float)xs[ai] / sX, exb = (float)xs[1] / sX,
+                        exc = (float)xs[ci] / sX;
+            const float eyT = fminf((float)ys[ai], fminf((float)ys[1],
+                                    (float)ys[ci])) / sY;
+            const float eyB = fmaxf((float)ys[ai], fmaxf((float)ys[1],
+                                    (float)ys[ci])) / sY;
+            if (fabsf(exb - exa) >= (float)GPU_MAX_PRIMITIVE_WIDTH ||
+                fabsf(exc - exb) >= (float)GPU_MAX_PRIMITIVE_WIDTH ||
+                fabsf(exc - exa) >= (float)GPU_MAX_PRIMITIVE_WIDTH ||
+                (eyB - eyT) >= (float)GPU_MAX_PRIMITIVE_HEIGHT)
+                triOver[t] = 1;
+        }
+        if (triOver[0] && triOver[1]) return;  /* both halves dropped */
+    }
     if (maxX < 0 || minX >= fb->w || maxY < 0 || minY >= fb->h) return;
     if (minX < 0) minX = 0;
     if (minY < 0) minY = 0;
@@ -210,8 +255,10 @@ static void fx_blit_sprite_quad(
      * cpp:36-38) splits the quad (v0,v1,v2)+(v2,v1,v3) and CalcIDeltas
      * (:287-322) derives a FULL 2D affine map per triangle — du_dx AND
      * du_dy, dv_dx AND dv_dy — from the corner UVs; for the engine's
-     * parallelogram quads with the window (0,0),(sw,0),(0,sh),(sw,sh)
-     * both triangles interpolate the SAME map: u = sw*a, v = sh*b where
+     * parallelogram quads with the INCLUSIVE texel window
+     * (0,0)..(sw-1,sh-1) (setUV4's u1-u0+1 == the sheet width — the
+     * W125-R1 note at the sample below) both triangles interpolate
+     * the SAME map: u = (sw-1)*a, v = (sh-1)*b in sheet texels, where
      * (a,b) are the quad's own parallelogram coordinates P = P0 +
      * a*(P1-P0) + b*(P2-P0) — u follows the V0->V1 EDGE, v the V0->V2
      * edge, whatever the screen heading (the streaks' setUV4,
@@ -263,6 +310,7 @@ static void fx_blit_sprite_quad(
              * so the UV solve below takes the SAME integer sample.   */
             int inside = 0;
             for (int tsel = 0; tsel < 2 && !inside; tsel++) {
+                if (triOver[tsel]) continue;   /* W130: the dropped half */
                 const int ai = (tsel == 0) ? 0 : 2;
                 const int ci = (tsel == 0) ? 2 : 3;
                 inside = fx_tri_covers_px(px, py, xs[ai], ys[ai],
@@ -288,9 +336,38 @@ static void fx_blit_sprite_quad(
                  * plain floor sampled one texel lower on every pixel
                  * whose exact plane value had frac >= 0.5 (~half the
                  * covered pixels). The A2c axis-aligned CONTROL VARIANT
-                 * above stays byte-frozen (its own identity proof). */
-                u = (int)(ua * sw + 0.5);
-                v = (int)(vb * sh + 0.5);
+                 * above stays byte-frozen (its own identity proof).
+                 *
+                 * W125-R1: the PLANE SPAN is sw-1, not sw. The engine's
+                 * setUV4 windows are INCLUSIVE [u0,u1] with u1-u0+1 == the
+                 * sheet width (streaks u 0x20..0x3F v 0x40..0x5F = the
+                 * 32x32 kFlareStreak sheet, lens_flare.c:424; cores
+                 * 0..63, :336/:363/:392), so the GPU interpolates u from
+                 * u0 to u0+sw-1 across the quad — CalcIDeltas derives the
+                 * steps from the corner UVs (gpu_sw_backend.cpp:287-322)
+                 * and the DDA walks the closed window, the +2048 init bias
+                 * being the only offset. `ua*sw` stretched the sheet by
+                 * one texel: the sample ran AHEAD of the GPU
+                 * (floor(32a+0.5) vs floor(31a+0.5) on the streaks) and
+                 * reached sw at a >= 1-1/(2sw), which the [0,sw) window
+                 * reject then DROPPED. Measured on the 0-deg streak kite
+                 * (tools/tests/w125_raster_lens_harness.c, FINDING 1):
+                 * 3216/4418 doubly-covered px sampled a different texel,
+                 * 143 of them a different CLUT index (visible color), and
+                 * 93 GPU-painted px were rejected (all at the transparent
+                 * texel-31 ring, so invisible on THIS sheet). The span
+                 * fix lands the window endpoints exactly (a=0 -> texel 0,
+                 * a=1 -> texel sw-1) and leaves only the GPU's own
+                 * truncated-step residue: 70 coord / 8 visible-index px.
+                 * The A2c axis-aligned CONTROL VARIANT above stays
+                 * byte-frozen per its identity-proof contract, so the two
+                 * branches now INTENTIONALLY disagree on the span law —
+                 * the frozen branch is the documented legacy control, not
+                 * the GPU model (its u=(int)(rx*sw/(w+1e-4)) still runs the
+                 * pre-W117 law; changing it would break the A2c byte
+                 * proof, AUDIT.md:965). */
+                u = (int)(ua * (sw - 1) + 0.5);
+                v = (int)(vb * (sh - 1) + 0.5);
             }
             if (u < 0 || u >= sw || v < 0 || v >= sh) continue;
             unsigned idxv = idx_plane[(size_t)v * sw + u];
@@ -382,6 +459,23 @@ static void fx_blit_gouraud_tri(Frame *fb, int x0, int y0, const int c0[3],
     if (y2 < mny) mny = y2;
     if (y2 > mxy) mxy = y2;
     if (mxx < 0 || mnx >= (int)fb->w || mxy < 0 || mny >= (int)fb->h) return;
+    /* W130: THE GPU PRIMITIVE SIZE LIMITS (gpu_sw_backend.cpp:452-455,
+     * gpu_types.h:16 — the w77 raster_tri / W76-a5 fire_blit_tri / PR #557
+     * water-blitter law, now on EVERY legacy fx blitter): an oversized
+     * triangle is DROPPED, not clipped — tested per TRIANGLE in ENGINE
+     * pixels on the UNCLAMPED corners (fb px / the engine scale).   */
+    {
+        const float sX = (float)fb->w / 320.0f;
+        const float sY = (float)fb->h / 224.0f;
+        const float ex0 = (float)x0 / sX, ex1 = (float)x1 / sX,
+                    ex2 = (float)x2 / sX;
+        const float eyT = (float)mny / sY, eyB = (float)mxy / sY;
+        if (fabsf(ex1 - ex0) >= (float)GPU_MAX_PRIMITIVE_WIDTH ||
+            fabsf(ex2 - ex1) >= (float)GPU_MAX_PRIMITIVE_WIDTH ||
+            fabsf(ex2 - ex0) >= (float)GPU_MAX_PRIMITIVE_WIDTH ||
+            (eyB - eyT) >= (float)GPU_MAX_PRIMITIVE_HEIGHT)
+            return;
+    }
     if (mnx < 0) mnx = 0;
     if (mny < 0) mny = 0;
     if (mxx >= (int)fb->w) mxx = fb->w - 1;

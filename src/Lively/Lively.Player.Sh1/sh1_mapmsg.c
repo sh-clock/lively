@@ -110,6 +110,28 @@
 #define MAPMSG_MAX_LINES            9        /* FONT_12X16_LINE_COUNT_MAX */
 #define MAPMSG_Q12(x)               ((int32_t)((x) * 4096.0 + 0.5))
 
+/* W134-A9 (A4 root cause A — THE CRASH FIX): the chain's own bound.
+ * The engine's V54 law chains the Terminate-form successors
+ * (g_MapMsg_CurrentIdx++, map_msg.c:229-283) with NO length cap of its
+ * own; the PORT's caller sizes it: sh1_dms.c's page extraction built
+ * chain[SH1_DMS_SEM_PAGES - 1] = 63 successor pointers (sh1_dms.c:
+ * 2645-2652, SH1_DMS_SEM_PAGES 64 — the W127 "F4 the 8-page extraction
+ * cap" fix raised the extractor to 64 pages WITHOUT raising the 8-slot
+ * consumer). The corpus's live data (tools/driver_semantics.json)
+ * proves 11 msg rows carry 10-15 pages (AQSH1 23/29/36, CAFE 14,
+ * HIDDEN1 3 (15!), HP1F03 18, HSPTL6 5, POOL1 26, SIP 21/23/25) —
+ * every one of them wrote 2-7 pointers PAST the [8] array's end (the
+ * Sh1MapMsg tail: chainN/chainIdx/half + the adjacent module
+ * statics) — the "some cutscenes ... the app crashes" family. The fix:
+ * the chain grows to the caller's own page cap (64 slots — one MORE
+ * than the max 63 successors the caller can pass), set_chain BOUNDS
+ * at it, and the compile-time guard below pins the law. */
+#define MAPMSG_CHAIN_MAX            64
+/* the assert-style guard: 63 successors MUST fit (a negative array
+ * size fails the build if anyone ever shrinks the bound back) */
+typedef char mapmsg_chain_fits_63_successors[
+    (MAPMSG_CHAIN_MAX >= 63) ? 1 : -1];
+
 /* the message instance state (the engine's statics, per active draw) */
 typedef struct Sh1MapMsg {
     const char *text;        /* the raw string (control codes embedded)  */
@@ -133,9 +155,13 @@ typedef struct Sh1MapMsg {
                                * 887-889 — map_msg.c:229-283 CHAINS these
                                * to the next overlay message on timer
                                * expiry instead of finishing)             */
-    const char *chain[8];    /* V54: the engine's g_MapMsg_CurrentIdx+1
-                               * successors (the overlay table's next
-                               * rows) — consumed one per Terminate     */
+    const char *chain[MAPMSG_CHAIN_MAX];  /* V54 + W134-A9: the engine's
+                               * g_MapMsg_CurrentIdx+1 successors (the
+                               * overlay table's next rows) — consumed one
+                               * per Terminate; sized at the caller's own
+                               * 63-successor bound (see the fix banner
+                               * above — the old [8] overflowed the
+                               * struct tail on the 10-15-page rows) */
     int         chainN;      /* the chain length                        */
     int         chainIdx;    /* the next chain slot                     */
     int         half;        /* W103-C: g_SysWork.enableHalfHeightGlyphs
@@ -171,6 +197,7 @@ static Sh1MapMsg *g_mapMsg = NULL;
  * g_MapMsg_ActiveLine.positionIdx (the ~L codes' law below). Returns
  * the number of lines (>= 1). */
 static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
+                       unsigned char linecol[][MAPMSG_LINE_MAX],
                        int linemax, int *glyphCountOut, int *colorIdOut,
                        int *posIdxOut)
 {
@@ -215,7 +242,10 @@ static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
             continue;
         }
         if (c == '_') {                        /* the message space: the    */
-            if ((size_t)(out - linebuf[nlines]) < cap) *out++ = '_';
+            if ((size_t)(out - linebuf[nlines]) < cap) {
+                if (linecol) linecol[nlines][out - linebuf[nlines]] = (unsigned char)color;
+                *out++ = '_';
+            }
             s++;                              /* glyph module advances the */
             continue;                          /* pen 6px, NO budget       */
                                              /* consume (text_draw.c:      */
@@ -266,9 +296,11 @@ static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
                      * color as the line-head marker so the successor line
                      * inherits it (map_msg.c:141 re-arms White per tick,
                      * :861-863 switches mid-walk).                       */
-                    if (color != MAPMSG_COLOR_WHITE && color >= 1 &&
-                        (size_t)(out - linebuf[nlines]) < cap)
-                        *out++ = (char)color;
+                    /* color persists across ~N (text_draw.c:772-794) via
+                     * linecol[][]; do not emit raw 0x01..0x07 bytes into
+                     * linebuf (byte 0x01 is sx-- in Gfx_StringDraw,
+                     * text_draw.c:251-253, and ~C0 is unrepresentable as a
+                     * C-string byte). */
                 } else {
                     goto done;   /* the 9-line cap: the walk ends here    */
                 }
@@ -298,13 +330,12 @@ static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
                                              * the engine's byte format too (the
                                              * corpus never carries ~C0).     */
                 if (s[2] >= '0' && s[2] <= '7') {
+                    /* Gfx_MapMsg_StringDraw sets color directly
+                     * (text_draw.c:861-863: color = STRING_COLORS[arg])
+                     * instead of smuggling raw 1..7 bytes into
+                     * Gfx_StringDraw (where 0x01 executes posX--,
+                     * text_draw.c:251-253, and 0x00 terminates). */
                     color = s[2] - '0';
-                    if (color >= 1 &&
-                        (size_t)(out - linebuf[nlines]) < cap)
-                        *out++ = (char)color;  /* the 1..7 marker — no width,
-                                               * no budget (the engine's ~C
-                                               * touches neither, text_draw
-                                               * .c:861-863 + :318-321)      */
                 }
                 s += 3;
                 break;
@@ -354,7 +385,10 @@ static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
          * runs wide (msg 15 renders ONE centered line in the engine,
          * not the 2-line split the JPN wrap made).                        */
         glyphs++;
-        if ((size_t)(out - linebuf[nlines]) < cap) *out++ = (char)c;
+        if ((size_t)(out - linebuf[nlines]) < cap) {
+            if (linecol) linecol[nlines][out - linebuf[nlines]] = (unsigned char)color;
+            *out++ = (char)c;
+        }
         s++;
     }
 done:
@@ -407,7 +441,22 @@ void sh1_mapmsg_start(Sh1MapMsg *m, const char *text)
  * following rows). Call AFTER sh1_mapmsg_start. */
 void sh1_mapmsg_set_chain(Sh1MapMsg *m, const char *const *succ, int n)
 {
-    if (n > 8) n = 8;
+    /* W134-A9 (A4 root cause A): the BOUND — n is the caller's own page
+     * count (<= 63 by the SH1_DMS_SEM_PAGES 64 cap); a hostile/greater
+     * count CLAMPS with a loud print (reject-not-crash — the engine's
+     * own failed-task form), and a negative count is the empty chain.
+     * The old `if (n > 8) n = 8;` silently DROPPED pages 9..n — the
+     * 11 corpus rows with 10-15 pages lost their successors (the walk
+     * stalled mid-cutscene); the overflow before THAT wrote past the
+     * struct end (the crash family). */
+    if (n < 0) n = 0;
+    if (n > MAPMSG_CHAIN_MAX) {
+        printf("[mapmsg] set_chain: %d successors exceed the %d-slot "
+               "chain — clamped (the caller's cap is %d pages; "
+               "map_msg.c:229-283 chains one successor per Terminate)\n",
+               n, MAPMSG_CHAIN_MAX, MAPMSG_CHAIN_MAX);
+        n = MAPMSG_CHAIN_MAX;
+    }
     for (int i = 0; i < n; i++) m->chain[i] = succ[i];
     m->chainN = n;
     m->chainIdx = 0;
@@ -448,7 +497,7 @@ int sh1_mapmsg_tick(Sh1MapMsg *m, double dt)
      * per-tick too — it re-reads the string every call)               */
     char lines[MAPMSG_MAX_LINES][MAPMSG_LINE_MAX];
     int glyphs = 0, color = MAPMSG_COLOR_WHITE;
-    int nlines = mapmsg_walk(m, lines, MAPMSG_MAX_LINES, &glyphs, &color,
+    int nlines = mapmsg_walk(m, lines, NULL, MAPMSG_MAX_LINES, &glyphs, &color,
                              NULL);
 
     /* the rollout completion (menuSelection != None && < YesOrNo ->
@@ -548,6 +597,7 @@ int sh1_mapmsg_input_advance(Sh1MapMsg *m)
     m->finished = 1;                       /* FINISH_MAP_MSG            */
     m->active   = 0;                       /* isMsgStringSet = false     */
     m->displayLength = 0;
+    m->half     = 0;                       /* enableHalfHeightGlyphs = false (map_msg.c:308-310) */
     return 0;
 }
 
@@ -565,6 +615,7 @@ void sh1_mapmsg_draw_fb(int w, int h, unsigned char *rgb)
     sh1_perf_enter(SH1_PERF_MAPMSG);   /* W128-F: the glyph layout */
     if (!m || !m->active || !m->text) { sh1_perf_exit(); return; }
     char lines[MAPMSG_MAX_LINES][MAPMSG_LINE_MAX];
+    unsigned char linecol[MAPMSG_MAX_LINES][MAPMSG_LINE_MAX];
     int glyphs = 0, color = MAPMSG_COLOR_WHITE, posIdx = 1;
     /* W99-PR391 / V47 W10-E F-N1: the walk's RETURN is the loop bound —
      * rows >= nlines are UNINITIALIZED stack (the old `lines[i][0]` scan
@@ -573,7 +624,7 @@ void sh1_mapmsg_draw_fb(int w, int h, unsigned char *rgb)
      * segfault class; it also stopped at the first legitimately-EMPTY
      * row, hiding every line after it). Rows < nlines are all initialized
      * (an empty row draws nothing, the budget passes through). */
-    int nlines = mapmsg_walk(m, lines, MAPMSG_MAX_LINES,
+    int nlines = mapmsg_walk(m, lines, linecol, MAPMSG_MAX_LINES,
                              &glyphs, &color, &posIdx);
     sh1_glyph_target_set(w, h, rgb);   /* bind the glyph raster        */
     (void)color;  /* W103-C: the walk's FINAL color is no longer the draw
@@ -631,34 +682,31 @@ void sh1_mapmsg_draw_fb(int w, int h, unsigned char *rgb)
     }
     int budget = m->displayLength;
     for (int i = 0; i < nlines; i++) {
-        /* this line's own budget-consuming glyph count — '_' is the 6px
-         * space: pen advance but NO consume (text_draw.c:241-243); the
-         * W103-C in-line color markers (bytes 1..7) consume NO budget
-         * either (text_draw.c:318-321 — the color switch leaves sizeCpy
-         * untouched)                                                    */
-        int lineGlyphs = 0;
-        for (const char *p = lines[i]; *p; p++)
-            if (*p != ' ' && *p != '\t' && *p != '_' &&
-                !(*p >= 1 && *p <= 7)) lineGlyphs++;
-        int draw = budget < 0 ? 0 : budget;
-        if (lineGlyphs > 0 && draw > 0)
-            /* W103-C: the initial colorId is the tick's WHITE — the
-             * engine re-arms White every tick (Gfx_StringColorSet(
-             * StringColorId_White), map_msg.c:141) and the ~C switches
-             * ride the line's own 1..7 marker bytes (text_draw.c:861-
-             * 863 + :318-321).  The last arg is the ~H half-height
-             * latch (text_draw.c:880-881): the glyph module's own
-             * half branch doubles vy internally (quadTop = 112 + 2*vy),
-             * which IS the engine's setXY4(... posY*2 ...) law
-             * (text_draw.c:263-274) — the anchor + per-line pitch stay
-             * 16 (the engine's glyphPosY += 16, text_draw.c:788-810). */
-            sh1_glyph_string_draw(lines[i], draw,
-                                  MAPMSG_COLOR_WHITE,
-                                  posX,
-                                  posY + i * MAPMSG_LINE_PITCH,
-                                  m->half);
-        budget -= lineGlyphs;
-        if (budget < 0 && draw <= 0) break;
+        /* Draw contiguous same-color runs directly with STRING_COLORS[id]
+         * (Gfx_MapMsg_StringDraw, text_draw.c:861-863), keeping
+         * sh1_glyph_string_draw's verbatim '\x01' -> posX-- rule
+         * (text_draw.c:251-253) untouched and supporting ~C0..~C7. */
+        int runX = posX;
+        int lineY = posY + i * MAPMSG_LINE_PITCH;
+        int pos = 0;
+        while (lines[i][pos] && budget > 0) {
+            int runColor = linecol[i][pos];
+            char run[MAPMSG_LINE_MAX];
+            int rlen = 0, runGlyphs = 0;
+            while (lines[i][pos] && linecol[i][pos] == runColor) {
+                char ch = lines[i][pos++];
+                run[rlen++] = ch;
+                if (ch != ' ' && ch != '\t' && ch != '_') runGlyphs++;
+            }
+            run[rlen] = 0;
+            int draw = budget;
+            if (runGlyphs > 0 && draw > 0)
+                sh1_glyph_string_draw(run, draw, runColor, runX, lineY, m->half);
+            for (int k = 0; k < rlen; k++)
+                runX += sh1_glyph_char_advance((unsigned char)run[k]);
+            budget -= runGlyphs;
+        }
+        if (budget <= 0) break;
     }
     sh1_perf_exit();   /* W128-F: MAPMSG */
 }

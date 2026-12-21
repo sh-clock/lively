@@ -33,7 +33,22 @@ static void fx_pass(Frame *fb, const Renderer *R, const CamPose *cam) {
      * (320x224, 640x448, 960x672...). X keeps `scale' (fb->w/320).   */
     const float scaleYQ = (float)fb->h / 224.0f;
     /* ---- shLensFlareDraw (lens_flare.c:176-223) ---------------------- */
-    if (!g_flaresys.syncDrawExecF) return;
+    /* W130 (the lens-flare law gate): FOGPOC_FLAREDBG prints the frame's
+     * resolved flare state — the W94-E zone consumption (Vc_LensFlare-
+     * TypeGet -> func_8003F4DC presets) reaches fx_lens_exec's gates and
+     * this draw half; tools/tests/w130_lens_flare_gate.py walks the zone
+     * and asserts presence/params per the decomp law (the 75deg ang_z
+     * seed gate + Gate 2 vz > 112 Q8 + the rate easing). The print sits
+     * AFTER the probe/ease/kill (the painted state, not the pre-ease
+     * one); the exec=0 case prints the engine's own no-exec verdict
+     * (lightMode != Spot or lensFlareIntensity == 0 — the gates that
+     * stop the whole shLensFlareExec, bodyprog_80055028.c:101-105).  */
+    int flareExecF = g_flaresys.syncDrawExecF;
+    if (getenv("FOGPOC_FLAREDBG") && !flareExecF) {
+        fprintf(stderr, "[flaredbg] exec=0 (lightMode!=Spot or "
+                "lensFlareIntensity==0; bodyprog_80055028.c:101-105)\n");
+    }
+    if (!flareExecF) return;
     g_flaresys.syncDrawExecF = 0;
     if (g_flaresys.flareInhibit) return;
 
@@ -128,6 +143,24 @@ static void fx_pass(Frame *fb, const Renderer *R, const CamPose *cam) {
                 g_flaresys.nowEffRate = 0;
                 g_flaresys.centerVisible = 0;
             }
+        }
+        /* W130: the painted-state trace (the probe/ease/kill verdicts
+         * already applied — the exact values this frame's sprite paint
+         * uses). The quad count is the DRAW LAW's own (lens_flare.c:296-
+         * 487): core 1+2 in the visible branch (:326-365), core 3 always
+         * (rate-scaled, :367-396), the 16 streaks + 3 ghosts only while
+         * nowRate != 0 (:398-487) — after the super-cull below.        */
+        if (getenv("FOGPOC_FLAREDBG")) {
+            int nr = g_flaresys.nowEffRate;
+            fprintf(stderr, "[flaredbg] exec=1 vis=%d angZ=%d(%.2fdeg) "
+                    "vz=%d scr=(%d,%d) now=%d tgt=%d chase=%d quads=%d\n",
+                    g_flaresys.centerVisible, g_flaresys.scrLAngZ,
+                    (double)g_flaresys.scrLAngZ * 360.0 / 4096.0,
+                    g_flaresys.scrLPos[2], g_flaresys.scrLPos[0],
+                    g_flaresys.scrLPos[1], nr, g_flaresys.tgtEffRate,
+                    vcam_flare_chase_kill(),
+                    (g_flaresys.centerVisible ? 2 : 0) + 1 +
+                    (nr != 0 ? 19 : 0));
         }
     }
 
