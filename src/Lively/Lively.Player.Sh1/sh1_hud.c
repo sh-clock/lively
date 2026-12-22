@@ -2,17 +2,23 @@
 /* v9: WORLD-MODE SELECTION — HUD + on-screen browser                    */
 /*                                                                      */
 /* UI chrome ONLY. Every mode change routes through the UNTOUCHED v8     */
-/* verbatim port sh_env_set_pair() == Gfx_MapEnvSet(idx0, idx1)          */
-/* (world_effects.c:277 — Gfx_MapEnvUpdate + Gfx_EffectsUpdate). No      */
-/* engine math, blend, fog, snow, rain, lightning, camera or GTE code    */
+/* verbatim port sh_env_set_pair() == WorldEnv_PresetsSet(idx0, idx1)    */
+/* (world/effects.c:301; the body is WorldEnv_TransitionStart +           */
+/* WorldEnv_Update :303-304 — the pre-rename tree called 0x8003ED74      */
+/* Gfx_MapInitMapEffectsUpdate, never "Gfx_MapEnvSet", and the old       */
+/* world_effects.c:277 cite now lands inside Game_TurnFlashlightOff).    */
+/* No engine math, blend, fog, snow, rain, lightning, camera or GTE code  */
 /* is modified. The overlay is drawn into the framebuffer AFTER          */
-/* render_frame() in the interactive window loops ONLY — the             */
+/* render_frame() in the interactive window loops ONLY — the            */
 /* deterministic --shot/--benchmark paths never call it, so every        */
-/* pinned golden render stays byte-identical (verify.sh re-run).         */
+/* pinned golden render stays byte-identical (the RUN_*.sh --test       */
+/* selftest shots + the tools/tests gates re-run).                      */
 /* ==================================================================== */
 
-/* short preset names (fact-derived; shared by --listmodes and the menu).
- * Each name states only what map_info.c/world_effects.c provably do.   */
+/* short preset names (fact-derived; --listmodes carries its OWN copy    */
+/* of this table — the modeNames[21] block in sh1_main.c; keep the two   */
+/* in sync by hand, this copy serves the on-screen menu only).           */
+/* Each name states only what map_info.c/world/effects.c provably do.    */
 static const char *SH_MODE_NAMES[21] = {
     "fog-off ambient room",            /* wLI 1.15, no fog, 100m        */
     "THR day street",                  /* fog 13.5m {108,100,116}       */
@@ -89,8 +95,10 @@ typedef struct { const char *dms; const char *room; const char *cite; } ShCutRoo
 static const ShCutRoomInfo SH_CUTSCENE_ROOMS[] = {
     /* OPEN.DMS = MapEvent_CutsceneOpening (map0_s00_2.c:72, MAP_EVENTS[0]
      * Tick — the game-boot event); map0_s00's overlay binds MAP_INFOS
-     * [MapType_THR]; the camera x in [-6.4,-5.2], z in [149,158] m ->
-     * cell (-1,3) -> THRFF03 (world_map.c ConvertHexToS8). */
+     * [MapType_THR]; the camera x in [-8.47,-5.25], z in [149.6,157.4] m
+     * (the 74-row dump tools/tests/dms_open_dump.csv) -> extent midpoint
+     * (-6.86,153.49) -> cell (-1,3) -> THRFF03 (world/map.c:426
+     * ConvertHexToS8). */
     { "OPEN.DMS", "THRFF03", "map0_s00_2.c:72 -> THR cell (-1,3)" },
 };
 
@@ -330,11 +338,17 @@ static void live_draw_overlay(LiveApp *A) {
                     for (int px = 12; px < 12 + 8 * rowCols && px < fb->w - 12; px++)
                         for (int gy = 0; gy < 8; gy++) {
                             int py = ry + gy;
-                            unsigned char *q = fb->rgb + ((size_t)py * fb->w + px) * 3;
+                            /* W140: the bounds guard runs BEFORE the pointer
+                             * is formed (the pairs/cutscenes blocks' own
+                             * order) — on a tiny --res framebuffer the
+                             * selected row can sit outside fb->h and forming
+                             * fb->rgb + OOB is UB even though the guarded
+                             * write never happens. */
+                            if (py < 0 || py >= fb->h || px < 0 || px >= fb->w) continue;
                             /* invert ALL pixels of the glyph row — the
                              * intentional inverse-video (the black glyph
                              * reads white on the inverted bar) */
-                            if (py < 0 || py >= fb->h || px < 0 || px >= fb->w) continue;
+                            unsigned char *q = fb->rgb + ((size_t)py * fb->w + px) * 3;
                             q[0] = (unsigned char)(255 - q[0]);
                             q[1] = (unsigned char)(255 - q[1]);
                             q[2] = (unsigned char)(255 - q[2]);
@@ -602,9 +616,6 @@ static void live_draw_overlay(LiveApp *A) {
 }
 
 
-/* returns 1 when the app should quit. v23: `down` carries the key state
- * (1 = key-down event, 0 = key-up). Everything except the R2-view held
- * keys acts on the DOWN edge only — identical behavior to v22.          */
 /* v49 (task 3 — the USER PROGRAMMABLE LIGHT): the runtime camera-like
  * movement. The light moves in ALL the ways the camera can — I/K fwd/
  * back, J/O left/right, U/C up/down — in the CAMERA frame (the anchor's

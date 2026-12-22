@@ -41,15 +41,22 @@
  *    an opaque SPRT.
  *  - Pixels are written opaque into the bound RGB24 raster with the HUD's
  *    own convention (row = rgb + py*w*3; p[0]=r p[1]=g p[2]=b, per-pixel
- *    clip — sh1_hud.c:124-136 hud_glyph).  Dithering is not applicable:
- *    the engine's DTD bit on the font DR_TPAGE (text_draw.c:305) only
- *    dithers gouraud gradients; a flat-color sprite has none.
+ *    clip — sh1_hud.c:124-136 hud_glyph).  DITHERING: the SPRT/rect path is
+ *    NOT dithered (swanstation hardwires rect dithering off,
+ *    gpu_sw_backend.cpp:246, even though the font DR_TPAGE of that branch
+ *    carries DTD=1, text_draw.c:288-309/:926-946); the half-height POLY_FT4
+ *    path IS dithered — the standing E1h draw mode is SetDrawMode(mode,0,1,
+ *    32,NULL) (bodyprog_80055028.c:164-165) and the FT4 is a textured,
+ *    modulated, non-raw quad (gpu_types.h:92-93 IsDitheringEnabled;
+ *    gpu_sw_backend.cpp:31/:133-138). The FT4's tpage word is page|0x10
+ *    (bit 9 = 0) and is masked out (gpu_commands.cpp:355-356), so it does
+ *    not carry its own dither bit.
  *
  * INTERFACE DEVIATION (forced, exactly one): sh1_glyph_target_set(w,h,rgb).
  * The task interface has no framebuffer parameter, and the PoC has NO
  * global/extern framebuffer to draw into — the HUD's `Frame*` is a LiveApp
- * member passed by pointer down the window loops (sh1_main.c:1384/1666/
- * 1899 -> live_draw_overlay(A) -> `Frame *fb = &A->fb`, sh1_hud.c:235-236).
+ * member passed by pointer down the window loops (sh1_main.c:1903/2287/
+ * 2557 -> live_draw_overlay(A) -> `Frame *fb = &A->fb`, sh1_hud.c:241-242).
  * The one extra function binds this module to that same raster (pass
  * fb->w, fb->h, fb->rgb).  The three specified signatures are untouched.
  */
@@ -65,7 +72,7 @@
 #include "sh1_glyph.h"
 
 /* W117: the booted-GLB dir accessor (sh1_main.c — the same extern the
- * audio corpus scan rides, sh1_audio.c:425).  NULL means the CWD (the
+ * audio corpus scan rides, sh1_audio.c:557).  NULL means the CWD (the
  * bare-filename boot: the dir part of "ER04FD.glb" is "."). */
 extern const char *sh1_main_glb_dir(void);
 
@@ -178,7 +185,7 @@ static uint8_t *glyph_read_file(const char *path, long *lenOut) {
 /*                                                                        */
 /* THE BUG (the owner's log): "glyph16 input/anim/FONT16.TIM: cannot read  */
 /* file" printed 3x before the load succeeds — sh1_main.c's probe loop   */
-/* (:490-506) probed the PoC-repo layouts (input/anim, input, .) before   */
+/* (:528-544) probed the PoC-repo layouts (input/anim, input, .) before   */
 /* the booted-GLB dir, so a RIP-layout boot (the GLB beside glbs_chara/, */
 /* the TIM assets under <glbdir>/TIM/) logged 3 failures before the      */
 /* 4th probe hit.  THE LAW (the disc layout, file_table.USA.inc:8):       */
@@ -431,6 +438,34 @@ static unsigned glyph_mod5(unsigned t5, unsigned color8)
     return v << 3;
 }
 
+/* the half-height POLY_FT4's DITHER (swanstation gpu_types.h:207-210
+ * DITHER_MATRIX, gpu_sw_backend.cpp:69-70/:133-138): the textured,
+ * modulated, non-raw quad takes the ordered dither from the standing E1h
+ * draw mode SetDrawMode(mode,0,1,32,NULL) (bodyprog_80055028.c:164-165),
+ * while the SPRT/rect path is hardwired off (:246). The font DR_TPAGE's
+ * DTD=1 belongs to the mutually-exclusive SPRT branch (text_draw.c:
+ * 288-309/:926-946); the FT4 tpage word is page|0x10 and is masked out
+ * (gpu_commands.cpp:355-356), so it does not carry its own dither bit.
+ * The LUT index is (T5*C8)>>4; the result is
+ * clamp((index + D[y&3][x&3]) >> 3, 0, 31). */
+static const int kGlyphDither[4][4] = {
+    { -4,  0, -3,  1 },
+    {  2, -2,  3, -1 },
+    { -3,  1, -4,  0 },
+    {  3, -1,  2, -2 },
+};
+
+static unsigned glyph_mod5_dither(unsigned t5, unsigned color8,
+                                 int x, int y)
+{
+    unsigned v = (t5 * color8) >> 4;
+    int q = (int)v + kGlyphDither[y & 3][x & 3];
+    q >>= 3;
+    if (q < 0) q = 0;
+    if (q > 31) q = 31;
+    return (unsigned)q << 3;
+}
+
 /* the HUD's own pixel-write convention (sh1_hud.c:131-141): RGB24 row
  * rgb + py*w*3, opaque store, per-pixel clip */
 static void glyph_put_px(int x, int y, unsigned r8, unsigned g8, unsigned b8)
@@ -499,9 +534,12 @@ static void glyph_draw_half(int idx, int sx, int quadTopY,
                                     * the same gpu_sw_backend.cpp:124-125
                                     * rule as glyph_draw_cell above */
             glyph_put_px(sx + tx, quadTopY + r,
-                         glyph_mod5(c & 31u, colR),
-                         glyph_mod5((c >> 5) & 31u, colG),
-                         glyph_mod5((c >> 10) & 31u, colB));
+                         glyph_mod5_dither(c & 31u, colR,
+                                           sx + tx, quadTopY + r),
+                         glyph_mod5_dither((c >> 5) & 31u, colG,
+                                           sx + tx, quadTopY + r),
+                         glyph_mod5_dither((c >> 10) & 31u, colB,
+                                           sx + tx, quadTopY + r));
         }
     }
 }
@@ -613,19 +651,29 @@ int sh1_glyph_char_width(void)
  * engine's draw walk uses (the '!'/'&' mapping at text_draw.c:737-746
  * precedes the table lookup; posX += widths[idx] per drawn glyph,
  * text_draw.c:270-276; '_' advances 6 with no glyph, :241-243).
- * W103-C: bytes 1..7 — Gfx_StringDraw's in-line STRING_COLORS switch
- * (text_draw.c:318-321) — advance the pen ZERO (the color branch never
- * touches posX); sh1_mapmsg's walk now emits them into walked lines as
- * the ~C markers, so they reach this lookup (previously 'never hit by
- * walked lines'; the old 12px cell return would have shifted every
- * ~C-carrying line's centering). */
+ * W103-C (W139-corrected): byte 0x01 is the START-OF-HEADER pen step —
+ * Gfx_StringDraw's '\x01' branch runs posX-- (text_draw.c:251-253, the
+ * same branch this file's own draw walk ports at :577-578); bytes 2..7
+ * are the in-line STRING_COLORS switch (text_draw.c:318-321) and advance
+ * the pen ZERO (the color branch never touches posX). sh1_mapmsg's walk
+ * carries the ~C colors via linecol[][]/colorId and never emits raw
+ * 0x01..0x07 bytes into walked lines (sh1_mapmsg.c:299-303), so this
+ * lookup is the public API's own contract — byte 0x01 must predict its
+ * own sibling draw walk: -1, the engine's pen step. */
 int sh1_glyph_char_advance(int c)
 {
     unsigned char ch = (unsigned char)c;
     if (ch == '_') return FONT_12X16_SPACE_SIZE; /* 6 — the message space */
-    if (ch >= 1u && ch <= 7u)
-        return 0;   /* the in-line color bytes: no pen move, no glyph
-                     * (text_draw.c:318-321 — posX untouched)            */
+    if (ch == '\v')
+        return WIDE_SPACE_SIZE; /* 10 — the wide-space pen step
+                                 * (text_draw.c:245-248; the sibling
+                                 * sh1_glyph_string_draw's sx += 10) */
+    if (ch == 1u)
+        return -1;    /* the start-of-header pen step (text_draw.c:251-253:
+                       * posX--; the sibling sh1_glyph_string_draw's sx--) */
+    if (ch >= 2u && ch <= 7u)
+        return 0;    /* the in-line color bytes: no pen move, no glyph
+                      * (text_draw.c:318-321 — posX untouched)            */
     if (ch == '!') ch = '\\';   /* the engine's own atlas mapping  */
     else if (ch == '&') ch = '^';
     if (ch < GLYPH_TABLE_ASCII_OFFSET ||
@@ -638,10 +686,10 @@ int sh1_glyph_char_advance(int c)
 /* SELFTEST (env-gated FOGPOC_GLYPH_TEST) — see sh1_glyph.h for the docs  */
 /* ==================================================================== */
 /* a tiny stored-deflate PNG writer — the SAME algorithm as the PoC's own
- * write_png_rgb no-zlib fallback branch (sh1_platform.c:325-389: 8-bit
+ * write_png_rgb no-zlib fallback branch (sh1_platform.c:366-394: 8-bit
  * RGB IHDR, zlib stored blocks <= 65535 with len/~len, adler32 BE,
  * crc32 chunks).  The engine's write_png_rgb itself is TU-internal
- * (static, sh1_platform.c:325) — unreachable from a module that must
+ * (static, sh1_platform.c:338) — unreachable from a module that must
  * also compile standalone, so the identical fallback is embedded here
  * under glyph_-prefixed static names (no unity-build collisions). */
 static void glyph_put_u32be(FILE *f, uint32_t v)
@@ -752,7 +800,7 @@ int sh1_glyph_selftest(void)
     const char *outPath = "shots/glyph16_selftest.png";
     static uint8_t raster[320 * 224 * 3]; /* the engine-native raster:
         SCREEN_WIDTH 320 x FRAMEBUFFER_HEIGHT_PROGRESSIVE 224
-        (screen/data.h:11/:17 — the PoC default --res, sh1_main.c:2097) */
+        (screen/data.h:11/:17 — the PoC default --res, sh1_main.c:4475) */
     int ok;
 
     if (!env || !*env) return 0; /* the gate: off unless set */

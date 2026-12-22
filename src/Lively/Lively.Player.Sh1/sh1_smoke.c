@@ -11,7 +11,7 @@
 /*              s_MapOverlayHdr_7C config, map.h:321-339), func_80 =       */
 /*              sharedFunc_800CBA38_1_s01 (type 13) and func_84 =         */
 /*              sharedFunc_800CBB30_1_s01 (type 14) — map1_s01/header.c:  */
-/*              76-80, map6_s04/header.c:87-91. Their field_16 = 2 /       */
+/*              75-77, map6_s04/header.c:76-78. Their field_16 = 2 /       */
 /*              field_17 = 0 are the WorldEnv preset index and the weather */
 /*              recipe (effects.c:234-267), NOT effect-texture flags;      */
 /*              Map_EffectTexturesLoad has NO row for either map           */
@@ -104,8 +104,8 @@
 /*              at the Konami logo boot into D_800A9084 (b_konami.c:43 -> */
 /*              Map_EffectTexturesLoad(NO_VALUE), env_effects.c:125-128): */
 /*              VRAM (704, 0) tpage 11 4bpp 256x256, the 16-row CLUT     */
-/*              block at (304..319, 0..15) (data.c:112 + fs_queue.c:651-  */
-/*              661). The smoke reads texels (224..255, 160..255) of that */
+/*              block at (304..319, 0..15) (data.c:112 + fs_queue.c:648-  */
+/*              672 — OpenTIM/ReadTIM + the tPage/CLUT relocation). The smoke reads texels (224..255, 160..255) of that */
 /*              page (VRAM x 928..959) with CLUT row 4. There is NO       */
 /*              smoke-specific TIM in the file table (the brief's        */
 /*              "SMOKE.TIM" does not exist — the CDN TIM dir mirrors the  */
@@ -117,14 +117,51 @@
 /*              scripting): an enabled family runs the verbatim start at  */
 /*              boot (the developed column of frame 0) and keeps the     */
 /*              engine's own life cycle (the 3 s / 8 s pre-delay, the    */
-/*              dissipate ramp, the per-particle kill roll). The MAP6_S04 */
+/*              dissipate ramp, the per-particle kill roll) — EXCEPT    */
+/*              the engine's +6 s cutscene kill (map1_s01.c:256, 265-272: */
+/*              the cutscene clears every 13/14 slot 6 s after the      */
+/*              start), which no unscripted PoC run ever fires: the     */
+/*              column instead runs to the ramp's natural self-destruct  */
+/*              (91 + 512 = 603 ticks = 20.1 s at 30 Hz).    */
+/*              The MAP6_S04 */
 /*              emitter tracks an NPC bone the PoC does not animate: the  */
 /*              origin is the --smoke-at stand-in (default: the MAP1_S01  */
 /*              verbatim origin — no constant exists for MAP6_S04).      */
-/*   divide     the drift roll's `Rand16 % temp_s1` divides by zero when  */
-/*              a particle sits exactly on the column axis (vx = vz = 0:  */
-/*              a 1-in-field_A chance per DISC spawn) — undefined on the */
-/*              MIPS (no trap); guarded to a zero roll here.             */
+/*   divide     the family's TWO MIPS divide-by-zero sites — undefined   */
+/*              on the hardware (no trap), both guarded here with the    */
+/*              documented consequence:                                  */
+/*              (a) the drift roll `Rand16 % temp_s1` (smoke.c:136):    */
+/*              temp_s1 == 0 iff (vx>>6)==0 && (vz>>6)==0 — the           */
+/*              arithmetic shift makes that the NON-NEGATIVE band        */
+/*              vx in [0,63] && vz in [0,63], NOT the single axis point  */
+/*              vx = vz = 0: enumerating the spawn grid with the real    */
+/*              LUT, 77,218 of 3,018,752 MAP1_S01 DISC spawns land in    */
+/*              the band (2.558% — NOT 1-in-field_A = 0.136%) and         */
+/*              (64/1228)^2 = 0.27% of MAP6_S04 SQUARE spawns; once in  */
+/*              the band a particle's drift step is identically 0 every  */
+/*              frame, so it never leaves (it dies by the age ramp and  */
+/*              respawns). The guard fires INSTEAD of the engine's       */
+/*              unpredictable divide — and ALSO skips the engine's     */
+/*              Rng_Rand16() draw (the ternary short-circuits), which    */
+/*              the hardware would consume before dividing; matching    */
+/*              the stream there is impossible (the divide result is    */
+/*              UNPREDICTABLE), so the zero-roll + skipped-draw stand-  */
+/*              in is the documented choice.                             */
+/*              (b) the column-traverse rate (smoke.c:150-153): the      */
+/*              denominator Q12_MULT(Math_Cos(field_10), field_6) -     */
+/*              field_8 can hit EXACTLY 0. MAP1_S01 (field_6 =          */
+/*              Q12(-1.5) = -6144, field_8 = Q12(-1.0) = -4096):         */
+/*              denom == 0 needs an integer cos in (2730, 2730.667] —   */
+/*              none exists (verified over all 4096 LUT entries) —      */
+/*              UNREACHABLE. The PoC's MAP6_S04 --smoke-at stand-in      */
+/*              (field_8 = -4096, field_6 = field_8 - Q12(0.2) = -4915): */
+/*              Math_Cos(382) = 3413 -> (3413*-4915)>>12 = -4096        */
+/*              exactly -> denom == 0 at field_10 = 382 (on the 136-tick */
+/*              +2 grid, i.e. once per dissipate ramp, ~191 ticks after  */
+/*              the 241-tick 0x8000 pre-delay). The engine divides       */
+/*              unconditionally (UNPREDICTABLE); guarded to rate 0     */
+/*              here — one defined no-op tick per ramp in the stand-in   */
+/*              mode only.                                               */
 /*                                                                      */
 /* PoC architecture (the fire family's split): the TICK (30 Hz) runs the */
 /* dissipate timer, the per-slot advance (every RNG draw in the engine's  */
@@ -142,7 +179,11 @@
 #define SMOKE_COUNT_MAX       300  /* MAP_PARTICLE_COUNT_MAX (map1_s01.h:18, map6_s04.h:32) */
 #define SMOKE_TS30            136  /* TIMESTEP_30_FPS = g_DeltaTime          */
 #define SMOKE_TS30_STALL     273  /* the V_BLANKS_MAX stall dt (fire parity) */
-#define SMOKE_GEOM_SCREEN    224  /* field_2C = SCREEN_GEOM_DIST (data.h:47) */
+#define SMOKE_GEOM_SCREEN    224  /* field_2C = SCREEN_GEOM_DIST (screen/data.h:49 — NTSC
+                                 * g_GameWork.gsScreenHeight; :47 is the PAL
+                                 * SCREEN_HEIGHT=240 branch; the 224 value =
+                                 * FRAMEBUFFER_HEIGHT_PROGRESSIVE, :17, via
+                                 * draw.c:35)                              */
 #define SMOKE_OT_SIZE       2048  /* ORDERING_TABLE_SIZE                     */
 #define SMOKE_TYPE_RISE       13  /* field_A: the invisible rise             */
 #define SMOKE_TYPE_PUFF       14  /* field_A: the drawn puff                 */
@@ -153,9 +194,11 @@
 #define SMOKE_Q12_MULT(a, b)   ((int32_t)(uint32_t)(((uint64_t)(uint32_t)(a) * (uint64_t)(uint32_t)(b)) & 0xFFFFFFFFu) >> 12)
 #define SMOKE_Q12_MULT_PRECISE(a, b) ((int32_t)(((int64_t)(a) * (int64_t)(b)) >> 12))
 /* W87-V1: the << 12 on a possibly-NEGATIVE Q12 numerator is UB in C99
- * (48ee7c9 fixed the seeded-age site at :274; the SAME negative difference
+ * (48ee7c9 fixed the decomp's seeded-age site — smoke.c:33, which now
+ * uses TO_FIXED itself; the SAME negative difference
  * (field_6 - field_8 = -2048 on the current-corpus SC0102) reaches this
- * macro's single other call site — smoke_rise's respawn gate :308. MIPS
+ * macro's single other call site — smoke_rise's respawn gate, the
+ * SMOKE_Q12_DIV compare below. MIPS
  * sll wraps two's-complement-defined; the * 4096 form is bit-identical
  * for every in-range value, defined for the negative case.) */
 #define SMOKE_Q12_DIV(a, b)    ((((a) * 4096)) / (b))            /* FP_DIVIDE */
@@ -336,7 +379,11 @@ static void smoke_puff_advance(Smoke *S, int idx, int32_t dt) {
     int32_t tv4 = (int32_t)smoke_sqrt0((uint32_t)(SMOKE_SQUARE(tv2) + SMOKE_SQUARE(tv3))) << 10;
     int32_t ts1 = SMOKE_Q12_MULT_PRECISE(tv4, c->field_A);
     /* (Rng_Rand16() % ts1) - (ts1 >> 2): the ONE per-frame draw; ts1 == 0
-     * (a particle on the column axis) is the MIPS divide-by-zero — guarded */
+     * (the (vx>>6)==0 && (vz>>6)==0 band — the header's `divide` (a)) is
+     * the MIPS divide-by-zero — guarded, which ALSO skips this RNG draw
+     * (the engine consumes Rng_Rand16() unconditionally before its
+     * unpredictable divide; the header documents the impossible
+     * stream-match there) */
     int32_t tv1_3 = ts1 > 0 ? (int32_t)((uint32_t)smoke_rand16(S) % (uint32_t)ts1) - (ts1 >> 2) : 0;
     ts1 = SMOKE_Q12_MULT_PRECISE(dt, tv1_3) >> 1;
     int32_t heading = r2_ratan2(p->vx, p->vz);
@@ -347,7 +394,13 @@ static void smoke_puff_advance(Smoke *S, int idx, int32_t dt) {
     /* the column-traverse rate (:150-153) — the numerator can be negative
      * (a back-dissipate dt·field_C on the current-corpus SC0102); MIPS sll
      * wraps defined-ly, the * 4096 form is bit-identical and defined (the
-     * 48ee7c9 / W87-V1 macro discipline) */
+     * 48ee7c9 / W87-V1 macro discipline). The denom != 0 guard has NO
+     * engine counterpart — the decomp divides unconditionally; denom == 0
+     * is unreachable on the MAP1_S01 config but IS hit once per dissipate
+     * ramp by this PoC's MAP6_S04 --smoke-at stand-in (field_10 == 382:
+     * Math_Cos(382)=3413, (3413*-4915)>>12 == -4096 == field_8 — the
+     * header's `divide` (b)); the engine's own result there is
+     * UNPREDICTABLE (MIPS div-by-zero, no trap); guarded to rate 0. */
     int32_t denom = SMOKE_Q12_MULT(sh_cos_q12(c->field_10), c->field_6) - (int32_t)c->field_8;
     int32_t rate  = denom != 0 ? (SMOKE_Q12_MULT_PRECISE(dt, c->field_C) * 4096) / denom : 0;
     p->age += SMOKE_CLAMP_LOW(rate, 0);

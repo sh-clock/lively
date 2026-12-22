@@ -346,7 +346,16 @@ static CamPose live_advance(LiveApp *A, double dt) {
         }
         A->R.drool = A->drool.enabled ? &A->drool : NULL;
         sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
-        sh_env_sync_live(&A->env, A->play.t, cp.pos, cp.q, 0);
+        /* W136: the env family's stall variant — ONE WorldEnv_Update with
+         * g_DeltaTime = 273 on the 2-tick catch-up frame (the same v43
+         * E-09-4 discipline as the families above; sh1_billboard.c's
+         * sh_env_sync_live_stall), instead of sh_env_sync_live's two 136
+         * ticks (easing 2x544 = 1088 vs the engine's 1092, the preset
+         * blend + flashEffect one-shot running twice)                    */
+        if (stall)
+            sh_env_sync_live_stall(&A->env, A->play.t, cp.pos, cp.q);
+        else
+            sh_env_sync_live(&A->env, A->play.t, cp.pos, cp.q, 0);
         /* v38 FIX (the RUN_SU0203.bat 'no fan spin' root cause): the
          * realtime window / benchmark loops render_frame()d directly and
          * NEVER ticked the SH1X propAnim drivers / water FX — only the

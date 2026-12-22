@@ -277,8 +277,13 @@ static int file_exists(const char *path) {
 }
 
 /* ------------------------------------------------------------ PNG writer */
-typedef unsigned long (*compress2_t)(unsigned char *dest, unsigned long *destLen,
-                                     const unsigned char *source, unsigned long sourceLen, int level);
+/* zlib's own signatures (zlib.h:1247/1270): compress2 returns int
+ * (Z_OK/Z_MEM_ERROR/...); compressBound returns uLong. The old typedef
+ * declared compress2 as returning unsigned long — a mismatched function
+ * pointer type (C99 6.3.2.3p8 UB); harmless on mainstream ABIs (the
+ * 32-bit return zero-extends) but wrong as written. */
+typedef int (*compress2_t)(unsigned char *dest, unsigned long *destLen,
+                           const unsigned char *source, unsigned long sourceLen, int level);
 typedef unsigned long (*compressbound_t)(unsigned long sourceLen);
 
 static compress2_t   p_compress2;

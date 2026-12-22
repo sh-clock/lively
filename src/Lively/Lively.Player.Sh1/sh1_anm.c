@@ -2502,6 +2502,7 @@ static void sh1_anm_vert_dump_rows(const AnmChara *c, int instIdx,
     }
 }
 
+int32_t sh1_dms_actor_shift_x(const Sh1DmsPlayer *p);   /* sh1_dms.c */
 static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
     if (g_anmInstCount == 0) return;
     /* V54: the engine's own dt law (game_main.c:287-292) — vCount =
@@ -2531,10 +2532,24 @@ static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
             int32_t pos[3], rot[3];
             dms_character_transform_get_by_idx(pos, rot, inst->dmsIdx,
                                                cut->timerQ12, &cut->dms);
+            /* W137: every driver reads its actors inside `if
+             * (g_Cutscene_Timer >= Q12(0.0f))` (map0_s00_2.c:226-229):
+             * while the timer is NO_VALUE — the off-window, and after the
+             * END — the actor stays where the last read left it. The
+             * negative timer sampled the FIRST frame instead, so the
+             * actors jumped back to their opening marks at the END. */
+            if (cut->timerQ12 >= 0)
             for (int k = 0; k < 3; k++) {
                 inst->posQ12[k] = pos[k];
                 inst->rotQ312[k] = rot[k];
             }
+            /* W137: UFO3's world shift — PLAYER_CHARA().position.vx -=
+             * Q12(20.0f) right after the HERO read (map5_s01.c:1044), the
+             * actor half of the shift the camera targets carry (:1048-
+             * 1049). 0 in every other cutscene and while the timer is
+             * negative. */
+            if (c->isPlayer)
+                inst->posQ12[0] += sh1_dms_actor_shift_x(cut);
         } else if (inst->hasSpawn) {
             /* the charaSpawn fallback: position + the q0_8 heading
              * (npc_main.c:147-151); rotY Q8 -> Q12 = <<4 (Q8_TO_Q12) */

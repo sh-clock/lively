@@ -36,9 +36,11 @@
 /*              rects (Collision_TriggerFlagsLocationUpdate,             */
 /*              world/draw.c:39-66 — THR 191.6..198.8 x -96..-90.3,      */
 /*              SPR/SPU -100..-94.5 x -70.3..-62, both -> (f &           */
-/*              ~Objects)|Block), the per-frame restore                  */
-/*              (Collision_TriggerFlagsUpdate draw.c:68-70). The map's    */
-/*              own per-chunk bits (map2_s00.c:2408-2410                 */
+/*              ~Objects)|Block), the per-NPC restore                   */
+/*              (Collision_TriggerFlagsUpdate draw.c:68-70 — the law   */
+/*              runs inside the NPC update, npc_main.c:354-358; the     */
+/*              player is never a subject). The map's own per-chunk    */
+/*              bits (map2_s00.c:2408-2410                               */
 /*              Clear(All)+Set(flags)) are savegame-gated — a render     */
 /*              engine with a fresh session carries the Map bit only      */
 /*              (documented; the gate needs the controller).            */
@@ -99,16 +101,21 @@ static int     wobj_subject_logged = 0;
 /* (b) THE COLLISION-TRIGGER + MAP-EVENT + SPEED-ZONE CONSUMPTION         */
 /* ==================================================================== */
 
-/* the trigger-flags state machine (draw.c:31 g_CollisionTriggerFlags;   */
-/* the Map base collision.c:20; the location law draw.c:39-66)           */
+/* the trigger-flags state machine (draw.c:31 g_CollisionTriggerFlags;
+ * the Map base collision.c:20; the location law draw.c:39-66).
+ * Collision_TriggerFlagsLocationUpdate has ONE call site — the NPC
+ * update loop (npc_main.c:354), with Collision_TriggerFlagsUpdate restoring
+ * the base at :358 before the next NPC; the flags are PER NPC and
+ * TRANSIENT, never a player-facing state. */
 typedef enum {
     WOBJ_CTF_MAP     = 1 << 0,   /* CollisionTriggerFlag_Map     */
     WOBJ_CTF_OBJECTS = 1 << 1,   /* CollisionTriggerFlag_Objects */
     WOBJ_CTF_BLOCK   = 1 << 2   /* CollisionTriggerFlag_Block   */
 } WObjCtf;
 
-static unsigned wobj_ctf = WOBJ_CTF_MAP;
-static int wobj_ctf_logged = 0;
+/* the last logged per-NPC flag (the engine sets/restores per NPC every
+ * tick; the log fires on the state change, 0 = unset) */
+static unsigned char wobj_ctf_last[ANM_MAX_INSTANCES];
 
 /* Collision_TriggerFlagsLocationUpdate (world/draw.c:39-66, 0x8003BD48) */
 /* — VERBATIM: the two hardcoded rects swap the Objects bit for Block.   */
@@ -450,26 +457,28 @@ static void sh1_worldobj_mapdata_tick(Scene *sc) {
     wobj_subject_logged = 0;
 
     /* ---- (1) the collision-trigger flags + the nearby collect ------- */
-    /* Collision_TriggerFlagsLocationUpdate (draw.c:39-66) + the         */
-    /* per-frame restore (Collision_TriggerFlagsUpdate draw.c:68-70 —    */
-    /* the base map state the location law rewrites). Engine-fresh       */
-    /* flags = the Map bit (collision.c:20); the map's own per-chunk     */
-    /* bits (map2_s00.c:2408-2410) are savegame-gated — documented.      */
-    {
-        unsigned f = WOBJ_CTF_MAP;
-        f = wobj_ctf_location_update(f, (int)posX, (int)posZ,
-                                     md->mapType);
-        if (f != wobj_ctf) {
-            wobj_ctf = f;
-            printf("[worldobj] collision trigger flags -> 0x%x "
-                   "(Map 1 | Objects 2 | Block 4; the location law "
-                   "draw.c:39-66)\n", f);
-        } else if (!wobj_ctf_logged) {
-            wobj_ctf_logged = 1;
-            printf("[worldobj] collision trigger flags: 0x%x (the Map "
-                   "base, collision.c:20 — the per-chunk bits are "
-                   "savegame-gated)\n", f);
+    /* Collision_TriggerFlagsLocationUpdate runs PER NPC inside the NPC
+     * update (npc_main.c:354), and Collision_TriggerFlagsUpdate restores
+     * the base at :358 before the next NPC — the flags are transient per
+     * NPC, never a player-facing state (there is NO player call site). The
+     * base is the live Collision_TriggerFlagsGet(); a fresh render session
+     * carries the Map bit only (collision.c:20) — the map's own per-chunk
+     * bits (map2_s00.c:2408-2410) are savegame-gated. */
+    for (int i = 0; i < g_anmInstCount; i++) {
+        const AnmCharaInst *inst = &g_anmInsts[i];
+        if (!inst->c || inst->c->isPlayer) continue;
+        unsigned f = wobj_ctf_location_update(
+            WOBJ_CTF_MAP, (int)inst->posQ12[0], (int)inst->posQ12[2],
+            md->mapType);
+        if (i < ANM_MAX_INSTANCES && f != wobj_ctf_last[i]) {
+            wobj_ctf_last[i] = (unsigned char)f;
+            printf("[worldobj] NPC %s: collision trigger flags -> 0x%x "
+                   "(Map 1 | Objects 2 | Block 4; the per-NPC location law "
+                   "draw.c:39-66, npc_main.c:354-358)\n",
+                   inst->c->name, f);
         }
+    }
+    {
         /* Collision_NearbyTriggersGet (collision.c:44-81) — the ±16 m   */
         /* AABB_BUFFER collect at the subject (the port:                 */
         /* sh1_mapdata.c:550-568). Logged on the count change.           */

@@ -367,6 +367,7 @@ static void cutscene_xa_voices_register(const char *glbPath) {
             ok = sh1_audio_xa_register_raw(sfxId, xab64);
         else
             ok = sh1_audio_xa_register(sfxId, b64);
+        if (ok) sh1_audio_xa_set_length(sfxId, jint(v, "engineTicks", 0));
         if (ok)
             printf("[audio] chara voiceline registered from %s: sfxId %d "
                    "(%s, %s, %.1f s)%s\n", glbPath, sfxId,
@@ -403,6 +404,20 @@ static void dump_cs_tick(double dt, void *ctx) {
     while (s_tickAcc >= 1.0 / 30.0) {  /* game_main.c's 136-Q12 tick */
         sh1_perf_enter(SH1_PERF_DMS_STEP); /* W128-F: the dump-path walk */
         sh1_dms_player_step(&g_cutPlayer, 1.0 / 30.0);
+        sh1_perf_exit();
+        /* W137 (the #614 merge interaction): the engine's frame order
+         * runs the chara update (the Anim_Timestep playback, npc_main/
+         * map0_s00_2.c:226-233) on the SAME tick as the driver walk —
+         * the live loop's own pair (sh1_playback_selfview.c:397/:613:
+         * sh1_dms_player_step THEN sh1_chara_tick).  The dump path
+         * ticked ONLY the walk: the W137 NPC-animation awaits (the
+         * fixed inverted strncmp — events_util.c:116-133) query the
+         * playback state this tick advances, so a dump without it
+         * stalls the walk at the first playtoend await forever (the
+         * LAST3 4702 gate's regression: step 10's NPC1 state-21 end
+         * never arrived).  The await reads what this tick wrote. */
+        sh1_perf_enter(SH1_PERF_CHARA_TICK);   /* W128-F */
+        sh1_chara_tick(1.0 / 30.0, &g_cutPlayer);
         sh1_perf_exit();
         sh1_perf_enter(SH1_PERF_CS_AUDIO);   /* W128-F */
         sh1_audio_cutscene_tick((double)g_cutPlayer.timerQ12 / 4096.0);
@@ -486,8 +501,13 @@ static int sh1_cutscene_name_resolve(char *out, size_t cap,
 /* --cutscene-mode ALL land here, so the armed state is identical by       */
 /* construction: the player init at the session's rate, the letterbox +   */
 /* fade-in (the map driver's case-0 sequence), the camera override).     */
+static char g_cutArmPath[600];   /* the armed file (a scene may swap to
+                                  * another one: AMUSE2 -> AMUSE2B) */
 static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
                                 int dynamics, const char *dmsPath) {
+    if (dmsPath != g_cutArmPath)
+        snprintf(g_cutArmPath, sizeof(g_cutArmPath), "%s",
+                 dmsPath ? dmsPath : "");
     /* the disarm restore is captured on the FIRST arm only (a browser    */
     /* re-arm mid-cutscene keeps the original pre-arm camera)             */
     if (!ovr->cut) {
@@ -659,6 +679,25 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
             "tick)" : "");
 }
 
+/* W137: put the player back at the start of the armed cutscene — the clock
+ * AND the driver's walk (its step, message, gates), on the armed file. */
+static void cutscene_rewind(void) {
+    Sh1Dms d;
+    memset(&d, 0, sizeof(d));
+    if (strcmp(g_cutPlayer.dms.path, g_cutArmPath) && g_cutArmPath[0] &&
+        sh1_dms_load(&d, g_cutArmPath)) {
+        sh1_dms_free(&g_cutPlayer.dms);
+        g_cutPlayer.dms = d;
+        if (g_anmInstCount > 0)
+            sh1_chara_bind_dms(&g_cutPlayer.dms);
+    }
+    int32_t scale = g_cutPlayer.rateScaleQ12;   /* the UP/DOWN choice stays */
+    sh1_dms_player_init(&g_cutPlayer, g_cutPlayer.rateQ12 > 0
+                        ? (double)g_cutPlayer.rateQ12 / 4096.0 : 1.0);
+    g_cutPlayer.rateScaleQ12 = scale;
+    sh1_dms_driver_attach(&g_cutPlayer);
+}
+
 /* the runtime arm (the Z key / the browser rows): load the file into the
  * singleton player (freeing any prior), pair the DMS chara records when
  * actors are live (the --chara boot block's own call), then the ONE arm
@@ -732,6 +771,7 @@ static void live_cutscene_disarm(LiveApp *A) {
      * loads its own; the player init resets the timer state) */
     if (g_cutPlayer.dms.buf)
         sh1_dms_free(&g_cutPlayer.dms);
+    sh1_dms_free(&g_cutPlayer.semDmsIdle);
     /* W106: the ROOM's own audio program returns — the engine's
      * SysState_Gameplay form (Sd_SfxStop of the cutscene loops + the
      * map's own song + the ambient bed re-armed at the BOOT weather:
@@ -1032,9 +1072,10 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
          * loaded runs (ui_reset + ForceShow + TimestepReset + the one
          * park tick + the Q12(3.0) black fade-in), minus the reload. */
         if (A->ovr.cut) {
-            g_cutPlayer.timerQ12 = 0;
-            g_cutPlayer.ended = 0;
-            g_cutPlayer.tabRow = 0;   /* W101: the table cursor re-arms */
+            /* W137: the walk restarts with the clock. It used to keep its
+             * step: R in mid-scene played on from there, and after the END
+             * the scene ended again on the next tick. */
+            cutscene_rewind();
             sh1_cutscene_ui_reset();
             sh1_cutscene_anim_script_reset();
             /* W108: the audio program rides the SAME restart contract —
@@ -9214,11 +9255,8 @@ int main(int argc, char **argv) {
          * already in this state — every call is idempotent at the armed
          * point, so the single-shot goldens stay byte-identical.       */
         if (ovr.cut) {
-            double cutRate = g_cutPlayer.rateQ12 > 0
-                ? (double)g_cutPlayer.rateQ12 / 4096.0 : 1.0;
             sh1_cutscene_light_restore();
-            sh1_dms_player_init(&g_cutPlayer, cutRate);
-            sh1_dms_driver_attach(&g_cutPlayer);
+            cutscene_rewind();
             sh1_cutscene_ui_reset();
             sh1_cutscene_anim_script_reset();
             /* W134-A6/D2: the per-shot fresh state re-arms the cutscene's
@@ -9397,6 +9435,12 @@ int main(int argc, char **argv) {
                      * sh1_billboard.c:364-390; asserted verbatim by
                      * tools/tests/w130_lens_flare_gate.py). */
                     Es.light.dir[0], Es.light.dir[1], Es.light.dir[2]);
+        if (getenv("FOGPOC_POSEDUMP")) {
+            fprintf(stderr, "[posedump] t=%.3f useFixed=%d eye=(%.3f, %.3f, %.3f) "
+                    "fwd=(%.3f, %.3f, %.3f) fov=%.3f\n",
+                    shots[i].t, ovr.useFixed, cp.pos.x, cp.pos.y, cp.pos.z,
+                    cp.forward.x, cp.forward.y, cp.forward.z, cp.fovDeg);
+        }
         render_frame(&fb, &R, &cp);
         char out[1024];
         if (cli_path_is_abs(shots[i].file)) snprintf(out, sizeof(out), "%s", shots[i].file);
