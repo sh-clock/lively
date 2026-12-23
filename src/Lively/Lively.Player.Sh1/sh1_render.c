@@ -2808,13 +2808,14 @@ static void sh1x_anims_draw_apply(Scene *sc) {
     /* W130 — THE WORLDOBJ RUNTIME FRAME ENTRY (the W115 component's wiring,
      * landed now): sh1_worldobj_frame_tick (sh1_mapdata.c's tail include of
      * sh1_worldobj.c) runs the mapdata consumption once per rendered
-     * frame — the collision-trigger flags (draw.c:39-66 + collision.c:20),
-     * the nearby collect (collision.c:44-81), the map-event walk
-     * (events_main.c:15-212) and the speed-zone verdict (draw.c:146-175 +
-     * player_control.c:4603-4605) at the staged player subject (the
-     * PLAYER_CHARA() stand-in — the DMS HERO track during a cutscene, the
-     * charaSpawns/--chara-pos pose otherwise; no instance = the walk
-     * idles, the documented no-player case). The call sits AFTER the
+     * frame — the collision-trigger location law per staged NPC
+     * (draw.c:39-66 + collision.c:20 — npc_main.c:354-358; the player is
+     * never a subject), the nearby collect (collision.c:44-81), the
+     * map-event walk (events_main.c:15-212) and the speed-zone verdict
+     * (draw.c:146-175 + player_control.c:4603-4605) at the staged player
+     * subject (the PLAYER_CHARA() stand-in — the DMS HERO track during a
+     * cutscene, the charaSpawns/--chara-pos pose otherwise; no instance =
+     * the walk idles, the documented no-player case). The call sits AFTER the
      * propAnim apply loop exactly where the W115 report placed it; the
      * ADOOR DOOR consumption is the W117 inline law just below (the
      * k_dmsWorldObj 77.0 latch — the W115 door_tick variant is retired as

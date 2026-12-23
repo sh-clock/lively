@@ -361,7 +361,7 @@ static int32_t g_lnFlashTimer[5];     /* D_800F3D98[5] — the elapsed timers */
 static int32_t g_lnFlashCool[5];      /* the live field_6 values */
 
 /* D_800EC798[7] (BIN 0x23220) — the sky-target VECTOR3s the bolt path
- * builder's cases 2/6 read (func_800DC6DC:3593/:3654 — the OTHER
+ * builder's cases 2/16 read (func_800DC6DC:3614/:3787 — the OTHER
  * spawner families' sky targets; dead for the finale's mode-7 bolts,
  * carried verbatim for the family's table set). */
 __attribute__((unused)) static const int32_t g_lnSkyVec[7][3] = {
@@ -420,7 +420,7 @@ static const LnNode g_lnNodesB[9] = {
  * point at D_800CC5C8 (the decomp's own dumped const array, verified
  * byte-exact at BIN 0x3050); every other row is NULL. D_800ED8AC = -1
  * (BIN 0x24334). VERBATIM. */
-typedef struct {   /* s_800ED7E0_ptr — 60 bytes (map7_s03.h:52-64) */
+typedef struct {   /* s_800ED7E0_ptr — 60 bytes (map7_s03.h:52-67) */
     int32_t pos[3];    /* field_0 (VECTOR3, Q12) */
     int32_t field_C, field_10, field_14, field_18;
     int32_t field_1C, field_20;
@@ -535,7 +535,11 @@ static LnWorld g_lnWorld[80];
 /* the gates (the .bss law): D_800F4828 (the ground-static overlay) and
  * D_800F4820 (the epilogue static family). The func_800E9874 sub-gates
  * D_800F4830/D_800F4838 (the noise-grid/TV families' gates :8246-8251)
- * gate the open-item families — no storage this pass. */
+ * gate the open-item families — NOTE (W139): D_800F4838 == 0 also gates
+ * func_800D5E78 (the ported epilogue flash, run here ungated along the
+ * E7380 finale path where 4838 stays 0), and D_800F3D8C/D_800F3D90
+ * (set at :7356) swap D917C's update/draw forms — not modeled; no
+ * storage this pass. */
 static int32_t g_lnOverlayStatic;    /* D_800F4828 */
 static int32_t g_lnEpilogueStatic;   /* D_800F4820 */
 static int32_t g_lnEpilogueStep;      /* the E7380 driver step (the D_800ED8B0 row idx) */
@@ -601,7 +605,7 @@ static void ln_blit_g4(int x0, int y0, const int c0[3], int x1, int y1,
 }
 
 /* THE SPRITE BLIT — the POLY_FT4 static-sprite law (func_800DADE0:2733-2826
- * / func_800D8954:1636-1736, the twin draws): the 4bpp nibble + clut
+ * / func_800D8954:1613-1706, the twin draws): the 4bpp nibble + clut
  * sample, the 0x0000 hole, the STP-gated ABR-1 additive blend, and the
  * prim grey multiply ((t5 * prim) >> 7, capped 31 — the fire blit's exact
  * form, sh1_render.c fire_blit_tri; on the ps1 path through the port's
@@ -819,7 +823,7 @@ static LnWalk ln_walk_pick(int32_t rand) {
 /* ========================================================================== */
 /* 7. THE BEAMS — the choreography consumption + the 16x6 bolt mesh renderer  */
 /* ========================================================================== */
-/* func_800E17B8 (map7_s03_3.c:4428-4440) — the descriptor copy: the scalar
+/* func_800E17B8 (map7_s03_3.c:4423-4442) — the descriptor copy: the scalar
  * fields are copied, the endpoint CONTENTS come from the source's anchors.
  * (The engine's pointer-preserving struct copy becomes the direct copy of
  * the live endpoints into the destination's own storage.) */
@@ -864,7 +868,7 @@ static void ln_load_row(const LnRow *row) {
     }
 }
 
-/* func_800E2444 (map7_s03_3.c:4940-4968) — the damping approach, VERBATIM
+/* func_800E2444 (map7_s03_3.c:4946-4968) — the damping approach, VERBATIM
  * (including the engine's own result-vs-target shape). */
 static int32_t ln_damp_approach(int32_t dampingRate, int32_t current,
                                 int32_t target, int32_t dt_q12) {
@@ -1115,7 +1119,7 @@ static void ln_bolt_matrix(int32_t out[3][3], const int32_t rot0[3], const int32
     memcpy(out, tmp, sizeof(tmp));
 }
 
-/* func_800DC6DC (map7_s03_3.c:3545-3839) — the bolt path state machine.
+/* func_800DC6DC (map7_s03_3.c:3539-3832) — the bolt path state machine.
  * For the finale's mode-7 bolts (func_800DD738's field_4E4 = 7) the walk
  * is: the init (field_10 == 0 -> 18) + case 18 (the "still farther than
  * rotationZ/2 from the target" check). The other cases (2..17, 19) belong
@@ -1128,7 +1132,7 @@ static int ln_bolt_path_state(int32_t cur[3], int32_t tgt[3], LnBolt *bolt) {
             default: bolt->pathState++; break;   /* the engine's default: ++ */
         }
     }
-    /* case 18 (map7_s03_3.c:3811-3823): */
+    /* case 18 (map7_s03_3.c:3805-3813): */
     if (!ln_distance_check(cur, tgt, bolt->rotationZ / 2)) {
         bolt->field_4E0 = 0;
         return 0;
@@ -1138,7 +1142,7 @@ static int ln_bolt_path_state(int32_t cur[3], int32_t tgt[3], LnBolt *bolt) {
     return 1;
 }
 
-/* func_800DCDDC (map7_s03_3.c:3841-3922) — the chain builder, VERBATIM:
+/* func_800DCDDC (map7_s03_3.c:3841-3906) — the chain builder, VERBATIM:
  * the walk builds up to 29 segments from pos0 toward pos1; each step gets
  * the orientation matrix (DB6D0 with the angle clamp field_14), the
  * cell-relative Q8 translation (func_800DCD94), the rotationZ advance of
@@ -1189,12 +1193,18 @@ static LnBolt *ln_bolt_alloc(void) {
     return NULL;
 }
 
-/* func_800DBABC (map7_s03_3.c:3115-3124) — the flash timers' reset
- * (D_800F3D98[i] = Q12(1.0)) + the live cooldowns re-read from the table. */
+/* func_800DBABC (map7_s03_3.c:3115-3125) — the flash timers' reset ONLY
+ * (D_800F3D98[i] = Q12(1.0)). W139: the engine NEVER restores the live
+ * cooldowns D_800EC770[i].field_6 — .data mutated only by func_800DBAE8
+ * (:3127-3140, each fire grows it by base + Rand16()/((SHRT_MAX/
+ * (base>>3))+1)); the old port's re-read from the table snapped a grown
+ * cooldown back to base at every re-arm (func_800DD8CC -> DD044 ->
+ * DBABC), changing the next flash's cadence vs the engine. The cold-boot
+ * .data image carries field_6 == field_4 (the table), so the reset only
+ * diverges after a fire — exactly the live class. */
 static void ln_flash_reset(void) {
     for (int i = 4; i >= 0; i--) {
         g_lnFlashTimer[i] = LN_Q12(1.0f);
-        g_lnFlashCool[i] = g_lnFlash[i].f6;
     }
 }
 
@@ -1261,10 +1271,10 @@ static void ln_bolt_reveal(LnBolt *b) {
  * (Math_AngleNormalizeSigned(angle2 - var_a0), :3303-3310 — the previous
  * pair's two screen points swap when the bolt's direction turns a quarter
  * turn, keeping the ribbon quad convex), the grey decay 0x80808/frame
- * applied BEFORE the quad's color store (:3373-3376 — the engine decays
- * then draws the decayed grey), the zero-grey skip (:3357-3360), the
+ * applied BEFORE the quad's color store (:3400-3405 — the engine decays
+ * then draws the decayed grey), the zero-grey skip (:3382-3385), the
  * depth-gated pair chain (either depth 0 -> skip the quad, keep the pair
- * as the next prev — :3341-3344).
+ * as the next prev — :3367-3370).
  * The engine's tpage-53/clut-67 texture + the OT bucket ((d1+d2)/2 >> 1)
  * are cited in the module header — the port paints the ribbon as ABR-1
  * semi gouraud grey at the fx-pass position (the engine's POLY_FT4
@@ -1357,7 +1367,9 @@ static void ln_bolt_pool_walk(void) {
 /* func_800DCFF8 (map7_s03_3.c:3925-3940) — the pool reset (the engine's
  * buffer-swap form: 30 slots field_0 = 0 + func_800DBABC). The engine
  * keeps three buffers (FS_BUFFER_35/30/1 via DCF94/DCFF8/DD044); the
- * finale arms exactly this one — carried as the single pool. */
+ * finale arms TWO of them (DCFF8 via state 4's FS_BUFFER_30 and DD044
+ * via state 10's FS_BUFFER_1) — carried as the single pool, the net
+ * behavior of both arms on one 30-slot pool. */
 static void ln_bolt_pool_reset(void) {
     for (int i = 0; i < 30; i++) g_lnBolts[i].active = 0;
     ln_flash_reset();
@@ -1661,13 +1673,13 @@ static void ln_state_machine(void) {
 /* 11. THE STATIC-ON-HARRY FAMILY — func_800DAD54/DAD90/DB288/DB154/DADE0     */
 /* (map7_s03_3.c:2695-2897)                                                     */
 /* ========================================================================== */
-/* func_800DAD54 (:2695-2706) — the 400-slot free + the D_800F3D58 anchor
+/* func_800DAD54 (:2695-2712) — the 400-slot free + the D_800F3D58 anchor
  * write (64, 0, -64), VERBATIM. */
 static void ln_static_clear(void) {
     for (int i = 0; i < 400; i++) g_lnStatic[i].active = 0;
 }
 
-/* func_800DAD90 (:2708-2731) — the free-slot alloc, VERBATIM. */
+/* func_800DAD90 (:2714-2731) — the free-slot alloc, VERBATIM. */
 static LnStatic *ln_static_alloc(void) {
     for (int i = 0; i < 400; i++) {
         LnStatic *p = &g_lnStatic[i];
@@ -1742,10 +1754,10 @@ static void ln_static_draw_slot(LnStatic *p) {
                    desc->tpage == 0x38 ? 1 : 0);
 }
 
-/* func_800DB154 (:2775-2872) — the per-frame walk, VERBATIM law: the bone
+/* func_800DB154 (:2828-2872) — the per-frame walk, VERBATIM law: the bone
  * offsets (Vw_CoordHierarchyMatrixCompute per bone 1..17 - the anchor),
  * the per-slot field_C refresh from the CURRENT bone offset, the draw.
- * The engine's caller is func_800E70F0's steps 5-7 (the LAST5 driver —
+ * The engine's caller is func_800E70F0's steps 5-7 (:7072-7075 — the LAST5 driver —
  * the port consolidates the walk into the tick whenever the family is
  * armed by sh1_lightning_static_on). */
 static void ln_static_walk(void) {
@@ -1861,7 +1873,7 @@ static LnWorld *ln_world_alloc(void) {
     return NULL;
 }
 
-/* func_800DA08C (:2534-2563) — the ring-area computation, VERBATIM (the
+/* func_800DA08C (:2338-2367) — the ring-area computation, VERBATIM (the
  * engine's own 0x6486 constant — the decomp's "Unsure what 0x6486 is
  * meant to be" note kept). */
 static int32_t ln_area(int32_t arg0, int32_t arg1, int32_t arg2) {
@@ -1881,7 +1893,7 @@ static int32_t ln_area(int32_t arg0, int32_t arg1, int32_t arg2) {
     }
 }
 
-/* func_800DA178 (:2565-2588) — the count timer, VERBATIM. */
+/* func_800DA178 (:2369-2392) — the count timer, VERBATIM. */
 static int32_t ln_count_timer(int32_t arg0, int32_t arg1, int32_t arg2,
                               int32_t arg3, int32_t arg4) {
     if (arg2 < arg1) {
@@ -1896,7 +1908,7 @@ static int32_t ln_count_timer(int32_t arg0, int32_t arg1, int32_t arg2,
     return arg0;
 }
 
-/* func_800DA4EC (:2521-2532) — the ranged random, VERBATIM (the
+/* func_800DA4EC (:2461-2475) — the ranged random, VERBATIM (the
  * range == 0 case — the D_800CC5C8 row's own field_14/field_18 pair —
  * is a DIVISION BY ZERO on the engine's R3000A: the MIPS spec leaves
  * HI/LO UNPREDICTABLE with no trap, so the shipped game runs on garbage;
@@ -1912,7 +1924,7 @@ static int32_t ln_rand_range(int32_t min, int32_t max) {
     return min;
 }
 
-/* func_800DA420 (:2500-2510) — the spiral velocity, VERBATIM. */
+/* func_800DA420 (:2442-2454) — the spiral velocity, VERBATIM. */
 static int32_t ln_spiral_vel(int32_t out[3]) {
     int32_t posX = LN_Q12_MULT_PRECISE(ln_sin(LN_Q12_ANGLE(15.0f)), LN_Q12(5.0f));
     int32_t posY = LN_Q12_MULT_PRECISE(ln_cos(LN_Q12_ANGLE(15.0f)), LN_Q12(5.0f));
@@ -1922,13 +1934,13 @@ static int32_t ln_spiral_vel(int32_t out[3]) {
     return LN_Q12_ANGLE(15.0f);
 }
 
-/* func_800DA4B4 (:2512-2514) — the engine's own dead-literal quirk,
+/* func_800DA4B4 (:2456-2459) — the engine's own dead-literal quirk,
  * VERBATIM: vx += (vx * vy) / vy == vx += vx. */
 static void ln_quirk_add(int32_t arg0[3], const int32_t arg1[3]) {
     arg0[0] += (arg1[0] * arg0[1]) / arg1[1];
 }
 
-/* func_800DA1F4 case 0 (:2425-2448) — the spawn ring, VERBATIM: the
+/* func_800DA1F4 case 0 (:2394-2440) — the spawn ring, VERBATIM: the
  * ring radius between arg2 and arg3 (the 8-step rand ladder), the initial
  * grey var_fp = (Q12(10) - temp_a0) / 320, the anchor-relative position. */
 static int32_t ln_spawn_ring(const int32_t arg0[3], int32_t arg1[3],
@@ -1952,7 +1964,7 @@ static int32_t ln_spawn_ring(const int32_t arg0[3], int32_t arg1[3],
     return var_fp;
 }
 
-/* func_800DA550 (:2472-2524) — the dolly row spawn, VERBATIM for the
+/* func_800DA550 (:2477-2524) — the dolly row spawn, VERBATIM for the
  * case the D_800CC5C8 row drives (field_28 = 0: the ELAST2 faller with
  * the spiral velocity, the D9DF8 update, the D8D90 rotating draw) + the
  * case-1 flicker form (the D_800CC63C-family rows: the node pick, the
@@ -1996,7 +2008,7 @@ static void ln_dolly_spawn(const LnDollyRow *row) {
     }
 }
 
-/* func_800DA774 (:2526-2560) — the dolly row consumption, VERBATIM: the
+/* func_800DA774 (:2526-2563) — the dolly row consumption, VERBATIM: the
  * count from the area*timer law, the fractional Rng gate, the > 50
  * Rng_SetSeed(0), the field_28 == 99 terminator row (Rng_SetSeed(0) + the
  * pool clear — func_800DA04C). */
@@ -2047,7 +2059,7 @@ static void ln_dolly_walk(void) {
     g_lnDollyPrev = g_lnEpilogueStep;
 }
 
-/* func_800D9114 (:1872-1884) — the always-on decay, VERBATIM: the vz fall
+/* func_800D9114 (:1867-1876) — the always-on decay, VERBATIM: the vz fall
  * and the grey decay (MAX(0)). */
 static void ln_world_decay(LnWorld *w) {
     w->pos[2] += LN_Q12_MULT_PRECISE(w->fallSpd, g_lnDt);
@@ -2057,7 +2069,7 @@ static void ln_world_decay(LnWorld *w) {
     }
 }
 
-/* func_800D8D90's corner law (:1738-1800): the four rotated corners
+/* func_800D8D90's corner law (:1738-1825): the four rotated corners
  * (the field_38 spin through the engine's D8CD4 compose), each projected.
  * The engine's D8CD4 sets the sprite rotation to {0, viewY, -rotZ} (the
  * camera-facing billboard + the spin) — the port composes the corner
@@ -2116,7 +2128,7 @@ static void ln_world_draw_rot(LnWorld *w) {
                    desc, g, desc->tpage == 0x38 ? 1 : 0);
 }
 
-/* func_800D8954's corner law (:1636-1736 — DADE0's twin): the centered
+/* func_800D8954's corner law (:1613-1706 — DADE0's twin): the centered
  * sprite with the perspective extents and the grey = field_3C. */
 static void ln_world_draw_flat(LnWorld *w) {
     int32_t world[3] = {
@@ -2156,13 +2168,17 @@ static void ln_world_draw_flat(LnWorld *w) {
  * 2, the 0.7 s timer resets, the node pick), the D9114 decay, the draws.
  * The 5-spark landing splash (func_800D997C x5, D9DF8:2287-2291) and the
  * noise-grid paint (func_800D7D08 behind the D_800F4838 gate) are the
- * documented open items. */
+ * documented open items — with the D9C20 case-1 tick's own sub-spawn
+ * pair: the terminator riser (func_800D9AA0, D9DF8:2307-2310's node-walk
+ * D_800EC34C return gates D9C20:2220-2223) and the 1/32768 upward riser
+ * (func_800D9B90, D9C20:2225-2228 — the tick's Rng_Rand16() consumption
+ * IS ported, the spawn it gates is not). */
 /* one slot's pass: the update sub-walk (D9DF8/D9C20), the D9114 decay
  * (loop 1 only — the engine's promotion loop has no D9114 call), the
  * timer tail, the draw. Shared by D917C's two loops. */
 static void ln_world_one(LnWorld *w, int decay) {
     if (w->updateMode == 0) {
-        /* func_800D9DF8 (:2258-2304): case 0 the fall, case 1 the
+        /* func_800D9DF8 (:2252-2323): case 0 the fall, case 1 the
          * post-landing re-arm (field_C = 0, timer 5 s, field_44 =
          * D9C20, the size doubling). */
         if (w->substate == 0) {
@@ -2194,7 +2210,7 @@ static void ln_world_one(LnWorld *w, int decay) {
             w->sizeScale *= 2;            /* field_14 *= 2 */
         }
     } else {
-        /* func_800D9C20 (:2199-2260) */
+        /* func_800D9C20 (:2192-2250) */
         switch (w->substate) {
             case 0:
                 {
@@ -2211,6 +2227,21 @@ static void ln_world_one(LnWorld *w, int decay) {
                 w->substate++;
                 /* fall through */
             case 1:
+                /* W139: the engine consumes ONE Rng_Rand16() per landed
+                 * flicker per tick here (func_800D9C20 case 1,
+                 * map7_s03_3.c:2225-2228 `if (Rng_Rand16() == 0)
+                 * func_800D9B90(arg0);`) — the global stream's own law,
+                 * consumed regardless of the 1/32768 draw. The old port
+                 * consumed none, desynchronizing the module's one global
+                 * RNG stream (which this file reproduces 1:1) from the
+                 * engine's on the first landed-flicker tick — every
+                 * later family draw (strike gates, spawn rings, node
+                 * picks, flash spreads) walked a different stream. The
+                 * D9B90 riser sub-spawn itself (p = 1/32768/tick) and
+                 * the terminator-gated D9AA0 riser (:2220-2223, the
+                 * D88E8 walk's D_800EC34C return) remain the documented
+                 * open items below. */
+                (void)ln_rng16();
                 if (w->timer < 0) {
                     w->timer = LN_Q12(0.7f);
                     w->substate++;
@@ -2235,7 +2266,7 @@ static void ln_world_one(LnWorld *w, int decay) {
     else {
         /* drawMode == -1 (the landed hold, field_48 = NULL): the engine's
          * UPDATE still walks the node chain each tick (D9DF8's D88E8 at
-         * :2305) — the sprite stays invisible but its texture cycle
+         * :2305-2310) — the sprite stays invisible but its texture cycle
          * keeps moving; the port runs the same walk so the re-shown
          * sprite's cycle position matches the engine's. */
         LnWalk hold = { w->node, w->countdown, w->isB };
@@ -2270,8 +2301,10 @@ static void ln_world_walk(void) {
  * the re-arm only on a state CHANGE (all five progress fields reset). The
  * finale's call sites: func_800E4714 case 19 (:5995, state 1) and case 22
  * (:6017/:6033, states 2/3 at t>230/t>285), func_800E70F0 case 0 (:7021,
- * state 4) and case 4 (:7043, state 5), func_800E7380 case 0 (:7111,
- * state 7) and case 5 (:7154, state 8). */
+ * state 4) and case 4 (:7045-7047, state 5), func_800E7380 case 0 (:7107,
+ * state 7) and case 5 (:7141, state 8) — plus the states 9-15 arm sites
+ * the port's state machine also implements (:6336/:6549/:6658/:6668/
+ * :6691/:6729/:6751). */
 void sh1_lightning_state_set(int state) {
     if (state != g_ln.state) {
         g_ln.state = state;
@@ -2283,12 +2316,17 @@ void sh1_lightning_state_set(int state) {
 }
 
 /* sh1_lightning_static_on — the static-on-Harry family's driver surface:
- * func_800E70F0 case 4's arm block (:7043-7045 — func_800E1788(5) +
+ * func_800E70F0 case 4's arm block (:7045-7047 — func_800E1788(5) +
  * func_800DAD54 + func_800DB288) and the steps 5-7 walk (func_800DB154,
- * :7070-7073). on=1: the clear + the 17-sprite arm; on=0: the clear. */
+ * :7072-7075). W139: on=1 clears FIRST then arms — the engine's own
+ * order (DAD54 zeroes all 400 slots and re-writes the (64,0,-64) world
+ * anchor BEFORE DB288 arms the 17 bone sprites); the old port armed
+ * without the clear, so a re-arm while slots were live accumulated up
+ * to 34 active sprites where the engine restarts from 17. on=0: the
+ * clear alone (the family's shutdown path). */
 void sh1_lightning_static_on(int on) {
     g_lnStaticOn = (on != 0);
-    if (on) ln_static_arm();
+    if (on) { ln_static_clear(); ln_static_arm(); }
     else    ln_static_clear();
 }
 

@@ -555,10 +555,15 @@ static int sh1x_collision_triggers_nearby(const Sh1xMapData *md,
     for (int i = 0; i < md->nCollTriggers && nOut < outMax; i++) {
         unsigned raw = md->collTriggers[i].raw;
         if (sh1x_ct_end(raw)) break;   /* the isEndOfArray walk stop */
-        int minX = sh1x_ct_x(raw) << 12;
-        int maxX = (sh1x_ct_x(raw) + sh1x_ct_size_x(raw)) << 12;
-        int minZ = sh1x_ct_z(raw) << 12;
-        int maxZ = (sh1x_ct_z(raw) + sh1x_ct_size_z(raw)) << 12;
+        /* W138-D: positionX/Z are s32:10 (trigger.h:36-37) and can be
+         * negative; the old `<< 12` is UB in C for a negative left
+         * operand (the W87-D class, missed on this overlay path). The
+         * decomp's FP_TO is a MIPS sll (defined); `* 4096` is the same
+         * value on every two's-complement host and defined in C99. */
+        int minX = sh1x_ct_x(raw) * 4096;
+        int maxX = (sh1x_ct_x(raw) + sh1x_ct_size_x(raw)) * 4096;
+        int minZ = sh1x_ct_z(raw) * 4096;
+        int maxZ = (sh1x_ct_z(raw) + sh1x_ct_size_z(raw)) * 4096;
         minX -= AABB_BUFFER; maxX += AABB_BUFFER;
         minZ -= AABB_BUFFER; maxZ += AABB_BUFFER;
         if (posX >= minX && maxX >= posX && posZ >= minZ && maxZ >= posZ)
@@ -735,7 +740,9 @@ static void sh1x_md_line(Frame *fb, float x0f, float y0f, float x1f,
             p2[0] = (uint8_t)r; p2[1] = (uint8_t)g; p2[2] = (uint8_t)b;
         }
         if (x0 == x1 && y0 == y1) break;
-        int e2 = err << 1;
+        /* W138-D: `err << 1` on the negative adx-ady is UB (the W87-D
+         * class); `* 2` is the same value and defined in C99.          */
+        int e2 = err * 2;
         if (e2 > -ady) { err -= ady; x0 += sx; }
         if (e2 < adx)  { err += adx; y0 += sy; }
     }

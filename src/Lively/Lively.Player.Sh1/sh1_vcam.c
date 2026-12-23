@@ -969,7 +969,7 @@ static int32_t vc_ret_self_view_effect_rate(int32_t cur_cam_mv_type, int32_t far
     if (w_p->nearest_enemy_xz_dist > VC_Q12F(4.0f)) mul_rate = VC_Q12F(1.0f);
     else if (w_p->nearest_enemy_xz_dist < VC_Q12F(2.0f)) mul_rate = 0;
     else mul_rate = (w_p->nearest_enemy_xz_dist - VC_Q12F(2.0f)) / 2;
-    max_rate = vc_q12_mult_precise(max_rate, mul_rate);
+    max_rate = vc_q12_mult(max_rate, mul_rate);
     ret_eff_rate = cam_max_rate;
     if (max_rate >= 0) { if (max_rate <= ret_eff_rate) ret_eff_rate = max_rate; }
     else ret_eff_rate = 0;
@@ -1220,9 +1220,9 @@ static void vc_make_ideal_cam_pos_use_vc_road_data(int32_t ideal_pos[3], VcWork 
     else                                        default_cam_dist = VC_Q12F(2.5f);
 
     near_road_data = &w_p->cur_near_road;
-    ideal_pos[0] = w_p->chara_pos.vx + vc_q12_mult_precise(default_cam_dist, vc_sin(w_p->cam_chara2ideal_ang_y));
+    ideal_pos[0] = w_p->chara_pos.vx + vc_q12_mult(default_cam_dist, vc_sin(w_p->cam_chara2ideal_ang_y));
     ideal_pos[1] = w_p->chara_top_y - VC_Q12F(0.4f);
-    ideal_pos[2] = w_p->chara_pos.vz + vc_q12_mult_precise(default_cam_dist, vc_cos(w_p->cam_chara2ideal_ang_y));
+    ideal_pos[2] = w_p->chara_pos.vz + vc_q12_mult(default_cam_dist, vc_cos(w_p->cam_chara2ideal_ang_y));
 
     cam_pos_y   = w_p->cam_pos.vy;
     chara_pos_y = w_p->chara_pos.vy;
@@ -1275,16 +1275,25 @@ static void vc_make_ideal_cam_pos_for_fix_ang_cam(int32_t ideal_pos[3], VcWork *
     offset_dist = (max_dist_to_lim_area >> 1) + VC_Q12F(1.5f);
     chara_to_cam_dist = vc_ret_3d_length(w_p->chara_pos.vx - w_p->cam_pos.vx, 0, w_p->chara_pos.vz - w_p->cam_pos.vz);
     if (chara_to_cam_dist >= VC_Q12F(7.0f))       cam_offset_forward = 0;
-    else if (chara_to_cam_dist > VC_Q12F(1.5f))   cam_offset_forward = vc_q12_mult_precise((int32_t)((int64_t)(chara_to_cam_dist - VC_Q12F(7.0f)) * 4096 / VC_Q12F(-5.5f)), VC_Q12F(0.7f));
+    else if (chara_to_cam_dist > VC_Q12F(1.5f))   cam_offset_forward = vc_q12_mult((int32_t)((int64_t)(chara_to_cam_dist - VC_Q12F(7.0f)) * 4096 / VC_Q12F(-5.5f)), VC_Q12F(0.7f));
     else                                          cam_offset_forward = VC_Q12F(0.7f);
     ideal_pos[0] = w_p->chara_pos.vx +
-                   vc_q12_mult_precise(cam_offset_forward, vc_sin(w_p->chara_eye_ang_y)) +
-                   vc_q12_mult_precise(offset_dist, vc_sin(cam_angle_vec_y + VC_ANGF(180.0f)));
+                   vc_q12_mult(cam_offset_forward, vc_sin(w_p->chara_eye_ang_y)) +
+                   vc_q12_mult(offset_dist, vc_sin(cam_angle_vec_y + VC_ANGF(180.0f)));
     ideal_pos[2] = w_p->chara_pos.vz +
-                   vc_q12_mult_precise(cam_offset_forward, vc_cos(w_p->chara_eye_ang_y)) +
-                   vc_q12_mult_precise(offset_dist, vc_cos(cam_angle_vec_y + VC_ANGF(180.0f)));
+                   vc_q12_mult(cam_offset_forward, vc_cos(w_p->chara_eye_ang_y)) +
+                   vc_q12_mult(offset_dist, vc_cos(cam_angle_vec_y + VC_ANGF(180.0f)));
     ideal_pos[1] = w_p->chara_pos.vy;
-    /* the C passes lim_rd (unused param), then clamps into the NEAR ROAD's rd */
+    /* the engine clamps with the ROAD's OWN lim_rd — limit_area =
+     * &w_p->cur_near_road.road_p->lim_rd (vc_main.c:1971), consumed by
+     * vcAdjustXzInLimAreaUsingMIN_IN_ROAD_DIST (:2023 — the pointer IS
+     * the clamp bounds, not an unused param). The PoC substitutes the
+     * near-road COPY cur_near_road.rd: bit-identical for every road
+     * built through vcSetNearRoadAryByCharaPos (the copy is the exact
+     * Q4 -> Q12 -> Q4 round trip of lim_rd, ((x<<8)>>8)==x); the one
+     * struct where they differ (vcNullNearRoad's rd vs
+     * vcNullRoadArray[0].lim_rd) carries cam_mv_type CHASE, so this
+     * FIX_ANG path is unreachable for it                          */
     vc_adjust_xz_in_lim_area(&ideal_pos[0], &ideal_pos[2], &w_p->cur_near_road.rd);
 }
 
@@ -1335,14 +1344,14 @@ static void vc_make_ideal_cam_pos_for_through_door_cam(int32_t ideal_pos[3], VcW
                 cs_arg = (cs_arg * 16) >> 16;
                 offset_forward = offset_forward + vc_q12_mult(-offset_lateral, vc_cos(cs_arg));
             }
-            offset_lateral = vc_q12_mult_precise(-offset_scale, vc_sin(w_p->chara_eye_ang_y - through_door_param->rail_ang_y));
+            offset_lateral = vc_q12_mult(-offset_scale, vc_sin(w_p->chara_eye_ang_y - through_door_param->rail_ang_y));
         }
         ideal_pos[0] = through_door_param->rail_sta_pos[0] +
-                       vc_q12_mult_precise(offset_forward, vc_sin(through_door_param->rail_ang_y)) +
-                       vc_q12_mult_precise(offset_lateral, vc_cos(through_door_param->rail_ang_y));
+                       vc_q12_mult(offset_forward, vc_sin(through_door_param->rail_ang_y)) +
+                       vc_q12_mult(offset_lateral, vc_cos(through_door_param->rail_ang_y));
         ideal_pos[2] = through_door_param->rail_sta_pos[2] +
-                       vc_q12_mult_precise(offset_forward, vc_cos(through_door_param->rail_ang_y)) +
-                       vc_q12_mult_precise(offset_lateral, -vc_sin(through_door_param->rail_ang_y));
+                       vc_q12_mult(offset_forward, vc_cos(through_door_param->rail_ang_y)) +
+                       vc_q12_mult(offset_lateral, -vc_sin(through_door_param->rail_ang_y));
         ideal_pos[1] = through_door_param->rail_sta_pos[1];
     }
 }
@@ -1367,8 +1376,8 @@ static void vc_make_ideal_cam_pos_by_head_pos(int32_t ideal_pos[3], VcWork *w_p)
         chara2cam_ang_y = w_p->chara_eye_ang_y + VC_ANGF(170.0f);
         ideal_pos[1]    = w_p->chara_head_pos.vy + VC_Q12F(0.1f);
     }
-    ideal_pos[0] = w_p->chara_head_pos.vx + vc_q12_mult_precise(vc_sin(chara2cam_ang_y), VC_ANGF(64.8f));
-    ideal_pos[2] = w_p->chara_head_pos.vz + vc_q12_mult_precise(vc_cos(chara2cam_ang_y), VC_ANGF(64.8f));
+    ideal_pos[0] = w_p->chara_head_pos.vx + vc_q12_mult(vc_sin(chara2cam_ang_y), VC_ANGF(64.8f));
+    ideal_pos[2] = w_p->chara_head_pos.vz + vc_q12_mult(vc_cos(chara2cam_ang_y), VC_ANGF(64.8f));
 }
 
 /* vcRetMaxTgtMvXzLen (vc_main.c:1910-1923, 0x8008395C) */
@@ -1392,8 +1401,8 @@ static void vc_make_basic_cam_tgt_mv_vec(int32_t tgt_mv_vec[3], const int32_t id
         tgt_mv_vec[0] = ideal_pos[0] - w_p->cam_tgt_pos.vx;
         tgt_mv_vec[2] = ideal_pos[2] - w_p->cam_tgt_pos.vz;
     } else {
-        tgt_mv_vec[0] = vc_q12_mult_precise(max_tgt_mv_xz_len, vc_sin(now2ideal_tgt_ang_y));
-        tgt_mv_vec[2] = vc_q12_mult_precise(max_tgt_mv_xz_len, vc_cos(now2ideal_tgt_ang_y));
+        tgt_mv_vec[0] = vc_q12_mult(max_tgt_mv_xz_len, vc_sin(now2ideal_tgt_ang_y));
+        tgt_mv_vec[2] = vc_q12_mult(max_tgt_mv_xz_len, vc_cos(now2ideal_tgt_ang_y));
     }
     if (g_vc_delta_time == 0 && !(vc_work.flags & VC_WARP_CAM_TGT_F)) tgt_mv_vec[1] = 0;
     else                                                                tgt_mv_vec[1] = ideal_pos[1] - w_p->cam_tgt_pos.vy;
@@ -1495,8 +1504,8 @@ static void vc_cam_tgt_mv_vec_is_fliped_from_chara_front(int32_t tgt_mv_vec[3], 
             int32_t max_x = VC_Q4_TO_Q12(use_nearest_p->rd.max_hx) - VC_MIN_IN_ROAD_DIST;
             int32_t min_z = VC_Q4_TO_Q12(use_nearest_p->rd.min_hz) + VC_MIN_IN_ROAD_DIST;
             int32_t max_z = VC_Q4_TO_Q12(use_nearest_p->rd.max_hz) - VC_MIN_IN_ROAD_DIST;
-            post_tgt_pos[0] = pre_tgt_pos[0] + vc_q12_mult_precise(flip_dist, vc_sin(flip_ang_y));
-            post_tgt_pos[1] = pre_tgt_pos[2] + vc_q12_mult_precise(flip_dist, vc_cos(flip_ang_y));
+            post_tgt_pos[0] = pre_tgt_pos[0] + vc_q12_mult(flip_dist, vc_sin(flip_ang_y));
+            post_tgt_pos[1] = pre_tgt_pos[2] + vc_q12_mult(flip_dist, vc_cos(flip_ang_y));
             if (max_x < min_x) { min_x = vc_div_fast(min_x + max_x, 2); max_x = min_x; }
             if (max_z < min_z) { min_z = vc_div_fast(min_z + max_z, 2); max_z = min_z; }
             post_tgt_pos[0] = VC_CLAMP(post_tgt_pos[0], min_x, max_x);
@@ -1628,13 +1637,91 @@ static void vc_make_normal_watch_tgt_pos(int32_t watch_tgt_pos[3], int16_t *watc
  *       lim_y = (w_p->nearest_enemy_xz_dist >> 1) - Q12(0.5f);
  *       if ((w_p->chara_pos.vy + lim_y) < watch_y) { watch_y = w_p->chara_pos.vy + lim_y; }
  *   }
- * The anchor/offset rows are the engine's own CHARA_FILE_INFOS
- * (chara_file_infos.c:11-15 — the PoC-staged subset: Harry -0.7 /
- * Character, Creeper -0.5 / Character, Cheryl -0.5 / Character, Alessa
- * -0.5 / Character; the None row 0.0 / Character covers anything else).
+ * The anchor/offset rows are the engine's own CHARA_FILE_INFOS — the
+ * FULL 45-row table below (W136-V2: the pre-fix form hardcoded the
+ * 5-row switch — ids 1/11/28/34, everything else falling to the None
+ * row 0.0/Character — and forced the Character anchor, while the staged
+ * corpus (ANM_CHARA_STEMS, sh1_anm.c) spans 39 chara ids: Mumbler 9
+ * -0.8, Floatstinger 15 -2.3, MonsterCybil 24 -1.35, Romper 12 FLOOR,
+ * Incubus 22 / MonsterIncubator 23 CAMERA — every one of them read
+ * 0.0/Character).
  * The Floor anchor runs the engine's own FloorType_Default fallback (the
- * chara's own Y — no floor query exists in the vcam runtime; no staged
- * chara is a Floor/Camera anchor chara).                                            */
+ * chara's own Y — no collision surface query exists in the vcam runtime;
+ * the documented PoC-side analog of the Collision_SurfaceGet branch, now
+ * LIVE for the staged Romper 12). The Camera anchor reads
+ * w_p->watch_pos_y — the port of VC_WORK.watch_pos_y (structs.h:151; the
+ * PoC field sh1_vcam.h:173); its only engine writer is the Incubus boss
+ * update (Vc_LookAtPositionYSet, vc_main.c:113-116, called from
+ * incubus.c:932 = 0.65 x the boss bone-2 Y), which the PoC does not
+ * stage — the field holds its zero init.                               */
+/* e_CameraAnchor (include/bodyprog/view/enums.h:109-114) — the anchor
+ * law the CHARA_FILE_INFOS rows carry (the `u16 cameraAnchor : 2`
+ * bitfield, chara_file_infos.h:17) */
+enum {
+    VC_CAM_ANCHOR_CHARACTER = 0,   /* CameraAnchor_Character */
+    VC_CAM_ANCHOR_FLOOR     = 1,   /* CameraAnchor_Floor     */
+    VC_CAM_ANCHOR_CAMERA    = 2    /* CameraAnchor_Camera    */
+};
+/* W136-V2: the CHARA_FILE_INFOS camera columns, VERBATIM — the two
+ * fields this far-watch anchor reads (vc_main.c:1748-1749, the engine's
+ * ONLY reader of either): the cameraAnchor + the cameraOffsetY, one row
+ * per e_CharaId 0..44 in the table's own order (chara_file_infos.c:8-52;
+ * the id enum chara.h:69-125 — None 0 .. Padlock 44, Chara_Count 45; the
+ * engine declares CHARA_FILE_INFOS[45], chara_file_infos.h:23). The :N
+ * cites below are chara_file_infos.c LINE numbers; the row index IS the
+ * chara id. The engine's only non-Character rows: Romper 12 Floor :20,
+ * Incubus 22 Camera :30, MonsterIncubator 23 Camera :31. The offsets are
+ * the Q8 macro's exact (s32)(x * 256) truncations (fixed_point.h:30-31
+ * TO_FIXED, Q8_SHIFT 8): -0.7 -> -179, -0.6 -> -153, -0.5 -> -128,
+ * -0.8 -> -204, -0.9 -> -230, -1.35 -> -345, -2.3 -> -588, 0.0 -> 0.  */
+typedef struct { int camera_anchor; int32_t camera_offset_y; } VcCharaCamInfo;
+static const VcCharaCamInfo vc_chara_cam_infos[45] = {
+    /*  0 Chara_None             :8   */ { VC_CAM_ANCHOR_CHARACTER,     0 },  /* Q8( 0.0)  */
+    /*  1 Chara_Harry            :9   */ { VC_CAM_ANCHOR_CHARACTER,  -179 },  /* Q8(-0.7)  */
+    /*  2 Chara_AirScreamer      :10  */ { VC_CAM_ANCHOR_CHARACTER,  -153 },  /* Q8(-0.6)  */
+    /*  3 Chara_NightFlutter     :11  */ { VC_CAM_ANCHOR_CHARACTER,  -153 },  /* Q8(-0.6)  */
+    /*  4 Chara_Groaner          :12  */ { VC_CAM_ANCHOR_CHARACTER,  -179 },  /* Q8(-0.7)  */
+    /*  5 Chara_Wormhead         :13  */ { VC_CAM_ANCHOR_CHARACTER,  -179 },  /* Q8(-0.7)  */
+    /*  6 Chara_LarvalStalker    :14  */ { VC_CAM_ANCHOR_CHARACTER,  -128 },  /* Q8(-0.5)  */
+    /*  7 Chara_Stalker          :15  */ { VC_CAM_ANCHOR_CHARACTER,  -204 },  /* Q8(-0.8)  */
+    /*  8 Chara_GreyChild        :16  */ { VC_CAM_ANCHOR_CHARACTER,  -204 },  /* Q8(-0.8)  */
+    /*  9 Chara_Mumbler          :17  */ { VC_CAM_ANCHOR_CHARACTER,  -204 },  /* Q8(-0.8)  */
+    /* 10 Chara_HangedScratcher  :18  */ { VC_CAM_ANCHOR_CHARACTER,  -153 },  /* Q8(-0.6)  */
+    /* 11 Chara_Creeper          :19  */ { VC_CAM_ANCHOR_CHARACTER,  -128 },  /* Q8(-0.5)  */
+    /* 12 Chara_Romper           :20  */ { VC_CAM_ANCHOR_FLOOR,      -204 },  /* Q8(-0.8)  */
+    /* 13 Chara_Chicken          :21  */ { VC_CAM_ANCHOR_CHARACTER,  -230 },  /* Q8(-0.9)  */
+    /* 14 Chara_SplitHead        :22  */ { VC_CAM_ANCHOR_CHARACTER,  -179 },  /* Q8(-0.7)  */
+    /* 15 Chara_Floatstinger     :23  */ { VC_CAM_ANCHOR_CHARACTER,  -588 },  /* Q8(-2.3)  */
+    /* 16 Chara_PuppetNurse      :24  */ { VC_CAM_ANCHOR_CHARACTER,  -230 },  /* Q8(-0.9)  */
+    /* 17 Chara_DummyNurse       :25  */ { VC_CAM_ANCHOR_CHARACTER,  -230 },  /* Q8(-0.9)  */
+    /* 18 Chara_PuppetDoctor     :26  */ { VC_CAM_ANCHOR_CHARACTER,  -230 },  /* Q8(-0.9)  */
+    /* 19 Chara_DummyDoctor      :27  */ { VC_CAM_ANCHOR_CHARACTER,  -230 },  /* Q8(-0.9)  */
+    /* 20 Chara_Twinfeeler       :28  */ { VC_CAM_ANCHOR_CHARACTER,  -179 },  /* Q8(-0.7)  */
+    /* 21 Chara_Bloodsucker      :29  */ { VC_CAM_ANCHOR_CHARACTER,  -179 },  /* Q8(-0.7)  */
+    /* 22 Chara_Incubus          :30  */ { VC_CAM_ANCHOR_CAMERA,       0 },  /* Q8( 0.0)  */
+    /* 23 Chara_MonsterIncubator :31  */ { VC_CAM_ANCHOR_CAMERA,       0 },  /* Q8( 0.0)  */
+    /* 24 Chara_MonsterCybil     :32  */ { VC_CAM_ANCHOR_CHARACTER,  -345 },  /* Q8(-1.35) */
+    /* 25 Chara_LockerDeadBody   :33  */ { VC_CAM_ANCHOR_CHARACTER,  -128 },  /* Q8(-0.5)  */
+    /* 26 Chara_Cybil            :34  */ { VC_CAM_ANCHOR_CHARACTER,  -128 },  /* Q8(-0.5)  */
+    /* 27 Chara_EndingCybil      :35  */ { VC_CAM_ANCHOR_CHARACTER,  -128 },  /* Q8(-0.5)  */
+    /* 28 Chara_Cheryl           :36  */ { VC_CAM_ANCHOR_CHARACTER,  -128 },  /* Q8(-0.5)  */
+    /* 29 Chara_Cat              :37  */ { VC_CAM_ANCHOR_CHARACTER,  -128 },  /* Q8(-0.5)  */
+    /* 30 Chara_Dahlia           :38  */ { VC_CAM_ANCHOR_CHARACTER,  -128 },  /* Q8(-0.5)  */
+    /* 31 Chara_EndingDahlia     :39  */ { VC_CAM_ANCHOR_CHARACTER,  -128 },  /* Q8(-0.5)  */
+    /* 32 Chara_Lisa             :40  */ { VC_CAM_ANCHOR_CHARACTER,  -128 },  /* Q8(-0.5)  */
+    /* 33 Chara_BloodyLisa       :41  */ { VC_CAM_ANCHOR_CHARACTER,  -128 },  /* Q8(-0.5)  */
+    /* 34 Chara_Alessa           :42  */ { VC_CAM_ANCHOR_CHARACTER,  -128 },  /* Q8(-0.5)  */
+    /* 35 Chara_GhostChildAlessa :43  */ { VC_CAM_ANCHOR_CHARACTER,  -128 },  /* Q8(-0.5)  */
+    /* 36 Chara_Incubator        :44  */ { VC_CAM_ANCHOR_CHARACTER,  -128 },  /* Q8(-0.5)  */
+    /* 37 Chara_BloodyIncubator  :45  */ { VC_CAM_ANCHOR_CHARACTER,  -128 },  /* Q8(-0.5)  */
+    /* 38 Chara_Kaufmann         :46  */ { VC_CAM_ANCHOR_CHARACTER,  -128 },  /* Q8(-0.5)  */
+    /* 39 Chara_EndingKaufmann   :47  */ { VC_CAM_ANCHOR_CHARACTER,  -128 },  /* Q8(-0.5)  */
+    /* 40 Chara_Flauros          :48  */ { VC_CAM_ANCHOR_CHARACTER,     0 },  /* Q8( 0.0)  */
+    /* 41 Chara_LittleIncubus    :49  */ { VC_CAM_ANCHOR_CHARACTER,     0 },  /* Q8( 0.0)  */
+    /* 42 Chara_GhostDoctor      :50  */ { VC_CAM_ANCHOR_CHARACTER,     0 },  /* Q8( 0.0)  */
+    /* 43 Chara_Parasite         :51  */ { VC_CAM_ANCHOR_CHARACTER,     0 },  /* Q8( 0.0)  */
+    /* 44 Chara_Padlock          :52  */ { VC_CAM_ANCHOR_CHARACTER,     0 },  /* Q8( 0.0)  */
+};
 static void vc_make_far_watch_tgt_pos(int32_t watch_tgt_pos[3], VcWork *w_p, int32_t cur_rd_area_size) {
     int32_t use_dist, watch_y;
     if (cur_rd_area_size == VC_AREA_TINY)       use_dist = VC_Q12F(2.8f);
@@ -1649,29 +1736,51 @@ static void vc_make_far_watch_tgt_pos(int32_t watch_tgt_pos[3], VcWork *w_p, int
         dist += adj_dist;
         if (dist < use_dist) use_dist = dist;
         if (use_dist < VC_Q12F(0.4f)) use_dist = VC_Q12F(0.4f);
-        /* CHARA_FILE_INFOS[id].cameraOffsetY / .cameraAnchor (the rows cited
-         * above; Q8 values, Q8_TO_Q12 = <<4 — the negative offsets are
-         * negated around the POSITIVE shift (the W87-E2 unsigned-shift
-         * doctrine): Q8(-0.7f)=(s32)(-179.2)=-179 -> -2864, Q8(-0.5f)=-128
-         * -> -2048, the exact engine values) */
-        switch (w_p->nearest_enemy_chara_id) {
-        case 1:  ofs_y = -VC_Q8_TO_Q12(179); break;  /* Chara_Harry   : Q8(-0.7) */
-        case 11: ofs_y = -VC_Q8_TO_Q12(128); break;  /* Chara_Creeper : Q8(-0.5) */
-        case 28: ofs_y = -VC_Q8_TO_Q12(128); break;  /* Chara_Cheryl  : Q8(-0.5) */
-        case 34: ofs_y = -VC_Q8_TO_Q12(128); break;  /* Chara_Alessa  : Q8(-0.5) */
-        default: ofs_y = 0;                       break;  /* Chara_None row: Q8(0.0) */
+        /* ofs_y = Q8_TO_Q12(CHARA_FILE_INFOS[id].cameraOffsetY) (vc_main.c:
+         * 1748) — the engine indexes the 45-row table by the id with NO
+         * bound check; the PoC's id arrives from the staged GLBs' own
+         * extras metadata (sh1_anm_row_chara_id: the ANM_CHARA_IDS roster
+         * 1..43 / the extras charaIds.rows[] ids / the 0 default), so an
+         * out-of-range id (a hand-edited GLB) clamps to the None row —
+         * reject-not-crash, the file's own doctrine                     */
+        {
+            const VcCharaCamInfo *ci =
+                &vc_chara_cam_infos[(w_p->nearest_enemy_chara_id >= 0 &&
+                                     w_p->nearest_enemy_chara_id < 45)
+                                        ? w_p->nearest_enemy_chara_id : 0];
+            int32_t ofs_q8 = ci->camera_offset_y;
+            /* Q8 -> Q12 (<<4): the negative rows negate around the POSITIVE
+             * shift — the W87-E2 doctrine, no negative left shift:
+             * Q8(-0.7f)=(s32)(-179.2)=-179 -> -VC_Q8_TO_Q12(179) = -2864,
+             * Q8(-0.5f)=-128 -> -2048 — the exact engine values (the
+             * macro's own unsigned shift, above, gives the same bits)    */
+            ofs_y = (ofs_q8 < 0) ? -VC_Q8_TO_Q12(-ofs_q8) : VC_Q8_TO_Q12(ofs_q8);
+            /* switch (CHARA_FILE_INFOS[id].cameraAnchor) (vc_main.c:1749-1774) */
+            switch (ci->camera_anchor) {
+            default:
+            case VC_CAM_ANCHOR_CHARACTER:   /* watch_y = sc_p->position.vy + ofs_y */
+                watch_y = w_p->nearest_enemy_pos.vy + ofs_y;
+                break;
+            case VC_CAM_ANCHOR_FLOOR:
+                /* the engine queries Collision_SurfaceGet (vc_main.c:1757)
+                 * and falls back to the chara's own Y when
+                 * surface.floorType == FloorType_Default (=0, ipd.h:26) —
+                 * the vcam runtime has no surface query, so the PoC-side
+                 * analog is the engine's own fallback form (the documented
+                 * divergence in the header comment; live for Romper 12)   */
+                watch_y = w_p->nearest_enemy_pos.vy + ofs_y;
+                break;
+            case VC_CAM_ANCHOR_CAMERA:      /* watch_y = w_p->watch_pos_y + ofs_y  */
+                watch_y = w_p->watch_pos_y + ofs_y;
+                break;
+            }
         }
-        /* every staged row is CameraAnchor_Character (=0, enums.h:111);
-         * the Camera anchor (=2) would read w_p->watch_pos_y, the Floor
-         * anchor (=1) the engine's FloorType_Default fallback (the chara's
-         * own Y) — the engine's exact forms, no staged chara selects them */
-        watch_y = w_p->nearest_enemy_pos.vy + ofs_y;
         lim_y = (w_p->nearest_enemy_xz_dist >> 1) - VC_Q12F(0.5f);
         if ((w_p->chara_pos.vy + lim_y) < watch_y) watch_y = w_p->chara_pos.vy + lim_y;
     }
-    watch_tgt_pos[0] = w_p->chara_pos.vx + vc_q12_mult_precise(use_dist, vc_sin(w_p->chara_eye_ang_y));
+    watch_tgt_pos[0] = w_p->chara_pos.vx + vc_q12_mult(use_dist, vc_sin(w_p->chara_eye_ang_y));
     watch_tgt_pos[1] = watch_y;
-    watch_tgt_pos[2] = w_p->chara_pos.vz + vc_q12_mult_precise(use_dist, vc_cos(w_p->chara_eye_ang_y));
+    watch_tgt_pos[2] = w_p->chara_pos.vz + vc_q12_mult(use_dist, vc_cos(w_p->chara_eye_ang_y));
 }
 /* vcMixSelfViewEffectToWatchTgtPos (vc_main.c:1490-1693, 0x80082DF8): the
  * effect-rate mix toward the head-look target. With rate 0 (every CHASE /
@@ -1905,9 +2014,9 @@ static void vc_auto_renewal_watch_tgt_pos_and_ang_z(VcWork *w_p, int32_t cam_mv_
     if (cam_mv_type != VC_MV_SELF_VIEW) {
         vc_make_normal_watch_tgt_pos((int32_t *)&w_p->watch_tgt_pos, &w_p->watch_tgt_ang_z, w_p, cam_mv_type, cur_rd_area_size);
         if (far_watch_rate != 0) {
-            w_p->watch_tgt_pos.vx += vc_q12_mult_precise(far_watch_rate, far_watch_pos[0] - w_p->watch_tgt_pos.vx);
-            w_p->watch_tgt_pos.vy += vc_q12_mult_precise(far_watch_rate, far_watch_pos[1] - w_p->watch_tgt_pos.vy);
-            w_p->watch_tgt_pos.vz += vc_q12_mult_precise(far_watch_rate, far_watch_pos[2] - w_p->watch_tgt_pos.vz);
+            w_p->watch_tgt_pos.vx += vc_q12_mult(far_watch_rate, far_watch_pos[0] - w_p->watch_tgt_pos.vx);
+            w_p->watch_tgt_pos.vy += vc_q12_mult(far_watch_rate, far_watch_pos[1] - w_p->watch_tgt_pos.vy);
+            w_p->watch_tgt_pos.vz += vc_q12_mult(far_watch_rate, far_watch_pos[2] - w_p->watch_tgt_pos.vz);
         }
     } else {
         w_p->watch_tgt_pos.vx = far_watch_pos[0]; w_p->watch_tgt_pos.vy = far_watch_pos[1]; w_p->watch_tgt_pos.vz = far_watch_pos[2];
@@ -2176,7 +2285,7 @@ static int32_t vc_ret_smooth_cam_mv_f(const int32_t *old_pos, const int32_t *now
     rot_y = VC_ABS(vc_angle_normalize(now_ang->vy - old_ang->vy)) * 4096 / intrpt;
     rot_x = ((now_ang->vx - old_ang->vx) >= 0) ? now_ang->vx : old_ang->vx;   /* regalloc line (vc_main.c:435) */
     (void)rot_x;
-    rot_y = vc_q12_mult_precise(rot_y, vc_cos(now_ang->vx));
+    rot_y = vc_q12_mult(rot_y, vc_cos(now_ang->vx));
     return (rot_y <= ROT_Y_ANGLE_MAX) ? VC_MV_SETTLE : VC_MV_CHASE;
 #undef MOVE_DIST_MAX
 #undef ROT_X_ANGLE_MAX
@@ -2459,9 +2568,9 @@ void vcam_boot(Sh1Vcam *V, const VcRoadData *roads, const v3 *harryGlb, const v3
     int32_t px = VC_Q12F(harryGlb->x), py = VC_Q12F(-harryGlb->y), pz = VC_Q12F(-harryGlb->z);
     int32_t yaw = vc_ratan2(VC_Q12F(fwdGlb->x), VC_Q12F(-fwdGlb->z));
     int32_t cam_pos[3];
-    cam_pos[0] = px - vc_q12_mult_precise(vc_sin(yaw), VC_Q12F(1.5f));
+    cam_pos[0] = px - vc_q12_mult(vc_sin(yaw), VC_Q12F(1.5f));
     cam_pos[1] = py - VC_Q12F(1.7f);
-    cam_pos[2] = pz - vc_q12_mult_precise(vc_cos(yaw), VC_Q12F(1.5f));
+    cam_pos[2] = pz - vc_q12_mult(vc_cos(yaw), VC_Q12F(1.5f));
     vc_set_first_cam_work(cam_pos, yaw, use_through_door_cam_f);
     V->doorRail = use_through_door_cam_f;
     V->doorFwd = *fwdGlb;

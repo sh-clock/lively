@@ -27,8 +27,10 @@
 /*              and case 5 -> func_78; case 6 (the strand's passive      */
 /*              partner endpoint) has NO case — it is only ever freed    */
 /*              by the strand draw itself. The drool reads nothing from   */
-/*              the overlay header's field_5C / field_7C (both NULL —    */
-/*              header.c:55/:63, header.c:60/:68) and sets NO             */
+/*              the overlay header's field_5C / field_7C (field_7C NULL  */
+/*              in BOTH overlays — header.c:63/:68; field_5C NULL only   */
+/*              in S06, header.c:60 — S05's is &sharedData_800D8568_     */
+/*              1_s05, header.c:55, unread by the drool) and sets NO     */
 /*              D_800C4414 bit — the family is purely event-driven       */
 /*              (like the acid).                                         */
 /*   spawn      Particle_DroolSpawn(posX/Y/Z, speed, heading) (drool.c:  */
@@ -87,7 +89,8 @@
 /*              the flips — the sprite walks DOWN the rows as the splat  */
 /*              dries; the same clut 0x0053 / tpage 0x006B, the           */
 /*              brightness = CLAMP_HIGH(0xFF - ..., light * it >> 7),    */
-/*              the OT bucket (SZ - 8) >> 3.                             */
+/*              the OT bucket (SZ - 16) >> 3 (drool.c:354 — the SPLAT     */
+/*              bucket; only the droplet's is (SZ - 8) >> 3, :126).       */
 /*   strand     sharedFunc_800CCE2C_1_s05(arg0, arg1, A, B) (drool.c:    */
 /*              372-402) = FreeSlotGet(Drool0) then FreeSlotGet(Drool1) */
 /*              — a failed second get FREES the first and returns; the   */
@@ -107,7 +110,12 @@
 /*              far) >> 2 (:459-470), the culls |sx| > 320 / |sy| > 240  */
 /*              (:444 — the strand's own, looser bounds), the half-width */
 /*              = CLAMP_LOW(Q12_MULT_PRECISE(Q12(1.0f) - the endpoints' */
-/*              Q12 distance, 24) * SCREEN_GEOM_DIST / SZ, 1) — the      */
+/*              Q8-scale distance, 24) * SCREEN_GEOM_DIST / SZ, 1) —     */
+/*              (W141-C2b: |AB| is Math_Vector2MagCalcSafeQ6's scale-    */
+/*              preserving Q8 of the raw endpoint deltas (>>6/sqrt/<<6,  */
+/*              math.h:184-185) — the engine's Q12(1.0f) − Q8-|AB| units */
+/*              mix, replicated VERBATIM; a maintainer "fixing" the      */
+/*              scale here would break parity) — the                     */
 /*              strand THINS as it stretches, the 128x12 strip (v = 0x40 */
 /*              + 12 * field_B, clut 0x010E, tpage 0x006D), the         */
 /*              brightness = MIN(alpha, alpha * light >> 6), the light   */
@@ -249,7 +257,7 @@
 #define DROOL_GRAVITY_STALL  2675  /* g_GravitySpeed @ vCount 1052 (the stall;
                                       (1052*10419)>>12 = 2675 — the V54 fix;
                                       the glass twin GLASS_GRAVITY_STALL is
-                                      already 2675, sh1_glass.c:131)        */
+                                      already 2675, sh1_glass.c:138)        */
 #define DROOL_TYPE_0           5   /* ParticleType_Drool0 (env_effects.h:27) */
 #define DROOL_TYPE_1           6   /* ParticleType_Drool1 (env_effects.h:28) */
 #define DROOL_TYPE_2           7   /* ParticleType_Drool2 (env_effects.h:29) */
@@ -580,7 +588,7 @@ static void drool_emit(Drool *D, int32_t dt) {
         /* the stand-in strand: the mouth origin -> the same point + 0.35 m
          * along the heading + 0.1 m down (Y-DOWN). W102 A1-F1: the
          * endpoints are Q8 — the caller passes Q12_TO_Q8(bonePos) at
-         * split_head.c:1744-1746 (`droolPos[0].vx = Q12_TO_Q8(bonePos.vx)`)
+         * split_head.c:1743-1745 (`droolPos[0].vx = Q12_TO_Q8(bonePos.vx)`)
          * and sharedFunc_800CCE2C_1_s05 stores them RAW (drool.c:395-401);
          * the old form passed the origin Q12 unconverted, so endpoint A sat
          * 16x its true magnitude and the 0.35 m offset (Q8) drowned in it. */

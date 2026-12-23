@@ -107,6 +107,8 @@
 /* defined later in the unity build (sh1_mapdata.c:651, non-static) — the
  * main room's own floor plane, the charaSpawn vy datum */
 extern float g_mapdataPlaneY;
+/* W143 (the owner's log prune): the verbose tier accessor (sh1_main.c). */
+extern int sh1_log_verbose(void);
 
 /* ==================================================================== */
 /* the .ANM file (s_AnmHeader, anm.h:5-28)                                */
@@ -1297,6 +1299,7 @@ static void sh1_anm_alias_stage(AnmChara *c, const JValue *chInfo,
         set->runtimeOverride = jintb(ent, "runtimeOverride", 0) ||
                                jintb(ent, "override", 0);
         c->aliasSetCount++;
+        if (sh1_log_verbose())
         printf("[anm-chara] %s: alias set '%s' (%s) decoded — its own "
                "parse (%d kf, %d bones)%s\n", path, chara, file,
                set->anm.keyframeCount, set->anm.boneCount,
@@ -1374,6 +1377,7 @@ static void sh1_anm_alias_stage(AnmChara *c, const JValue *chInfo,
         row->infos = sh1_anm_npc_table(name, &cnt);
         row->infoCount = cnt;
         c->aliasRowCount++;
+        if (sh1_log_verbose())
         printf("[anm-chara] %s: alias row '%s' (charaId %d) staged — "
                "anmFile %s, %s (%d statuses)%s\n", path, name,
                row->charaId, animFile, note, row->infoCount,
@@ -1410,6 +1414,7 @@ static void sh1_anm_alias_stage(AnmChara *c, const JValue *chInfo,
         row->infos = sh1_anm_npc_table(nm, &cnt);
         row->infoCount = cnt;
         c->aliasRowCount++;
+        if (sh1_log_verbose())
         printf("[anm-chara] %s: alias row '%s' (charaId %d) staged from the "
                "aliasAnms payload alone — anmFile %s (%d statuses)\n",
                path, nm, row->charaId, row->animFile, row->infoCount);
@@ -2123,6 +2128,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
             if (ident3 && rowT && !colT) legacy = 1;   /* translation in row 4 = row-major bytes */
         }
         if (legacy) {
+            if (sh1_log_verbose())
             printf("[anm-chara] %s: legacy row-major inverseBindMatrices "
                    "(pre-W97 emission) - normalized to the spec layout\n", path);
             for (int k = 0; k < nJoints; k++) {
@@ -2502,6 +2508,7 @@ static void sh1_anm_vert_dump_rows(const AnmChara *c, int instIdx,
     }
 }
 
+int32_t sh1_dms_actor_shift_x(const Sh1DmsPlayer *p);   /* sh1_dms.c */
 static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
     if (g_anmInstCount == 0) return;
     /* V54: the engine's own dt law (game_main.c:287-292) — vCount =
@@ -2531,10 +2538,24 @@ static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
             int32_t pos[3], rot[3];
             dms_character_transform_get_by_idx(pos, rot, inst->dmsIdx,
                                                cut->timerQ12, &cut->dms);
+            /* W137: every driver reads its actors inside `if
+             * (g_Cutscene_Timer >= Q12(0.0f))` (map0_s00_2.c:226-229):
+             * while the timer is NO_VALUE — the off-window, and after the
+             * END — the actor stays where the last read left it. The
+             * negative timer sampled the FIRST frame instead, so the
+             * actors jumped back to their opening marks at the END. */
+            if (cut->timerQ12 >= 0)
             for (int k = 0; k < 3; k++) {
                 inst->posQ12[k] = pos[k];
                 inst->rotQ312[k] = rot[k];
             }
+            /* W137: UFO3's world shift — PLAYER_CHARA().position.vx -=
+             * Q12(20.0f) right after the HERO read (map5_s01.c:1044), the
+             * actor half of the shift the camera targets carry (:1048-
+             * 1049). 0 in every other cutscene and while the timer is
+             * negative. */
+            if (c->isPlayer)
+                inst->posQ12[0] += sh1_dms_actor_shift_x(cut);
         } else if (inst->hasSpawn) {
             /* the charaSpawn fallback: position + the q0_8 heading
              * (npc_main.c:147-151); rotY Q8 -> Q12 = <<4 (Q8_TO_Q12) */
@@ -3073,6 +3094,7 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
                                     (double)dst->verts[(size_t)(base + v) * 8 + k]);
                     if (d > maxdev) maxdev = d;
                 }
+            if (sh1_log_verbose())
             printf("[anm-chara] %s: bind invariant max |dev| %.6g m over %d "
                    "verts%s\n", glbPath, maxdev, n,
                    maxdev < 1e-4 ? " (PASS)" : " (CHECK)");
@@ -3084,6 +3106,7 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
             free(ref);
         }
     }
+    if (sh1_log_verbose())
     printf("[anm-chara] %s: %d instance(s) merged at vertex %d (%d verts)\n",
            glbPath, instances, g_anmInsts[firstInst].sceneVertBase, c->vertCount);
     return g_anmCharaCount++;
@@ -3233,6 +3256,7 @@ void sh1_chara_bind_dms(const Sh1Dms *dms) {
             if (!hit) continue;
             g_anmInsts[k].dmsIdx = a;
             paired[k] = 1;
+            if (sh1_log_verbose())
             printf("[anm-chara] DMS entry '%s' -> chara '%s'\n",
                    dms->charas[a].name, g_anmInsts[k].c->name);
             break;
@@ -3296,6 +3320,7 @@ static int sh1_anm_player_map_assign(const uint8_t *src, size_t len,
             a->mapKfCount = (int32_t)(big / (size_t)a->keyframeDataSize);
             snprintf(a->mapPath, sizeof(a->mapPath), "%s", label);
             serviced = 1;
+            if (sh1_log_verbose())
             printf("[anm-chara] map ANM %s overlays the block: %d new kf "
                    "+ %d retained (global %d, chara '%s')\n",
                    label, (int)(len / (size_t)a->keyframeDataSize),
@@ -3312,6 +3337,7 @@ static int sh1_anm_player_map_assign(const uint8_t *src, size_t len,
         a->mapKfCount = (int32_t)(len / (size_t)a->keyframeDataSize);
         snprintf(a->mapPath, sizeof(a->mapPath), "%s", label);
         serviced = 1;
+        if (sh1_log_verbose())
         printf("[anm-chara] map ANM %s: %d kf at global %d (chara '%s')\n",
                label, a->mapKfCount, a->mapKfBase, c->name);
     }

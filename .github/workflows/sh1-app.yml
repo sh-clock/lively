@@ -110,6 +110,15 @@ jobs:
       # rate-limit accelerator, never required. NO GRACEFUL FALLBACK:
       # there are no committed bytes to fall back to — a missing/broken
       # feed fails the build LOUDLY (by design, the owner's law).
+      # W130 (the 2.zip/HERO >100MB structural fix): the feed's GIT-LAWS
+      # gate now proves the git path at ALL THREE layers — HEAD, the index
+      # (any staged blob >100 MB, ANY name — the `git add -f`/GUI class),
+      # and the untracked non-ignored working tree — so the GH001 class
+      # is caught LOUDLY at the feed run (before any push can be rejected
+      # by GitHub's own 100 MB blob limit) while the >100 MB artifacts
+      # themselves (the 156 MB factory HERO, the ~450 MB built 2.zip)
+      # keep riding the feed/release asset, NEVER a git blob — the
+      # W120-E1b law's own words.
       - name: "Factory feed (W120-E1b): full-sync stage + build 2.zip"
         env:
           POC_PAT: ${{ secrets.POC_PAT }}

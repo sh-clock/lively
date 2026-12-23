@@ -103,8 +103,11 @@ static int tim_load(TimImage *t, const char *path) {
             uint16_t hw;
             memcpy(&hw, d + p + 12 + bit, 2);
             /* V43 E-17-2: PS1 8bpp = 2 texels per halfword, 8 bits each
-             * (low byte = even x) — ipd2gltf.py's decoder and
-             * extract_snow_tim.py document the same packing. The old
+             * (low byte = even x) — ipd2gltf.py's TimFile decoder
+             * (:4987-4996, :5084) and tools/tests/clut_8bpp_decode_test.py
+             * (hw_fetch_8bpp, the independent swanstation-fetch oracle)
+             * document the same packing; extract_snow_tim.py documents
+             * only the 4bpp nibble law (:19-20). The old
              * nibble form read BOTH texels as nibbles of the LOW byte:
              * every 8bpp index truncated to 4 bits and the high byte was
              * never sampled. 4bpp is unchanged (4 texels/halfword, 4

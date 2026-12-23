@@ -300,6 +300,10 @@ static JValue *json_parse(const char *text, size_t len) {
 }
 
 /* accessors */
+/* W137: duplicate keys keep the FIRST entry — jget returns the earliest
+ * match and jpush appends both (ECMA JSON.parse is last-wins). Ripper-
+ * emitted files carry no duplicate keys; a hand-edited/hand-merged file
+ * reaches this and gets the first entry. */
 static const JValue *jget(const JValue *obj, const char *key) {
     if (!obj || obj->type != JV_OBJ) return NULL;
     for (int i = 0; i < obj->count; i++)

@@ -856,6 +856,74 @@ static void sh_env_sync_live(ShEnv *env, double t, v3 camPos, Quat camQ,
         sh_env_update_pose(env, camPos, camQ);
 }
 
+/* W136: the env family's STALL variant — the v43 (E-09-4) discipline the
+ * snow/fire/glass/acid/smoke/drool families already carry (sh1_rain.c's
+ * snow_sync_live_stall), for the 2-tick catch-up frame. THE ENGINE LAW:
+ * WorldEnv_Update runs ONCE per MainLoop iteration (game_sys_states.c:164,
+ * inside the not-paused world-scene block :148-188), and a frame that
+ * spans >= 2 tick-times is ONE stall iteration whose g_DeltaTime is the
+ * V_BLANKS_MAX clamp product: g_VBlanks = MIN(g_VBlanks, 4) and vCount =
+ * MIN(GsGetVcount(), H_BLANKS_PER_FRAME_MIN 1052) (game_main.c:283-288,
+ * constants :129-136) -> g_DeltaTime = Q12_MULT(1052, 1063) = 273
+ * (game_main.c:292) ~ 2.007x the 136 tick. The live_advance stall frame
+ * used to fall through to sh_env_sync_live, whose grid saw play.t +2/30
+ * and fired TWO sh_env_tick(136) calls: the flashlight easing advanced
+ * 2x544 = 1088 instead of the engine's single (273*16384)>>12 = 1092
+ * (effects.c:420 Q12_MULT_FLOAT_PRECISE(g_DeltaTime, 4.0f) — ONE multiply
+ * per update), and a coincident flashEffect one-shot was consumed by the
+ * first tick then ERASED by the second's re-blend (effects.c:459-472 —
+ * the engine's lightning flash lasts the whole frame). ONE sh_env_tick
+ * with dt 273 is the engine-exact form.
+ * THE LINE-light travel clock (v49): sh_env_tick advances it one tick
+ * (1/30) per CALL, but the stall frame spans TWO ticks of playback time —
+ * the twin's frame-clock law (camtrack.html:18834 dt = min(getDelta,
+ * 0.1) feeding :13213's state.t += dt * rate; the PoC mirror is
+ * playback_step, sh1_playback_selfview.c:344-348) advances the FULL frame
+ * dt (2/30), so the second tick's step is added HERE, BEFORE the tick:
+ * the pose update inside sh_env_tick then evaluates the light at the
+ * frame-END phase, exactly where the twin's render reads state.t (the
+ * pre-fix double tick left the same final clock — 2x1/30 — so the LINE
+ * phase is unchanged by this fix; only the env double-tick goes).
+ * GRID BOOKKEEPING: sh_env_tick already did the FIRST of the two steps
+ * (ticksDone++ inside — unlike snow_tick), so one more ++ here is the
+ * snow pattern's net +2, keeping the grid in lockstep with the session
+ * clock; any residual catch-up (e.g. after a forward seek) completes
+ * through sh_env_sync_live's while loop on the next frame, the family
+ * discipline. The backward-jump guard and the ticksDone==0 boot-frame
+ * pose tail are sh_env_sync_live's own, verbatim: a loop/pingPong wrap
+ * INSIDE the stall step keeps the v10 freeze-fix law (carry state, rebase
+ * the grid, no tick — the naive blind +2 would strand the grid ahead of
+ * the post-wrap target with no recovery path and freeze the env for the
+ * rest of the cycle), and a stall on the very first frame still gets its
+ * pose from INSIDE sh_env_tick (the tick's own sh_env_update_pose — the
+ * engine's single first-frame WorldEnv_Update).                            */
+static void sh_env_sync_live_stall(ShEnv *env, double t, v3 camPos, Quat camQ) {
+    int target = (int)floor(t * 30.0 + 1e-9);
+    if (target < 0) target = 0;
+    if (t < env->lastTickT - 1e-9) {
+        /* backward jump (scrub / restart / a wrap inside the stall step):
+         * sh_env_sync_live's branch verbatim — the engine's clock is
+         * monotonic and its env state is persistent game state          */
+        env->ticksDone = target;
+        if (g_userLightLine)
+            g_userLightLineT = (double)target / 30.0;
+    } else if (env->ticksDone < target) {
+        /* the second tick's LINE-travel step — BEFORE the tick so the
+         * pose inside evaluates at the frame-end phase (see above).
+         * The caught-up guard is the normal path's while-loop head: a
+         * held once-track end clamps play.t at T, so the stall branch
+         * keeps firing with the grid already at target — no tick there,
+         * exactly like sh_env_sync_live's empty loop                   */
+        if (g_userLightLine)
+            g_userLightLineT += 1.0 / 30.0;
+        sh_env_tick(env, 273, camPos, camQ);   /* ticksDone++ inside */
+        env->ticksDone++;                      /* the second grid step */
+    }
+    env->lastTickT = t;
+    if (env->ticksDone == 0)
+        sh_env_update_pose(env, camPos, camQ);
+}
+
 static void sh_env_reset(ShEnv *env, double t) {
     env->ticksDone = 0;
     env->lastTickT = t;
