@@ -201,6 +201,19 @@ static const char *k_dmsGlbDirs[] = { "glbs_all", "glbs", "input", "." };
  * cutscene's authored room — the corpus's own embed law — and the
  * authored room's GLB staged beside the booted one for a foreign boot). */
 extern const char *sh1_main_glb_dir(void);
+/* W143 (the owner's log prune): the verbose tier accessor (sh1_main.c). */
+extern int sh1_log_verbose(void);
+
+/* W143 (the owner's log prune): the per-step walk trace gate — default
+ * OFF; rides --verbose/-v (FOGPOC_VERBOSE) or the FOGPOC_CUTTRACE family.
+ * The once-per-milestone prints (arm censuses, container swaps, the END
+ * cluster, the DEFAULT clause) stay at the default tier. */
+static int sh1_dms_step_trace(void) {
+    static int s_on = -1;
+    if (s_on < 0)
+        s_on = sh1_log_verbose() || (getenv("FOGPOC_CUTTRACE") != NULL);
+    return s_on;
+}
 
 /* the base-name law the driver attach + the audio arm share
  * (sh1_dms_driver_attach / sh1_audio_cutscene_arm): the UPPER-CASED
@@ -2659,7 +2672,7 @@ static int sh1_dms_split_follow(Sh1DmsPlayer *p, int step) {
                 continue;
             const Sh1SemCDriver *to = a == cd ? b : b == cd ? a : NULL;
             if (!to || !sh1_dms_sem_has_step(to, step)) continue;
-            printf("[cutscene] step %d: one state machine, two DMS files — "
+            if (sh1_dms_step_trace()) printf("[cutscene] step %d: one state machine, two DMS files — "
                    "%s -> %s rows (map7_s03_3.c:7253/:7660)\n", step,
                    cd->name, to->name);
             sh1_dms_split_enter(p, to, step);
@@ -3120,7 +3133,7 @@ static int sem_guard_pass(int guard) {
 static void sem_dmsload_fire(Sh1DmsPlayer *p, int step, const char *file,
                              int guard, int buf) {
     if (!sem_guard_pass(guard)) {
-        printf("[cutscene] step %d: Fs_QueueStartRead(FILE_ANIM_%s_DMS) — "
+        if (sh1_dms_step_trace()) printf("[cutscene] step %d: Fs_QueueStartRead(FILE_ANIM_%s_DMS) — "
                "the guard branch not taken (class %d, the headless "
                "flags-FALSE default) — skipped\n", step, file, guard);
         return;
@@ -3134,7 +3147,7 @@ static void sem_spawn2_fire(Sh1DmsPlayer *p, int step, int kind, int slot,
                          charaRow[6]) ? charaRow + 6 : charaRow;
     switch (kind) {
     case 0:   /* the modelLoad — func_800E9260's registration */
-        printf("[cutscene] step %d: func_800E9260(%s, %d) — the "
+        if (sh1_dms_step_trace()) printf("[cutscene] step %d: func_800E9260(%s, %d) — the "
                "modelLoad (the Chara_Load registration, "
                "spawn.c:13-19; the PoC stages the GLB at boot)\n",
                step, charaRow, slot);
@@ -3153,12 +3166,12 @@ static void sem_spawn2_fire(Sh1DmsPlayer *p, int step, int kind, int slot,
         break;
     case 1: { /* the slotSpawn — func_800E9444: the slot seeds */
         if (slot < 0 || slot >= SH1_DMS_SEM_SLOTS) {
-            printf("[cutscene] step %d: func_800E9444(%s) — the "
+            if (sh1_dms_step_trace()) printf("[cutscene] step %d: func_800E9444(%s) — the "
                    "slotSpawn at a bad slot (%d) — the loud reject\n",
                    step, charaRow, slot);
             break;
         }
-        printf("[cutscene] step %d: func_800E9444(%s, &NPC_CHARA(%d))"
+        if (sh1_dms_step_trace()) printf("[cutscene] step %d: func_800E9444(%s, &NPC_CHARA(%d))"
                " — the slot spawn (bzero + model.charaId + "
                "AnimFlag_Visible, map7_s03_3.c:8078-8085)\n",
                step, charaRow, slot);
@@ -3179,13 +3192,13 @@ static void sem_spawn2_fire(Sh1DmsPlayer *p, int step, int kind, int slot,
     }
     case 2:   /* the slotDespawn — func_800E9490 */
         if (slot < 0 || slot >= SH1_DMS_SEM_SLOTS) break;
-        printf("[cutscene] step %d: func_800E9490(&NPC_CHARA(%d)) — "
+        if (sh1_dms_step_trace()) printf("[cutscene] step %d: func_800E9490(&NPC_CHARA(%d)) — "
                "the slot despawn (model.charaId = Chara_None)\n",
                step, slot);
         p->semSlots[slot][0] = 0;
         break;
     case 3:   /* the anmRestore — func_800E94F4 */
-        printf("[cutscene] step %d: func_800E94F4 — the animFileIdx "
+        if (sh1_dms_step_trace()) printf("[cutscene] step %d: func_800E94F4 — the animFileIdx "
                "restore (the four rows back to their static files)\n",
                step);
         sh1_anm_chara_anim_file_restore();
@@ -3196,14 +3209,14 @@ static void sem_spawn2_fire(Sh1DmsPlayer *p, int step, int kind, int slot,
 }
 
 static void sem_dmsidx_fire(Sh1DmsPlayer *p, int step, int value) {
-    printf("[cutscene] step %d: D_800F4806 = %d (the live-DMS "
+    if (sh1_dms_step_trace()) printf("[cutscene] step %d: D_800F4806 = %d (the live-DMS "
            "sampler selector — the shared Map_CutsceneObjectsUpdate "
            "read, map7_s03_3.c:5193-5244)\n", step, value);
     sh1_dms_container_select(p, value);
 }
 
 static void sem_machine_fire(int step, int write) {
-    printf("[cutscene] step %d: D_800F4805 %s (the machine's own write "
+    if (sh1_dms_step_trace()) printf("[cutscene] step %d: D_800F4805 %s (the machine's own write "
            "at the step — the guard class %d prints verbatim)\n", step,
            write == 0 ? "++" : (write == 1 ? "= 0" :
            (write == 2 ? "= NO_VALUE" : "= N")), write);
@@ -3224,7 +3237,7 @@ static void sem_cam_fire(Sh1DmsPlayer *p, int step, int kind, int warp,
         p->semCamPosQ12[2] = vzQ12;
         p->semCamArmed |= 1;
         p->semCamWarp = (warp >= 0) ? warp : 1;
-        printf("[cutscene] step %d: Event_CameraPositionSet(NULL, "
+        if (sh1_dms_step_trace()) printf("[cutscene] step %d: Event_CameraPositionSet(NULL, "
                "Q12(%.2f), Q12(%.2f), Q12(%.2f), ..., %s) — the "
                "scripted camera (warp; the target HOLDS until the "
                "DMS feed's own ticks overwrite it, "
@@ -3237,7 +3250,7 @@ static void sem_cam_fire(Sh1DmsPlayer *p, int step, int kind, int warp,
         p->semCamWatchQ12[2] = vzQ12;
         p->semCamArmed |= 2;
         p->semCamWarp = (warp >= 0) ? warp : 1;
-        printf("[cutscene] step %d: Event_CameraLookAtSet(NULL, "
+        if (sh1_dms_step_trace()) printf("[cutscene] step %d: Event_CameraLookAtSet(NULL, "
                "Q12(%.2f), Q12(%.2f), Q12(%.2f), ..., %s) — the "
                "scripted watch target (events_util.c:648-713)\n", step,
                vxQ12 / 4096.0, vyQ12 / 4096.0, vzQ12 / 4096.0,
@@ -3253,7 +3266,7 @@ static void sem_cam_fire(Sh1DmsPlayer *p, int step, int kind, int warp,
  * generator compiles; the guard classes the same sem_guard_pass law). */
 static void sem_chain_row_fire(Sh1DmsPlayer *p, const Sh1SemCChainRow *r) {
     if (!sem_guard_pass(r->guard)) {
-        printf("[cutscene] chain row (kind %d @ state %d): the guard branch "
+        if (sh1_dms_step_trace()) printf("[cutscene] chain row (kind %d @ state %d): the guard branch "
                "not taken (class %d — the headless flags-FALSE default) — "
                "skipped\n", r->kind, r->step, r->guard);
         return;
@@ -3266,18 +3279,18 @@ static void sem_chain_row_fire(Sh1DmsPlayer *p, const Sh1SemCChainRow *r) {
         if (r->a < 0) {
             p->semDmsOff = 1;
             p->timerQ12 = -1;
-            printf("[cutscene] master state %d: g_Cutscene_Timer = "
+            if (sh1_dms_step_trace()) printf("[cutscene] master state %d: g_Cutscene_Timer = "
                    "NO_VALUE (the DMS-off sentinel — the samplers freeze, "
                    "map0_s00_2.c:226)\n", r->step);
         } else {
             p->semDmsOff = 0;
             p->timerQ12 = r->a;
-            printf("[cutscene] master state %d: g_Cutscene_Timer = %.3f\n",
+            if (sh1_dms_step_trace()) printf("[cutscene] master state %d: g_Cutscene_Timer = %.3f\n",
                    r->step, (double)r->a / 4096.0);
         }
         break;
     case 2:   /* the dmsIndexWrite — D_800F4806 = the live-DMS selector */
-        printf("[cutscene] master state %d: D_800F4806 = %d (the live-DMS "
+        if (sh1_dms_step_trace()) printf("[cutscene] master state %d: D_800F4806 = %d (the live-DMS "
                "sampler selector — D_800ED230[%d], the shared "
                "Map_CutsceneObjectsUpdate read, map7_s03_3.c:5193-5244)\n",
                r->step, r->a, r->a);
@@ -3297,12 +3310,12 @@ static void sem_chain_row_fire(Sh1DmsPlayer *p, const Sh1SemCChainRow *r) {
             };
             snprintf(buf, sizeof(buf), "%s", MSET[r->kind - 12]);
         }
-        printf("[cutscene] master state %d: D_800F4805 %s (the dispatch "
+        if (sh1_dms_step_trace()) printf("[cutscene] master state %d: D_800F4805 %s (the dispatch "
                "machine's own write)\n", r->step, buf);
         break;
     }
     case 4:   /* the modelLoad (the skip-path master rows) */
-        printf("[cutscene] master state %d: func_800E9260(%s) — the "
+        if (sh1_dms_step_trace()) printf("[cutscene] master state %d: func_800E9260(%s) — the "
                "modelLoad (the Chara_Load registration)\n", r->step,
                r->s ? r->s : "?");
         break;
@@ -3310,7 +3323,7 @@ static void sem_chain_row_fire(Sh1DmsPlayer *p, const Sh1SemCChainRow *r) {
         const char *spawnChara = r->s ? r->s : "?";
         if (!strncmp(spawnChara, "Chara_", 6) && spawnChara[6])
             spawnChara += 6;
-        printf("[cutscene] master state %d: func_800E9444(%s, &NPC_CHARA(%d)) "
+        if (sh1_dms_step_trace()) printf("[cutscene] master state %d: func_800E9444(%s, &NPC_CHARA(%d)) "
                "— the slot spawn\n", r->step, r->s ? r->s : "?", r->a);
         /* W135-A5: the LIVE-INSTANCE staging on the master's chain rows
          * too (the incubator.c controller form — the same law the walk's
@@ -3325,12 +3338,12 @@ static void sem_chain_row_fire(Sh1DmsPlayer *p, const Sh1SemCChainRow *r) {
     }
     case 6:   /* the slotDespawn (slot -1 = ALL — func_800E9490's loop) */
         if (r->a < 0) {
-            printf("[cutscene] master state %d: func_800E9490(&NPC_CHARA(i)) "
+            if (sh1_dms_step_trace()) printf("[cutscene] master state %d: func_800E9490(&NPC_CHARA(i)) "
                    "— despawn ALL NPCs\n", r->step);
             for (int n = 0; n < SH1_DMS_SEM_SLOTS; n++)
                 p->semSlots[n][0] = 0;
         } else if (r->a < SH1_DMS_SEM_SLOTS) {
-            printf("[cutscene] master state %d: func_800E9490(&NPC_CHARA(%d))"
+            if (sh1_dms_step_trace()) printf("[cutscene] master state %d: func_800E9490(&NPC_CHARA(%d))"
                    " — the slot despawn\n", r->step, r->a);
             p->semSlots[r->a][0] = 0;
         }
@@ -3339,7 +3352,7 @@ static void sem_chain_row_fire(Sh1DmsPlayer *p, const Sh1SemCChainRow *r) {
         sh1_anm_chara_anim_file_restore();
         break;
     default:
-        printf("[cutscene] chain row kind %d @ state %d — no consumer "
+        if (sh1_dms_step_trace()) printf("[cutscene] chain row kind %d @ state %d — no consumer "
                "(the honest print)\n", r->kind, r->step);
         break;
     }
@@ -4008,7 +4021,7 @@ static void sem_setstate_apply(Sh1DmsPlayer *p, int step, const char *target,
                         break;
                     }
         }
-        printf("[cutscene] step %d: %s SetState %d (Chara_AnimStateSet,"
+        if (sh1_dms_step_trace()) printf("[cutscene] step %d: %s SetState %d (Chara_AnimStateSet,"
                " chara_util.c:58-66 — %s%s%s%s)\n", step, target, state,
                charaName ? "the slot chara is " : "",
                charaName ? charaName : "the slot has no attributed chara",
@@ -4036,7 +4049,7 @@ static void sem_setstate_apply(Sh1DmsPlayer *p, int step, const char *target,
          * (both fire at the same wall moment for the timer-advance
          * steps; the class that differs is the msg-gated holds, where
          * the engine's own SetState ALSO waits for the step). */
-        printf("[cutscene] step %d: %s SetState %d (Chara_AnimStateSet,"
+        if (sh1_dms_step_trace()) printf("[cutscene] step %d: %s SetState %d (Chara_AnimStateSet,"
                " chara_util.c:58-66 — the anim row via the controller)\n",
                step, target, state);
     }
@@ -4071,10 +4084,10 @@ static void sem_leave_step(Sh1DmsPlayer *p) {
             strcmp(x->name, cd->name))
             continue;
         if (x->kind == 0) {
-            printf("[cutscene] step %d left: SD_Call(%d)\n", from, x->id);
+            if (sh1_dms_step_trace()) printf("[cutscene] step %d left: SD_Call(%d)\n", from, x->id);
             sh1_audio_sd_call(x->id);
         } else if (x->kind == 2) {
-            printf("[cutscene] step %d left: SysWork_StateStepReset()\n",
+            if (sh1_dms_step_trace()) printf("[cutscene] step %d left: SysWork_StateStepReset()\n",
                    from);
             p->semStep = -1;      /* NO_VALUE: the default clause is next */
         } else {
@@ -4141,7 +4154,7 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
          * map6_s04_2.c:3012-3018 — the write lands when the stream has
          * ended, exactly the read's own gate). */
         if (!sem_guard_pass(t->guard)) {
-            printf("[cutscene] step %d: g_Cutscene_Timer write (Q12 %d) — "
+            if (sh1_dms_step_trace()) printf("[cutscene] step %d: g_Cutscene_Timer write (Q12 %d) — "
                    "the guard branch not taken (class %d, the headless "
                    "default) — skipped\n", step, t->valueQ12, t->guard);
             continue;
@@ -4149,13 +4162,13 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
         if (t->valueQ12 < 0) {
             p->semDmsOff = 1;
             p->timerQ12 = -1;
-            printf("[cutscene] step %d: g_Cutscene_Timer = NO_VALUE (the "
+            if (sh1_dms_step_trace()) printf("[cutscene] step %d: g_Cutscene_Timer = NO_VALUE (the "
                    "DMS-off sentinel — the samplers freeze, map0_s00_2.c:"
                    "226)\n", step);
         } else {
             p->semDmsOff = 0;   /* a >= 0 write ends the off-window */
             p->timerQ12 = t->valueQ12;
-            printf("[cutscene] step %d: g_Cutscene_Timer = %.3f (the DIRECT "
+            if (sh1_dms_step_trace()) printf("[cutscene] step %d: g_Cutscene_Timer = %.3f (the DIRECT "
                    "case-body write)\n", step,
                    (double)t->valueQ12 / 4096.0);
         }
@@ -4277,7 +4290,7 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
             int slot = -1;
             for (int n = 0; n < SH1_DMS_SEM_SLOTS && slot < 0; n++)
                 if (!p->semSlots[n][0]) slot = n;
-            printf("[cutscene] step %d: Chara_Spawn %s (spawn.c:79-101 — "
+            if (sh1_dms_step_trace()) printf("[cutscene] step %d: Chara_Spawn %s (spawn.c:79-101 — "
                    "the first-free-slot law)%s\n", step, s->chara,
                    slot >= 0 ? "" : " — NO FREE SLOT (8 live)");
             if (slot >= 0)
@@ -4310,12 +4323,12 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
                     !strcmp(p->semSpawns[e].chara, s->chara))
                     laterSpawn = 1;
             if (laterSpawn) {
-                printf("[cutscene] step %d: Chara_%s %s (the preload for "
+                if (sh1_dms_step_trace()) printf("[cutscene] step %d: Chara_%s %s (the preload for "
                        "the later Chara_Spawn — spawn.c:14-19)\n",
                        step, s->kind == 2 ? "FsImageCalc" : "Load",
                        s->chara);
             } else {
-                printf("[cutscene] step %d: Chara_%s %s (the model "
+                if (sh1_dms_step_trace()) printf("[cutscene] step %d: Chara_%s %s (the model "
                        "registration for a LATER cutscene's own spawn — "
                        "spawn.c:13-19 + draw.c:1124-1196; the PoC's "
                        "one-boot re-bind below)\n",
@@ -4341,7 +4354,7 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
         const Sh1DmsSemClear *c = &p->semClears[i];
         if (c->fnGroup != fn || c->step != step) continue;
         if (c->npc < 0 || c->npc >= SH1_DMS_SEM_SLOTS) continue;
-        printf("[cutscene] step %d: Chara_ModelCharaIdClear(&NPC_CHARA(%d))"
+        if (sh1_dms_step_trace()) printf("[cutscene] step %d: Chara_ModelCharaIdClear(&NPC_CHARA(%d))"
                " — slot %d freed (%s)\n", step, c->npc, c->npc,
                p->semSlots[c->npc][0] ? p->semSlots[c->npc] : "already free");
         p->semSlots[c->npc][0] = 0;
@@ -4350,7 +4363,7 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
         const Sh1DmsSemSfx *s = &p->semSfx[i];
         if (s->fnGroup != fn || s->step != step) continue;
         if (sem_exit_call(p, step, 0, s->sfxId, "")) continue;
-        printf("[cutscene] step %d: SD_Call(%d)\n", step, s->sfxId);
+        if (sh1_dms_step_trace()) printf("[cutscene] step %d: SD_Call(%d)\n", step, s->sfxId);
         /* W134-A9: the task map's own twin (sd_call.c:105-149 — the XA
          * stop 19 / XA play [4096,5887] / the SFX play [1280,1791] /
          * the stop / last-sfx / stop-all rows: the SFX ids PLAY now,
@@ -4370,12 +4383,12 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
         const Sh1DmsSemCross *c = &p->semCross[i];
         if (c->fnGroup != fn || c->step != step) continue;
         if (!c->track[0]) {
-            printf("[cutscene] step %d: the BGM crossfade row (the "
+            if (sh1_dms_step_trace()) printf("[cutscene] step %d: the BGM crossfade row (the "
                    "pacing gate's own form — no track id in this row's "
                    "source)\n", step);
             continue;
         }
-        printf("[cutscene] step %d: %s(%s) — the BGM row fires\n", step,
+        if (sh1_dms_step_trace()) printf("[cutscene] step %d: %s(%s) — the BGM row fires\n", step,
                c->law ? "Bgm_NewSongPlay" : "Bgm_CrossfadeToTrack",
                c->track);
         if (getenv("FOGPOC_CUTTRACE"))
@@ -4397,7 +4410,7 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
         if (step < r->lo) continue;
         if (r->hi >= 0 && step > r->hi) continue;
         r->fired = 1;
-        printf("[cutscene] step %d: Vibration_Rumble() — the pad-vibration "
+        if (sh1_dms_step_trace()) printf("[cutscene] step %d: Vibration_Rumble() — the pad-vibration "
                "gate opens (the window %d..%d, vibration.c:252-256: "
                "Vibration_PlayStrength(VibScriptIdx_Rumble, 0xA0)); the "
                "port has no pad — the row fires as the traced event\n",
@@ -4427,7 +4440,7 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
         case 3: sh1_lightning_epilogue(h->arg, step); break;
         default: break;
         }
-        printf("[cutscene] step %d: the lightning hook (act %d, arg %d — "
+        if (sh1_dms_step_trace()) printf("[cutscene] step %d: the lightning hook (act %d, arg %d — "
                "the storyboard case row)\n", step, h->act, h->arg);
     }
 }
@@ -4735,12 +4748,12 @@ static int sem_skip_gate(Sh1DmsPlayer *p) {
             /* SysWork_StateStepReset() -> steps[0] = NO_VALUE ->
              * the DEFAULT clause (game.h:506-514) — the walk's own
              * terminal check dispatches it THIS tick */
-            printf("[cutscene] step %d: the SKIP gate -> SysWork_"
+            if (sh1_dms_step_trace()) printf("[cutscene] step %d: the SKIP gate -> SysWork_"
                    "StateStepReset() (the NO_VALUE default-clause "
                    "sentinel — the same-tick END)\n", step);
             p->semStep = -1;
         } else {
-            printf("[cutscene] step %d: the SKIP gate -> StateStepSet(0, "
+            if (sh1_dms_step_trace()) printf("[cutscene] step %d: the SKIP gate -> StateStepSet(0, "
                    "%d)%s — the pre-switch jump (the target case runs "
                    "THIS tick)\n", step, g->target,
                    g->kind == 2 ? " (the raw sysStateSteps[0] = N form)"
@@ -4752,7 +4765,7 @@ static int sem_skip_gate(Sh1DmsPlayer *p) {
              * stops at the gate (SQSU map4_s01_2.c:1148; HIDDEN1
              * map7_s02_2.c:1801-1804) */
             sh1_audio_dialogue_xa_stop();
-            printf("[cutscene] step %d: the SKIP gate's SD_Call(19) — "
+            if (sh1_dms_step_trace()) printf("[cutscene] step %d: the SKIP gate's SD_Call(19) — "
                    "the dialogue XA stopped\n", step);
         }
         /* SysWork_StateStepSet zeroes sysStateStepData[1] (game.h:476-
@@ -4770,6 +4783,21 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
      * the stored dt */
     sh1_lightning_set_dt(dt);
     sh1_audio_dialogue_xa_clock(dt);
+    /* W143 (the owner's LAST5 report — "starts ok, then the voicelines
+     * skip and the app crashes"): THE STAND-DOWN. The engine's own exit
+     * law — the ending fn's `default:` body runs SysWork_StateSetNext(
+     * SysState_Gameplay) ONCE (map7_s01_2.c:380-387, the NURSE1 class),
+     * and the SysWork state hand-back means the map event machine NEVER
+     * TICKS AGAIN. The walk used to keep re-entering every tick after
+     * sem_end: the terminal branch re-fired sem_default_sfx_rows' SD_
+     * Call(19) (the dialogue XA stop) EVERY TICK, the steptrace/fx
+     * clocks kept churning, and the live app burned a whole walk pass
+     * per frame forever after every cutscene's end — the "freeze for
+     * long periods" family. The K_R restart (cutscene_rewind ->
+     * sh1_dms_player_init) and the scrub-back (timer < end clears
+     * ended) both re-arm the walk through the SAME flag, so a replay
+     * re-enters exactly as before. */
+    if (p->ended) return;
     while (guard++ < 64) {
         sem_leave_step(p);   /* W137: the last case's own tail */
         /* W135-A1: THE PRE-SWITCH SKIP GATE — the engine's own block
@@ -4962,13 +4990,11 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
             if (p->semC && p->semFnIdx < p->semC->nGroups &&
                     p->semC->disp[p->semFnIdx] == 1 &&
                     p->semFnIdx + 1 < p->semFnGroups) {
-                printf("[cutscene] fn group %d END — the EVENT-dispatched "
-                       "separate map event (g_MapEventFuncs row, A1 §6 "
-                       "D-2a): fn group(s) %d..%d NEVER auto-follow (their "
-                       "own trigger/complete flag pairs — the engine "
-                       "re-enters them as separate map events); the walk "
-                       "ends at fn group 0's own END\n",
+                printf("[cutscene] fn group %d END — event-dispatched groups %d..%d never auto-follow; the walk ends at fn group 0's own END\n",
                        p->semFnIdx, p->semFnIdx + 1, p->semFnGroups - 1);
+                if (sh1_log_verbose())
+                printf("  (the g_MapEventFuncs row, A1 §6 D-2a — their own trigger/complete flag pairs; "
+                       "the engine re-enters them as separate map events)\n");
                 sem_end(p);
                 return;
             }
@@ -5694,7 +5720,7 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
                             (double)p->timerQ12 / 4096.0, npcRows[row].npc,
                             npcRows[row].state, chara ? chara : "?",
                             mapped);
-                printf("[cutscene] t=%.2f: NPC%d SetState %d (the "
+                if (sh1_dms_step_trace()) printf("[cutscene] t=%.2f: NPC%d SetState %d (the "
                        "generated npcSetState row — %s%s%s)\n",
                        (double)p->timerQ12 / 4096.0, npcRows[row].npc,
                        npcRows[row].state,
@@ -5748,20 +5774,16 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
                        (p->timerQ12 < DMS_Q12(22.0) ? 4 :
                         (p->timerQ12 < DMS_Q12(26.0) ? 6 : 7)));
             if (sem_skip_clicked_at(p, est) && est >= 3 && est < 13) {
-                printf("[cutscene] the OPEN walk's effective state %d: "
-                       "the SKIP gate -> skip = true; SysWork_StateStep-"
-                       "Reset() (map0_s00_2.c:95-102 — the NO_VALUE "
-                       "default-clause sentinel)\n", est);
+                printf("[cutscene] the OPEN walk's effective state %d: the SKIP gate -> skip=true -> SysWork_StateStepReset()\n", est);
+                if (sh1_log_verbose())
+                printf("  (the NO_VALUE default-clause sentinel, map0_s00_2.c:95-102)\n");
                 /* the DEFAULT clause the same tick — the unfreeze
                  * VARIANT the skip bool steers (map0_s00_2.c:199-215):
                  * Unfreeze(true) + the early ScreenFadeCmd when the
                  * fade finished (the engine's own skip path) */
-                printf("[cutscene] the END: Player_ControlUnfreeze(true) "
-                       "+ SysWork_StateSetNext(SysState_Gameplay); "
-                       "Screen_IsFadeFinished() -> the early ScreenFadeCmd("
-                       "Start, false, 0, Q12(0), false) — the SKIP variant "
-                       "(map0_s00_2.c:202 — the Idle reset; player.c:295-"
-                       "320 stands the actor up at kf 503)\n");
+                printf("[cutscene] the END: Player_ControlUnfreeze(true) + SysWork_StateSetNext(SysState_Gameplay); Screen_IsFadeFinished() -> the early ScreenFadeCmd (the SKIP variant)\n");
+                if (sh1_log_verbose())
+                printf("  (map0_s00_2.c:202 — the Idle reset; player.c:295-320 stands the actor up at kf 503)\n");
                 p->semSkipUsed = 1;
                 p->drvPhase = 99;        /* the default-step release */
                 p->phaseWait = 0.0;
