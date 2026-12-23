@@ -348,15 +348,20 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
         P->t += dt * P->speed;
         P->sessionT += dt * P->speed;   /* v10: monotonic — never wraps */
         if (isfinite(T) && T > 0) {
-            /* v40 audit (B-B1): camtrack.html tickPlayback (:7315-7317)
-             * — `once` tracks STOP at the end pose and the player holds
-             * (setPlaying(false)); only loop/pingPong wrap. The old code
-             * wrapped `once` unconditionally, so every finite once-track
-             * replayed in an endless loop in the engine/wallpaper while
-             * the editor previewed a single pass — the format doc:
-             * "loopMode: loop wraps, pingPong mirrors at ends, once
-             * stops at end". Held at T, cam_phase01(once, u>=1) = 1 —
-             * the end pose, exactly the editor's hold. */
+            /* v40 audit (B-B1) + the v45 editor law (F-5): camtrack.html
+             * tickPlayback (:13209+) — `once` clamps state.t at T, the
+             * end pose HOLDS (NO setPlaying(false) since v45 F-5 — the
+             * C's playback_step never pauses, only the user does);
+             * loop/pingPong wrap; a static track (duration 0) takes
+             * NEITHER branch (the isfinite(T) && T>0 gate; an unbounded
+             * once circle is T=INFINITY, sh1_camera.c:633). The old
+             * code wrapped `once` unconditionally, so every finite
+             * once-track replayed in an endless loop in the engine/
+             * wallpaper while the editor previewed a single pass —
+             * the format doc: "loopMode: loop wraps, pingPong mirrors
+             * at ends, once stops at end". Held at T, cam_phase01
+             * (once, u>=1) = 1 — the end pose, exactly the editor's
+             * hold. */
             if (tr && tr->loopMode == LOOP_ONCE) {
                 if (P->t >= T) P->t = T;      /* once: stop at the end */
             } else if (P->t >= T) {
@@ -366,6 +371,8 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
         if (P->t < 0) P->t = 0;
     }
     if (ovr && ovr->useFixed) {
+        CamPose boneShot;      /* W137: the UFO endings' bone-camera view */
+        int haveBoneShot = 0;
         /* W80 — the DMS cutscene camera (--cutscene): the timer advances on
          * the same session tick the track clock uses (paused/scrub holds it,
          * exactly like a paused cutscene driver's Event_WaitTimer steps),
@@ -566,6 +573,10 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
                 int32_t camTgt[3], watchTgt[3];
                 dms_camera_targets_get(camTgt, watchTgt,
                                        ovr->cut->timerQ12, &ovr->cut->dms);
+                if (getenv("FOGPOC_POSEDUMP"))
+                    fprintf(stderr, "[tgt] tQ12=%d cam=(%d,%d,%d) watch=(%d,%d,%d)\n",
+                            ovr->cut->timerQ12, camTgt[0], camTgt[1], camTgt[2],
+                            watchTgt[0], watchTgt[1], watchTgt[2]);
                 if (!vcam_cutscene_booted())
                     vcam_cutscene_boot(camTgt);
                 CamPose cp;
@@ -621,6 +632,22 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
              * (fov breathing 53.1° -> 33.1°) instead of the DMS distance,
              * exactly the engine's law (A5_camera.md §3.2). */
             ovr->fovDeg = sh1_vcam_cutscene_projection_fov();
+            /* W137: THE BONE-CAMERA SHOTS — while the case calls
+             * Vc_SetLookAtMatFromBoneCoord (UFO1-5 case 8, e.g.
+             * map1_s03.c:1531-1536), vcSetDataToVwSystem pushes that
+             * matrix instead of the camera built from the targets
+             * (vc_main.c:149-162, :2901-2905): Harry's head's own
+             * orientation at the scripted position. Read before the chara
+             * tick below — the driver runs before Player_Update, so it
+             * sees last frame's head. */
+            int32_t shotQ12[3];
+            if (sh1_dms_bone_camera_at(ovr->cut, shotQ12) &&
+                sh1_vcam_bone_camera_pose(shotQ12, &boneShot)) {
+                boneShot.fovDeg = ovr->fovDeg;
+                ovr->eye = boneShot.pos;
+                ovr->target = v3_add(boneShot.pos, boneShot.forward);
+                haveBoneShot = 1;
+            }
         }
         /* W94-F2: the cutscene CHARA tick - the same session tick the DMS
          * timer steps on (after it: the chara's Dms_CharacterTransformGet
@@ -643,6 +670,7 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
          * here, which (a) hung the --shot fast-forward loop forever under
          * --cam and (b) froze the env/snow simulation at its boot state
          * (the flashlight never ramped up with a fixed camera).           */
+        if (haveBoneShot) return boneShot;   /* the full matrix, roll too */
         CamPose cp;
         memset(&cp, 0, sizeof(cp));
         cp.pos = ovr->eye;
@@ -706,9 +734,11 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
 /*      standing IDLE branch is used — no double compensation. All       */
 /*      constants verbatim.]                                             */
 /*  - HEAD PAN BOUNDS from the ripped HB_BASE.ANM (DATA, not invented):  */
-/*      HarryAnim_LookAround kf 248..320 head sweep = yaw [-81.81deg,    */
-/*      +18.86deg] (magnitude bound 82deg), pitch [-7.7deg, +7.7deg]     */
-/*      (scripts/anm_head_bounds.py). Input beyond the bound CLAMPS.     */
+/*      HarryAnim_LookAround kf 248..320, head-bone LOCAL matrices       */
+/*      (int8<<5 Q12) -> vwMatrixToAngleYXZ (vw_calc.c:239-262): yaw     */
+/*      [-81.81deg, +18.86deg] (magnitude bound 82deg), pitch [-7.7deg,  */
+/*      +7.7deg]; q3_12 yaw [-930, +214], pitch [-87, +87]               */
+/*      (tools/anm_head_bounds.py). Input beyond the bound CLAMPS.       */
 /*  - Input pan rate: g_VBlanks * V_BLANKS_MULT(11) = 22 q3_12/tick      */
 /*      (~58deg/s) — the engine's own held-button camera-angle pan       */
 /*      (vcSetRefPosAndSysRef2CamParam, vc_util.c:216).                  */
@@ -783,8 +813,12 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
 #define R2_CAM_DEC_Y      12288   /* accel_y*1.0 (Q12)                        */
 #define R2_CAM_DEC_SIDE   49152   /* Q12(12.0f) deceleration side accel       */
 /* head-pan bounds from HB_BASE.ANM (HarryAnim_LookAround kf 248..320) */
-#define R2_HEAD_YAW_MAX   932     /* 81.81deg -> 932 q3_12 (data magnitude)   */
-#define R2_HEAD_PITCH_MAX 88      /* 7.7deg   -> 88 q3_12                     */
+#define R2_HEAD_YAW_MAX   932     /* 82deg magnitude bound -> trunc(q3_12)
+                                     * = 932; the measured max |yaw| 81.81deg
+                                     * is 930 q3_12 (the raw data extreme)  */
+#define R2_HEAD_PITCH_MAX 88      /* the measured +/-7.7deg = 87.59 q3_12,
+                                     * round-up 88 (the trunc value is 87,
+                                     * the raw data grid extreme)           */
 /* self_view_watch_mv_prm / deflt_watch_mv_prm (vc_main.c:31-44) */
 #define R2_WA_X_SV        6881    /* Q12(1.68) ang_accel_x */
 #define R2_WA_Y_SV        12615   /* Q12(3.08) ang_accel_y */
@@ -896,7 +930,9 @@ static int32_t r2_idle_yaw_correct(int32_t delta) {
     return corrected;
 }
 
-/* vwRetNewVelocityToTargetVal 0x8004914C (verbatim fixed point).
+/* vwRetNewVelocityToTargetVal, verbatim fixed point (vw_calc.c:128 —
+ * NO address tag in the decomp; 0x8004914C is vwLimitOverLimVector's,
+ * vw_calc.c:80 — don't chase the wrong function).
  * v43 (E18-1): the deceleration cap is MIN(spd_lim, new_spd) on the
  * positive branch / MAX(-spd_lim, new_spd) on the negative — the engine
  * keeps new_spd only when spd_lim >= new_spd (vw_calc.c:151-168); the

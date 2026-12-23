@@ -89,16 +89,26 @@ static int frame_scale_nearest(const Frame *fb, int outW, int outH,
  *    the drawing phase's active_line_lsb = (Y + field)&1 (gpu.cpp:
  *    918-921/:947-951; the display Y base 32 is even, so the parity IS
  *    the field bit);
- *  - the game's DR_MODE packets NEVER allow drawing to the displayed
- *    field: SetDrawMode(p, dfe, dtd, tpage, tw)'s THIRD arg ("dtd" in
- *    PSY-Q's libgpu.h:766) is DITHER (GP0(E1h) bit 9 / GPUSTAT bit 9)
- *    — the draw-to-displayed-field allowance is the SECOND arg dfe
- *    (GP0(E1h) bit 10 / GPUSTAT bit 10), and every SH1 call site passes
- *    dfe=0, dtd=1 (dither on): fade.c:37/41, map5_s00.c:480,
- *    map6_s04_2.c:1377, map7_s03_3.c:344/708/1119/1524/5180,
- *    monster_incubator.c:212 — and the shipped DR_MODE code words show
- *    it directly (fade.c:20-23: 0xE1000240 = the dither bit set, bit 10
- *    CLEAR).  So in the 480i mode the GPU skips the DISPLAYED field's
+ *  - the game's DR_MODE-class packets leave draw-to-displayed-field
+ *    disabled wherever it matters.  SetDrawMode(p, dfe, dtd, tpage,
+ *    tw)'s THIRD arg ("dtd" in PSY-Q's libgpu.h:766) is DITHER
+ *    (GP0(E1h) bit 9 / GPUSTAT bit 9) — the draw-to-displayed-field
+ *    allowance is the SECOND arg dfe (GP0(E1h) bit 10 / GPUSTAT bit 10;
+ *    SetDrawTPage(p, dfe, dtd, tpage), libgpu.h:767, packs the same E1
+ *    bits).  Every SetDrawMode site passes dfe=0, dtd=1 (dither on):
+ *    fade.c:37/41, bodyprog_80055028.c:130/:164, bodyprog_80056D8C.c:
+ *    117, title.c:671, map5_s00.c:480, map6_s04_2.c:1377, map7_s03_3.c:
+ *    344/708/1119/1524/5180, monster_incubator.c:212 — and the shipped
+ *    DR_MODE code words show it directly (fade.c:20-23: 0xE1000240 =
+ *    the dither bit set, bit 10 CLEAR).  (W141-R1: NOT a universal law
+ *    — the two SetDrawTPage sites differ: light_overlap.c:90-91 passes
+ *    dfe=1, the room light-overlap ring/edge prims, a PROGRESSIVE-mode
+ *    world effect where the bit is inert; lens_flare.c:826 passes the
+ *    VARIABLE dfe=temp, which is 0 at runtime, lens_flare.c:771.  dfe
+ *    takes effect only in 480i interleaved mode; the rooms are
+ *    progressive and the 480i screens' own DR_MODEs keep dfe=0 —
+ *    title.c:671 — so the model below stands.)  So in the 480i mode the
+ *    GPU skips the DISPLAYED field's
  *    lines (swanstation gpu.h:325-330 SkipDrawingToActiveField =
  *    480i && !(GPUSTAT bit 10); the skip itself gpu_sw_backend.cpp:
  *    230-233 `interlaced_rendering && active_line_lsb == (y & 1)`, fed
@@ -116,7 +126,7 @@ static int frame_scale_nearest(const Frame *fb, int outW, int outH,
  * boot = the game's own entry state (Screen_RectInterlacedClear(0, 32,
  * 320, 448, 0,0,0), item_screens_2.c:115).  Each written engine frame
  * is one VSync drawing pass onto the HIDDEN field's lines:
- *   frame k (VSync k, displayed field D = k&1, toggling like gpu.cpp:935):
+ *   frame k (VSync k, displayed field D = k&1, toggling like gpu.cpp:937):
  *     draw  : fb line i -> buffer row 2i + (D^1)     (the dfe=0 skip)
  *     field : the just-drawn field (D^1) is what VSync k+1 displays —
  *             written as the 224-line field PNG `<base>_even.png` /
@@ -131,7 +141,7 @@ static int frame_scale_nearest(const Frame *fb, int outW, int outH,
 static unsigned char *g_intBuf = NULL;   /* w x (2h) content rows    */
 static int g_intW = 0, g_intH = 0;        /* the engine frame size     */
 static int g_intField = 0;                /* the DISPLAYED field parity
-                                          * (toggles per VSync, gpu.cpp:935) */
+                                          * (toggles per VSync, gpu.cpp:937) */
 
 static void frame_interlace_reset(void) {
     g_intField = 0;          /* a fresh session starts at VSync 0
@@ -158,7 +168,7 @@ static int frame_interlace_blit(const Frame *fb) {
         memcpy(g_intBuf + (size_t)((2 * y + F) * fb->w) * 3,
                fb->rgb + (size_t)y * fb->w * 3, (size_t)fb->w * 3);
     }
-    g_intField ^= 1;         /* the next VSync's field (gpu.cpp:935)  */
+    g_intField ^= 1;         /* the next VSync's field (gpu.cpp:937)  */
     return F;
 }
 
@@ -214,11 +224,11 @@ static void frame_interlace_weave_release(Frame *out) {
  * with `dst_stride <<= interlaced_shift` (:350-351) — and the CRTC sizes
  * that texture at the visible raster DOUBLED: `cs.display_height =
  * (vertical_visible_end - vertical_visible_start) << height_shift`
- * (gpu.cpp:714-715; the NTSC active raster is 240 lines — gpu.h:55
+ * (gpu.cpp:717; the NTSC active raster is 240 lines — gpu.h:55
  * NTSC_VERTICAL_ACTIVE_START 16 / NTSC_VERTICAL_ACTIVE_END 256 — so the
  * 480i texture is 480 rows). The host stretches the whole texture into
  * the window (host_display.cpp:86-138 CalculateDrawRect), whose aspect is
- * the Native/Auto (visible/NTSC_ACTIVE)*(4/3) = 4:3 (gpu.cpp:513-539).
+ * the Native/Auto (visible/NTSC_ACTIVE)*(4/3) = 4:3 (gpu.cpp:515-541).
  * The image on the emulated 4:3 screen is therefore exactly the PoC's
  * 448-row weave — both fields at their VRAM-row parity — filling the 4:3
  * raster (the W78 "content fills the canvas" convention, the same choice
@@ -294,7 +304,8 @@ static inline int quantize8(int c, int dither, int x, int y) {
 /* W94-A (item 3): the E-10-1 TOP-LEFT coverage test, shared by the four
  * legacy fx blitters (fx_blit_gouraud_tri / fx_blit_sprite_quad /
  * fx_blit_water_quad / fx_blit_wsheet_q4).  VERBATIM the W79 particle
- * form (fire_blit_tri:1767-1792 / rain_blit_splash_tri:1553-1571 — the
+ * form (sh1_render.c fire_blit_tri:1937-1942/:1962-1964 /
+ * rain_blit_splash_tri:1699-1704/:1715-1717 — the
  * same tie-break tuple, canonicalization first) = the GPU's own span
  * rule for integer-corner triangles: swanstation MakePolyXFP's
  * (1 - 2^-21) bias + GetPolyXFP_Int's >>32 + DrawSpan's half-open
@@ -303,10 +314,12 @@ static inline int quantize8(int c, int dither, int x, int y) {
  * a left/top boundary is drawn, ON a right/bottom boundary is not; the
  * caller evaluates its UV/color at the SAME integer sample (the GPU's
  * DDAs run on the integer lattice — DrawSpan shades (x, y), :389-398).
- * Equivalence to the literal span walker PROVEN exhaustively
- * (download/w94evidence/w94a/w94a_fillrule_proof.py: all 117,649
- * lattice triangles of [0,6]^2 in every input order + 200,000 random
- * triangles in [-16,48]^2 — 0 mismatches).  The GPU has no backface
+ * Equivalence to the literal span walker PROVEN exhaustively at W94-A
+ * (all 117,649 lattice triangles of [0,6]^2 in every input order +
+ * 200,000 random triangles in [-16,48]^2 — 0 mismatches; the proof
+ * script rode download/w94evidence/, purged with those fixtures in the
+ * W115 Tier-A cleanup — the law above is the swanstation citation,
+ * which stands on its own).  The GPU has no backface
  * cull: negative-area triangles canonicalize by the V1/V2 swap (the
  * raster_tri / fire_blit_tri form) — the swap is value-neutral for the
  * caller's own affine solve (same geometric plane).  Replaces the old
@@ -315,8 +328,9 @@ static inline int quantize8(int c, int dither, int x, int y) {
  * center test over-includes on left/top edges, under-includes on
  * right/bottom, and accepts on-edge centers on ALL edges — an
  * engine-split quad's shared v1-v2 diagonal double-blended under the
- * additive/subtractive ABRs (the W79 D3 defect class, 97.5% of
- * integer triangles divergent — sw_span_reference.py).  */
+ * additive/subtractive ABRs (the W79 D3 defect class — 97.5% of
+ * integer triangles divergent vs the GPU span walker, the W79
+ * reference-harness measurement).  */
 static int fx_tri_covers_px(int px, int py,
                             int x0, int y0, int x1, int y1,
                             int x2, int y2) {
@@ -339,7 +353,21 @@ static int fx_tri_covers_px(int px, int py,
 }
 
 static inline uint8_t rgb_to_15bit_expand(int c) {
-    /* 8 -> 5 -> 8 bit replication (PS1 15-bit framebuffer readback) */
+    /* 8 -> 5 -> 8 bit replication (PS1 15-bit framebuffer readback).
+     * W141-R5 (presentational note): the expansion form is a DISPLAY
+     * convention, not GPU law — the GPU's arithmetic sees only the
+     * 5-bit value, and expand(v) >> 3 == v round-trips exactly, so this
+     * never feeds back into any blend.  It differs from both of
+     * swanstation's own forms: the SW renderer's display scanout is a
+     * bare (v & 31) << 3 with the 3 low bits ZERO (VRAM16ToOutput,
+     * gpu_sw.cpp:107-126), and the HW-renderer VRAM readback uses
+     * E5TO8(c) = (c*527+23)>>6 (VRAMRGBA5551ToRGBA8888, gpu_types.h:
+     * 105-117) — the replication differs from E5TO8 on 4 of 32 levels
+     * (v=3: 24 vs 25; v=7: 57 vs 58; v=24: 198 vs 197; v=28: 231 vs
+     * 230) and from the SW scanout on every v >= 4.  Presentation-only
+     * (visible only in PNG/md5 comparisons vs emulator screenshots);
+     * "the emulator form" is not one target, so the replication stays
+     * (same convention at every expand site in this file). */
     int v = c >> 3;
     return (uint8_t)((v << 3) | (v >> 2));
 }
@@ -357,6 +385,23 @@ static inline void fb_put(Frame *fb, int x, int y, int r, int g, int b,
     p[0] = (uint8_t)r; p[1] = (uint8_t)g; p[2] = (uint8_t)b;
 }
 
+/* W141-R6 (audit annotation): the raster_tri passes implement the GPU's
+ * ABR-1 (BackgroundPlusForeground, min(31,B5+F5)) and ABR-2
+ * (BackgroundMinusForeground, max(0,B5-F5)) only — ABR-0 (B/2+F/2) and
+ * ABR-3 (B+F/4) have NO implementation in this file.  Corpus-safe for
+ * every raster_tri caller: each DR_MODE/SetDrawTPage site that sets a
+ * quad's tpage is a constant ABR-1/ABR-2 word (32/42 -> ABR-1, 64 ->
+ * ABR-2: fade.c:37/41, bodyprog_80055028.c:130/:164, bodyprog_80056D8C.
+ * c:117, title.c:671, map5_s00.c:480, map6_s04_2.c:1377, map7_s03_3.c:
+ * 344/708/1119, monster_incubator.c:212), and the only two VARIABLE-ABR
+ * sites both resolve to ABR-1 (func_800D8738's sole caller
+ * map7_s03_3.c:1544 passes abr=1; func_800E2C28's sole caller :5004
+ * passes arg4=1 -> tpage bits (1&3)<<5).  ABR-0/ABR-3 ARE live in the
+ * shipped corpus — but only in the particle families' direct tpage
+ * words (fire smoke tpage 0x0D = ABR-0, fire.c:354; the flame tiers
+ * and the drool sheets tpages 0x6B/0x6D = ABR-3, fire.c:179 /
+ * drool.c:118/:494), served by fire_abr's four-mode switch in
+ * sh1_render.c — never via raster_tri. */
 typedef enum { RP_OPAQUE, RP_BLEND_TEX, RP_ADD_TEX, RP_MASK_TEX, RP_SUB_TEX } PassMode;
 
 /* texture sample: nearest, wrap (glTF sampler wrapS/T = REPEAT; the PS1
@@ -369,7 +414,12 @@ static inline const uint8_t *tex_sample(const uint8_t *tex, int tw, int th, floa
     return tex + ((size_t)iv * tw + iu) * 4;
 }
 
-/* v21 — GPU-VERBATIM TEXEL SAMPLING (DuckStation gpu_sw_rasterizer.inl):
+/* v21 — GPU-VERBATIM TEXEL SAMPLING (swanstation gpu_sw_backend.cpp; the
+ * UVStepper/ATTRIB_STEP names below are mainline DuckStation's
+ * gpu_sw_rasterizer.inl, ABSENT from this tree — local-tree anchors:
+ * the shifts COORD_FBS=12/COORD_POST_PADDING=12 at :256/:258, the
+ * steps CalcIDeltas :286-322, the i_group init :491-500, the readout
+ * :389-393):
  * the PSX GPU evaluates texture coordinates with an INTEGER-position DDA
  * in fixed point — NOT float barycentric at pixel centers. DuckStation:
  *   UVStepper::Init(u,v)   = ((u << ATTRIB_SHIFT) + (1 << (ATTRIB_SHIFT-1)))
@@ -384,7 +434,8 @@ static inline const uint8_t *tex_sample(const uint8_t *tex, int tw, int th, floa
  * then the texture-window mask (and_x/or_x) folds the coordinate into the
  * texture's own region — for the converter's standalone textures that is
  * the modulo-tw wrap this PoC already used. ATTRIB_SHIFT=12,
- * ATTRIB_POST_SHIFT=12 (gpu_sw_rasterizer.inl:896/897), so the readout is
+ * ATTRIB_POST_SHIFT=12 (the local tree's COORD_FBS/COORD_POST_PADDING,
+ * gpu_sw_backend.cpp:256/258), so the readout is
  * u >> 24 and the init bias is +2048 in Q12 texel units.
  * This matters exactly for HIGH-FREQUENCY binary-alpha textures (the
  * fence wire/hole pattern): a half-texel shift or float-rounding at pixel
@@ -444,9 +495,9 @@ void sh1_gpu_texwindow(uint32_t value,
  * (gpu_sw_backend.cpp:87-124, ShadePixel's texture step):
  *   texcoord_x = (texcoord_x & window.and_x) | window.or_x;      (:87-88)
  *   Palette4Bit:  index = (VRAM(page_x+u/4, page_y+v)
- *                        >> ((u%4)*4)) & 0xF;                     (:91-96)
+ *                        >> ((u%4)*4)) & 0xF;                     (:93-102)
  *   Palette8Bit:  index = (VRAM(page_x+u/2, page_y+v)
- *                        >> ((u%2)*8)) & 0xFF;                    (:99-113)
+ *                        >> ((u%2)*8)) & 0xFF;                    (:105-113)
  *   entry = VRAM(clut_x + index, clut_y) — the FIXED row, the u
  *           address alone wrapping % VRAM_WIDTH                   (:96/:111)
  * The converter folds the page base away (the standalone sheet at the
@@ -547,7 +598,7 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
     /* w90e — THE GPU PACKET BOUNDARY: the 11-bit signed vertex wrap. The GP0
      * polygon packet stores each vertex X/Y as s16 words, and the GPU reads
      * the low 11 bits of EACH AXIS sign-extended (swanstation gpu_types.h:
-     * 129-134 GPUVertexPosition: BitField<uint32_t,int32_t,0,11> x /
+     * 128-134 GPUVertexPosition: BitField<uint32_t,int32_t,0,11> x /
      * BitField<uint32_t,int32_t,16,11> y — BOTH axes 11-bit signed, loaded
      * per vertex in gpu_sw.cpp:671-678 `GPUVertexPosition vp{word};
      * vert->x = m_drawing_offset.x + vp.x` — the wrap happens at load, the
@@ -561,7 +612,7 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
      * before the store (gte.cpp:353-380 — the w77 no-near-clip stretch
      * window; gte_snap_screen the float twin), so for every mesh/water
      * quad this is the identity; only the CPU-AUTHORED screen-space quads
-     * (the w77 billboard sprite rebuild, sh1_render.c:1229-1268 — the ONE
+     * (the w77 billboard sprite rebuild, sh1_render.c:1325-1385 — the ONE
      * PoC family that authors packet coords in screen space) can exceed
      * the window. The wrap runs on the ENGINE lattice (the packet's own
      * integer, sx/engScale - the 160/112 center) BEFORE the w77
@@ -569,8 +620,9 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
      * gpu_sw.cpp:671-678 -> :683-699 (bbox tick test) and the backend
      * re-test gpu_sw_backend.cpp:452-455 (all on the wrapped+offset
      * coords). The drawing-area clip below is the post-offset span clip
-     * (swanstation DrawSpan gpu_sw_backend.cpp:230-241: left<=x<=right,
-     * top<=y<=bottom, the engine's area {0,SCREEN_FRAMEBUFFER_Y_INTERLACED,
+     * (swanstation DrawSpan gpu_sw_backend.cpp:363-382: left<=x<=right,
+     * the rows gated top<=y<=bottom in the DrawTriangle walk :563-589,
+     * the engine's area {0,SCREEN_FRAMEBUFFER_Y_INTERLACED,
      * 320,224}, screen/data.h:7-17 + draw.c:42-43 — the PoC's own FB). */
     if (quantize && engScaleX > 0.5f && engScaleY > 0.5f) {
         RVert *W[3] = { &V0, &V1, &V2 };
@@ -717,8 +769,8 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
             /* ATTRIB_STEP: (u32)(det_attr * 4096 / det) << 12 — truncating
              * division toward zero (C s32/s64 semantics), the negative
              * gradients wrap through u32 exactly like the hardware.
-             * DuckStation's axis assignment (gpu_sw_rasterizer.inl:
-             * dudx = ATTRIB_STEP(u, y); dudy = ATTRIB_STEP(x, u)) — the
+             * DuckStation's axis assignment (gpu_sw_backend.cpp:312-316:
+             * dudx = CALCIS(u, y); dudy = CALCIS(x, u)) — the
              * along-SPAN step uses det(attr, y), the along-EDGE step uses
              * det(x, attr). Verified by solving the attribute plane
              * directly: du/dx = det(u,y)/det, du/dy = det(x,u)/det.       */
@@ -875,8 +927,10 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
             size_t pi = (size_t)y * fb->w + x;
 
             /* v15 — THE Z-FIGHTING FIX (engine-verbatim): the PSX GPU has NO
-             * depth buffer (DuckStation gpu_sw_rasterizer.inl rasterizes in
-             * pure GP0 command order — no per-pixel depth anywhere), and the
+             * depth buffer (swanstation's software backend rasterizes in
+             * pure GP0 command order — ShadePixel/DrawSpan,
+             * gpu_sw_backend.cpp:79-217/:358-403, no per-pixel depth
+             * anywhere), and the
              * engine resolves quad-vs-quad visibility ENTIRELY by the
              * Ordering Table: every prim of Gfx_MeshDraw — STP or not — is
              * addPrim'd into tag[(MAX_vertex_SZ_Q8 >> otShift) >> 2]
@@ -1049,7 +1103,7 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
              * func_8005AC50's code 0x3C|isTransparent*2 ST-bit path is
              * only reached from field_B_0 models, and THRF9FD.IPD has
              * field_B_0=0 for all 32 objects). DuckStation
-             * gpu_sw_rasterizer.inl: `texture_color == 0 -> return` is the
+             * gpu_sw_backend.cpp:124-125: `texture_color == 0 -> return` is the
              * ONLY per-texel skip — a 0x0000 (black, STP=0) texel is not
              * drawn; every OTHER texel (STP bit set or not) writes OPAQUE
              * because transparency_enable is false for ST-clear prims.
@@ -1199,8 +1253,11 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
                 fb->z[pi] = zSlab >= 0.0f ? zSlab : z;
             if (pass == RP_ADD_TEX && ta >= 128) {
                 /* v37/W71: the STP-CLEAR texel of a semi-trans prim — the
-                 * PS1 rule (DuckStation gpu_sw_rasterizer): the ABR blend
-                 * applies ONLY to texels whose STP bit is SET; STP-clear
+                 * PS1 rule (swanstation gpu_sw_backend.cpp:154-157 `if
+                 * (color.bits & 0x8000u || !texture_enable)' gates the ABR
+                 * blend on the texel's own STP bit, the unblended color
+                 * falling through to SetPixel, :216): the blend applies
+                 * ONLY to texels whose STP bit is SET; STP-clear
                  * texels write OPAQUE. The converter's _STP alpha contract:
                  * 127 = STP SET (the blend class), 255 = STP CLEAR (the
                  * opaque class) — the v37 form keyed this branch on
@@ -1216,7 +1273,23 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
                  * engine's TWO-PRIM form — see the fall-through below
                  * (the opaque texel write + the veil G4, each separately
                  * 5-bit-quantized through the dither LUT, then
-                 * sat31(F5+V5)).                                            */
+                 * sat31(F5+V5)).
+                 * W141-R4 (audit annotation, no code change): the
+                 * sat31(F5+V5) fold is the STP-SET-texel law of the
+                 * engine's fog branch (bodyprog_80056D8C.c:870-879: the
+                 * veil G4 UNDER the semi-trans GT4 — a blending texel
+                 * composites B+V+F).  THIS branch is the STP-CLEAR
+                 * texel, and that engine branch writes it OPAQUELY as
+                 * F5 ALONE — the under-veil is REPLACED, not added to
+                 * (the swanstation STP gate, gpu_sw_backend.cpp:154-157
+                 * -> SetPixel :216).  The V5 fold is DEAD in the live
+                 * corpus: the only RP_ADD_TEX caller (the func_80059E34
+                 * case-2 waterAdd class, sh1_water.c:4716-4735) passes
+                 * ocol=0 (:4730-4732 — no veil; the alternate draw
+                 * replaces Gfx_MeshDraw's veil entirely), so V5=0 and
+                 * min(31, F5+V5) degenerates to the engine-correct F5.
+                 * A future veiled RP_ADD_TEX caller must write F5 alone
+                 * here to match the engine.                              */
                 if (quantize) {
                     int f5r = quantize8(((tr >> 3) * vr) >> 4, dither, x, y) >> 3;
                     int f5g = quantize8(((tg >> 3) * vg) >> 4, dither, x, y) >> 3;
@@ -1296,7 +1369,8 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
                      * (+1/31 on 43.75% of residue pairs) — the exact
                      * class V45 fixed in the STP-clear sub-branch and
                      * the opaque fall-through (the two-step pattern at
-                     * 8449-8460). Saturation is monotone, so
+                     * :1220-1233 and :1432-1445 in this file). Saturation
+                     * is monotone, so
                      * min(31, B5+V5+F5) == the engine's two-prim
                      * min(31, min(31, B5+V5) + F5).                        */
                     int f5r = quantize8(((tr >> 3) * vr) >> 4, dither, x, y) >> 3;
@@ -1326,7 +1400,7 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
                 /* V44 (the VIN water-CLUT research): the MIZ water-floor
                  * quads — func_80059E34(1) forces the tpage to
                  * (prim->u1 & 0x1FFFFF) | (0x140<<16) = 0x14D
-                 * (bodyprog_80056D8C.c:1546): bits 0-3 = 0xD (x 832),
+                 * (bodyprog_80056D8C.c:1547): bits 0-3 = 0xD (x 832),
                  * bit 4 = 0 (y 0), bits 5-6 = 2 = ABR-2 B-F SUBTRACTIVE
                  * (swanstation GPUTransparencyMode::
                  * BackgroundMinusForeground, gpu_sw_backend.cpp:182-189:
@@ -1844,7 +1918,7 @@ void sh1_screen_fade_start(int reset, int fadeIn, int isWhite)
     Screen_FadeStart(reset, fadeIn, isWhite);
 }
 
-/** Screen_FadeTimestepReset() (fade.h:57-59) — the driver-boot form the
+/** Screen_FadeTimestepReset() (fade.h:75-77) — the driver-boot form the
  *  map0_s00 opening's Initialize step calls (map0_s00_2.c:112): clears
  *  the fade's authored timestep and parks the fade at FULL (the screen
  *  black), ready for the step-2 black fade-in. */
@@ -1857,7 +1931,10 @@ void sh1_screen_fade_timestep_reset(void)
  *  (events_util.c:215-298). The --cutscene boot uses the CutsceneBorders
  *  START form (fadeType 3 + fadeOut=true) = CutsceneBorder_FadeInStart +
  *  SysFlag_CutsceneActive; the end uses the drivers' default-step pattern
- *  (CutsceneBorder_FadeOutStart, e.g. map3_s02_2.c:365). */
+ *  (Event_ScreenFadeCmd(Start, false, ScreenBorders) -> the engine's
+ *  CutsceneBorder_FadeOutStart, events_util.c:269 — e.g. map3_s06_2.c:
+ *  375; the drivers never call CutsceneBorder_FadeOutStart directly,
+ *  and map3_s02_2.c:365 is CutsceneBorder_Reset). */
 void sh1_cutscene_event_fade_cmd(int cmdStart, int fadeOut, int fadeType,
                                  int32_t fadeTimestep)
 {
@@ -1984,7 +2061,8 @@ void sh1_cutscene_presentation_boot(const char *dmsPath)
 
 /* the ABR-2 subtractive blend of one border bar row: PSX blends in 5-bit
  * (dst5 - f5, clamped >= 0), the dither LUT applies to the PRIMITIVE
- * color like the raster's own semi-trans veil (sh1_raster.c:704-713)      */
+ * color like the raster's own semi-trans veil (the V5 quantize sites
+ * sh1_raster.c:1224-1226/:1305-1307/:1436-1438)                           */
 static void cut_border_row(Frame *fb, int y, int y0, int y1,
                            int c0, int c1, int dither)
 {

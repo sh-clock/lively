@@ -1,10 +1,13 @@
 /* ==================================================================== */
-/* CAMERA — verbatim port of camdat.html (the CamTrack Editor reference)  */
+/* CAMERA — verbatim port of tools/camtrack.html (the CamTrack Editor     */
+/* reference).                                                             */
 /*                                                                        */
 /* evalTrack / phase01 / tri01 / angleAt / catmullRom(+Tangent) /         */
 /* curveLUT / curveParamAt / curvePosAt / curveTangentAt /                */
-/* normalFromTangent / evTargetQuat / updateTrackCam / turnStepLimited /  */
-/* tickPlayback — every function below mirrors its JS counterpart 1:1.    */
+/* normalFromTangent / evTargetQuat / updateTrackCam / turnStepLimited —  */
+/* every function below mirrors its JS counterpart 1:1 (tickPlayback    */
+/* lives in the playback twin: playback_step,                          */
+/* sh1_playback_selfview.c:342).                                          */
 /* ==================================================================== */
 #define CAM_DEG (M_PI / 180.0)
 
@@ -41,7 +44,7 @@ static double cam_angle_at(double t, double a0, double w, double dir,
     /* pingPong */
     double k = floor(x / span);
     double r = x - k * span;
-    /* W89-C: the twin's parity test is the NUMBER k % 2 (camtrack.html:6698
+    /* W89-C: the twin's parity test is the NUMBER k % 2 (camtrack.html:7730
      * `((k % 2) + 2) % 2 === 0` — JS % on a number = fmod, no narrowing).
      * The old (long long)k cast is UB for |k| >= 2^63 (C11 6.3.1.4 — a
      * hostile bounded track: yawSpeedDegS 1e30 over a 1e-7-deg span puts
@@ -57,7 +60,7 @@ static double cam_angle_at(double t, double a0, double w, double dir,
 #define CURVE_SAMPLES 64   /* fixed by the camdat format — do not change */
 
 typedef struct {
-    v3 *samples;          /* (n-1)*CURVE_SAMPLES + 1 sample points */
+    double *samples;      /* 3*(n-1)*CURVE_SAMPLES+3 — the JS's float64 table */
     double *cum;          /* cumulative chord distance at each sample */
     double *ms;           /* per-sample slope dx/dd for the Hermite map */
     int n1;               /* samples.length */
@@ -69,32 +72,41 @@ static void curve_at(const CamTrack *t, int i, v3 *out) {
     if (i > t->nPoints - 1) i = t->nPoints - 1;
     *out = t->points[i];
 }
-static v3 catmull_rom(v3 p0, v3 p1, v3 p2, v3 p3, double u) {
+/* W139: catmullRom / catmullRomTangent build their samples in float64
+ * (camtrack.html:7745-7763 — `out[i] = 0.5 * (2 * p1[i] + ...)`, the
+ * float64 array pushed into the curve table). The old ports stored each
+ * component through (float) at the SAMPLE — a rounding the JS performs
+ * only once at the final gate, not per sample — and every chord/slope
+ * downstream then measured the rounded table. The polynomial below runs
+ * in double on the (accepted float32) anchors; the ONLY float store is
+ * the consumer's final position/tangent return. */
+static void catmull_rom(v3 p0, v3 p1, v3 p2, v3 p3, double u, double out[3]) {
     double u2 = u * u, u3 = u2 * u;
-    v3 out;
-    float *o = &out.x;
     const float *a = &p0.x, *b = &p1.x, *c = &p2.x, *d = &p3.x;
     for (int i = 0; i < 3; i++)
-        o[i] = (float)(0.5 * (2 * b[i] + (-a[i] + c[i]) * u +
+        out[i] = 0.5 * (2 * b[i] + (-a[i] + c[i]) * u +
             (2 * a[i] - 5 * b[i] + 4 * c[i] - d[i]) * u2 +
-            (-a[i] + 3 * b[i] - 3 * c[i] + d[i]) * u3));
-    return out;
+            (-a[i] + 3 * b[i] - 3 * c[i] + d[i]) * u3);
 }
-static v3 catmull_rom_tangent(v3 p0, v3 p1, v3 p2, v3 p3, double u) {
+static void catmull_rom_tangent(v3 p0, v3 p1, v3 p2, v3 p3, double u,
+                                double out[3]) {
     double u2 = u * u;
-    v3 out;
-    float *o = &out.x;
     const float *a = &p0.x, *b = &p1.x, *c = &p2.x, *d = &p3.x;
     for (int i = 0; i < 3; i++)
-        o[i] = (float)(0.5 * ((-a[i] + c[i]) +
+        out[i] = 0.5 * ((-a[i] + c[i]) +
             2 * (2 * a[i] - 5 * b[i] + 4 * c[i] - d[i]) * u +
-            3 * (-a[i] + 3 * b[i] - 3 * c[i] + d[i]) * u2));
-    return out;
+            3 * (-a[i] + 3 * b[i] - 3 * c[i] + d[i]) * u2);
+}
+/* dist3 (camtrack.html:7451, Math.hypot) — the double chord; the sqrt
+ * form is the file's established W132 tangent idiom (1 ulp vs hypot) */
+static double cam_dist3_d(const double a[3], const double b[3]) {
+    double dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+    return sqrt(dx * dx + dy * dy + dz * dz);
 }
 static void curve_lut_build(const CamTrack *t, CurveLUT *lut) {
     int n = t->nPoints;
     int per = (n - 1) * CURVE_SAMPLES + 1;
-    lut->samples = (v3 *)malloc(sizeof(v3) * (size_t)per);
+    lut->samples = (double *)malloc(sizeof(double) * 3 * (size_t)per);
     lut->cum = (double *)malloc(sizeof(double) * (size_t)per);
     lut->ms = (double *)malloc(sizeof(double) * (size_t)per);
     lut->n1 = per;
@@ -105,16 +117,23 @@ static void curve_lut_build(const CamTrack *t, CurveLUT *lut) {
             v3 p0, p1, p2, p3;
             curve_at(t, s - 1, &p0); curve_at(t, s, &p1);
             curve_at(t, s + 1, &p2); curve_at(t, s + 2, &p3);
-            v3 p = catmull_rom(p0, p1, p2, p3, (double)j / CURVE_SAMPLES);
-            if (k > 0) total += v3_dist(lut->samples[k - 1], p);
+            double p[3];
+            catmull_rom(p0, p1, p2, p3, (double)j / CURVE_SAMPLES, p);
+            if (k > 0) total += cam_dist3_d(&lut->samples[(k - 1) * 3], p);
             lut->cum[k] = total;
-            lut->samples[k++] = p;
+            lut->samples[k * 3] = p[0];
+            lut->samples[k * 3 + 1] = p[1];
+            lut->samples[k * 3 + 2] = p[2];
+            k++;
         }
     }
-    v3 end = t->points[n - 1];
-    total += v3_dist(lut->samples[k - 1], end);
+    double end[3] = { (double)t->points[n - 1].x, (double)t->points[n - 1].y,
+                      (double)t->points[n - 1].z };
+    total += cam_dist3_d(&lut->samples[(k - 1) * 3], end);
     lut->cum[k] = total;
-    lut->samples[k] = end;
+    lut->samples[k * 3] = end[0];
+    lut->samples[k * 3 + 1] = end[1];
+    lut->samples[k * 3 + 2] = end[2];
     lut->total = total;
 
     /* per-sample slope dx/dd: EXACT rate K/|dseg(u_i)|, chord-secant fallback */
@@ -125,8 +144,9 @@ static void curve_lut_build(const CamTrack *t, CurveLUT *lut) {
         v3 p0, p1, p2, p3;
         curve_at(t, sg - 1, &p0); curve_at(t, sg, &p1);
         curve_at(t, sg + 1, &p2); curve_at(t, sg + 2, &p3);
-        v3 dv = catmull_rom_tangent(p0, p1, p2, p3, u);
-        double L = v3_len(dv);
+        double dv[3];
+        catmull_rom_tangent(p0, p1, p2, p3, u, dv);
+        double L = sqrt(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]);
         if (L > 1e-9) {
             lut->ms[i] = CURVE_SAMPLES / L;
         } else {
@@ -176,7 +196,10 @@ static v3 curve_pos_at(const CamTrack *t, const CurveLUT *lut, double d) {
     v3 p0, p1, p2, p3;
     curve_at(t, seg - 1, &p0); curve_at(t, seg, &p1);
     curve_at(t, seg + 1, &p2); curve_at(t, seg + 2, &p3);
-    return catmull_rom(p0, p1, p2, p3, u);
+    double o[3];
+    catmull_rom(p0, p1, p2, p3, u, o);
+    v3 out = { (float)o[0], (float)o[1], (float)o[2] };  /* cast once at the store */
+    return out;
 }
 static v3 curve_tangent_at(const CamTrack *t, const CurveLUT *lut, double d) {
     int seg; double u; int lo;
@@ -184,26 +207,60 @@ static v3 curve_tangent_at(const CamTrack *t, const CurveLUT *lut, double d) {
     v3 p0, p1, p2, p3;
     curve_at(t, seg - 1, &p0); curve_at(t, seg, &p1);
     curve_at(t, seg + 1, &p2); curve_at(t, seg + 2, &p3);
-    v3 tv = catmull_rom_tangent(p0, p1, p2, p3, u);
-    if (v3_len(tv) < 1e-9) {
-        /* degenerate derivative: fall back to the table chord */
-        for (int k = lo; k < lut->n1 - 1; k++) {
-            v3 c = v3_sub(lut->samples[k + 1], lut->samples[k]);
-            if (v3_len(c) > 1e-9) { tv = c; break; }
+    double tv[3];
+    catmull_rom_tangent(p0, p1, p2, p3, u, tv);
+    double L = sqrt(tv[0] * tv[0] + tv[1] * tv[1] + tv[2] * tv[2]);
+    if (L < 1e-9) {
+        /* degenerate derivative: fall back to the table chord (the JS's
+         * sub3 on the float64 samples, camtrack.html:7852-7858) */
+        for (int kk = lo; kk < lut->n1 - 1; kk++) {
+            double c[3] = { lut->samples[(kk + 1) * 3] - lut->samples[kk * 3],
+                            lut->samples[(kk + 1) * 3 + 1] - lut->samples[kk * 3 + 1],
+                            lut->samples[(kk + 1) * 3 + 2] - lut->samples[kk * 3 + 2] };
+            double cl = sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+            if (cl > 1e-9) { tv[0] = c[0]; tv[1] = c[1]; tv[2] = c[2]; L = cl; break; }
         }
     }
-    return v3_norm(tv);
+    /* normSafe (camtrack.html:7457-7458): divide in double, [0,0,-1] default */
+    if (L > 1e-9) {
+        v3 out = { (float)(tv[0] / L), (float)(tv[1] / L), (float)(tv[2] / L) };
+        return out;
+    }
+    v3 z = { 0.0f, 0.0f, -1.0f };
+    return z;
 }
 /* lookMode "normal": N = normalize(cross(T, up)), +Y up; fallback chain
- * cross(T,+Z) then cross(T,+X); backward selects -N */
+ * cross(T,+Z) then cross(T,+X); backward selects -N.
+ * W139: normalFromTangent's internals run in float64 on both sides
+ * (camtrack.html:7955-7962: normSafe / cross3 / Math.hypot checks); the
+ * old float32 v3_cross/v3_len/v3_norm chain added roundings the JS
+ * never performs. The T argument stays the caller's float32 store and
+ * the return stays the float32 store — the file's established form. */
 static v3 cam_normal_from_tangent(v3 T, int backward) {
-    T = v3_norm(T);
-    v3 up = {0, 1, 0}, zp = {0, 0, 1}, xp = {1, 0, 0};
-    v3 n = v3_cross(T, up);
-    if (v3_len(n) < 1e-6) n = v3_cross(T, zp);
-    if (v3_len(n) < 1e-9) n = v3_cross(T, xp);
-    n = v3_norm(n);
-    return backward ? v3_scale(n, -1.0f) : n;
+    double t[3] = { (double)T.x, (double)T.y, (double)T.z };
+    double l = sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
+    if (l > 1e-9) { t[0] /= l; t[1] /= l; t[2] /= l; }
+    else { t[0] = 0; t[1] = 0; t[2] = -1; }          /* normSafe default */
+    double n[3];
+    /* cross3(T, up) with up = +Y, then +Z, then +X (the fallback chain) */
+    static const double up[3] = { 0, 1, 0 }, zp[3] = { 0, 0, 1 }, xp[3] = { 1, 0, 0 };
+    const double *axis = up;
+    for (int pass = 0; pass < 3; pass++) {
+        n[0] = t[1] * axis[2] - t[2] * axis[1];
+        n[1] = t[2] * axis[0] - t[0] * axis[2];
+        n[2] = t[0] * axis[1] - t[1] * axis[0];
+        double nl = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (pass < 2 && nl < (pass == 0 ? 1e-6 : 1e-9)) { axis = pass == 0 ? zp : xp; continue; }
+        break;
+    }
+    double nl = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    v3 out;
+    if (nl > 1e-9) {
+        out.x = (float)(n[0] / nl); out.y = (float)(n[1] / nl); out.z = (float)(n[2] / nl);
+    } else {
+        out.x = 0.0f; out.y = 0.0f; out.z = -1.0f;     /* normSafe default */
+    }
+    return backward ? (v3){ -out.x, -out.y, -out.z } : out;
 }
 
 /* ---- polyline / zigzag math (camtrack.html, verbatim) ------------------
@@ -215,27 +272,48 @@ static v3 cam_normal_from_tangent(v3 T, int backward) {
    zigzag reuses the same walk over an auto-generated waypoint list (pure
    function of its parameters).                                        */
 typedef struct {
-    const v3 *P;               /* waypoint array (caller-owned)          */
-    int n;                     /* P.length                                */
-    double *cum;               /* cumulative chord lengths (n entries)    */
+    double *P;                /* waypoints as [x,y,z] triplets — the JS's
+                              * float64 table (pointsLUT keeps P verbatim,
+                              * camtrack.html:7874-7879); the polyline path
+                              * widens the loader's float32 anchors exactly,
+                              * the zigzag path stores the derived float64
+                              * waypoints (no (float) store — see below) */
+    int n;                    /* P.length                                */
+    double *cum;              /* cumulative chord lengths (n entries)    */
     double total;
 } PolyLUT;
 
-/* pointsLUT(P): cumulative chord lengths over a waypoint array */
-static void poly_lut_build(const v3 *P, int n, PolyLUT *lut) {
-    lut->P = P;
-    lut->n = n;
-    lut->cum = (double *)malloc(sizeof(double) * (size_t)(n > 0 ? n : 1));
+/* the shared chord walk: cum from the double chords — the JS's dist3
+ * (camtrack.html:7451, Math.hypot; the sqrt form is the file's W132
+ * tangent idiom, 1 ulp) — the old v3_dist ran the diff/dot/sqrtf chain
+ * in float32 on every segment */
+static void poly_lut_chords(PolyLUT *lut) {
     double total = 0;
     lut->cum[0] = 0;
-    for (int i = 0; i < n - 1; i++) {
-        total += v3_dist(P[i], P[i + 1]);
+    for (int i = 0; i < lut->n - 1; i++) {
+        double dx = lut->P[(i + 1) * 3] - lut->P[i * 3];
+        double dy = lut->P[(i + 1) * 3 + 1] - lut->P[i * 3 + 1];
+        double dz = lut->P[(i + 1) * 3 + 2] - lut->P[i * 3 + 2];
+        total += sqrt(dx * dx + dy * dy + dz * dz);
         lut->cum[i + 1] = total;
     }
     lut->total = total;
 }
+
+/* pointsLUT(P): cumulative chord lengths over a waypoint array */
+static void poly_lut_build(const v3 *P, int n, PolyLUT *lut) {
+    lut->n = n;
+    lut->P = (double *)malloc(sizeof(double) * 3 * (size_t)(n > 0 ? n : 1));
+    lut->cum = (double *)malloc(sizeof(double) * (size_t)(n > 0 ? n : 1));
+    for (int i = 0; i < n; i++) {   /* widen the float32 anchors exactly */
+        lut->P[i * 3] = (double)P[i].x;
+        lut->P[i * 3 + 1] = (double)P[i].y;
+        lut->P[i * 3 + 2] = (double)P[i].z;
+    }
+    poly_lut_chords(lut);
+}
 static void poly_lut_free(PolyLUT *lut) {
-    free(lut->cum);
+    free(lut->P); free(lut->cum);
     memset(lut, 0, sizeof(*lut));
 }
 /* polyParamAt(lut, d) -> {seg, f}: binary-search cum[], then the linear
@@ -258,32 +336,58 @@ static void poly_param_at(const PolyLUT *lut, double d, int *segOut, double *fOu
 static v3 poly_pos_at(const PolyLUT *lut, double d) {
     int seg; double f;
     poly_param_at(lut, d, &seg, &f);
-    return v3_add(v3_scale(lut->P[seg], (float)(1.0 - f)),
-                  v3_scale(lut->P[seg + 1], (float)f));
+    /* W139: the lerp3 form verbatim (a + (b - a) * f) in double on the
+     * float64 table, cast once at the store — the JS's polyPosAt
+     * (camtrack.html:7900-7904) lerps the float64 table in float64; the
+     * old v3_scale/v3_add chain ran the float32 form a*(1-f)+b*f. */
+    v3 out;
+    out.x = (float)(lut->P[seg * 3] +
+                    (lut->P[(seg + 1) * 3] - lut->P[seg * 3]) * f);
+    out.y = (float)(lut->P[seg * 3 + 1] +
+                    (lut->P[(seg + 1) * 3 + 1] - lut->P[seg * 3 + 1]) * f);
+    out.z = (float)(lut->P[seg * 3 + 2] +
+                    (lut->P[(seg + 1) * 3 + 2] - lut->P[seg * 3 + 2]) * f);
+    return out;
 }
 /* polyTangentAt: segment direction, skipping zero-length segments forward,
-   then backward (degenerate anchors); fallback [0,0,-1] */
+   then backward (degenerate anchors); fallback [0,0,-1]
+   W139: sub3 + the > 1e-9 checks + normSafe run in float64 in the JS
+   (camtrack.html:7905-7917); the old float32 v3_sub/v3_len/v3_norm chain
+   added roundings the reference never performs. */
 static v3 poly_tangent_at(const PolyLUT *lut, double d) {
     int seg; double f;
     poly_param_at(lut, d, &seg, &f);
-    const v3 *P = lut->P;
+    const double *P = lut->P;
     int n = lut->n;
     for (int i = seg; i < n - 1; i++) {
-        v3 t = v3_sub(P[i + 1], P[i]);
-        if (v3_len(t) > 1e-9) return v3_norm(t);
+        double t[3] = { P[(i + 1) * 3] - P[i * 3],
+                        P[(i + 1) * 3 + 1] - P[i * 3 + 1],
+                        P[(i + 1) * 3 + 2] - P[i * 3 + 2] };
+        double L = sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
+        if (L > 1e-9)
+            return (v3){ (float)(t[0] / L), (float)(t[1] / L), (float)(t[2] / L) };
     }
     for (int i = seg - 1; i >= 0; i--) {
-        v3 t = v3_sub(P[i + 1], P[i]);
-        if (v3_len(t) > 1e-9) return v3_norm(t);
+        double t[3] = { P[(i + 1) * 3] - P[i * 3],
+                        P[(i + 1) * 3 + 1] - P[i * 3 + 1],
+                        P[(i + 1) * 3 + 2] - P[i * 3 + 2] };
+        double L = sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
+        if (L > 1e-9)
+            return (v3){ (float)(t[0] / L), (float)(t[1] / L), (float)(t[2] / L) };
     }
     { v3 z = {0, 0, -1}; return z; }
 }
 /* zigzagPoints(tr): lawnmower / boustrophedon sweep over a sizeX x sizeZ
    rectangle centered at center — lanes passes along X, alternating
    direction, advancing sizeZ/(lanes-1) in Z between passes. Pure function
-   of params. 2*lanes waypoints (max 128 for lanes<=64). */
-static int cam_zigzag_points(const CamTrack *tr, v3 *out) {
-    v3 c = tr->center;
+   of params. 2*lanes waypoints (max 128 for lanes<=64).
+   W139: the JS pushes the float64 waypoints straight into the LUT
+   (camtrack.html:7921-7934, the pushes at :7928-7931); the old port
+   stored each through (float) into a v3 scratch — a
+   rounding the reference never performs on the derived waypoints. */
+static int cam_zigzag_points(const CamTrack *tr, double out[3 * 128]) {
+    double cx = (double)tr->center.x, cy = (double)tr->center.y,
+           cz = (double)tr->center.z;
     double w = tr->sizeX > 0.01 ? tr->sizeX : 0.01;   /* Math.max(sizeX,0.01) */
     double d = tr->sizeZ > 0.01 ? tr->sizeZ : 0.01;
     int lanes = tr->lanes >= 2 ? tr->lanes : 2;       /* Math.max(2, round) */
@@ -291,24 +395,27 @@ static int cam_zigzag_points(const CamTrack *tr, v3 *out) {
     int k = 0;
     int side = -1;                                    /* first pass -X -> +X */
     for (int i = 0; i < lanes; i++) {
-        double z = c.z - d / 2 + i * dz;
-        out[k].x = (float)(c.x + side * w / 2);
-        out[k].y = c.y;
-        out[k].z = (float)z;
+        double z = cz - d / 2 + i * dz;
+        out[k * 3] = cx + side * w / 2;
+        out[k * 3 + 1] = cy;
+        out[k * 3 + 2] = z;
         k++;
         side = -side;
-        out[k].x = (float)(c.x + side * w / 2);
-        out[k].y = c.y;
-        out[k].z = (float)z;
+        out[k * 3] = cx + side * w / 2;
+        out[k * 3 + 1] = cy;
+        out[k * 3 + 2] = z;
         k++;
     }
     return k;
 }
-/* the zigzag waypoint scratch (max 2*64) */
-static int cam_zigzag_lut(const CamTrack *tr, v3 scratch[128], PolyLUT *lut) {
+/* the zigzag waypoint scratch (max 2*64) — the JS's float64 waypoints */
+static void cam_zigzag_lut(const CamTrack *tr, double scratch[3 * 128], PolyLUT *lut) {
     int n = cam_zigzag_points(tr, scratch);
-    poly_lut_build(scratch, n, lut);
-    return n;
+    lut->n = n;
+    lut->P = (double *)malloc(sizeof(double) * 3 * (size_t)(n > 0 ? n : 1));
+    lut->cum = (double *)malloc(sizeof(double) * (size_t)(n > 0 ? n : 1));
+    memcpy(lut->P, scratch, sizeof(double) * 3 * (size_t)n);
+    poly_lut_chords(lut);
 }
 
 /* evalTrack(tr, time) — the full camdat reference implementation */
@@ -325,24 +432,67 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
     memset(&ev, 0, sizeof(ev));
     ev.fovDeg = tr->fovDeg;
     if (tr->type == TRK_LINE) {
-        double L = v3_dist(tr->start, tr->end);
+        /* W139: dist3 in double (camtrack.html:7451, Math.hypot; the
+         * sqrt form is the file's W132 tangent idiom) — the old v3_dist
+         * ran the float32 diff/dot/sqrtf chain on the chord */
+        double dx = (double)tr->end.x - (double)tr->start.x;
+        double dy = (double)tr->end.y - (double)tr->start.y;
+        double dz = (double)tr->end.z - (double)tr->start.z;
+        double L = sqrt(dx * dx + dy * dy + dz * dz);
         double T = L / (tr->speedMS > 1e-6 ? tr->speedMS : 1e-6);
         double s = cam_phase01(time, T, tr->loopMode);
-        ev.pos = v3_add(v3_scale(tr->start, (float)(1.0 - s)), v3_scale(tr->end, (float)s));
+        /* W139: the lerp3 form verbatim — a + (b - a) * s computed in double
+         * (the JS's own op order, camtrack.html:7454 `lerp3`, used at :7970)
+         * and cast ONCE at the ev.pos store. The old form
+         * v3_scale(start,(float)(1-s)) + v3_scale(end,(float)s) ran the
+         * multiply-add chain in float32 AND with a formula the reference
+         * never uses (a*(1-s)+b*s vs a+(b-a)*s): on the authored grid
+         * ~40% of (a,b,s) samples store a different float32 pos and ~0.29%
+         * flip the engine Q12 trunc (e.g. start.x=50.2268, end.x=52.7923,
+         * s=0.913375298: old C 52.570068359375 -> Q12 215327, the JS
+         * 52.570064544677734 -> Q12 215326 — one 4096-grid step). Same
+         * class as the W132 circle/figure-8 fix (the double-then-cast
+         * law; the anchors stay the loader's float32 stores). */
+        ev.pos.x = (float)((double)tr->start.x +
+                           ((double)tr->end.x - (double)tr->start.x) * s);
+        ev.pos.y = (float)((double)tr->start.y +
+                           ((double)tr->end.y - (double)tr->start.y) * s);
+        ev.pos.z = (float)((double)tr->start.z +
+                           ((double)tr->end.z - (double)tr->start.z) * s);
         if (tr->lookMode == LOOK_PATH || tr->lookMode == LOOK_LAZY) {
             double u = T > 0 ? time / T : 0;
             int returning = tr->loopMode == LOOP_PINGPONG &&
                             fmod(fmod(u, 2.0) + 2.0, 2.0) >= 1.0;
-            v3 tan = v3_norm(returning ? v3_sub(tr->start, tr->end)
-                                       : v3_sub(tr->end, tr->start));
+            /* W139: normSafe on the double segment vector (camtrack.html
+             * :7975 `normSafe(returning ? sub3(start, end) :
+             * sub3(end, start))`, Math.hypot); the old v3_norm ran the
+             * float32 chain. Cast once at the v3 store. */
+            double tdx = returning ? (double)tr->start.x - (double)tr->end.x
+                                   : (double)tr->end.x - (double)tr->start.x;
+            double tdy = returning ? (double)tr->start.y - (double)tr->end.y
+                                   : (double)tr->end.y - (double)tr->start.y;
+            double tdz = returning ? (double)tr->start.z - (double)tr->end.z
+                                   : (double)tr->end.z - (double)tr->start.z;
+            double tL = sqrt(tdx * tdx + tdy * tdy + tdz * tdz);
+            v3 tan = tL > 1e-9
+                ? (v3){ (float)(tdx / tL), (float)(tdy / tL), (float)(tdz / tL) }
+                : (v3){ 0.0f, 0.0f, -1.0f };   /* normSafe default */
             ev.lookAt = v3_add(ev.pos, tan);
             ev.hasLookAt = 1;
         } else if (tr->lookMode == LOOK_NORMAL) {
             double u = T > 0 ? time / T : 0;
             int returning = tr->loopMode == LOOP_PINGPONG &&
                             fmod(fmod(u, 2.0) + 2.0, 2.0) >= 1.0;
-            v3 tan = v3_norm(returning ? v3_sub(tr->start, tr->end)
-                                       : v3_sub(tr->end, tr->start));
+            double tdx = returning ? (double)tr->start.x - (double)tr->end.x
+                                   : (double)tr->end.x - (double)tr->start.x;
+            double tdy = returning ? (double)tr->start.y - (double)tr->end.y
+                                   : (double)tr->end.y - (double)tr->start.y;
+            double tdz = returning ? (double)tr->start.z - (double)tr->end.z
+                                   : (double)tr->end.z - (double)tr->start.z;
+            double tL = sqrt(tdx * tdx + tdy * tdy + tdz * tdz);
+            v3 tan = tL > 1e-9
+                ? (v3){ (float)(tdx / tL), (float)(tdy / tL), (float)(tdz / tL) }
+                : (v3){ 0.0f, 0.0f, -1.0f };   /* normSafe default */
             ev.lookAt = v3_add(ev.pos, cam_normal_from_tangent(tan, tr->normalDirection));
             ev.hasLookAt = 1;
         } else if (tr->lookMode == LOOK_POINT) {
@@ -502,9 +652,28 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
             double dth = dir * sweep * CAM_DEG;
             double dr = tr->radiusEnd - tr->radiusStart;
             double dy = tr->yEnd - tr->yStart;
-            v3 tan = v3_norm((v3){ (float)(dr * cos(th) - r * sin(th) * dth),
-                                   (float)dy,
-                                   (float)(dr * sin(th) + r * cos(th) * dth) });
+            /* W139: normalize the double tangent, cast ONCE at the store —
+             * the JS normalizes the float64 components (normSafe,
+             * camtrack.html:8067-8068 `normSafe([dr * Math.cos(th) -
+             * r * Math.sin(th) * dth, dy, ...])`, Math.hypot). The old form
+             * cast each component to float32 BEFORE v3_norm — three
+             * roundings the reference never performs: on the camtest
+             * spiral corpus the tangent v3 store matched the JS's fround
+             * value on only 35.1% of samples; the double form restores it
+             * to 66.6% (the floor = the loader's float32 param stores for
+             * radiusStart/radiusEnd/yStart/yEnd/turns/speedDegS — the
+             * documented 'float32 storage vs float64 ground truth' class).
+             * Same law as the spiral pos directly above (the W132
+             * double-then-cast rule) and the circle/figure-8 tangent
+             * branches (the sqrt-vs-Math.hypot last-ulp form is the
+             * file's documented W132 tangent idiom). */
+            double ttx = dr * cos(th) - r * sin(th) * dth;
+            double tty = dy;
+            double ttz = dr * sin(th) + r * cos(th) * dth;
+            double ttL = sqrt(ttx * ttx + tty * tty + ttz * ttz);
+            v3 tan = ttL > 1e-9
+                ? (v3){ (float)(ttx / ttL), (float)(tty / ttL), (float)(ttz / ttL) }
+                : (v3){ 0.0f, 0.0f, -1.0f };   /* normSafe default */
             if (returning) tan = v3_scale(tan, -1.0f);
             if (tr->lookMode == LOOK_PATH || tr->lookMode == LOOK_LAZY) {
                 ev.lookAt = v3_add(ev.pos, tan);
@@ -518,7 +687,7 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
             ev.pitch = tr->pitchDeg;
         }
     } else if (tr->type == TRK_ZIGZAG) {
-        v3 scratch[128];
+        double scratch[3 * 128];
         PolyLUT lut;
         cam_zigzag_lut(tr, scratch, &lut);
         double T = lut.total / (tr->speedMS > 1e-6 ? tr->speedMS : 1e-6);
@@ -612,16 +781,20 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
 /* cycleDuration(tr) — one playback cycle */
 static double camtrack_cycle_duration(const CamTrack *tr) {
     if (tr->type == TRK_LINE) {
-        double T = v3_dist(tr->start, tr->end) / (tr->speedMS > 1e-6 ? tr->speedMS : 1e-6);
+        double dx = (double)tr->end.x - (double)tr->start.x;
+        double dy = (double)tr->end.y - (double)tr->start.y;
+        double dz = (double)tr->end.z - (double)tr->start.z;
+        double L = sqrt(dx * dx + dy * dy + dz * dz);   /* dist3 in double */
+        double T = L / (tr->speedMS > 1e-6 ? tr->speedMS : 1e-6);
         return tr->loopMode == LOOP_PINGPONG ? T * 2 : T;
     }
     if (tr->type == TRK_CIRCLE) {
         double w = fabs(tr->speedDegS);
         /* dead guard, twin divergence (V45 B-5): the editor twin uses
-         * `Math.abs(tr.speedDegS) || 1e-6` (camtrack.html:5898); BOTH
+         * `Math.abs(tr.speedDegS) || 1e-6` (camtrack.html:8203); BOTH
          * fallbacks are unreachable — the parse clamps circle speedDegS
          * >= 0.001 (the v41 B-1 clamp in camdat_load_track) and
-         * sanitizeTrack floors it at 0.001 (camtrack.html:6172). 1e-9
+         * sanitizeTrack floors it at 0.001 (camtrack.html:8568). 1e-9
          * vs 1e-6 only changes the absurd zero-speed cycleDuration
          * display value. */
         if (w < 1e-9) w = 1e-9;
@@ -648,7 +821,7 @@ static double camtrack_cycle_duration(const CamTrack *tr) {
         return tr->loopMode == LOOP_PINGPONG ? T * 2 : T;
     }
     if (tr->type == TRK_ZIGZAG) {
-        v3 scratch[128];
+        double scratch[3 * 128];
         PolyLUT lut;
         cam_zigzag_lut(tr, scratch, &lut);
         double T = lut.total / (tr->speedMS > 1e-6 ? tr->speedMS : 1e-6);
@@ -703,17 +876,17 @@ static double camtrack_cycle_duration(const CamTrack *tr) {
 /*   offset feeds it Q8 ints (vcMakeOfsCamTgtAng, vc_main.c:2764-2775 —  */
 /*   V51 C-F3: the decomp's actual name; the Q8 feed is real)           */
 /*   2765-2775: offset = Q12_TO_Q8(watch_tgt - cam_pos)). The PoC's      */
-/*   verbatim ports are sh1_vcam.c:414-431 (vw_angle_to_vector /         */
-/*   vw_vector_to_angle) + vc_ratan2 (:157) — the latter two live AFTER   */
+/*   verbatim ports are sh1_vcam.c:421-441 (vw_angle_to_vector /         */
+/*   vw_vector_to_angle) + vc_ratan2 (:169-174) — the latter two live AFTER  */
 /*   this file in the unity TU (fog_poc.c include order: sh1_camera.c is  */
-/*   #38, sh1_vcam.c #93, sh1_render.c #72 — the vc_ statics are NOT     */
+/*   #43, sh1_render.c #93, sh1_vcam.c #114 — the vc_ statics are NOT    */
 /*   visible here), so the three-line law + the ratan2/sqrt/LUT          */
 /*   primitives are re-implemented locally, prefixed clk_ to avoid the   */
 /*   redefinition a unity build would otherwise hit.                     */
 /*                                                                       */
 /* THE ANGLE GRID: ratan2 truncates atan2 onto the 4096/turn circle     */
-/* (1 q3_12 = 0.088 deg; the PoC policy — vc_ratan2, sh1_vcam.c:133-157, */
-/* and r2_ratan2, sh1_playback_selfview.c:533-546: the signed [-2048,    */
+/* (1 q3_12 = 0.088 deg; the PoC policy — vc_ratan2, sh1_vcam.c:169-174, */
+/* and r2_ratan2, sh1_playback_selfview.c:810-817: the signed [-2048,    */
 /* 2047] wrap). The GTE RotMatrix consumes exactly these s16 angles, so */
 /* the rendered camera differs from the old three.js float form          */
 /* (removed V51 C-F1) by at most ~one grid step                          */
@@ -722,13 +895,13 @@ static double camtrack_cycle_duration(const CamTrack *tr) {
 /*                                                                       */
 /* THE FRAME MAP: the camtrack works in glTF space; the engine frame is  */
 /* glTF (x,y,z) -> engine (x,-y,-z) — the ripper's axis map, the SAME     */
-/* flip every vcam/camdat/r2view site uses (sh1_vcam.c:2370 `VC_Q12F(-   */
-/* harryGlb->y)`, :2394 "glTF map S = diag(1,-1,-1) (the ripper's (x,-y,*/
+/* flip every vcam/camdat/r2view site uses (sh1_vcam.c:2568 `VC_Q12F(-   */
+/* harryGlb->y)`, :2592 "glTF map S = diag(1,-1,-1) (the ripper's (x,-y,*/
 /* -z))"). The rotation comes back as the glTF camera MODEL quaternion   */
-/* exactly like vcam_pose_from_matrix (sh1_vcam.c:2388-2433): the engine */
+/* exactly like vcam_pose_from_matrix (sh1_vcam.c:2586-2642): the engine */
 /* camera world matrix columns are X (right), Y (DOWN), Z (forward), and  */
 /* the glTF camera axes are right = S*X, up = -(S*Y), back = -(S*Z) —     */
-/* Shepperd (quat_from_basis, sh1_math.c:138-157) + quat_norm.           */
+/* Shepperd (quat_from_basis, sh1_math.c:114-146) + quat_norm.           */
 /*                                                                       */
 /* The JS twin (the authoring ground truth) is tools/camtrack.html's     */
 /* engineLookAtQuat() — the SAME integer law (the JS builds the          */
@@ -739,14 +912,15 @@ static double camtrack_cycle_duration(const CamTrack *tr) {
 
 /* Q12_ANGLE_NORM_S (fixed_point.h:489) — the signed 12-bit wrap; the
  * unsigned-shift idiom keeps the exact bit pattern on every host (the
- * R2_ANGNORM rule, sh1_playback_selfview.c:165). */
+ * R2_ANGNORM rule, sh1_playback_selfview.c:748). */
 static inline int32_t clk_ang_norm_s(int32_t a) {
     return (int32_t)((uint32_t)a << 20) >> 20;
 }
 /* ratan2 — the libgte primitive the decomp links in but ships no source
- * for (libgte.h:266-295): the 12-bit angle of the direction (x, y) on the
- * 4096 circle. The PoC policy (vc_ratan2, sh1_vcam.c:133-157; r2_ratan2,
- * sh1_playback_selfview.c:533-546): atan2f computed on the integer
+ * for (libgte.h:446 `extern long ratan2(long, long)`; SquareRoot0 is
+ * libgte.h:429): the 12-bit angle of the direction (x, y) on the
+ * 4096 circle. The PoC policy (vc_ratan2, sh1_vcam.c:169-174; r2_ratan2,
+ * sh1_playback_selfview.c:810-817): atan2f computed on the integer
  * inputs, truncated toward zero onto the grid, returned SIGNED. */
 static int32_t clk_ratan2(int64_t y, int64_t x) {
     if (x == 0 && y == 0) return 0;
@@ -783,7 +957,7 @@ static int32_t clk_q12(float v) {
  * register-exact vs ZxyNeg, the function Vw_SetLookAtMatrix actually    *
  * calls (vw_main.c:39-63); ZxyNegGte is a different routine at :490-511.*
  * The port follows the PoC's verified sh1x_rot_matrix_zxy_neg,          *
- * sh1_render.c:2505-2539, which builds Ry(vy)*Rx(vx)*Rz(vz) row-major   *
+ * sh1_render.c:2626-2660, which builds Ry(vy)*Rx(vx)*Rz(vz) row-major   *
  * from the verbatim g_SineTable lookups; re-implemented here because    *
  * sh1_render.c is included AFTER this file in the unity TU). The        *
  * kSineTable is the one extracted from the decomp's libkmath.s          *
@@ -828,16 +1002,18 @@ static void clk_rot_matrix_zxy_neg(const int rotQ12[3], int m9[9]) {
  * The steps, exactly as the engine runs them:
  *   1. pos/lookAt to the ENGINE frame on the Q12 grid (TO_FIXED trunc):
  *        engine = (x, -y, -z) of the glTF metres (the vcam boot's own
- *        conversion, sh1_vcam.c:2370).
+ *        conversion, sh1_vcam.c:2568).
  *   2. delta = Q12_TO_Q8(target - eye)  (>>4, the Vw_SetLookAtMatrix
  *      feed) — the s32 wrap idiom keeps the engine's bit pattern defined.
  *   3. vwVectorToAngle: vx = ratan2(-dy, sqrt0(dx^2+dz^2)),
  *      vy = ratan2(dx, dz), vz = 0.
- *   4. Math_RotMatrixZxyNegGte -> the camera world matrix (Q12 entries,
- *      s16 stores like the engine's MATRIX).
+ *   4. Math_RotMatrixZxyNeg -> the camera world matrix (Q12 entries,
+ *      s16 stores like the engine's MATRIX) — the function
+ *      Vw_SetLookAtMatrix actually calls (vw_main.c:58; ZxyNegGte is a
+ *      different routine, vw_main.c:85 — see the V51 C-F4 note above).
  *   5. the glTF camera model quat: columns right|up|back =
  *      (S*X | -(S*Y) | -(S*Z))/4096 -> Shepperd -> quat_norm (the
- *      vcam_pose_from_matrix route, sh1_vcam.c:2388-2433).            */
+ *      vcam_pose_from_matrix route, sh1_vcam.c:2586-2642).            */
 static Quat clk_engine_lookat_quat(v3 pos, v3 lookAt) {
     int32_t pQ12[3] = { clk_q12(pos.x),    clk_q12(-pos.y),    clk_q12(-pos.z) };
     int32_t tQ12[3] = { clk_q12(lookAt.x), clk_q12(-lookAt.y), clk_q12(-lookAt.z) };
@@ -862,7 +1038,7 @@ static Quat clk_engine_lookat_quat(v3 pos, v3 lookAt) {
     clk_rot_matrix_zxy_neg(rotQ12, m9);
     for (int i = 0; i < 9; i++) m9[i] = (int16_t)m9[i];   /* the MATRIX s16 stores */
     /* the camera world matrix columns X|Y|Z (row-major m9) -> the glTF
-     * camera axes right|up|back (vcam_pose_from_matrix:2404-2412). */
+     * camera axes right|up|back (vcam_pose_from_matrix:2600-2608). */
     v3 ax, ay, az;
     ax.x =  (float) ( m9[0] / 4096.0);  ax.y = (float)(-m9[3] / 4096.0);  ax.z = (float)(-m9[6] / 4096.0);
     ay.x = (float) (-m9[1] / 4096.0);   ay.y = (float) ( m9[4] / 4096.0); ay.z = (float) ( m9[7] / 4096.0);
@@ -888,7 +1064,7 @@ static Quat cam_ev_target_quat(const TrackEv *ev, v3 pos) {
                                (float)(ev->yaw * CAM_DEG), 0.0f);
 }
 
-/* ---- the turn filter (camdat.html "turn" state) ----------------------- */
+/* ---- the turn filter (tools/camtrack.html "turn" state) ---------------- */
 typedef struct {
     int enabled;
     double rateDegS;         /* camdat: 160 */

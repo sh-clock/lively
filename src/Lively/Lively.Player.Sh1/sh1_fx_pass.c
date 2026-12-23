@@ -201,16 +201,40 @@ static void fx_pass(Frame *fb, const Renderer *R, const CamPose *cam) {
      * sprites paint at the front slot (the engine's org[1] chain,
      * lens_flare.c:328 — the PoC's post-walk fx_pass position, the
      * same layering over the OT-walked scene). */
+    /* sprite blits in PoC px (engine px * scale, screen-centered)      */
+    #define FX_TO_PX(v) ((int)((v) * scale) + (int)(fb->w / 2))
+    #define FX_TO_PY(v) ((int)((v) * scaleYQ) + (int)(fb->h / 2))
+
+    /* W138-C: the ABR-2 ghost3 must paint BEFORE the additive stack.
+     * AddPrim is a head insert and the org[1] chain draws in REVERSE
+     * insertion order (ghost3 first, then ghost2/ghost1/streaks/core3/
+     * core2/core1 — lens_flare.c:494/:479/:464/:447/:399/:371/:345).
+     * The ABR-1 additive sprites are commutative (saturating
+     * min31(a+b)); only ghost3's subtractive B-F is order-sensitive.
+     * The engine draws it first, so the subtract lands on the scene
+     * BEFORE the additive stack saturates; the old insertion-order paint
+     * subtracted from the already-saturated sum (a saturated centre stayed
+     * (173,231,140) instead of the engine's white (255,255,255)). */
+    if (nowRate != 0) {
+        unsigned urate = (unsigned)nowRate;
+        int r = (int)(urate >> 6);
+        int g = fx_q12_mul(nowRate, 24);
+        int b = (int)((urate * 47) >> 11);
+        fx_blit_sprite_quad(fb,
+            FX_TO_PX(scrX - 10), FX_TO_PY(scrY - 10),
+            FX_TO_PX(scrX + 10), FX_TO_PY(scrY - 10),
+            FX_TO_PX(scrX - 10), FX_TO_PY(scrY + 10),
+            FX_TO_PX(scrX + 10), FX_TO_PY(scrY + 10),
+            (const unsigned char *)kFlareGhost3, 64, 64, kFlareClutCore,
+            r, g, b, 2, R->opts.ps1, R->dither);
+    }
+
     if (!visF) {
         /* V53: the occluded branch does not draw (see above); quad 3 +
          * the ghosts/streaks below stay rate-scaled (front_ot through
          * the decay window, lens_flare.c:394/442/459/474/489) — the
          * engine's fade-out is preserved.                            */
     } else {
-
-    /* sprite blits in PoC px (engine px * scale, screen-centered)      */
-    #define FX_TO_PX(v) ((int)((v) * scale) + (int)(fb->w / 2))
-    #define FX_TO_PY(v) ((int)((v) * scaleYQ) + (int)(fb->h / 2))
 
     /* core quad 1 (lens_flare.c:326-336): grey ((rate+3)>>2)*40, half-
      * size ((rate+3)>>2)*30, offset hensin*5; UV 0..63 clut+6          */
@@ -330,25 +354,6 @@ static void fx_pass(Frame *fb, const Renderer *R, const CamPose *cam) {
                 FX_TO_PX(px + half), FX_TO_PY(py + half),
                 (const unsigned char *)kFlareGhost, 64, 64, kFlareClutGhost,
                 r, g, b, 1, R->opts.ps1, R->dither);
-        }
-        /* ghost 3 (lens_flare.c:477-487): RGB (u32)now>>6,
-         * Q12_MULT(now,24), ((u32)now*47)>>11 — M1: the v30 green had
-         * the extra >>4; tpage 76 window 0..63 clut+6 — tpage 76 =
-         * 0b1001100: ABR bits 5-6 = 2 = SUBTRACTIVE B-F (the only non-
-         * 44/45 tpage in the flare chain; lens_flare.c:481 + swanstation
-         * gpu_types.h:56-57) — V44 A-1: sprAbr 2                         */
-        {
-            unsigned urate = (unsigned)nowRate;
-            int r = (int)(urate >> 6);
-            int g = fx_q12_mul(nowRate, 24);
-            int b = (int)((urate * 47) >> 11);
-            fx_blit_sprite_quad(fb,
-                FX_TO_PX(scrX - 10), FX_TO_PY(scrY - 10),
-                FX_TO_PX(scrX + 10), FX_TO_PY(scrY - 10),
-                FX_TO_PX(scrX - 10), FX_TO_PY(scrY + 10),
-                FX_TO_PX(scrX + 10), FX_TO_PY(scrY + 10),
-                (const unsigned char *)kFlareGhost3, 64, 64, kFlareClutCore,
-                r, g, b, 2, R->opts.ps1, R->dither);
         }
     }
     /* W89 (item 3): visF decides only WHICH sprites the engine draws

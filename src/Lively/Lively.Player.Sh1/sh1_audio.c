@@ -93,6 +93,11 @@
  * header's own banner contract. */
 #include "sh1_audio_sfx.h"
 
+/* W143 (the owner's log prune): the verbose tier accessor (defined in
+ * sh1_main.c, included later in the unity build — the extern is the
+ * established convention, e.g. sh1_dms.c's sh1_main_glb_dir). */
+extern int sh1_log_verbose(void);
+
 /* This TU is compiled as part of the unity build (fog_poc.c includes
  * sh1_json.c + sh1_scene.c BEFORE this file): the JValue API
  * (jget/jat/jarr/jint/jnum/jstr/jcount) and sh_b64_decode are visible
@@ -382,6 +387,14 @@ typedef struct {
                                    * into the mix, ApplyVolume(cd, vol) —
                                    * NO voice interpolator, NO pitch
                                    * counter, NO ADSR): a 1:1 flag */
+    int reverbOn;                 /* W136-T3: the per-voice reverb gate —
+                                   * SpuSetReverbVoice(true/false, voice)
+                                   * from VagAtr.mode & (1<<2)
+                                   * (smf_snd.c:1520-1527): data only
+                                   * (the port's bus carries no convolver;
+                                   * swanstation m_reverb_on_register,
+                                   * spu.h:313-316, is the renderer's
+                                   * own consumption of this same bit) */
 } Sh1AudioVoice;
 
 #define SH1_AUDIO_MAX_VOICES 16
@@ -409,6 +422,12 @@ typedef struct {
 
 static Sh1AudioVoice g_voices[SH1_AUDIO_VOICE_POOL];
 static int g_voiceCount = 0;
+/* W137: THE XA STREAM CLOCK — the VBlanks the current line still streams.
+ * The engine ends a line by the clock, not by its output: xaAudioLength =
+ * gSDXATable[idx].audioLength + 32 (sd_call.c:935), and the stop task is
+ * added once VSync(SyncMode_Count) - vSyncTimeSinceBoot passes it (:1732-
+ * 1736, :1785-1796). < 0 = no line. */
+static double g_dlgStreamLeft = -1.0;
 static Sh1AudioBedRow g_bed[SH1_AUDIO_MAX_BED];
 static int g_bedCount = 0;
 static int g_muted = 0;
@@ -423,6 +442,107 @@ static double g_masterVol = 1.0; /* W107: the HOST volume surface (0..100
                                   * volume lives in the SPU output stage) */
 static char g_vabName[24];
 static int g_reverbDepth = -1;
+
+/* ==================================================================== */
+/* W136-T3: THE SPU VOICE TABLE — the game's OWN allocation law, ported   */
+/* verbatim (the law that governs every SFX key-on).                      */
+/*                                                                        */
+/* THE ENGINE TRUTH (silent-hill-decomp, every line cited):                */
+/*   SD_Init (sd_call.c:306-320) calls SdSetReservedVoice(SD_VOICE_       */
+/*   COUNT) (sd_call.c:311) — sd_reserved_voice = 24 = SD_VOICE_COUNT     */
+/*   (libsd.h:11; the check `voices >= 0x19` rejects only >= 25,          */
+/*   smf_snd.c:391-404): the SE allocator may use ALL 24 SPU voices.     */
+/*   SdVoKeyOn (smf_snd.c:1217-1295, 0x800A0AA0) — per matching tone:    */
+/*     pass 1 (:1259-1268): vc = 0; while (SpuGetKeyStatus(spu_ch_tbl     */
+/*       [vc]) != SPU_OFF) { if (++vc > sd_reserved_voice-1) { vc = -1;  */
+/*       break; } } — the FIRST voice whose HARDWARE key status is Off.   */
+/*     pass 2 (:1271-1285): if vc == -1: vc = 0; while (SmfGetPort(vc)-> */
+/*       stat_16 != 0) { ... } — the FIRST voice the DRIVER no longer     */
+/*       tracks (smf_port[vc].stat_16 == 0): a voice whose envelope       */
+/*       tail is still sounding (hardware on) but whose port was freed   */
+/*       by a SdVoKeyOff stop — THE STEAL.                                */
+/*     both fail (:1287-1290): vc = -1 — SdUtKeyOnV is NEVER called;      */
+/*       Sd_SfxPlay sees voiceIdx(0xFF as u8) >= SD_VOICE_COUNT          */
+/*       (sd_call.c:488-496) and returns NO_VALUE — the tone is          */
+/*       dropped outright. The engine never steals a driver-TRACKED       */
+/*       voice.                                                           */
+/*   SdUtKeyOnV's own pre-keyoff (smf_snd.c:1420-1426): rr_off(vo) —      */
+/*     ADSR1=0, ADSR2=0, a_mode=5 (smf_io.c:808-816, the release-rate   */
+/*     kill) — then do { SpuSetKey(SPU_OFF, voice); } while (status !=   */
+/*     2 && status != 0): the stolen voice's OLD sound is cut dead       */
+/*     BEFORE the new attrs are written; the key-on itself restarts the  */
+/*     voice from envelope 0 (the hardware law: Voice::KeyOn zeroes      */
+/*     regs.adsr_volume and re-enters Attack — swanstation spu.cpp:     */
+/*     972-988, applied at :1753-1757 after the frame's first sample).   */
+/*   The stop family's port-freeing (SdVoKeyOff, smf_snd.c:1297-1332):   */
+/*     stat_16 = 0 IMMEDIATELY, the voice enters Release (SpuSetKey      */
+/*     SPU_OFF) and keeps sounding its tail — so a re-fire after a stop  */
+/*     STEALS the still-releasing voice. That pair (hardware-on +        */
+/*     driver-free) is exactly pass 2's target.                           */
+/*   The MIDI/seq side's own allocator (voice_check, smf_io.c:818-844)    */
+/*   is a DIFFERENT law (pass 2 takes stat == SPU_OFF_ENV_ON || SPU_OFF)  */
+/*   — the BGM voices; the SFX path's law is SdVoKeyOn's above.          */
+/*                                                                        */
+/* THE PORT MODEL: one table of the 24 hardware voices. A slot is         */
+/* "hardware-on" while the pool voice bound to it is playing (its        */
+/* envelope not yet Off — the pool voice's playing flag IS the key       */
+/* status twin); owner == the smf_port stat_16 twin (the sfxId that      */
+/* owns the slot; 0 = driver-free). The XA/serial voices never claim a   */
+/* slot (the CD serial input is not an SPU voice — spu.cpp:1699-1707).   */
+/* Divergences (documented): (1) the port's BGM is the pre-baked event  */
+/*   stream, NOT the live KDT interpreter, so the BGM family's own       */
+/*   hardware voices (voice_check's law, smf_io.c:818-844) do not hold   */
+/*   slots in this table — the engine's SFX allocation competes with     */
+/*   them only through pass 1's hardware status (a live-KDT port would   */
+/*   bind slots through that own law); (2) a naturally-finished voice   */
+/*   collapses to off at once in the port — the engine holds it keyed-on  */
+/*   (SPU_ON_ENV_OFF, busy for pass 1) for the ~2 auto-key-off ticks    */
+/*   before the walk frees it (allocation-equivalent outside that        */
+/*   window: pass 1 takes the slot in both forms once the status is     */
+/*   SPU_OFF).                                                             */
+/* ==================================================================== */
+#define SH1_SPU_VOICE_COUNT 24     /* SD_VOICE_COUNT, libsd.h:11 */
+typedef struct {
+    int poolIdx;   /* the pool voice sounding on this SPU voice (-1 none) */
+    int owner;     /* smf_port[vc].stat_16 twin: the owning sfxId (0 free) */
+} Sh1SpuVoiceSlot;
+static Sh1SpuVoiceSlot g_spu24[SH1_SPU_VOICE_COUNT];
+static int g_spu24Printed = 0;     /* the drop-note once flag */
+
+static void spu24_reset(void) {
+    for (int i = 0; i < SH1_SPU_VOICE_COUNT; i++) {
+        g_spu24[i].poolIdx = -1;
+        g_spu24[i].owner = 0;
+    }
+    g_spu24Printed = 0;
+}
+
+/* SpuGetKeyStatus's busy form for the allocation scan (smf_snd.c:1261):
+ * a slot is hardware-ON while a live pool voice bound to it is playing
+ * (the envelope not yet Off). serialXa never claims a slot, so a bound
+ * pool voice is always an SPU path voice. */
+static int spu24_busy(int vc) {
+    if (vc < 0 || vc >= SH1_SPU_VOICE_COUNT) return 1;   /* out of domain */
+    int pi = g_spu24[vc].poolIdx;
+    if (pi < 0 || pi >= g_voiceCount) return 0;           /* nothing bound */
+    const Sh1AudioVoice *v = &g_voices[pi];
+    return (v->playing && !v->serialXa) ? 1 : 0;
+}
+
+/* SdVoKeyOff / SdUtKeyOffV's stat_16 = 0 (smf_snd.c:1317 / :1659): the
+ * slot returns to driver-free while its release tail keeps sounding. */
+static void spu24_owner_clear(int vc) {
+    if (vc < 0 || vc >= SH1_SPU_VOICE_COUNT) return;
+    g_spu24[vc].owner = 0;
+}
+
+/* SdUtKeyOnV's key-on bind (:1456-1467 — smf_port[vo].* = the new tone's
+ * fields, stat_16 = 1 at :1462). */
+static void spu24_bind(int vc, int poolIdx, int sfxId) {
+    if (vc < 0 || vc >= SH1_SPU_VOICE_COUNT) return;
+    g_spu24[vc].poolIdx = poolIdx;
+    g_spu24[vc].owner = sfxId;
+}
 
 /* W118: the RAW VAB PAYLOAD — the GLB's own embedded SFX bank (the
  * anmRaw precedent's audio twin; the whole .VAB the engine loads for
@@ -711,6 +831,8 @@ int  sh1_bgm_pending_parse(const JValue *aud);
 int  sh1_bgm_pending_is(const char *track);
 void sh1_bgm_crossfade_begin(void);
 void sh1_bgm_new_song_now(void);
+/* W135-A7: the SD_Call(23) fade-to-silence law (sh1_bgm.c) */
+void sh1_bgm_fade_to_silence(void);
 const char *sh1_bgm_track(void);
 void sh1_audio_beep_start(double seconds);
 
@@ -787,7 +909,7 @@ static int vag_bytes_decode(const unsigned char *raw, int nb,
     v->loopStart = ls >= 0 ? 28 * ls : -1;
     v->loopEnd = le >= 0 ? 28 * (le + 1) : -1;
     v->looping = (leFlags & 0x02) ? 1 : 0;
-    /* the malformed-loop guard (the wav_parse one-shot law, :147-149) */
+    /* the malformed-loop guard (the wav_parse one-shot law, :675-677) */
     if (v->looping && (v->loopStart < 0 || v->loopEnd > frames ||
                        v->loopStart >= v->loopEnd))
         v->looping = 0;
@@ -1099,11 +1221,12 @@ static void adsr_selfcheck(void) {
 /*   weapon, 2 ambient, 3 music keys, sd_dat.c:4-9); the compacted-c    */
 /*   count (programs with tones != 0 before prog, :1240-46); every tone */
 /*   of the program whose key range covers the note fires (:1250-1257 — */
-/*   the ALL-TONES-IN-RANGE law); the allocation is the first SPU_OFF   */
-/*   voice, else the first voice not owned by the MIDI sequencer         */
-/*   (:1259-1285) — the port's documented substitute is the W104-F      */
-/*   voice pool (SH1_AUDIO_VOICE_POOL) with the loud drop note, and the */
-/*   port fires every matching tone exactly as the engine does.         */
+/*   the ALL-TONES-IN-RANGE law); W136-T3: the allocation IS the        */
+/*   engine's own 24-voice law now — pass 1 the first hardware-off      */
+/*   voice, pass 2 the first driver-free voice (the steal), both fail   */
+/*   the NO_VALUE drop (see the g_spu24 section above for the full      */
+/*   cites) — and the port fires every matching tone exactly as the    */
+/*   engine does.                                                       */
 /*   SdUtKeyOnV (smf_snd.c:1371-1450): the VAG address law — the size   */
 /*   table u16[256] at VH + 0x820 + (ps<<9); vag_offset = sum(size[0..  */
 /*   vag)) then *8 (:1428-1441); the ADSR pair written VERBATIM from     */
@@ -1719,6 +1842,14 @@ static void sfx_bind_record(int sfxId, int voiceIdx) {
     g_sfxLastId = sfxId;
 }
 
+/* W136-T3: Sd_SfxPlay's unconditional clear (sd_call.c:477-484) — the
+ * prior list entries of the id drop EVEN on the NO_VALUE form (a dropped
+ * key-on still unbinds the old voices: they keep sounding, untracked). */
+static void sfx_bind_clear(int sfxId) {
+    for (int i = 0; i < g_sfxBindN; i++)
+        if (g_sfxBind[i].sfxId == sfxId) g_sfxBind[i].voiceIdx = -1;
+}
+
 /* the row's loop verdict — the ripper's own classification (the decomp
  * play/stop evidence): a bed row of the same sfxId carrying loop:true
  * and no ONE-SHOT class is the LOOPED form (Sd_SfxStop stops it later);
@@ -1826,6 +1957,7 @@ static int sfx_keyon_dispatch(int sfxId, int sdVol, int balance) {
     int nVagAtr = bank->ps * 16;
     int loopVerdict = sfx_loop_verdict(sfxId);
     int fired = 0;
+    int dropped = 0;   /* the 24-voice NO_VALUE form (smf_snd.c:1287-1290) */
     printf("[sfx] %d fires (SdVoKeyOn: type %d prog %d note %d volMin %d, "
            "%s): walking the program's %d tone(s)%s\n",
            sfxId, type, prog, note, row->volMin, bankTag, tones,
@@ -1861,13 +1993,64 @@ static int sfx_keyon_dispatch(int sfxId, int sdVol, int balance) {
             continue;
         }
 
-        /* ---- the pool voice (W104-F's bound — the engine's 24-voice
-         * first-SPU_OFF allocation is the port's documented pool
-         * substitute, §6.2 divergence #4) ---- */
+        /* ---- THE SPU VOICE-STEAL LAW (W136-T3, smf_snd.c:1259-1290) ----
+         * SdVoKeyOn's own allocation, verbatim: pass 1 takes the first
+         * hardware-off voice; pass 2 (the steal) takes the first voice
+         * the driver no longer tracks; both fail -> the tone is dropped
+         * outright (NO_VALUE — the engine never steals a tracked voice). */
+        int vc = 0;
+        while (spu24_busy(vc)) {                    /* :1259-1268 pass 1 */
+            if (++vc > SH1_SPU_VOICE_COUNT - 1) { vc = -1; break; }
+        }
+        if (vc == -1) {
+            vc = 0;
+            while (g_spu24[vc].owner != 0) {        /* :1271-1285 pass 2 */
+                if (++vc > SH1_SPU_VOICE_COUNT - 1) { vc = -1; break; }
+            }
+        }
+        if (vc == -1) {
+            /* :1287-1290 — SdUtKeyOnV never runs; Sd_SfxPlay's u8
+             * voiceIdx = 0xFF >= SD_VOICE_COUNT -> NO_VALUE
+             * (sd_call.c:488-496). The engine drops just THIS tone. */
+            if (!g_spu24Printed) {
+                g_spu24Printed = 1;
+                fprintf(stderr, "sh1_audio: the 24-voice law held (all SPU "
+                        "voices busy + tracked — later drops are silent, "
+                        "smf_snd.c:1261-1290)\n");
+            }
+            printf("[sfx]   tone %d DROP: no SPU voice — all 24 busy and "
+                   "tracked, NO_VALUE (smf_snd.c:1261-1290 + "
+                   "sd_call.c:488-496)\n", tone);
+            dropped++;
+            continue;
+        }
+        if (g_spu24[vc].poolIdx >= 0 && g_spu24[vc].poolIdx < g_voiceCount) {
+            Sh1AudioVoice *old = &g_voices[g_spu24[vc].poolIdx];
+            if (old->playing && !old->serialXa) {
+                /* SdUtKeyOnV's pre-keyoff (smf_snd.c:1420-1426): rr_off
+                 * (ADSR 0/0 + a_mode 5, smf_io.c:808-816) + SpuSetKey
+                 * SPU_OFF until status 2/0 — the stolen voice's old sound
+                 * is cut dead; the key-on then restarts the voice from
+                 * envelope 0 (Voice::KeyOn, spu.cpp:972-988). */
+                sh1_adsr_set_regs(&old->adsr, 0, 0);  /* rr_off's pair */
+                old->playing = 0;                     /* the hard cut    */
+                old->counter = 0;
+                printf("[sfx]   tone %d STEAL: SPU voice %d taken "
+                       "(stat_16==0, smf_snd.c:1271-1285) — the old sound "
+                       "cut (rr_off, smf_io.c:808-816 + the key-off wait, "
+                       "smf_snd.c:1420-1426; the restart, spu.cpp:972-988)\n",
+                       tone, vc);
+            }
+        }
+
+        /* ---- the pool voice (the port's storage; the engine's SPU voice
+         * vc above is the law's own slot — W104-F's pool bound remains
+         * the player-side container) ---- */
         if (g_voiceCount >= SH1_AUDIO_VOICE_POOL) {
             fprintf(stderr, "sh1_audio: voice pool full (%d) — SFX %d "
                     "tone %d dropped\n", SH1_AUDIO_VOICE_POOL, sfxId, tone);
-            break;
+            continue;      /* the port's own storage bound — the engine's
+                             * 24-voice law above is the accurate gate */
         }
         Sh1AudioVoice *v = &g_voices[g_voiceCount];
         memset(v, 0, sizeof(*v));
@@ -1889,23 +2072,36 @@ static int sfx_keyon_dispatch(int sfxId, int sdVol, int balance) {
         if (!loopVerdict) v->looping = 0;           /* the W110-B one-shot */
         v->counter = 0;                             /* spu.cpp:975 */
         v->playing = 1;
+        v->reverbOn = (atr[1] & 4) ? 1 : 0;         /* VagAtr.mode & (1<<2)
+                                                     * — SpuSetReverbVoice
+                                                     * (smf_snd.c:1520-1527) */
         sh1_adsr_key_on(&v->adsr);                  /* spu.cpp:986 */
         g_active = 1;
         sfx_bind_record(sfxId, g_voiceCount);
+        spu24_bind(vc, g_voiceCount, sfxId);          /* smf_port bind :1456-1467 */
         g_voiceCount++;
         fired++;
         printf("[sfx]   tone %d: VAG %d @ vh+%u len %d -> %d frames, "
-               "pitch 0x%X, gain %.3f, adsr 0x%X/0x%X, loop %d\n",
+               "pitch 0x%X, gain %.3f, adsr 0x%X/0x%X, loop %d, "
+               "spu %d, rev %d\n",
                tone, vag, vagAddr, vagLen, v->frames, v->pitch,
-               (double)v->gain, v->adsr.adsr1, v->adsr.adsr2, v->looping);
+               (double)v->gain, v->adsr.adsr1, v->adsr.adsr2, v->looping,
+               vc, v->reverbOn);
     }
-    if (!fired)
+    if (!fired && !dropped)
         printf("[sfx] %d REJECT: no tone of program %d covers note %d "
                "in %s (the key-range gate, smf_snd.c:1254)\n",
                sfxId, prog, note, bankTag);
+    else if (!fired) {
+        sfx_bind_clear(sfxId);   /* the unconditional clear, sd_call.c:477-484 */
+        printf("[sfx] %d: 0 voice(s) fired, %d tone(s) dropped — NO_VALUE "
+               "(the 24-voice law, smf_snd.c:1261-1290; Sd_SfxPlay returns "
+               "NO_VALUE, sd_call.c:488-499)\n", sfxId, dropped);
+    }
     else
-        printf("[sfx] %d: %d voice(s) fired (Sd_SfxPlay sd_call.c:406-500;"
-               " the port's pool law — SH1_AUDIO_VOICE_POOL)\n", sfxId, fired);
+        printf("[sfx] %d: %d voice(s) fired (Sd_SfxPlay sd_call.c:406-500; "
+               "SdVoKeyOn's 24-voice law, smf_snd.c:1259-1290%s)\n", sfxId,
+               fired, dropped ? "; the drop form" : "");
     return fired;
 }
 
@@ -1963,6 +2159,85 @@ static int sfx_pow2neg_clamped(int xQ12) {
     return v;
 }
 
+/* ==================================================================== */
+/* W136-T3: THE PAN-BY-ANGLE LAW — Vc_StereoBalanceGet, verbatim           */
+/* (src/bodyprog/view/vc_util.c:361-388, 0x80040A64):                     */
+/*                                                                        */
+/*   q0_7 Vc_StereoBalanceGet(const VECTOR3* soundPos)                    */
+/*   {   if (g_GameWork.config.soundType) return 0;   // mono config      */
+/*       vwGetViewPosition(&camPos);                                      */
+/*       offset.vx = Q12_TO_Q6(soundPos->vx - camPos.vx);   // >> 6       */
+/*       offset.vy = Q12_TO_Q6(soundPos->vy - camPos.vy);                 */
+/*       offset.vz = Q12_TO_Q6(soundPos->vz - camPos.vz);                 */
+/*       VectorNormal(&offset, &dir);        // the GTE unit form,        */
+/*                                            4096 = 1.0 (Q19.12)        */
+/*       Vw_CoordHierarchyMatrixCompute(vwGetViewCoord(), &viewMat);      */
+/*       dot     = Math_MultiplyMatrix(viewMat, dir);                     */
+/*       balance = CLAMP(dot, -127, 127);                                  */
+/*       return balance; }                                                 */
+/*                                                                        */
+/* Math_MultiplyMatrix (include/bodyprog/math/math.h:137-140) — the dot   */
+/* of the matrix's FIRST COLUMN with the vector, >> 17:                   */
+/*   (m[0][0]*vx + m[1][0]*vy + m[2][0]*vz) >> 17                        */
+/* With the Q12 unit dir (|v| = 4096) and the Q12 rotation entries        */
+/* (4096 = 1.0), perfect alignment gives (4096*4096)>>17 = 128 — the      */
+/* CLAMP(-127, 127) domain closes exactly. The view matrix's first        */
+/* column is the camera's RIGHT axis (Vw_CoordHierarchyMatrixCompute of   */
+/* the VIEW coordinate — the vwSetViewInfoDirectMatrix product,           */
+/* vc_util.c:335); balance > 0 attenuates the LEFT channel in             */
+/* Sd_SfxPlay (sd_call.c:441) — the sound appears on the right.            */
+/*                                                                        */
+/* THE LISTENER BASIS: the port's fire sites carry the camera-relative     */
+/* offset, so the law needs only the view matrix's first column. The      */
+/* audio module holds it as a Q12 triple (4096 = 1.0); no camera staged   */
+/* => the mono default (balance 0 — the port's documented form until the  */
+/* camera module is wired to the fire sites; the engine's own mono form   */
+/* is the config gate at vc_util.c:371-374).                              */
+/* ==================================================================== */
+static int g_sfxViewCol[3] = {0, 0, 0};   /* the view-matrix first column,
+                                           * Q12; {0,0,0} = not staged */
+
+void sh1_audio_sfx_listener_view(double colX, double colY, double colZ) {
+    /* the future camera wiring point (the vcam/render side hands the
+     * audio module the view matrix's first column; normalizing here
+     * keeps the caller's float domain honest) */
+    double m = sqrt(colX * colX + colY * colY + colZ * colZ);
+    if (m < 1e-12) { g_sfxViewCol[0] = g_sfxViewCol[1] = g_sfxViewCol[2] = 0; return; }
+    g_sfxViewCol[0] = (int)(colX / m * 4096.0 + (colX >= 0 ? 0.5 : -0.5));
+    g_sfxViewCol[1] = (int)(colY / m * 4096.0 + (colY >= 0 ? 0.5 : -0.5));
+    g_sfxViewCol[2] = (int)(colZ / m * 4096.0 + (colZ >= 0 ? 0.5 : -0.5));
+}
+
+static int sfx_stereo_balance_get(double dx, double dy, double dz) {
+    /* Vc_StereoBalanceGet (vc_util.c:361-388) — the camera-relative
+     * direction (the listener-relative offset the fire sites carry) */
+    if (g_sfxViewCol[0] == 0 && g_sfxViewCol[1] == 0 &&
+        g_sfxViewCol[2] == 0)
+        return 0;                    /* no basis staged — the mono default
+                                       * (vc_util.c:371-374's own form) */
+    /* the engine's Q12_TO_Q6 truncation (:378-380) then VectorNormal —
+     * the GTE unit vector, 4096 = 1.0 (the Q6 scale cancels in the
+     * normalize; the integer form reproduces the truncation) */
+    long long ox = (long long)(dx * 64.0 + (dx >= 0 ? 0.5 : -0.5));
+    long long oy = (long long)(dy * 64.0 + (dy >= 0 ? 0.5 : -0.5));
+    long long oz = (long long)(dz * 64.0 + (dz >= 0 ? 0.5 : -0.5));
+    long long mag2 = ox * ox + oy * oy + oz * oz;
+    if (mag2 <= 0) return 0;         /* the zero offset: centered */
+    long long mag = (long long)(sqrt((double)mag2) + 0.5);
+    if (mag == 0) return 0;
+    /* the unit vector in Q12 (VectorNormal's own domain) */
+    int vx = (int)(ox * 4096 / mag);
+    int vy = (int)(oy * 4096 / mag);
+    int vz = (int)(oz * 4096 / mag);
+    /* Math_MultiplyMatrix (math.h:137-140): the first-column dot, >> 17 */
+    int dot = (int)((((long long)g_sfxViewCol[0] * vx) +
+                     ((long long)g_sfxViewCol[1] * vy) +
+                     ((long long)g_sfxViewCol[2] * vz)) >> 17);
+    if (dot > 127) dot = 127;        /* CLAMP(dot, -127, 127) :386 */
+    if (dot < -127) dot = -127;
+    return dot;
+}
+
 int sh1_audio_sfx_play_at(int sfxId, int volQ8, double x, double y,
                            double z) {
     if (volQ8 < 0) volQ8 = 0;                      /* sfx.c:172-179 */
@@ -1981,13 +2256,226 @@ int sh1_audio_sfx_play_at(int sfxId, int volQ8, double x, double y,
     else if (adjVol < 0) adjVol = 0;
     int sdVol = (int)(255 - adjVol);                /* ~adjVol through the
                                                      * q0_8 u8 param (sfx.c:202) */
-    return sfx_keyon_dispatch(sfxId, sdVol, 0);    /* mono: balance 0 (the
-                                                     * engine's own mono form) */
+    /* W136-T3: the pan-by-angle law — Vc_StereoBalanceGet(pos)
+     * (sfx.c:168 -> vc_util.c:361-388) feeds Sd_SfxPlay's balance arg
+     * (sfx.c:202); the form below carries the full engine law (the
+     * normalize + the view-matrix first-column dot + CLAMP(-127,127)). */
+    int balance = sfx_stereo_balance_get(x, y, z);
+    return sfx_keyon_dispatch(sfxId, sdVol, balance);
+}
+
+/* ==================================================================== */
+/* W136-T3: THE SPU REVERB REGISTERS (data only) — the game's own        */
+/* parameter block, carried verbatim.                                    */
+/*                                                                        */
+/* THE ENGINE TRUTH (silent-hill-decomp, every value cited):              */
+/*   SD_InitStruct (sd_call.c:322-345, 0x80045E44) runs ONCE per         */
+/*   process:                                                             */
+/*     SdSetAutoKeyOffMode(0)              (sd_call.c:326 — mode 0     */
+/*                                           ARMS the auto key-off     */
+/*                                           walk: SdAutoKeyOffCheck's */
+/*                                           own gate `if (sd_keyoff_  */
+/*                                           mode == 0)`, smf_snd.c:   */
+/*                                           843; a voice whose envelope*/
+/*                                           dies keyed-on (SPU_ON_ENV_*/
+/*                                           OFF) is counted 2 ticks,  */
+/*                                           then force-keyed-off and  */
+/*                                           freed, stat_16 = 0,       */
+/*                                           smf_snd.c:845-867)         */
+/*     SdUtSetReverbType(1)                (sd_call.c:327 — the mode     */
+/*                                           write, smf_snd.c:1113-1127:  */
+/*                                           SpuSetReverbModeParam with   */
+/*                                           r_attr.mode = 1; mode 1 =    */
+/*                                           SPU_REV_MODE_ROOM, libspu.  */
+/*                                           h:197)                       */
+/*     SpuClearReverbWorkArea(1)           (sd_call.c:328 — the ROOM     */
+/*                                           work area zeroed)           */
+/*     SdUtReverbOn()                      (sd_call.c:329 — smf_snd.c:  */
+/*                                           1100-1104: SpuReserveReverb */
+/*                                           WorkArea + SpuSetReverb ON) */
+/*     gSDVolConfig.reverbDepth = 20       (sd_call.c:332)               */
+/*     SdUtSetReverbDepth(20, 20)          (sd_call.c:334 — smf_snd.c:  */
+/*                                           1129-1138: depth.left =     */
+/*                                           (ldepth << 0x10) >> 8 =     */
+/*                                           20 << 8 = 0x1400 — the      */
+/*                                           vLOUT/vROUT reverb output   */
+/*                                           volumes)                    */
+/*     Sd_SetReverbEnable(0)               (sd_call.c:335 — smf_snd.c    */
+/*                                           SdSetSerialAttr(0,1,0): the */
+/*                                           SERIAL (CD/XA) input's       */
+/*                                           reverb OFF at boot)         */
+/*   The per-ambient-task depths: loading an ambient VAB (task 170..204, */
+/*   sd_call.c:1314-1321) reads g_Sd_ReverbDepths[task - 170] (sd_dat.c: */
+/*   31-37) and calls Sd_SetReverbDepth (sd_call.c:1256-1264) when it    */
+/*   differs from the current depth — the ROOM presets table.           */
+/*   Per-voice: SdUtKeyOnV keys the voice's reverb bit from VagAtr.mode  */
+/*   & (1 << 2) (smf_snd.c:1520-1527 — SpuSetReverbVoice(true, voice)).  */
+/*                                                                        */
+/* THE DATA (verbatim):                                                   */
+/*   _spu_rev_param[172]   smf_tables.h:6-29 — the game's OWN copy of    */
+/*                         the preset table (the libsd link resolves     */
+/*                         _spu_rev_param from the game's data, not      */
+/*                         LIBSPU's): 10 mode blocks of 17 u32 (34 u16)  */
+/*                         each — block m = entries [17m .. 17m+16];     */
+/*                         the block = 2 leading zero u16 + the 32       */
+/*                         coefficient u16 in swanstation's rev[0..31]   */
+/*                         order (spu.h:270-305: FB_SRC_A, FB_SRC_B,     */
+/*                         IIR_ALPHA, ACC_COEF_A..D, IIR_COEF, FB_ALPHA, */
+/*                         FB_X, IIR_DEST_A[2], ACC_SRC_A[2], ACC_SRC_   */
+/*                         B[2], IIR_SRC_A[2], IIR_DEST_B[2], ACC_SRC_   */
+/*                         C[2], ACC_SRC_D[2], IIR_SRC_B[2], MIX_DEST_  */
+/*                         A[2], MIX_DEST_B[2], IN_COEF[2] — the regis- */
+/*                         ter block 0x1DC0..0x1DFE, spu.cpp:302/:582). */
+/*                         The 2 trailing entries (170..171) are the     */
+/*                         table's own padding (172 = 10*17 + 2).        */
+/*   _spu_rev_startaddr[10]  lib/libspu/s_rmp0.o .data (the linked      */
+/*                         game's own table, dumped from the object:     */
+/*                         feff fb28 fc18 f6f8 f204 ea44 e128 cff8 cff8  */
+/*                         f880) — the per-mode work-area start; mode 1  */
+/*                         (ROOM) = 0xFB28.                              */
+/*   sd_reverb_area_size[10]  smf_tables.h:1-4 — the per-mode work-area  */
+/*                         size; ROOM = 0x26C0. (The mBASE register =    */
+/*                         the byte address >> 2 — swanstation's own    */
+/*                         m_reverb_base_address = value << 2,          */
+/*                         spu.cpp:427-429.)                             */
+/*   g_Sd_ReverbDepths[36]  sd_dat.c:31-37 — the ambient task depths.    */
+/*                                                                        */
+/* WHAT THE RENDERER WOULD DO (the law the data serves — swanstation     */
+/* src/core/spu.cpp:1553-1633, SPU::ProcessReverb):                      */
+/*   - the input pair (voice sum + the reverb-enabled voices' output)    */
+/*     downsamples 44100 -> 22050 (Reverb4422, spu.cpp:1489-1513) through */
+/*     the 20-tap s_reverb_resample_coefficients;                        */
+/*   - the 22050-rate network per side: IIR_INPUT_A/B = ((IIR_SRC_A *    */
+/*     IIR_COEF + downsampled * IN_COEF) >> 14) >> 1 (:1571-1578);       */
+/*     IIR_A/B = ((IIR_INPUT * IIR_ALPHA + IIASM(IIR_ALPHA, IIR_DEST))  */
+/*     >> 14) >> 1 (:1579-1586) — written back at IIR_DEST_A/B;          */
+/*     ACC = the four ACC_SRC_* * ACC_COEF_* terms (:1592-1595);         */
+/*     MDA = sat((ACC + FB_A * -FB_ALPHA) >> 1), MDB = sat(FB_A +        */
+/*     ((MDA * FB_ALPHA + FB_B * -FB_X) >> 1) >> 1) — written at         */
+/*     MIX_DEST_A/B (:1597-1608);                                        */
+/*   - the result upsamples 22050 -> 44100 (Reverb2244, spu.cpp:1516-    */
+/*     1528) and the OUTPUT applies vLOUT/vROUT (ApplyVolume(out,        */
+/*     vLOUT/vROUT) — the depth registers, :1631-1632).                  */
+/*   The port's bus carries no convolver: this block holds the exact      */
+/*   register data + per-voice gate so a future renderer consumes the     */
+/*   same bytes the SPU would.                                           */
+/* ==================================================================== */
+static const unsigned int SH1_SPU_REV_PARAM[172] = {
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x005B007D, 0x54B86D80, 0x0000BED0, 0xBA800000, 0x53005800, 0x033304D6,
+    0x022703F0, 0x01EF0374, 0x01B50334, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x013601B4, 0x005C00B8, 0x80008000, 0x00000000, 0x00250033,
+    0x4FA870F0, 0x4410BCE0, 0x9C00C0F0, 0x4EC05280, 0x031B03E4, 0x02AF03A4,
+    0x02660372, 0x025D031C, 0x018E025C, 0x0135022F, 0x00B701D2, 0x00B5018F,
+    0x008000B4, 0x0026004C, 0x80008000, 0x00000000, 0x007F00B1, 0x4FA870F0,
+    0x4510BCE0, 0xB4C0BEF0, 0x4EC05280, 0x076B0904, 0x065F0824, 0x061607A2,
+    0x05ED076C, 0x042E05EC, 0x0305050F, 0x02B70462, 0x0265042F, 0x01B20264,
+    0x00800100, 0x80008000, 0x00000000, 0x00A900E3, 0x4FA86F60, 0x4510BCE0,
+    0xA680BEF0, 0x52C05680, 0x0B580DFB, 0x0A3C0D09, 0x09730BD9, 0x08DA0B59,
+    0x05E908D9, 0x04B007EC, 0x03D206EF, 0x031D05EA, 0x0238031C, 0x00AA0154,
+    0x80008000, 0x00000000, 0x013901A5, 0x50006000, 0xB8004C00, 0xC000BC00,
+    0x5C006000, 0x11BB15BA, 0x10BD14C2, 0x0DC111BC, 0x0DC311C0, 0x09C10DC0,
+    0x07C10BC4, 0x06CD0A00, 0x05C109C2, 0x041A05C0, 0x013A0274, 0x80008000,
+    0x00000000, 0x0231033D, 0x50007E00, 0xB000B400, 0xB0004C00, 0x54006000,
+    0x1A311ED6, 0x183B1D14, 0x16B21BC2, 0x15EF1A32, 0x105515EE, 0x0F2D1334,
+    0x0C5D11F6, 0x0AE11056, 0x07A20AE0, 0x02320464, 0x80008000, 0x00000000,
+    0x00010001, 0x7FFF7FFF, 0x00000000, 0x81000000, 0x00000000, 0x0FFF1FFF,
+    0x00051005, 0x00000000, 0x00051005, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x10021004, 0x00020004, 0x80008000, 0x00000000, 0x00010001,
+    0x7FFF7FFF, 0x00000000, 0x00000000, 0x00000000, 0x0FFF1FFF, 0x00051005,
+    0x00000000, 0x00051005, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x10021004, 0x00020004, 0x80008000, 0x00000000, 0x00130017, 0x4FA870F0,
+    0x4510BCE0, 0x8500BEF0, 0x54C05F80, 0x02AF0371, 0x01DF02E5, 0x01D702B0,
+    0x026A0358, 0x011E01D6, 0x00B1012D, 0x0059011F, 0x00E301A0, 0x00400058,
+    0x00140028, 0x80008000, 0x00000000, 0x00000000,
+};
+
+/* sd_reverb_area_size[10] — smf_tables.h:1-4, verbatim */
+static const unsigned int SH1_SPU_REV_AREA_SIZE[10] = {
+    0x00000080, 0x000026C0, 0x00001F40, 0x00004840, 0x00006FE0,
+    0x0000ADE0, 0x0000F6C0, 0x00018040, 0x00018040, 0x00003C00
+};
+
+/* _spu_rev_startaddr[10] — lib/libspu/s_rmp0.o .data, verbatim (the
+ * reverb work-area start per mode; ROOM = 0xFB28) */
+static const unsigned int SH1_SPU_REV_STARTADDR[10] = {
+    0x0000FEFF, 0x0000FB28, 0x0000FC18, 0x0000F6F8, 0x0000F204,
+    0x0000EA44, 0x0000E128, 0x0000CFF8, 0x0000CFF8, 0x0000F880
+};
+
+/* g_Sd_ReverbDepths[36] — sd_dat.c:31-37, verbatim (the ambient task
+ * depth presets; the task's row = g_Sd_ReverbDepths[task - 170]) */
+static const unsigned char SH1_SD_REVERB_DEPTHS[36] = {
+    20, 10, 40, 40, 60,  60,  60, 20,
+    20, 20, 40, 40, 60,  60,  60, 60,
+    40, 20, 20, 60, 60, 120, 20, 10,
+    20, 60, 20, 20, 120, 20,  20, 40,
+    40, 40, 20, 0
+};
+
+/* the ROOM mode's 32 coefficient u16 (block 1 of SH1_SPU_REV_PARAM,
+ * entries 17..33 — the 17 u32 minus the 2 leading zero u16) */
+static void spu_reverb_room_regs16(unsigned short out32[32]) {
+    const unsigned int *blk = &SH1_SPU_REV_PARAM[1 * 17 + 1];
+    for (int i = 0; i < 16; i++) {
+        out32[i * 2]     = (unsigned short)(blk[i] & 0xFFFFu);
+        out32[i * 2 + 1] = (unsigned short)(blk[i] >> 16);
+    }
+}
+
+/* the boot reverb dump — the once-per-process SD_InitStruct law
+ * (sd_call.c:322-345): the ROOM mode registers the game writes, data
+ * only (the print IS the record: every value above carries its cite). */
+static int g_spuRevDumped = 0;
+static void spu_reverb_boot_dump(void) {
+    if (g_spuRevDumped) return;
+    g_spuRevDumped = 1;
+    unsigned short regs[32];
+    spu_reverb_room_regs16(regs);
+    if (!sh1_log_verbose()) return;   /* W143: the prose rides --verbose */
+    printf("[reverb] the boot law: mode 1 = SPU_REV_MODE_ROOM "
+           "(SdUtSetReverbType(1), sd_call.c:327; libspu.h:197) — the "
+           "game's own preset block, smf_tables.h:6-29 block 1\n");
+    printf("[reverb]   mBASE 0x%X (the work area at byte 0x%X, size "
+           "0x%X — _spu_rev_startaddr[1] / sd_reverb_area_size[1]; the "
+           "mBASE register = byte >> 2, spu.cpp:427-429)\n",
+           (int)(SH1_SPU_REV_STARTADDR[1] >> 2),
+           (int)SH1_SPU_REV_STARTADDR[1],
+           (int)SH1_SPU_REV_AREA_SIZE[1]);
+    printf("[reverb]   depth L/R 0x1400 (SdUtSetReverbDepth(20, 20), "
+           "sd_call.c:334 — (20 << 0x10) >> 8, smf_snd.c:1129-1138)\n");
+    printf("[reverb]   rev[0..31] =");
+    for (int i = 0; i < 32; i++) printf(" %04X", regs[i]);
+    printf("  (the rev[0..31] order, spu.h:270-305)\n");
+    printf("[reverb]   master ON (SdUtReverbOn, sd_call.c:329); the "
+           "serial-input reverb OFF (Sd_SetReverbEnable(0), "
+           "sd_call.c:335)\n");
+    printf("[reverb]   data only — the renderer would run the ProcessReverb "
+           "law (spu.cpp:1553-1633: the 22.05k downsample, the IIR/ACC/"
+           "FB/MIX network, the 44.1k upsample, ApplyVolume(out, "
+           "vLOUT/vROUT))\n");
+}
+
+/* the room's own depth — the ambient task's g_Sd_ReverbDepths row
+ * (sd_call.c:1314-1321: on load, a differing depth calls
+ * Sd_SetReverbDepth, sd_call.c:1256-1264). The ripper's per-room
+ * reverbDepth is the same table's value; the print carries the law. */
+static void spu_reverb_room_depth(int depth) {
+    if (depth < 0) return;
+    printf("[reverb] room depth %d (Sd_SetReverbDepth, sd_call.c:1256-1264"
+           " — gSDVolConfig.reverbDepth = %d, SdUtSetReverbDepth(%d, %d)"
+           " -> vLOUT/vROUT 0x%X; the ambient task law sd_call.c:1314-1321"
+           ")\n", depth, depth, depth, depth,
+           (int)((unsigned)depth << 8) & 0xFFFF);
 }
 
 /* the stop family — Sd_SfxStopStep (sd_call.c:663-678): SdVoKeyOff by
  * the row's (vab, prog, note) — the port's binds were created from
- * exactly that row, so the stop is the bound voices' Release. */
+ * exactly that row, so the stop is the bound voices' Release; the
+ * slot's smf_port stat frees IMMEDIATELY (stat_16 = 0, smf_snd.c:1317)
+ * while the release tail keeps sounding — the pair pass 2 steals. */
 void sh1_audio_sfx_stop(int sfxId) {
     int stopped = 0;
     for (int i = 0; i < g_sfxBindN; i++) {
@@ -2003,10 +2491,14 @@ void sh1_audio_sfx_stop(int sfxId) {
             v->playing = 0;
             v->counter = 0;
         }
+        for (int vc = 0; vc < SH1_SPU_VOICE_COUNT; vc++)
+            if (g_spu24[vc].poolIdx == vi)
+                spu24_owner_clear(vc);   /* stat_16 = 0, smf_snd.c:1317 */
         stopped++;
     }
     printf("[sfx] SFX %d stop: %d voice(s) released (Sd_SfxStopStep, "
-           "sd_call.c:663-678)\n", sfxId, stopped);
+           "sd_call.c:663-678; the ports freed, smf_snd.c:1317)\n",
+           sfxId, stopped);
 }
 
 /* Sd_LastSfxStop (sd_call.c:653-656) = SdUtKeyOffV(23) — the radio
@@ -2023,7 +2515,8 @@ void sh1_audio_sfx_stop_last(void) {
 /* Sd_AllSfxWithRRStop (sd_call.c:690-698): every SPU voice keyed off —
  * the port's pool twin over every playing voice EXCEPT the serial-XA
  * dialogue lines (the engine's XA rides the CD serial input, not an SPU
- * voice — the distinction is exact). */
+ * voice — the distinction is exact). Every smf_port frees too (the
+ * all-off form, smf_snd.c:1187-1199's own every-voice walk). */
 void sh1_audio_sfx_stop_all(void) {
     int stopped = 0;
     for (int i = 0; i < g_voiceCount; i++) {
@@ -2038,8 +2531,10 @@ void sh1_audio_sfx_stop_all(void) {
         }
         stopped++;
     }
+    for (int vc = 0; vc < SH1_SPU_VOICE_COUNT; vc++)
+        spu24_owner_clear(vc);        /* every port: stat_16 = 0 */
     printf("[sfx] stop-all: %d voice(s) released (Sd_AllSfxWithRRStop, "
-           "sd_call.c:690-698)\n", stopped);
+           "sd_call.c:690-698; all 24 ports freed)\n", stopped);
 }
 
 /* the W134-A9 self-test harness (the FOGPOC_ADSRDUMP/MAPEVENT preced-
@@ -2085,6 +2580,11 @@ int sh1_audio_parse(const JValue *json) {
         snprintf(g_vabName, sizeof(g_vabName), "%s", vn);
         g_reverbDepth = jint(src, "reverbDepth", -1);
     }
+    /* W136-T3: the reverb data-only laws — the once-per-process boot
+     * state (SD_InitStruct, sd_call.c:322-345) + this room's depth
+     * (the ambient task's g_Sd_ReverbDepths row, sd_call.c:1314-1321) */
+    spu_reverb_boot_dump();
+    spu_reverb_room_depth(g_reverbDepth);
     /* W118: the room's SFX BANK — the GLB's own embedded vabBytes (the
      * GLB-alone law; the whole .VAB the engine loads for this overlay,
      * validated + retained for the SFX path) with the staged disk file
@@ -2125,6 +2625,7 @@ void sh1_audio_free(void) {
         g_voices[i].pcm = NULL;
     }
     g_voiceCount = 0;
+    g_dlgStreamLeft = -1.0;
     g_bedCount = 0;
     g_active = 0;
     g_vabName[0] = 0;
@@ -2136,6 +2637,10 @@ void sh1_audio_free(void) {
      * (the BASE.VAB slot-0 bank PERSISTS — the engine's own boot law,
      * game_main.c:36-41: the slot is loaded once and never reloaded) */
     sfx_bind_reset();
+    /* W136-T3: the 24-voice table dies with the pool (a fresh room = a
+     * fresh SPU voice state; the reverb BOOT state persists — the
+     * engine's own once-per-process SD_InitStruct law, sd_call.c:322) */
+    spu24_reset();
     memset(g_csSup, 0, sizeof(g_csSup));
     sh1_bgm_free();     /* W99-G: the BGM block frees with the bed */
 }
@@ -2163,6 +2668,34 @@ void sh1_audio_bed_start(int weatherRain) {
              * level 0 (Voice::KeyOn, spu.cpp:972-988; the game's key-on
              * writes the tone's own pair first — smf_io.c:1064-1073)   */
             sh1_adsr_key_on(&v->adsr);
+            /* W136-T3: the bed row is an ambient Sd_SfxPlay key-on on
+             * hardware — the boot key-on claims an SPU voice through the
+             * SAME SdVoKeyOn allocation (first hardware-off, else the
+             * first driver-free; the ambient bed rows are the type-2 SFX
+             * family). The port binds the row's pool voices to the
+             * 24-voice table so later SFX fires see the true occupancy;
+             * a bed voice with no slot free (24 busy) stays on the pool
+             * — the port's documented player-side form (the engine's own
+             * boot key-on would be dropped, smf_snd.c:1287-1290). */
+            {
+                int vc = 0;
+                while (spu24_busy(vc)) {          /* pass 1 (smf_snd.c:1259-68) */
+                    if (++vc > SH1_SPU_VOICE_COUNT - 1) { vc = -1; break; }
+                }
+                if (vc == -1) {
+                    vc = 0;
+                    while (g_spu24[vc].owner != 0) {  /* pass 2 (:1271-85) */
+                        if (++vc > SH1_SPU_VOICE_COUNT - 1) { vc = -1; break; }
+                    }
+                }
+                if (vc != -1)
+                    spu24_bind(vc, r->voiceIdx[k], r->sfxId);
+                else
+                    printf("[sfx] bed row %s: voice %d claims no SPU voice "
+                           "(all 24 busy — the engine's boot key-on would "
+                           "drop it, smf_snd.c:1287-1290)\n",
+                           r->sfx, k);
+            }
             started++;
         }
     }
@@ -2203,6 +2736,11 @@ void sh1_audio_bed_stop(void) {
             v->playing = 0;
             v->counter = 0;
         }
+        /* W136-T3: the ambient bed's stop is SdVoKeyOff — stat_16 = 0
+         * (smf_snd.c:1317) while the release tail keeps sounding. */
+        for (int vc = 0; vc < SH1_SPU_VOICE_COUNT; vc++)
+            if (g_spu24[vc].poolIdx == i)
+                spu24_owner_clear(vc);
     }
     g_active = releasing > 0;
 }
@@ -2377,6 +2915,8 @@ typedef struct {
     int    frames;
     int    rate;           /* the WAV rate (44100 = the zigzag form) */
     char   speaker[24];    /* the voice table's speaker (diagnostics) */
+    int   audioLength;   /* W137: gSDXATable[].audioLength, VBlanks (the
+                          * voice row's engineTicks); 0 = not carried */
 } Sh1AudioXaVoice;
 
 static Sh1AudioXaVoice g_xa[SH1_AUDIO_MAX_XA];
@@ -2617,6 +3157,7 @@ int sh1_audio_xa_register_raw(int sfxId, const char *xaB64) {
     x->pcm = pcm;
     x->frames = frames;
     x->rate = 44100;              /* the zigzag output-stage form */
+    x->audioLength = 0;
     x->speaker[0] = 0;
     return 1;
 }
@@ -2651,8 +3192,15 @@ int sh1_audio_xa_register(int sfxId, const char *wavB64) {
     x->pcm = pcm;
     x->frames = frames;
     x->rate = rate;
+    x->audioLength = 0;
     x->speaker[0] = 0;
     return 1;
+}
+
+/* W137: the line's own gSDXATable[].audioLength, off the same voice row */
+void sh1_audio_xa_set_length(int sfxId, int audioLength) {
+    for (int i = 0; i < g_xaCount; i++)
+        if (g_xa[i].sfxId == sfxId) g_xa[i].audioLength = audioLength;
 }
 
 /* the registry census (the caller's diagnostics + the test surface) */
@@ -2736,8 +3284,12 @@ static void sfx_room_events_eager(const JValue *aud) {
  * the raw small tasks 16/17 (case 0 -> SD_BranchCTRL: 16 = AllSfxStop
  * + LastSfxStop, 17 = AllSfxWithRRStop + LastSfxStop, sd_call.c:194-
  * 229 — the port's stop_all IS the RR form, so both route to it, each
- * with the engine's own LastSfxStop tail).  The load/control/BGM
- * families are outside the SFX dispatch (the BGM lives in sh1_bgm.c). */
+ * with the engine's own LastSfxStop tail).  The load/control families
+ * are outside the SFX dispatch; the BGM family's fade-to-silence task
+ * 23 (SD_BranchCTRL case 23, sd_call.c:239-241) routes to sh1_bgm.c's
+ * own law (W135-A7); tasks 18/22 (the Sd_BgmStopTaskAdd pool form and
+ * the bgmFadeSpeed=1 slow fade) carry no corpus rows and stay
+ * unimplemented (the worklog's map-completeness note). */
 int  sh1_audio_dialogue_xa_fire(int sfxId);   /* defined below (W122) */
 void sh1_audio_dialogue_xa_stop(void);         /* defined below (W122) */
 void sh1_audio_sd_call(int task) {
@@ -2754,6 +3306,13 @@ void sh1_audio_sd_call(int task) {
     else if (task == 16 || task == 17) {
         sh1_audio_sfx_stop_all();
         sh1_audio_sfx_stop_last();
+    } else if (task == 23) {
+        /* W135-A7: SD_BranchCTRL case 23 (sd_call.c:239-241) — the
+         * bgmFadeSpeed = 2 fade-to-silence (the CAFE default-clause
+         * row, map0_s01_events.c:459). The BGM law lives in sh1_bgm.c
+         * (the family's own home): the 1.5/s master ramp to the hard
+         * stop, sd_call.c:1739-1763 + :760-766. */
+        sh1_bgm_fade_to_silence();
     }
 }
 
@@ -2812,6 +3371,24 @@ static void sfx_dispatch_selftest(void) {
             if (id <= 0) continue;
             sh1_audio_sd_call((int)id);
         }
+    }
+    /* W136-T3: the pan law's listener basis — FOGPOC_SFXVIEW="rx,ry,rz"
+     * stages the view matrix's FIRST COLUMN (the camera right axis,
+     * Vc_StereoBalanceGet's own input, vc_util.c:384-385) for the
+     * positional fires below; the default (absent) is the mono form. */
+    const char *vw = getenv("FOGPOC_SFXVIEW");
+    if (vw && vw[0]) {
+        char vbuf[128];
+        snprintf(vbuf, sizeof(vbuf), "%s", vw);
+        double rx = 0, ry = 0, rz = 0;
+        char *p = strtok(vbuf, ",");
+        if (p) { rx = atof(p); p = strtok(NULL, ","); }
+        if (p) { ry = atof(p); p = strtok(NULL, ","); }
+        if (p) { rz = atof(p); }
+        sh1_audio_sfx_listener_view(rx, ry, rz);
+        printf("[sfx] listener view column staged (%.1f, %.1f, %.1f) — "
+               "the pan law armed (Vc_StereoBalanceGet, vc_util.c:361-388)"
+               "\n", rx, ry, rz);
     }
     /* the positional form's own proof arm (Sfx_WithFlagsPlay — the 2^-x
      * distance attenuation, sfx.c:151-204): FOGPOC_SFXAT="id,x,y,z"
@@ -2875,11 +3452,16 @@ static void cs_xa_corpus_register(const char *path) {
     const JValue *chInfo = jget(jget(sceneDef, "extras"), "chara");
     const JValue *voices = jarr(chInfo, "voices");
     int n = jcount(voices);
+    /* W143 (the owner's log prune): ONE aggregate line per chara GLB —
+     * the per-row form was the corpus-scan half of the 617-line boot
+     * spam.  Per-row detail rides --verbose (FOGPOC_VERBOSE); failed
+     * registrations stay loud. */
+    int reg = 0, rawXa = 0, wav44 = 0, failed = 0, dataOnly = 0;
     for (int i = 0; i < n; i++) {
         const JValue *v = jat(voices, i);
         if (!v || v->type != JV_OBJ) continue;
         const JValue *p = jget(v, "payload");
-        if (!p || p->type != JV_OBJ) continue;    /* the data-only line */
+        if (!p || p->type != JV_OBJ) { dataOnly++; continue; }  /* the data-only line */
         const char *b64 = jstr(p, "wav44", NULL);
         if (!b64) b64 = jstr(p, "wav", NULL);
         /* W124-B4: the raw-xa-only form — the b4-corpus rows carry the
@@ -2889,7 +3471,7 @@ static void cs_xa_corpus_register(const char *path) {
         const char *xab64 = NULL;
         if (!b64 || !b64[0]) {
             xab64 = jstr(p, "xaBytes", NULL);
-            if (!xab64 || !xab64[0]) continue;
+            if (!xab64 || !xab64[0]) { dataOnly++; continue; }
         }
         int sfxId = jint(v, "sfxId", 0);
         if (sfxId <= 0) continue;
@@ -2900,14 +3482,28 @@ static void cs_xa_corpus_register(const char *path) {
         else
             ok = sh1_audio_xa_register(sfxId, b64);
         sh1_perf_exit();
-        if (ok)
-            printf("[audio] chara voiceline registered from %s: sfxId %d "
-                   "(%s, %s, %.1f s) [the corpus scan — the driver stages "
-                   "the speaker hard-coded; the DMS roster does not carry "
-                   "it]%s\n", path, sfxId, jstr(v, "sfxEnum", "?"),
-                   jstr(v, "speaker", "?"), jnum(v, "durationSec", 0.0),
-                   xab64 ? " [the raw-xa form]" : "");
+        if (ok) {
+            sh1_audio_xa_set_length(sfxId, jint(v, "engineTicks", 0));
+            reg++;
+            if (xab64) rawXa++; else wav44++;
+            if (sh1_log_verbose())
+                printf("[audio] chara voiceline registered from %s: sfxId %d "
+                       "(%s, %s, %.1f s) [the corpus scan]%s\n", path, sfxId,
+                       jstr(v, "sfxEnum", "?"), jstr(v, "speaker", "?"),
+                       jnum(v, "durationSec", 0.0),
+                       xab64 ? " [the raw-xa form]" : "");
+        } else {
+            failed++;
+            printf("[audio] voiceline REGISTER FAILED from %s: sfxId %d "
+                   "(%s, %s)\n", path, sfxId,
+                   jstr(v, "sfxEnum", "?"), jstr(v, "speaker", "?"));
+        }
     }
+    if (n > 0)
+        printf("[audio] chara voices (corpus scan): %s — %d/%d rows "
+               "(%d raw-xa, %d wav44, %d data-only)%s\n",
+               path, reg, n, rawXa, wav44, dataOnly,
+               failed ? " — FAILED REGISTRATIONS ABOVE" : "");
     glb_close(&g);
 }
 
@@ -3236,12 +3832,10 @@ static void mapevent_boot_arm(const JValue *json) {
         if (s->worldObject) {
             /* the world-object law: no mapEvents row exists — the honest
              * refusal (the ripper-side gap REPORTED, never invented data) */
-            printf("[audio] map-event machine %s: the WORLD-OBJECT law — "
-                   "the room GLB's mapData carries no world-object table "
-                   "(the ripper-side gap); the firing condition needs the "
-                   "runtime world-cell/player-position law.  Payload "
-                   "registered (the corpus scan); the fire needs the "
-                   "world-object port. [%s]\n", s->machine, s->cite);
+            printf("[audio] map-event machine %s: WORLD-OBJECT law — no world-object table in the room GLB's mapData; payload registered, the fire needs the world-object port [%s]\n", s->machine, s->cite);
+            if (sh1_log_verbose())
+            printf("  (the firing condition needs the runtime world-cell/"
+                       "player-position law — the ripper-side gap)\n");
             return;
         }
         const JValue *mapData = sh1_mapdata_node(json);
@@ -3687,6 +4281,14 @@ int sh1_audio_dialogue_xa_fire(int sfxId) {
     v->playing = 1;                             /* (spu.cpp:975)         */
     sh1_adsr_key_on(&v->adsr);                  /* Attack from 0 (:986) */
     g_active = 1;
+    {
+        int len = 0;
+        for (int i = 0; i < g_xaCount; i++)
+            if (g_xa[i].sfxId == sfxId) len = g_xa[i].audioLength;
+        if (len <= 0)     /* a voice row without the field: the payload */
+            len = (int)(60.0 * (double)v->frames / (double)v->rate + 0.5);
+        g_dlgStreamLeft = (double)(len + 32);
+    }
     printf("[audio] dialogue XA fires: sfxId %d (%.2f s line, gain %.3f)\n",
            sfxId, (double)v->frames / (double)v->rate, (double)v->gain);
     return vi;
@@ -3695,6 +4297,7 @@ int sh1_audio_dialogue_xa_fire(int sfxId) {
 /* the page-advance STOP — SD_Call(19) (map_msg.c:236/:178): the XA stop
  * task releases the CURRENT dialogue line before the next fires        */
 void sh1_audio_dialogue_xa_stop(void) {
+    g_dlgStreamLeft = -1.0;
     for (int i = 0; i < g_dlgBindCount; i++) {
         int vi = g_dlgBind[i].voiceIdx;
         if (vi < 0 || vi >= g_voiceCount) continue;
@@ -3714,17 +4317,17 @@ void sh1_audio_dialogue_xa_stop(void) {
  * `if (Sd_AudioStreamingCheck() != AudioStreamingState_None) break;`).
  * The engine's states: None (idle) / XaLoadPending / XaPlaying; the PoC
  * fires lines synchronously (no CD latency), so "a dialogue line is
- * streaming" == any bound voice still playing — the mixer's serial-XA
- * stream-end clears v->playing (sh1_audio.c's `the serial stream's own
- * end`), so the query tracks the line's real playback length. */
+ * streaming" == the stream clock still runs. W137: the clock, not the
+ * voice — v->playing is cleared by the mixer, which does not run while
+ * muted, without an audio device, or in a --shot render, and every hold on
+ * the stream's end then never released. */
 int sh1_audio_dialogue_xa_active(void) {
-    if (g_disabled) return 0;
-    for (int i = 0; i < g_dlgBindCount; i++) {
-        int vi = g_dlgBind[i].voiceIdx;
-        if (vi < 0 || vi >= g_voiceCount) continue;
-        if (g_voices[vi].playing) return 1;
-    }
-    return 0;
+    return !g_disabled && g_dlgStreamLeft >= 0.0;
+}
+
+/* one game tick of the stream clock (the walk's own dt) */
+void sh1_audio_dialogue_xa_clock(double dt) {
+    if (g_dlgStreamLeft >= 0.0) g_dlgStreamLeft -= dt * 60.0;
 }
 
 void sh1_audio_cutscene_tick(double t) {

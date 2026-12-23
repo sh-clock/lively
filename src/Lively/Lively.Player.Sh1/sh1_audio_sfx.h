@@ -55,13 +55,27 @@ int sh1_audio_sfx_play(int sfxId, int sdVol, int balance);
 /* The positional form (Sfx_WithFlagsPlay, sfx.c:151-204): the 2^-x dual
  * distance attenuation — camera-to-player beyond 2.5 units (÷10) ×
  * source-to-player beyond 6 units (÷4), sfx.c:98-149 — then the
- * ~adjVol u8 complement into Sd_SfxPlay's subtraction arg (sfx.c:202).
+ * ~adjVol u8 complement into Sd_SfxPlay's subtraction arg (sfx.c:202),
+ * and the W136-T3 PAN law: Vc_StereoBalanceGet's balance (vc_util.c:
+ * 361-388 — the normalize + the view-matrix first-column dot +
+ * CLAMP(-127,127), Math_MultiplyMatrix math.h:137-140) feeds
+ * Sd_SfxPlay's balance arg (sfx.c:168 -> :202).
  *   volQ8  the source volume in the engine's loudness domain
  *          (255 = 1.0; the SFX layer's own volume)
  *   x,y,z  the source position (the PoC's listener is the camera, so
  *          the engine's camera-to-player term collapses to its own
  *          >= Q12(1.0) clamp — the source term carries the law) */
 int sh1_audio_sfx_play_at(int sfxId, int volQ8, double x, double y, double z);
+
+/* W136-T3: the pan law's listener basis — the view matrix's FIRST
+ * COLUMN (the camera right axis; Vc_StereoBalanceGet's own input,
+ * vc_util.c:384-385). The audio module's fire sites carry the
+ * camera-relative offset, so the pan needs only this column; staging
+ * it arms the pan law (an un-staged basis keeps the mono default —
+ * the engine's own form at vc_util.c:371-374). This is the future
+ * wiring point for the vcam/render side (the game's vwGetViewCoord
+ * twin). */
+void sh1_audio_sfx_listener_view(double colX, double colY, double colZ);
 
 /* ---- THE STOP FAMILY ------------------------------------------------ */
 /* Sd_SfxStopStep (sd_call.c:663-678 -> SdVoKeyOff): releases the voices

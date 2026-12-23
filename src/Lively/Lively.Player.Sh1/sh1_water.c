@@ -2292,7 +2292,7 @@ static int sh_acidsmoke_emit(PostEnt *post, int nPost, int nPostCap, int *seq,
  *   field_2C * 4 / SZ` + `field_14C = ((((cameraRotation.vx +
  *   Q12_ANGLE(90.0f)) >> 9) + 7) * field_2C) / SZ` (:109-110 — the pitch
  *   is vwGetViewAngle's vx, Vw_SetLookAtMatrix's `rot.vx = ratan2(-deltaY,
- *   Math_Vector2MagCalc(deltaX, deltaZ))` vw_main.c:46-47), the 32x32
+ *   Math_Vector2MagCalc(deltaX, deltaZ))` vw_main.c:53-55), the 32x32
  *   droplet cell (0,0) of the BLD page, the brightness `MIN(func_80055D78
  *   (...) * 0x31 >> 5, 0xC4)` (:122-123), the OT bucket `(SZ - 8) >> 3`
  *   (:126);
