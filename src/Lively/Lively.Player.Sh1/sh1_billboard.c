@@ -3,7 +3,7 @@
 /* ==================================================================== */
 /* The MASK (leaf billboard) items are NOT lit by the MESH per-vertex
  * flashlight path (func_80057658 with its light<8->BLACK cliff). The
- * engine routes them through Gfx_BillboardDraw (billboard_draw.c:81-243):
+ * engine routes them through Gfx_BillboardDraw (billboard.c:88-345):
  * a per-CLUSTER NormalColor3/NormalColor computation (GTE NCT/NCS,
  * 0x4AD80420/0x4AC8041E — sf=1, lm=1) over the FOUR FIXED view-space
  * leaf normals D_800AE500, using a light matrix built per frame from
@@ -17,7 +17,7 @@
  * its view space (x-right, y-DOWN, z-into-screen) because
  * Vw_CoordHierarchyMatrixCompute(g_ViewCoord) returns the camera's
  * local->world matrix and gte_SetRotMatrix_custom loads its TRANSPOSE
- * (verified register-by-register in include/gpu.h:348-374) = world->view.
+ * (verified register-by-register in include/gpu.h:372-398) = world->view.
  * The PoC computes the glTF camera-local vectors with the float view
  * matrix (quantized to Q12 s16 like the GTE MACs), then reflects
  * (x,-y,-z) into the engine view frame — orthogonal, dot-preserving.
@@ -55,8 +55,9 @@ static int sh_vec3_mag(int x, int y, int z) {
 /* GTE NCS (single) — command 0x1E, sf=1 (shift 12), lm=1:
  *   IR_i = clamp((LLM_row_i . N) >> 12, 0, 0x7FFF)
  *   MAC_i = ((BK_i << 12) + LCM_row_i . IR) >> 12   (IR clamp again)
- *   RGB_i = clamp(MAC_i >> 4, 0, 255)  [DuckStation gte.cpp:963-973,
- *   MulMatVec + TruncateAndSetMACAndIR + PushRGBFromMAC/TruncateRGB]   */
+ *   RGB_i = clamp(MAC_i >> 4, 0, 255)  [DuckStation gte.cpp:862-872 (NCS):
+ *   MulMatVec :462-490 + TruncateAndSetMACAndIR :128-142 +
+ *   PushRGBFromMAC :401-412 + TruncateRGB :144-160]                  */
 static void sh_gte_ncs(const int16_t llm[3][3], const int32_t bk[3],
                        const int16_t lcm[3][3], int16_t nx, int16_t ny,
                        int16_t nz, uint8_t out[3]) {
@@ -84,8 +85,8 @@ static void sh_gte_ncs(const int16_t llm[3][3], const int32_t bk[3],
 }
 
 /* v17 — the per-cluster billboard light/color computation.
- * VERBATIM: billboard_draw.c Gfx_BillboardDraw (the else branch, lines
- * 164-243) + bodyprog_80056D8C.c func_8005A478 (enum-1 light source +
+ * VERBATIM: billboard.c Gfx_BillboardDraw (the else branch, lines
+ * 170-250) + bodyprog_80056D8C.c func_8005A478 (enum-1 light source +
  * BK) / func_8005A838 (enum-2) + the magnitude rescale (lines 191-239).
  * Inputs:
  *   env      — the live ShEnv (field_0/field_3/field_20/field_24,
@@ -109,7 +110,7 @@ static void sh_billboard_colors(const ShEnv *env, const int anchorQ8[3],
     }
 
     /* fogAlpha = Q12(1) - Q8_TO_Q12(min(func_80055A50(Q12 view depth),1))
-     * = 4096 - ramp(anchorQ8)<<4  (billboard_draw.c:131-138).
+     * = 4096 - ramp(anchorQ8)<<4  (billboard.c:137-144).
      * V44 (D-3) — FAMILY HEAD NOTE, the GTE-SZ float->Q8 sites: every one
      * of them TRUNCATES now (floorf, NO +0.5). The engine's SZ is
      * floor((T<<12 + Sum R*V) >> 12) off the s16-quantized view matrix
@@ -146,7 +147,7 @@ static void sh_billboard_colors(const ShEnv *env, const int anchorQ8[3],
     }
 
     if (env->field_0 == SHENUM_0) {
-        /* UnkGfxEnum_0 (billboard_draw.c:146-163): flat color
+        /* UnkGfxEnum_0 (billboard.c:152-170): flat color
          * colors[4] = Q12_MULT(worldTint_c, field_20), *fogAlpha if fog  */
         for (int c = 0; c < 3; c++) {
             int v = (int)(((int64_t)env->worldTintColor[c] * env->field_20) >> 12);
@@ -189,8 +190,19 @@ static void sh_billboard_colors(const ShEnv *env, const int anchorQ8[3],
              * engine-true result EXACTLY — the unsigned-multiply/subtract
              * idiom (the W62-B F1 R2_ANGNORM precedent). In-range anchors
              * (every ripped GLB: room-scale Q8 deltas) never wrap — the
-             * defined and raw forms agree bit-for-bit.                    */
-            lp[c] = (int)((unsigned)(L->pos[c] >> 4) - (unsigned)anchorQ8[c]);
+             * defined and raw forms agree bit-for-bit.
+             * W154: the wrap is only the FIRST engine step — func_80057658
+             * then feeds the delta to gte_LoadVector0_XYZ (gpu.h:399-409),
+             * and the GTE vector register is 16-BIT: x/y pass an explicit
+             * "sll 16; srl 16" (each truncated to its low 16 bits) and z's
+             * mtc2 stores into VZ0's int16 lane (swanstation gte_types.h:
+             * int16_t V0[3] — the register file itself). rtv0 therefore
+             * transforms the s16-TRUNCATED delta; the PoC fed the full
+             * s32 wrap. The mesh twin models this store (sh1_render.c's
+             * (int16_t) cast, func_80057658 :384-398); the billboard path
+             * now truncates identically. |delta| <= 32767 (128 m in Q8 —
+             * every ripped GLB) is unchanged bit-for-bit.                 */
+            lp[c] = (int)(int16_t)((unsigned)(L->pos[c] >> 4) - (unsigned)anchorQ8[c]);
         }
         for (int c = 0; c < 3; c++) {
             int64_t v28 = (int64_t)rq[c][0] * d[0] + (int64_t)rq[c][1] * d[1] +
@@ -242,7 +254,7 @@ static void sh_billboard_colors(const ShEnv *env, const int anchorQ8[3],
         int dp = (int)(((int64_t)(int32_t)unr * L->dqa) >> 12);
         if (dp < 0) dp = 0; else if (dp > 0x1000) dp = 0x1000;
 
-        /* the billboard L-value (func_8005A478:1710-1781) */
+        /* the billboard L-value (func_8005A478, bodyprog_80056D8C.c:1644-1772) */
         int var_s0 = (sxC * syC + syC * (dp >> 4)) >> 5;
         var_s0 -= 16;
         if (var_s0 < 0) var_s0 = 0;
@@ -296,7 +308,7 @@ static void sh_billboard_colors(const ShEnv *env, const int anchorQ8[3],
             lp[c] = (int)(((int64_t)lp[c] * temp_lo) >> 12);
         if (env->field_0 == SHENUM_1) {
             /* enum-1 only: BK = BK*temp_lo (gpf12 MAC=(IR*IR0)>>12 read
-             * back by ldmac_stir — a Q12_MULT, DuckStation gte.cpp:1227) */
+             * back by ldmac_stir — a Q12_MULT, DuckStation gte.cpp:1126-1143) */
             for (int c = 0; c < 3; c++)
                 bk[c] = (int)(((int64_t)bk[c] * temp_lo) >> 12);
         }
@@ -313,11 +325,12 @@ static void sh_billboard_colors(const ShEnv *env, const int anchorQ8[3],
     llm[2][0] = (int16_t)(lp[2] >> 4);            /* Q12_TO_Q8(lZ)  */
     llm[2][1] = (int16_t)(lp[1] >> 4);            /* Q12_TO_Q8(lY)  */
     llm[2][2] = (int16_t)((-lp[0]) >> 4);         /* Q12_TO_Q8(-lX): (-x)>>4, as row 1 above */
-    /* engine rows 1-2 from the SCALED row0 components (billboard_draw.c:
-     * 232-238): row1 = (-lZ>>4, lY>>4, lX>>4); row2 = (lZ>>4, lY>>4, -lX>>4) */
+    /* engine rows 1-2 from the SCALED row0 components (billboard.c:
+     * 239-245): row1 = (-lZ>>4, lY>>4, lX>>4); row2 = (lZ>>4, lY>>4, -lX>>4) */
 
     /* the color matrix (g_WorldEnvWork.colorMat): every entry of row i
-     * = the world tint Q12 (WorldEnv_WorldLightingParamSet:165-176) */
+     * = the world tint Q12 (WorldEnvRender_WorldLightingParamSet,
+     * bodyprog_80055028.c:173-194 — colorMat :179-190) */
     int16_t lcm[3][3];
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 3; j++)
@@ -340,7 +353,7 @@ static void sh_billboard_colors(const ShEnv *env, const int anchorQ8[3],
                 colors[3][0], colors[3][1], colors[3][2]);
 }
 
-/* ---- per-frame env update — Gfx_EffectsUpdate (rendering subset) ---- */
+/* ---- per-frame env update — WorldEnv_Update, world/effects.c:404 (rendering subset) ---- */
 
 static void sh_env_update_pose(ShEnv *env, v3 camPos, Quat camQ) {
     /* Gtx_FlashlightPositionUpdate camera-mount adaptation:
@@ -581,7 +594,7 @@ static void sh_env_tick(ShEnv *env, int dtQ12, v3 camPos, Quat camQ) {
      * twin's state.t.                                                    */
     if (g_userLightLine && dtQ12 > 0)
         g_userLightLineT += 1.0 / 30.0;
-    /* Gfx_EffectsUpdate — flashlight ramp + blend + fog params + light */
+    /* WorldEnv_Update (world/effects.c:404) — flashlight ramp + blend + fog params + light */
     if (env->isFlashlightOn)
         env->flashlightIntensity += (int)(((int64_t)dtQ12 * 16384) >> 12); /* dt*4.0 */
     else
@@ -589,11 +602,11 @@ static void sh_env_tick(ShEnv *env, int dtQ12, v3 camPos, Quat camQ) {
     env->flashlightIntensity = clampi(env->flashlightIntensity, 0, 4096);
 
     /* engine: auto-force-off when the pair is identical (the day street
-     * has no flashlight effect — bodyprog_effects_8005E0DC.c:650)       */
+     * has no flashlight effect — gfx/env_effects.c:672-674)             */
     if (env->isFlashlightUnavailable && env->isFlashlightOn)
         env->isFlashlightOn = 0;
 
-    /* v8 VERBATIM (Gfx_EffectsUpdate lines 405-410): field_E == 3 DYNAMIC
+    /* v8 VERBATIM (WorldEnv_Update, world/effects.c:429-435): field_E == 3 DYNAMIC
      * FOG — the fog wall rides at the light's VIEW-SPACE depth. The engine:
      *   Vw_CoordToViewSpaceMatrix(g_SysWork.lightBoneCoord, &viewMat);
      *   ApplyMatrixLV(&viewMat, &g_SysWork.lightPosition, &sp48);
@@ -629,7 +642,7 @@ static void sh_env_tick(ShEnv *env, int dtQ12, v3 camPos, Quat camQ) {
         }
     }
 
-    /* v8 VERBATIM (Gfx_EffectsUpdate lines 412-416, PrimitiveType_None path —
+    /* v8 VERBATIM (WorldEnv_Update, world/effects.c:437-441, PrimitiveType_None path —
      * the engine re-copies the TARGET slots into the live slots EVERY tick;
      * idempotent for static pairs, REQUIRED for the dynamic fog above to
      * propagate into the blend). The PoC previously copied only at pair-set
@@ -639,10 +652,11 @@ static void sh_env_tick(ShEnv *env, int dtQ12, v3 camPos, Quat camQ) {
 
     sh_env_blend(&env->cur, &env->env1C[0], &env->env1C[1], env->flashlightIntensity);
 
-    /* v8 VERBATIM (Gfx_EffectsUpdate lines 434-447): the flashEffect ONE-SHOT
+    /* v8 VERBATIM (WorldEnv_Update, world/effects.c:459-472): the flashEffect ONE-SHOT
      * (func_8003EDA8 — the lightning strike env reaction). On a DARK env the
      * CURRENT blended env is overwritten with preset 8 for exactly one tick
-     * (Gfx_FogParametersSet(current, &MAP_EFFECTS_INFOS[8])); on a flashlight
+     * (WorldEnv_StateFromPreset(currentInGameGfx, &WORLD_ENV_PRESETS[8]),
+     * world/effects.c:466); on a flashlight
      * env the spot intensity gets +Q12(0.3). The next tick's blend rebuilds
      * field_154 from the slots, so the flash lasts ONE frame — the authentic
      * lightning flicker. Triggered by the L key / --lightning (the engine's
@@ -769,19 +783,19 @@ static const uint8_t *sh_env_rain_base(const ShEnv *env) {
 /* ENGINE flashlight toggle gate — v10 FIX (the "permanently off" bug).
  * The player-facing toggle (the inventory On/Off command) is refused
  * EXACTLY when the two current presets are pointer-equal, i.e.
- * isFlashlightUnavailable — item_screens_2.c:1267:
+ * isFlashlightUnavailable — item_screens_2.c:1270-1271:
  *   if (!g_SysWork.field_2388.isFlashlightUnavailable ||
  *       g_SavegamePtr->items[idx].id != InvItemId_Flashlight)
  *       ... show the OnOff command ...
  * so the player can toggle iff !isFlashlightUnavailable (set by
- * Gfx_MapEnvStepUpdate, world_effects.c:316-326). The FlashlightAllowed
+ * the preset-pair set, world/effects.c:343-350). The FlashlightAllowed
  * env flag (game.h SpecialEnvEventFlags bit 1) gates BGM layers
  * (Map_RoomBgmInit_*), monster AI (stalker/nurse/romper/creeper/...),
- * and the lightning +0.3 spot (world_effects.c:443) — it NEVER gates the
+ * and the lightning +0.3 spot (world/effects.c:470) — it NEVER gates the
  * player toggle (verified across every FlashlightAllowed use site).
  * v5-v9 gated the F key on that flag instead: on flag-bearing IDENTICAL
  * pairs ({3,3} {9,9} {16,16} {18,18} ...) F was accepted and then silently
- * auto-off'd by the engine rule (bodyprog_effects_8005E0DC.c:650:
+ * auto-off'd by the engine rule (gfx/env_effects.c:672-674:
  * isFlashlightUnavailable && sysState==0 -> Game_TurnFlashlightOff) within
  * one 30 Hz tick — the flashlight could NEVER light: the reported
  * "permanently off". The gate is now the verbatim inventory rule, so F
@@ -809,8 +823,8 @@ static void sh_env_sync_live(ShEnv *env, double t, v3 camPos, Quat camQ,
      * updated_test_camdat.json: the light POSE advanced at frames
      * F3,F4,F6,F9,F10,F12,F15,F16,F18 — consecutive-frame double ticks the
      * engine NEVER produces). The engine's game loop is a fixed 2-VBlank
-     * wait (game_main.c:271-276, g_IntervalVBlanks = 2 in
-     * game_sys_states.c:93): game frame k happens at EXACTLY t = k/30 and
+     * wait (game_main.c:274-279, g_IntervalVBlanks = 2 in
+     * game_sys_states.c:90): game frame k happens at EXACTLY t = k/30 and
      * advances the clock by g_DeltaTime = Q12(1/30) = 136 — pure integer
      * tick counting with NO drift. The snow system already counts integer
      * ticks this way (snow_sync_live: `target = floor(t*30+1e-9)`); the env
@@ -842,16 +856,16 @@ static void sh_env_sync_live(ShEnv *env, double t, v3 camPos, Quat camQ,
     /* v18 FIX — THE MESH FLICKER ROOT CAUSE (the 30 Hz light-pose cadence):
      * The v15-v17 code called sh_env_update_pose here EVERY 60 fps frame
      * ("the engine updates the light every frame" — FALSE). The engine's
-     * game loop (game_main.c:271-276) waits g_IntervalVBlanks = 2 VBlanks
-     * (game_sys_states.c:93) -> the ENTIRE update+render pipeline —
-     * Gfx_EffectsUpdate -> Gfx_FlashlightPositionUpdate ->
+     * game loop (game_main.c:274-279) waits g_IntervalVBlanks = 2 VBlanks
+     * (game_sys_states.c:90) -> the ENTIRE update+render pipeline —
+     * WorldEnv_Update -> Gfx_FlashlightPositionUpdate ->
      * WorldEnv_LightTransform -> WorldGfx_Draw — runs at 30 Hz. The light
      * pose (position/direction/field_28/field_30) is env state that only
      * ever changes on those 30 Hz game frames. The pose is updated
      * ONLY inside sh_env_tick (which runs on every tick, using the
-     * tick-time camera exactly like Gfx_EffectsUpdate), plus once before
+     * tick-time camera exactly like WorldEnv_Update), plus once before
      * the first tick for the boot frame (the engine's first-frame
-     * Gfx_EffectsUpdate runs before any 30 Hz boundary elapses).        */
+     * WorldEnv_Update runs before any 30 Hz boundary elapses).          */
     if (env->ticksDone == 0)
         sh_env_update_pose(env, camPos, camQ);
 }

@@ -21,7 +21,10 @@ static int inf_bits(InflateState *s, int need) {
     val = (long)(s->bitbuf & (((uint32_t)1 << need) - 1u));
     s->bitbuf >>= need;
     s->bitcnt = got - need;
-    /* keep bitbuf small so the (1u<<need) masks above don't overflow: need<=13 */
+    /* keep bitbuf small so the (1u<<need) masks above don't overflow:
+     * need<=13 for the huffman/extra reads; the stored-block LEN/NLEN
+     * reads below use need=16 (the widest — still mask-safe: the fill
+     * shifts a byte by got<16 and bitbuf never exceeds 24 bits).     */
     return (int)val;
 }
 
@@ -228,16 +231,26 @@ static int inflate_dynamic(InflateState *s) {
             if (n == 0) { s->failed = 1; return 0; }
             int rep = inf_bits(s, 2); if (rep < 0) return 0;
             rep += 3;
+            /* W154: a repeat that would run PAST nlen+ndist is REJECTED,
+             * not truncated — puff.c's law ("if (index + symbol > nlen +
+             * ndist) return -6; too many lengths!") and zlib's inflate
+             * ("invalid bit length repeat" / "too many length or distance
+             * symbols"). The old bounded-fill loop silently TRUNCATED the
+             * overrun and accepted streams the reference decoders reject.
+             * The exact-fill boundary (==) stays legal. */
+            if (n + rep > nlit + ndist) { s->failed = 1; return 0; }
             short prev = lengths[n - 1];
-            while (rep-- && n < nlit + ndist) lengths[n++] = prev;
+            while (rep--) lengths[n++] = prev;
         } else if (sym == 17) {
             int rep = inf_bits(s, 3); if (rep < 0) return 0;
             rep += 3;
-            while (rep-- && n < nlit + ndist) lengths[n++] = 0;
+            if (n + rep > nlit + ndist) { s->failed = 1; return 0; }
+            while (rep--) lengths[n++] = 0;
         } else { /* 18 */
             int rep = inf_bits(s, 7); if (rep < 0) return 0;
             rep += 11;
-            while (rep-- && n < nlit + ndist) lengths[n++] = 0;
+            if (n + rep > nlit + ndist) { s->failed = 1; return 0; }
+            while (rep--) lengths[n++] = 0;
         }
     }
     if (lengths[256] == 0) { s->failed = 1; return 0; }
@@ -269,12 +282,30 @@ static uint8_t *inflate_zlib(const uint8_t *in, size_t inN, size_t *outN) {
         int type = inf_bits(&s, 2);
         if (type < 0) break;
         if (type == 0) {
-            /* stored block: realign to byte boundary */
-            s.bitbuf = 0; s.bitcnt = 0;
-            if (s.inPos + 4 > s.inN) { s.failed = 1; break; }
-            unsigned len = (unsigned)s.in[s.inPos] | ((unsigned)s.in[s.inPos + 1] << 8);
-            unsigned nlen = (unsigned)s.in[s.inPos + 2] | ((unsigned)s.in[s.inPos + 3] << 8);
-            s.inPos += 4;
+            /* stored block: go to the byte boundary — discard ONLY the
+             * partial byte (bitcnt & 7). W154: the W111 fast-peek refill
+             * can leave WHOLE bytes in bitbuf (bitcnt 8..15 — puff's
+             * walk-only decoder keeps bitcnt <= 7, so its plain zero-
+             * discard was safe; this port's peek broke that invariant),
+             * and the old wholesale zeroing DROPPED a whole byte already
+             * consumed from `in`, misreading LEN/NLEN one byte late on a
+             * LEGAL stream (a huffman block whose end-of-block code is
+             * short enough to leave >= 11 buffered bits, e.g. a dynamic
+             * block with a 1..5-bit EOB, followed by a stored block).
+             * The zlib law is BYTEBITS: hold >>= bits & 7 — whole bytes
+             * are never dropped. The LEN/NLEN reads below pull those
+             * buffered bytes through inf_bits(16) (RFC 1951 3.2.4: both
+             * are LSB-first 16-bit values == the little-endian byte
+             * order the old direct read used); after the two reads
+             * bitcnt == 0 exactly, so the stored copy reads in[inPos]
+             * at the true byte boundary.                                   */
+            int part = s.bitcnt & 7;
+            s.bitbuf >>= part; s.bitcnt -= part;
+            int len16  = inf_bits(&s, 16);
+            int nlen16 = inf_bits(&s, 16);
+            if (len16 < 0 || nlen16 < 0) break;   /* EOF: inf_bits set failed */
+            unsigned len  = (unsigned)len16;
+            unsigned nlen = (unsigned)nlen16;
             if (len != (~nlen & 0xFFFF)) { s.failed = 1; break; }
             if (s.inPos + len > s.inN) { s.failed = 1; break; }
             while (s.outPos + len > s.outN) { s.outN *= 2; s.out = (uint8_t *)realloc(s.out, s.outN); }
