@@ -100,7 +100,8 @@ jobs:
       # naming; the PoC keeps the newest 2) is downloaded at build time,
       # CRC-verified, composition-verified (493 room + 38 chara GLBs — the
       # W118 ILM-stem naming law), then FULL-SYNC staged: the wanted set
-      # (61 camdat rooms + the 10 chara speakers) is copied in and every
+      # (61 camdat rooms + the 13 chara speakers, the W155 voice-freshness
+      # set — the 10 + DARIA/KAU/ICU) is copied in and every
       # OTHER *.glb in the bundle dir is REMOVED — retired-name relics
       # can never linger, and MAR.glb (never staged by the old overwrite-
       # only feed) is staged by law. The feed then BUILDS 2.zip from the

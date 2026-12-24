@@ -5,6 +5,77 @@ WORKLOG lives in sh-clock/PoC (the wave records every carry below cites);
 this file records the twin-side view: what landed here, against which PoC
 HEAD, with which proofs.
 
+## SESSION W155 RECORD (2026-12-24) — THE VOICE-STACK FRESHNESS CARRY (the fresh chara corpus into the bundle staging; the data-only twin carry)
+
+THE MANDATE (TwinCarry_Agent_w155, task W155-11): audit W155-4b — "the
+deployed twins ship STALE chara GLBs / no voice_index sidecar — the
+app-side symptom persists while PoC HEAD's corpus is complete (the
+pre-W110 vintages lack payloads)". The missing-dialogue root on THIS
+twin: the bundle's staged chara vintages predate the payload laws, and
+the staging law (the W118 10-name ILM-stem set) never carried
+DARIA/KAU/ICU — three of the ten speakers the PoC's own corpus law
+(tools/chara_voice_table.json: counts {charas 10, lines 617}) demands.
+
+THE CARRY (data only — ZERO engine-code edits; the twin's 54 shared
+sh1_*.{c,h} TUs are untouched, their own mixed W142–W148 vintages
+preserved; the plain gcc -O2 build compiles clean, rc 0):
+
+* The FRESH complete-rip corpus (/home/z/my-project/voicelinecov_fresh —
+  the W149 voiceline-coverage harness's emission, 617/617 voice rows
+  payloaded) staged into `bundle/wallpapers/sh1-wallpaper/sh1/` (the
+  flat staging the twin's W115 law reads — the chara GLBs BESIDE the
+  booted room GLB): the 13 chara GLBs (the W118 10 refreshed + DARIA/KAU/
+  ICU NEW) + the 4 fresh room GLBs the bundle's camdat stages (APU0002,
+  ER00FE, ER02FC, ER03FD). All gitignored by the W120-E1b factory law —
+  the feed remains the only git-side source; the staged bytes are the
+  local build workspace's corpus.
+* `tools/sh1_factory_feed.py`: CHARA_STAGED 10 → 13 names (DARIA.glb,
+  KAU.glb, ICU.glb added — the wanted set the CI full-sync stages from
+  the newest glbc- corpus release, which carries all 38 charas; verified
+  against the newest release glbc-0edf83960e8b's central directory: the
+  12 non-HERO speaker members are byte-size-identical to the fresh
+  vintages, HERO +167,592 B).
+* `tools/sh1_audio_carry_test.py` (the W115 audio-carry gate): the staged
+  set 10 → 13 names and the census needle 488 → 617 — the W133 re-
+  baseline pattern (the expectation moves with the corpus; the PoC's own
+  table IS the law, its poc.yml factory gate asserts the speakers match
+  the table exactly, so the feed-staged census at CI is the table's 617).
+  Locally measured against the fresh staging: 617 rows / 617 payloaded /
+  0 measured-short / 0 unexplained across the 13 GLBs — PASS.
+* `.github/workflows/sh1-app.yml`: the feed comment's chara-count note.
+* `tools/sh1_layout_audit.py`: the repo-less FALLBACK chara pin 9 → 13
+  names (the repo-present path DERIVES the chara set from the staged
+  dir — the fallback is the degraded-mode vintage pin).
+
+NOT CARRIED (the branch-availability law): PR #759 (w155-lazyvoice — the
+voice_index.json sidecar emission + the lazy targeted corpus scan) is
+NOT merged at the PoC main (origin/main..origin/w155-lazyvoice carries
+its 2 commits; `git log origin/main --oneline -20 | grep -c w155` = 0) —
+the sidecar + the lazy-scan law can ride a later twin carry once the PoC
+merges it. The engine's corpus scan sweeps the flat bundle staging fine
+without it (the full sweep is the pre-W155 fallback law).
+
+THE PROOF (the PoC HEAD binary /home/z/my-project/repos/poc/fog_poc —
+md5 363d1f55… == the clean rebuild of the PoC main 8e38b1e8 sources —
+run FROM the twin's staged bundle dir, the flat layout):
+`--glb <abs>/ER04FD.glb --cutscene NURSE2 --audio-dump 115 s` boots
+rc=0 with the corpus-scan summaries registering **617 rows / 0
+data-only** (SIBYL 203, LISA 136, HERO 132, KAU 63, DARIA 39, ICU 22,
+TAR 16, BLISA 2, MAR 2, BAR 2 — every row payloaded), the DMS-roster
+auto-actors binding ./BLISA.glb + ./HERO.glb from the flat staging, and
+the dialogue XA firing sfxId 4662 (the 9.23 s Lisa line) — the
+missing-dialogue root closed on the bundle layout. ER04FD.glb (NURSE2's
+authored room) + FONT16.TIM were staged as verification-only artifacts
+and removed after the boot (neither is in the bundle's corpus: ER04FD
+is not a camdat room, the bundle's font law is the runtime's).
+
+REMAINS: the deployed 2.zip vintage rides the CI feed run (the newest
+glbc- corpus carries the fresh speaker vintages; the census needle
+re-baselines loudly if a factory vintage drifts a row — the W133
+pattern); the voice_index.json sidecar + the lazy scan ride PR #759's
+merge; the twin's engine TUs still sit at their pre-W152 mixed vintages
+(the next engine twin carry's debt, unchanged by this data carry).
+
 ## SESSION W133 RECORD (2026-12-20) — THE CI AUDIO-CARRY CORPUS RE-BASELINE (the PoC's W130-A2 measured-short law)
 
 THE MANDATE (Lively_Agent_w133_ci): CI run 50625196694 (sh1-app-ci on
