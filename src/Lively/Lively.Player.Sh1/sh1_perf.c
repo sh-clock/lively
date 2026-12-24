@@ -43,10 +43,10 @@ static struct {
 static int    g_perfOn = 0;            /* FOGPOC_STALLTAB — default OFF    */
 static double g_perfWall0 = 0.0;       /* the arm-time wall reference      */
 
-/* the nesting stack (inclusive zones: enter suspends the parent)          */
+/* the nesting stack (inclusive zones: the parent's clock keeps running)  */
 #define SH1_PERF_MAX_DEPTH 32
 static int    g_perfStack[SH1_PERF_MAX_DEPTH];
-static double g_perfT0[SH1_PERF_MAX_DEPTH];   /* CLOCK_MONOTONIC seconds   */
+static double g_perfT0[SH1_PERF_MAX_DEPTH];   /* CLOCK_MONOTONIC/QPC seconds */
 static int    g_perfDepth = 0;
 
 /* the frame histogram (log-ish buckets, cutscene-freeze scale)            */
@@ -119,7 +119,7 @@ void sh1_perf_report(void) {
     double wall = perf_now() - g_perfWall0;
     if (g_perfDepth != 0)   /* an enter/exit imbalance — instrumentation decay */
         printf("[perf] WARNING: zone stack unbalanced at exit (depth %d — "
-               "the table above mis-attributes the unbalanced zones)\n",
+               "the table below mis-attributes the unbalanced zones)\n",
                g_perfDepth);
     printf("\n[perf] ==== stall table (FOGPOC_STALLTAB) — zones are "
            "INCLUSIVE (child zones nest inside their parents) ====\n");
@@ -131,7 +131,8 @@ void sh1_perf_report(void) {
         printf("[perf] %-12s %10lld %12.1f %10.1f %7.1f%%\n",
                g_perfZone[z].name, g_perfZone[z].calls,
                g_perfZone[z].totalMs, g_perfZone[z].maxMs,
-               wall > 0.0 ? g_perfZone[z].totalMs / wall * 100.0 : 0.0);
+               wall > 0.0 ? g_perfZone[z].totalMs / (wall * 1000.0) * 100.0
+                          : 0.0);
     }
     printf("[perf] wall %.1f ms | frames %lld | avg %.2f ms | max %.1f ms "
            "@frame %lld\n",
@@ -145,7 +146,7 @@ void sh1_perf_report(void) {
             printf("[perf]   %10s %-6g ms : %lld\n", "<", kPerfBucketMs[0],
                    g_perfHist[0]);
         else if (b == SH1_PERF_NB)
-            printf("[perf]   %10s %-6g ms : %lld\n", ">", kPerfBucketMs[b - 1],
+            printf("[perf]   %10s %-6g ms : %lld\n", ">=", kPerfBucketMs[b - 1],
                    g_perfHist[b]);
         else
             printf("[perf]   %10g-%-6g ms : %lld\n", kPerfBucketMs[b - 1],

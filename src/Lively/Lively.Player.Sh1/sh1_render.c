@@ -1,6 +1,10 @@
 /* ==================================================================== */
 /* RENDER PIPELINE                                                       */
 /* ==================================================================== */
+/* W148: sh1_anm.c's timer_C6 fade surface (unity include order: this file
+ * precedes sh1_anm.c — the prototypes hoisted above the first use) */
+extern int  sh1_anm_timer_c6_active(void);
+extern int32_t sh1_anm_item_timer_c6(int vbase);
 typedef struct {
     const Scene *sc;
     const EngineFog *fog;
@@ -28,6 +32,14 @@ typedef struct {
                                  * verdict happens in the tick (the splat death,
                                  * the strand's own one-shot free) — the collect
                                  * has no c == 0-class verdict. */
+    Ufo *ufo;                    /* W149: NULL = no UFO family (the five
+                                 * Channeling-Stone overlays MAP1_S03/M4S05/
+                                 * M5S01/M6S01/M6S02). MUTABLE (the acid's own
+                                 * discipline): the fused draw's own head KILLS
+                                 * the particle (field_A = 0, ufo.c:65 — the
+                                 * one-shot) and latches the beam flag
+                                 * (field_B & 1, ufo.c:66) for the post-walk
+                                 * beam paint. */
 } Renderer;
 
 /* debug helper for the flake dump: is the flake center occluded? */
@@ -38,8 +50,8 @@ static int fd_depth_ge_z(float depth, const Frame *fb, int px, int py) {
 
 /* GTE integer screen-coordinate snap (the PSX wobble) — v7, DuckStation-
  * byte-accurate. The GTE RTPS/RTPT screen coordinate is
- *      Sx = UNR_result * IR1 + OFX      (DuckStation gte.cpp:779, RTPS)
- *      SX2 = PushSXY(s32(Sx >> 16))     (gte.cpp:786 — TRUNCATION: the
+ *      Sx = UNR_result * IR1 + OFX      (SwanStation gte.cpp:691, RTPS)
+ *      SX2 = PushSXY(s32(Sx >> 16))     (gte.cpp:698 — TRUNCATION: the
  *                                        arithmetic >> discards the 16-bit
  *                                        fractional part; there is NO
  *                                        +0x8000 rounding — a rounded snap
@@ -68,8 +80,9 @@ static int fd_depth_ge_z(float depth, const Frame *fb, int px, int py) {
  * draws ever carries a screen coordinate beyond that range — geometry
  * projecting past the screen edge is pinned to it (the PS1 near-edge
  * warp). The light-path emulations below already implement the clamp
- * (fog_poc.c:5323-5324, 5535-5536); this extends it to the whole
- * transform pipeline (transform_item2 + every particle projection). The
+ * (sh1_env.c:1071-1072, sh1_billboard.c:238-239); this extends it to
+ * the whole transform pipeline (transform_item2 + every particle
+ * projection). The
  * clamp runs in ENGINE-pixel space (after the floor, before the rescale)
  * so it is resolution-independent, exactly like the GTE. (Written with
  * float intermediates: the sketch's (int)floorf() cast is undefined for
@@ -344,8 +357,8 @@ static void gte_rtps_vertex(int32_t *sx2Out, int32_t *sy2Out, int32_t *sz3Out,
  *           draw.c:35, vc_main.c:314) — ENGINE pixels, the console's own
  *           320x224 raster. THE --res DECISION (W80-c): the engine does NOT
  *           scale H with the framebuffer — enginePixScale = fb_w/320 +
- *           enginePixScaleY = fb_h/224 (sh1_main.c:3319/3338, the shot
- *           client; :3339/:3358 the realtime window twin) map the GTE's
+ *           enginePixScaleY = fb_h/224 (sh1_main.c:7127/:7146, the one
+ *           setter pair) map the GTE's
  *           OWN 320x224 SXY lattice onto the --res framebuffer AFTER the
  *           transform, so H stays on that lattice regardless of --res
  *           (H = 224 * enginePixScale would double-count the scale and
@@ -383,7 +396,7 @@ static void gte_build_view(ShGteView *G, const mat4 *view, const v3 *camPos,
 
 /* W80-a3: ONE RTPS of a WORLD point — the particle/splash/water-corner/
  * TV-screen path, the SAME gte_rtps_vertex pipeline the mesh walk feeds.
- * THE ENGINE FORM: Particle_SnowDraw (particle.c:2024-2032: pos =
+ * THE ENGINE FORM: Particle_SnowDraw (particle.c:2562-2588: pos =
  * Q12_TO_Q8(p); gte_ldv0; gte_rtps; gte_stsxy; gte_stszotz) with the view
  * matrix gte_SetRotMatrix/gte_SetTransMatrix(&viewMat) built by
  * Vw_CoordToWorldAndViewMatrices from the camera-following weather-box
@@ -531,7 +544,7 @@ static void gte_cmp_report(void) {
  *    term) — exactly how preset 7's 0.44 ambient reaches the screen
  *  w77: geomScreenH = the projection's focal length in ENGINE pixels — the
  *  GTE H (ReadGeomScreen(); SCREEN_GEOM_DIST = gsScreenHeight = 224 at the
- *  game fov 53.1301, decomp screen/data.h:47) — consumed by the billboard
+ *  game fov 53.1301, decomp screen/data.h:49) — consumed by the billboard
  *  sprite rebuild below (Gfx_BillboardDraw's 1/OTZ half-sizes). The caller
  *  derives it from the SAME perspective matrix every vertex projects
  *  through (render_frame), so a --cam fov override scales the leaves with
@@ -587,10 +600,21 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
     int n = it->vcount;
     double dsum = 0;
     const ShEnv *env = R->env;
+    /* W148: THE timer_C6 FADE — the item's owning ANM instance's
+     * SubCharacter fade factor (chara.h:160), set per tick by the
+     * ending drivers' ramp rows. WorldGfx_CharaDraw's `timer` law
+     * (draw.c:1250-1292): CLAMP(0, 1); while timer != 0 the chara's
+     * draw lighting dims to (1 - timer) * the tint input (the world
+     * tint restores after the draw) — LAST5 fn1 case 6's NPC4
+     * 0.25/s ramp to 1.0 = THE GOD'S BIRTH FADE-TO-BLACK
+     * (map7_s03_3.c:7147-7150). Non-chara items pay one branch. */
+    const int32_t c6fade = sh1_anm_timer_c6_active()
+                           ? sh1_anm_item_timer_c6(it->vbase) : 0;
     /* v7 FIX (engine-exact): Gfx_MeshDraw dispatches the light pipeline on
-     * g_WorldEnvWork.field_0 ALONE (bodyprog_80056D8C.c:677/692 — the enum-0
-     * DPCS pre-pass and the enum-1/2 light paths have NO renderer-fog-flag
-     * gate). v4-v6 additionally gated this on the renderer's debug fog
+     * g_WorldEnvWork.field_0 ALONE (bodyprog_80056D8C.c:681/696/1001/1185/
+     * 1324 — the enum-0 DPCS pre-pass and the enum-1/2 light paths have NO
+     * renderer-fog-flag gate; :692 is SetBackColor(0,0,0) — the FC=black
+     * law). v4-v6 additionally gated this on the renderer's debug fog
      * flag, which diverged from the engine (--nofog / camdat fogon=false
      * suppressed the flashlight). The debug flag now only affects the fog
      * ramp/veil/clear (fogOn below), never the light mode. */
@@ -799,7 +823,7 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
          * experiment in the W80-a banner: every baked item's tin wraps and
          * the frame degenerates to far=23623/23709). The
          * PoC's own far cull (the SAME field_1C expression
-         * render_frame uses, sh1_water.c:2046-2049) drops every quad
+         * render_frame uses, sh1_water.c:2747-2749) drops every quad
          * whose max-vertex SZ exceeds it, so the item is invisible in the
          * float path too — the pre-cull just marks the whole item far
          * BEFORE the wrap poisons sz3, reproducing the console's own
@@ -1254,21 +1278,34 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
                 o->vcol[1] = R->fog->tintEff[1];
                 o->vcol[2] = R->fog->tintEff[2];
             }
+            /* W148: the timer_C6 DIM — the (1 - timer) product applied to
+             * the item's own lighting output (draw.c:1271-1279's param form
+             * (1 - timer) * worldTintColor << 5 — the same product the
+             * port's vcol inputs carry; the fog veil stays the world's) */
+            if (c6fade != 0) {
+                int32_t c6 = c6fade > 4096 ? 4096
+                           : (c6fade < 0 ? 0 : c6fade);
+                int32_t f = 4096 - c6;
+                o->vcol[0] = (o->vcol[0] * f) >> 12;
+                o->vcol[1] = (o->vcol[1] * f) >> 12;
+                o->vcol[2] = (o->vcol[2] * f) >> 12;
+            }
             /* The additive fog veil (fogColor * f) — v11 FIX (THE broken
              * normal fog). Gfx_MeshDraw (bodyprog_80056D8C.c:1005-1189,
              * enum-0 + isFogEnabled) emits the veil for EVERY textured
              * prim, STP or not:
-             *   NON-STP prims (lines 1175-1183): setSemiTrans(poly3, 1) —
+             *   NON-STP prims (lines 1171-1179): setSemiTrans(poly3, 1) —
              *     the TEXTURED GT4 itself is semi-transparent; addPrim order
              *     poly3-then-poly2 with OT head insertion (LIFO draw) draws
              *     the OPAQUE fog G4 (poly2, color = fogColor*f via dpcs
              *     DP=T) as the BASE layer and composites the textured quad
              *     on top (tpage ABR=1 additive):
              *       final = fogColor*f + (texel * tintEff*T) >> 7
-             *   STP prims (lines 1157-1174): opaque textured GT4 + the
-             *     semi-trans fog G4 (setSemiTrans(poly2,1)) ON TOP — the
-             *     SAME composite formula. The enum!=0 light paths
-             *     (lines 694-883) use the identical dual-quad structure.
+             *   STP prims (lines 1153-1169, the bits1-flag branch):
+             *     opaque textured GT4 + the semi-trans fog G4
+             *     (setSemiTrans(poly2,1)) ON TOP — the SAME composite
+             *     formula. The enum!=0 light paths (lines 694-883) use
+             *     the identical dual-quad structure.
              * v5-v10 gated the veil on isStpPrim with a comment claiming
              * "OPAQUE prims get it BELOW the textured quad — invisible" —
              * a MISREADING: the decomp's setSemiTrans(poly3, 1) makes the
@@ -1445,7 +1482,7 @@ typedef struct {
  *    IsDitheringEnabled: shading_enable || (texture_enable &&
  *    !raw_texture_enable) — TRUE for FT3/FT4; the engine keeps the draw
  *    mode's DTE on everywhere via SetDrawMode(...,dtd=1,...),
- *    bodyprog_80055028.c:130-131/164, billboard.c:117) —
+ *    bodyprog_80055028.c:130-131/164) —
  *    F5 = clamp5((((T5*C8) >> 4) + D[y&3][x&3]) >> 3) (the LUT build,
  *    gpu_sw_backend.cpp:60-77, indexed :136-139). quantize8(F8,d,x,y)>>3
  *    IS that entry (F8 = (T5*C8)>>4; the [0,255] clamp only bites past
@@ -1831,7 +1868,13 @@ typedef struct {
                                              * DROOL EF strand sheet (g_droolEfIdx /
                                              * g_droolEfClut, EF.TIM 128x48, row 0x010E)
                                              * — both ABR-3 = B + F/4 (tpages 0x6B/0x6D,
-                                             * drool.c:118/:494) */
+                                             * drool.c:118/:494)
+                                             * W149: 6 = the UFO family's ENBAN sheet
+                                             * (g_ufoTexIdx / g_ufoTexClut — the 128x128
+                                             * disc sprite at VRAM (896,0) page 12
+                                             * (page-local u 128), ONE clut row
+                                             * (768,128)) — the tpage word 44's
+                                             * ABR-1 = B + F (ufo.c:146) */
 } FireDraw;
 
 /* the PS1 semi-transparency modes on one 5-bit channel (B = framebuffer,
@@ -1898,6 +1941,7 @@ static void fire_blit_tri(Frame *fb, const FireDraw *fd,
     if (fd->sheet == 1) sh_glasstex_default();     /* W82: the GLASS sheet */
     if (fd->sheet == 2) sh_acidtex_default();      /* W83: the ACID sheet  */
     if (fd->sheet == 3) sh_smoketex_default();     /* W83: the SMOKE sheet */
+    if (fd->sheet == 6) sh_ufoTex_default();       /* W149: the UFO sheet  */
     /* W102 A1-F2: the DROOL sheets are the VERBATIM compiled-in TIM
      * regions (drool_tim_data.h) — no EXTRAs override exists, so there
      * is no default-init indirection (no sh_drooltex_default). */
@@ -1946,12 +1990,14 @@ static void fire_blit_tri(Frame *fb, const FireDraw *fd,
     const int smokeSheet = (fd->sheet == 3);       /* W83 */
     const int droolBldSheet  = (fd->sheet == 4);   /* W102 A1-F2 */
     const int droolEfSheet   = (fd->sheet == 5);   /* W102 A1-F2 */
+    const int ufoSheet   = (fd->sheet == 6);       /* W149 */
     int sheetW = FIRE_TEX_W, sheetH = FIRE_TEX_H;
     if (glassSheet) { sheetW = GLASS_TEX_W; sheetH = GLASS_TEX_H; }
     else if (acidSheet) { sheetW = ACID_TEX_W; sheetH = ACID_TEX_H; }
     else if (smokeSheet) { sheetW = SMOKE_TEX_W; sheetH = SMOKE_TEX_H; }
     else if (droolBldSheet) { sheetW = DROOL_TIM_SPLAT_W; sheetH = DROOL_TIM_SPLAT_H; }
     else if (droolEfSheet) { sheetW = DROOL_TIM_EF_W; sheetH = DROOL_TIM_EF_H; }
+    else if (ufoSheet) { sheetW = UFO_TEX_W; sheetH = UFO_TEX_H; }
     for (int y = miny; y <= maxy; y++) {
         for (int x = minx; x <= maxx; x++) {
             long w0 = (long)(x1 - x) * (y2 - y) - (long)(x2 - x) * (y1 - y);
@@ -1990,6 +2036,10 @@ static void fire_blit_tri(Frame *fb, const FireDraw *fd,
             } else if (droolEfSheet) {                  /* W102: clut 0x010E: ONE row */
                 idx = g_droolEfIdx[v][u];
                 entry = g_droolEfClut[idx & 0xF];
+            } else if (ufoSheet) {                     /* W149: clut 0x02030: the
+                                                       * ONE (768,128) row */
+                idx = g_ufoTexIdx[v][u];
+                entry = g_ufoTexClut[idx & 0xF];
             } else {
                 idx = g_fireTexIdx[v][u];
                 entry = g_fireTexClut[row][idx & 0xF];
@@ -2053,21 +2103,21 @@ static void fire_blit_quad(Frame *fb, const FireDraw *fd,
  * FENCE/BUSH layering bug).
  *
  * ENGINE TRUTH (silent-hill-decomp, read in full):
- *  - Gfx_MeshDraw (bodyprog_80056D8C.c:705-717): per-QUAD OTZ = MAX of the
+ *  - Gfx_MeshDraw (bodyprog_80056D8C.c:707-734): per-QUAD OTZ = MAX of the
  *    4 vertex SZs (Q8); `<=0 -> skip`, `<=32 -> 32`, `> field_1C -> skip`;
  *    addPrim(&tag[(OTZ >> otShift) >> 2]) — with WorldGfx_Draw(1)
- *    (game_sys_states.c:189, the ONLY call site) the mesh bucket =
+ *    (game_sys_states.c:186, the ONLY call site) the mesh bucket =
  *    (Q8 >> 1) >> 2 = Q8 >> 3 (32 buckets per metre).
  *  - Gfx_BillboardDraw (billboard_draw.c:268-300): per-QUAD bucket from the
  *    projected CENTER depth (RotTransPers, Q6): addPrim(&ot->org[Q6 >>
  *    otShift]) = Q6 >> 1 = Q8 >> 3 — the SAME bucket space.
  *  - The OT (ORDERING_TABLE_SIZE 2048) is drawn FAR bucket -> NEAR bucket
  *    (DrawOTag walks from org[2047]; the background 2D effects are inserted
- *    at org[ORDERING_TABLE_SIZE-1], bodyprog_80055028.c:127, and must paint
+ *    at org[ORDERING_TABLE_SIZE-1], bodyprog_80055028.c:137, and must paint
  *    first); within one bucket addPrim is a HEAD insertion (libgpu.h:247),
  *    so the LAST-added prim draws FIRST — the LIFO order.
  *  - Frame add order (game_sys_states.c:163-191): particles (map update,
- *    :172) are added BEFORE WorldGfx_Draw's mesh quads (:189); mesh quads
+ *    :168) are added BEFORE WorldGfx_Draw's mesh quads (:186); mesh quads
  *    are added in chunk -> room-object -> mesh -> prim file order. So on a
  *    bucket tie: quads draw first (below), flakes last (on top) — exactly
  *    the tie behavior v13 already had (takeFlake strictly-greater).

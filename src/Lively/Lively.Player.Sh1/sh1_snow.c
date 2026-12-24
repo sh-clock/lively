@@ -4,13 +4,13 @@
 /* Engine configuration for this map (all from the decomp):             */
 /*   load_screen.c  : Particle_EnvironmentSet(field_17=2, field_16=1)   */
 /*                    -> SnowType_Heavy, D_800C39A0=1                   */
-/*   particle.h     : PARTICLE_COUNT_MAX=300, SNOW_COUNT_LIGHT_MAX=300  */
-/*   Particle_SnowInitialize: settingsState=1 -> types SnowType_Light,  */
+/*   particle.h     : WEATHER_PARTICLE_COUNT_MAX=300, SNOW_COUNT_LIGHT_MAX=300 */
+/*   WeatherParticle_SnowInit: settingsState=1 -> types SnowType_Light,  */
 /*                    density=3 (field_2349=2), spawnMult=2 (Heavy),    */
 /*                    wind=0 (Heavy < LightWindy), warmup 150 ticks     */
 /*   game_main.c    : g_IntervalVBlanks=2 -> 30Hz logic,                */
 /*                    g_DeltaTime = Q12(1/30) = 136 (TIMESTEP_30_FPS)   */
-/*   game_sys_states.c: particleSystemUpdate(0, mapIdx, 1) per tick     */
+/*   game_sys_states.c: WeatherParticle_SystemUpdate(0, mapIdx, 1) per tick */
 /*   map0_s00       : 800DD592=1 (spawn type Snow), 800DD591=0 (plain   */
 /*                    draw path — our street is not room 3 / z>200),    */
 /*                    800E0CAC=1 (no windy rest-drift)                  */
@@ -22,14 +22,14 @@
 /*   cross-checked byte-identical against the previous verified baseline) */
 /* ==================================================================== */
 
-#define SNOW_COUNT_MAX        300   /* PARTICLE_COUNT_MAX (not MAP7_S03)   */
+#define SNOW_COUNT_MAX        300   /* WEATHER_PARTICLE_COUNT_MAX (not MAP7_S03) */
 #define SNOW_COUNT_LIGHT_MAX  300   /* particle.h SNOW_COUNT_LIGHT_MAX     */
-#define SNOW_SPAWN_COUNT_MAX  150   /* PARTICLE_COUNT_MAX/2 warmup iters   */
+#define SNOW_SPAWN_COUNT_MAX  150   /* WEATHER_PARTICLE_COUNT_MAX/2 warmup iters */
 #define SNOW_Y_START_SPEED    100   /* Q12(0.0245)                         */
 #define SNOW_XZ_RANGE         20480 /* FP_TO(5, Q12_SHIFT)                 */
 #define SNOW_BOX_Y            -24576/* Q12(-6.0) (engine y-down: 6m up)    */
 #define SNOW_TS30             136   /* TIMESTEP_30_FPS = Q12(1/30)         */
-#define SNOW_PRIM_BASE        48    /* MAP_EFFECTS_INFOS[1].field_21.r/g/b */
+#define SNOW_PRIM_BASE        48    /* WORLD_ENV_PRESETS[1].snowColor.r/g/b */
 #define SNOW_SEED_DEFAULT     1u    /* fixed RNG seed (see header)         */
 
 typedef struct {
@@ -47,14 +47,14 @@ typedef struct {
 
 typedef struct {
     SnowPart  p[SNOW_COUNT_MAX];
-    int       addedCount;      /* g_ParticlesAddedCount[0] (snow bank) */
-    int       addedCount1;     /* v8: g_ParticlesAddedCount[1] (RAIN bank) */
-    uint8_t   spawnCount;      /* g_ParticleSpawnCount (per tick)      */
-    int32_t   boxX, boxZ;      /* g_Particle_Position x/z (Q12)        */
-    int32_t   prevX, prevZ;    /* g_Particle_PrevPosition x/z (Q12)    */
+    int       addedCount;      /* g_WeatherParticle_ActiveCount[0] (snow bank) */
+    int       addedCount1;     /* v8: g_WeatherParticle_ActiveCount[1] (RAIN bank) */
+    uint8_t   spawnCount;      /* g_WeatherParticleSpawnCount (per tick) */
+    int32_t   boxX, boxZ;      /* g_WeatherParticle_Position x/z (Q12) */
+    int32_t   prevX, prevZ;    /* g_WeatherParticle_PrevPosition x/z (Q12) */
     int32_t   prevYawQ12;      /* g_WeatherParticle_PrevRotationY — written every tick
                                * (particle.c:1424), BSS 0 at load        */
-    int       camMoved;        /* g_ParticleCameraMoved                */
+    int       camMoved;        /* g_WeatherParticle_CameraMoved        */
     int       ticksDone;       /* 30Hz ticks simulated so far          */
     double    lastTickT;       /* track time at the last tick          */
     int       enabled;         /* user toggle (default on)             */
@@ -62,9 +62,12 @@ typedef struct {
     const Scene *sc;           /* scene (ground probe)                 */
     /* ---- v8: the VERBATIM weather state machine (maps/particle.c) ----
      * sharedData_800E0CA8  weather class: 0 none, 1 snow, 2 rain
-     * sharedData_800E0CAC  wind flag (>= 2 = windy; only reachable from a
-     *                       map-header field_17 of 3/4/7/8 via
-     *                       sharedFunc_800D0B18 — never via the runtime
+     * sharedData_800E0CAC  wind flag (>= 2 = windy; reachable only via
+     *                       sharedFunc_800D0B18 args 3/4/7/8
+     *                       (E0CAC = (arg-1) % 4 ∈ {2,3}); no shipped
+     *                       call site does so — the only callers pass 6
+     *                       (map6_s00.c:186, map0_s00_2.c:1541) — and
+     *                       never via the runtime
      *                       Particle_EnvironmentSet args, so wind stays
      *                       engine-identically OFF here)
      * sharedData_800E0CB0  packed weather + draw bits
@@ -116,13 +119,13 @@ typedef struct {
      *                               density is (field_2349 == 1) ? 1 : 3;
      *                               boot = map0_s00 field_17 = 2, D0B18
      *                               sets it = arg0.
-     * g_Particle_PrevPosition.vy   engine keeps it 0 EXCEPT right after a
+     * g_WeatherParticle_PrevPosition.vy   engine keeps it 0 EXCEPT right after a
      *                               D0B18 switch: (windFlag == 0 || == 2)
      *                               ? Q12(0.0005f) = 2 : 0 — feeds the
      *                               ParticleType_Unk1 vy ramp.               */
     int       transitionLock;   /* 800DD597-area: g_SysWork.field_234A   */
     int       snowDensitySel;   /* g_SysWork.field_2349                  */
-    int32_t   prevPosY;         /* g_Particle_PrevPosition.vy           */
+    int32_t   prevPosY;         /* g_WeatherParticle_PrevPosition.vy           */
     /* W132-C1: the per-overlay SEWER rain compile (particle.c:384-390 the
      * E32D4 gravity 3 / :705-709 the SnowInit density 1 for MAP5_S00 +
      * MAP6_S03, else 30 / 10) — set by the boot from the room's overlay
@@ -132,8 +135,8 @@ typedef struct {
 
     /* ---- ground probe (Collision_SurfaceGet equivalent) --------------
      * The engine queries the IPD collision mesh per flake (particle.c
-     * L3232: Collision_SurfaceGet(&surface, vx + g_Particle_Position.vx,
-     *                              vz + g_Particle_Position.vz)).
+     * L3248: Collision_SurfaceGet(&surface, vx + g_WeatherParticle_Position.vx,
+     *                              vz + g_WeatherParticle_Position.vz)).
      * The room rip carries the RENDER mesh only, so the probe uses the
      * same geometry (opaque up-facing triangles) as the faithful proxy.
      * Engine y=0 (the room floor datum) is anchored to the surface the
@@ -299,7 +302,7 @@ static void snow_ground_build(Snow *S, const CamTrack *trk) {
 
     /* ---- 2. grid over the walkable bounds (band: datum-2 .. +0.5) ---
      * +0.5 above the datum = engine WALL_HEIGHT (Q12(0.5) floor-to-wall
-     * threshold, collision.c L192): higher surfaces are walls/roofs, not
+     * threshold, collision.c L194): higher surfaces are walls/roofs, not
      * ground for a plane-level cylinder (Collision_SurfaceGet's query
      * disc sits at y=0 with top=bottom=0).                              */
     float lo = S->datumM - 2.0f, hi = S->datumM + 0.5f;
@@ -473,11 +476,13 @@ static void snow_position_randomize_r(Snow *S, SnowPart *p, uint16_t *randv, int
     int x = t - r;
     p->pos[0] = x;
     int rr = r - (x < 0 ? -x : x);
-    if (rr <= 0) { p->pos[2] = 0; return; }  /* rr==0 (both mods 0): MIPS DIV
-                                              * by zero is UNPREDICTABLE (no
-                                              * hardware exception) — the x86
-                                              * build must not SIGFPE; guard
-                                              * only, p(r) ~ 3.7e-9 per call  */
+    /* rr==0 (both mods 0): MIPS DIV by zero is UNPREDICTABLE (no hardware
+     * exception) — the x86 build must not SIGFPE, but the engine's
+     * Rng_Rand16() (particle.c:3494) still DRAWS on this path (the stream
+     * advances regardless): draw-and-discard — the W139 precedent
+     * (sh1_lightning.c:2244) — keeps the PoC stream aligned; the
+     * unpredictable vz gets 0; p(r) ~ 3.7e-9 per call. */
+    if (rr <= 0) { (void)snow_rand16(S); p->pos[2] = 0; return; }
     p->pos[2] = (int)(*randv % (uint32_t)rr) + (int)((uint32_t)snow_rand16(S) % (uint32_t)rr) - rr;
 }
 static void snow_position_randomize(Snow *S, SnowPart *p, uint16_t *randv) {
@@ -494,11 +499,22 @@ static void snow_spawn(Snow *S, SnowPart *p, uint16_t *randv) {
      * separate vy ramp in snow_movement_update (no xz RNG drift). */
     p->type   = S->snowTypeEnable ? 0 /* ParticleType_Snow  */
                                    : 1 /* ParticleType_Unk1 */;
-    p->pos[1] = SNOW_BOX_Y;     /* g_Particle_Position.vy = Q12(-6)   */
+    p->pos[1] = SNOW_BOX_Y;     /* g_WeatherParticle_Position.vy = Q12(-6)   */
     p->mv[0]  = 0;
     p->mv[2]  = 0;
     p->mv[1]  = SNOW_Y_START_SPEED;
     snow_position_randomize(S, p, randv);
+    /* W142 F3: the engine zeroes position1 after the XZ randomize
+     * (particle.c:3538-3540 — 'Second position unused for snow.'):
+     *   localPart->position1.vz = Q12(0.0f);
+     *   localPart->position1.vy = Q12(0.0f);
+     *   localPart->position1.vx = Q12(0.0f);
+     * The chained assignment below stores vz, then vy, then vx — the
+     * engine's own order. No reader in the snow bank (position1 is only
+     * touched for HeavyWindy types 3/243, particle.c:3399-3403, and the
+     * pass-0 policing at particle.c:1321-1325 zeroes type >= 2) — a
+     * latent verbatim-parity store. */
+    p->pos1[0] = p->pos1[1] = p->pos1[2] = 0;
     p->state  = 1;              /* step to Active                     */
 }
 
@@ -547,7 +563,7 @@ static void snow_movement_update(Snow *S, SnowPart *p, uint16_t *randv,
     /* v12 VERBATIM (D3): the RNG drift block runs ONLY for
      * ParticleType_Snow (type 0). ParticleType_Unk1 (1) takes the
      * engine's separate vy ramp (Particle_MovementUpdate lines
-     * 3192-3200) — a FRESH Rng_Rand16 draw, no xz drift:
+     * 3208-3216) — a FRESH Rng_Rand16 draw, no xz drift:
      *   mv.vy += (12 - prevPosY) - (prevPosY << 1)
      *            - (addedCount[0] >> 4) + GEN(rand, -2, 2)
      *   limitRange(mv.vy, 5, 1000)  (particle.c:3215 — v100 in the old
@@ -587,7 +603,7 @@ static void snow_movement_update(Snow *S, SnowPart *p, uint16_t *randv,
             p->type   = (uint8_t)(p->type + 240);   /* engine u8 += 240   */
         }
     }
-    /* ---- ground contact — Particle_MovementUpdate L3224..3251 1:1 ----
+    /* ---- ground contact — Particle_MovementUpdate L3240..3267 1:1 ----
      * Engine: when vy reaches the room floor datum (y=0), query the
      * collision surface at the flake's world XZ; if it reached/passed
      * the surface, snap ONTO it. Surfaces up to 20cm above the datum

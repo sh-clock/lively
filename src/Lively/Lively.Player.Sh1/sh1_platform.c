@@ -16,7 +16,7 @@
  *
  * GROUND TRUTH SOURCES (engine math replicated line-for-line):
  *  - src/bodyprog/gfx/bodyprog_80055028.c
- *      WorldEnv_FogDistanceSet()   -> fogRamp LUT + depthShift   [FOG LUT]
+ *      WorldEnvRender_FogDistanceSet()   -> fogRamp LUT + depthShift   [FOG LUT]
  *      func_800559A8()             -> Q12 fog-factor LUT interp  [FOG BASE]
  *      func_80055A50()             -> OTZ fog lookup (snow prims)[FOG LOOKUP]
  *      WorldGfx_2dEffectsDraw()    -> fog background = clear color
@@ -27,12 +27,12 @@
  *        fog overlay G4 color      = fogColor * (4096-T)/4096 (drawn on top)
  *        -> final pixel = (texel * tintEff*T)>>7 + fogColor*f   [additive veil]
  *      func_80057B7C()             -> per-vertex fogVert = ramp[(sz<<7)>>shift]
- *  - src/bodyprog/world/world_effects.c + src/bodyprog/sys/map_info.c
- *      MAP_EFFECTS_INFOS[1] THR outdoor preset: fog on, fogDistance Q12(13.5),
+ *  - src/bodyprog/world/effects.c + src/bodyprog/sys/map_info.c
+ *      WORLD_ENV_PRESETS[1] THR outdoor preset: fog on, fogDistance Q12(13.5),
  *      fogColor {108,100,116}, worldTint Q12(0.95/1.00/1.08),
  *      worldLightIntensity Q12(1.1) -> tintEff (133,140,151)
- *  - src/maps/particle.c (map0_s00 build = THR outdoor street snow):
- *      Particle_SystemUpdate / Particle_SnowInitialize / Particle_Update /
+ *  - src/maps/common/particles/particle.c (map0_s00 build = THR outdoor street snow):
+ *      WeatherParticle_SystemUpdate / WeatherParticle_SnowInit / WeatherParticle_Update /
  *      Particle_Spawn / Particle_SpawnMovementApply / Particle_MovementUpdate /
  *      Particle_PositionRandomize / sharedFunc_800CFFF8 / Particle_SnowDraw /
  *      Particle_CameraMovedCheck — the whole environmental snow system 1:1.
@@ -77,7 +77,7 @@
  * PSX WOBBLE (authentic GTE vertex jitter) — keybind P, DEFAULT ON (v7):
  *   The PS1 GTE (RTPS/RTPT) produces 16-bit INTEGER screen coordinates
  *   (the fractional part of the fixed-point projection is TRUNCATED away —
- *   DuckStation gte.cpp:786 PushSXY(s32(Sx >> 16)), no rounding),
+ *   swanstation gte.cpp:698 PushSXY(int32_t(Sx >> 16), int32_t(Sy >> 16)), no rounding),
  *   so every vertex lands on the integer raster of the console framebuffer
  *   (320x240 — SCREEN_WIDTH/SCREEN_HEIGHT, game.h) each frame; sub-pixel
  *   camera motion therefore makes vertices snap between pixels — the
@@ -129,7 +129,7 @@
 #include "rain_tim_data.h"
 /* embedded LENS FLARE sprites + CLUTs (from the original BG_ETC.TIM) —
  * v26 SH1X v3: the 2 core quads + 3rd quad + 16 streaks + 3 ghosts of
- * shLensFlareEffect_Draw (gfx/lens_flare.c:296-487) sample BG_ETC sheet
+ * shLensFlareEffect_Draw (gfx/lens_flare.c:272-500) sample BG_ETC sheet
  * windows (clut rows (192,5/6/7) NTSC, tpage 44/76); extracted by
  * tools/extract_flare_tim.py from the SAME engine file. */
 #include "flare_tim_data.h"
@@ -175,6 +175,15 @@
  * (tools/extract_drool_tim.py on input/EF.TIM + input/BLD.TIM; there is no
  * SH1X.droolTex override — see sh1_drool.c's header). */
 #include "drool_tim_data.h"
+/* W149 (ufo): the UFO family's sheet = ENBAN.TIM (the effect texture the
+ * five Channeling-Stone cutscene drivers load per map — map1_s03.c:1479 /
+ * map4_s05.c:360 / map5_s01.c:830 / map6_s01_2.c:725 / map6_s02_2.c:423):
+ * the 128x128-texel 4bpp sheet at VRAM (896,0) page 12 (page-local u 128
+ * — the prim's u 128..255 window, ufo.c:146) + the ONE 16-entry CLUT row
+ * at (768,128) (the draw's tpage word 44 / clut getClut(768,128),
+ * ufo.c:145-146); VERBATIM (tools/extract_ufo_tim.py on the rip's
+ * TIM/ENBAN.TIM; a SH1X.ufoTex EXTRAs block overrides it at load). */
+#include "ufo_tim_data.h"
 /* the engine's VERBATIM sine LUT (g_SineTable from libkmath.s) — v8:
  * Math_Sin/Math_Cos are RAW 4096-entry lookups (no interpolation); needed
  * for the weather-transition sine driver (Particle_SystemUpdate) and the
@@ -273,11 +282,15 @@ static uint8_t *read_whole_file(const char *path, long *lenOut) {
 
 static int file_exists(const char *path) {
     struct stat st;
-    return stat(path, &st) == 0 && st.st_size > 0;
+    /* w62-B F2's class: a DIRECTORY is not a boot candidate — Linux
+     * stat reports dirs st_size 4096 (MinGW: 0), so the size-only test
+     * accepted a shadowing dir and aborted the boot; align with
+     * read_whole_file's S_ISREG guard. */
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
 }
 
 /* ------------------------------------------------------------ PNG writer */
-/* zlib's own signatures (zlib.h:1247/1270): compress2 returns int
+/* zlib's own signatures (zlib.h): compress2 returns int
  * (Z_OK/Z_MEM_ERROR/...); compressBound returns uLong. The old typedef
  * declared compress2 as returning unsigned long — a mismatched function
  * pointer type (C99 6.3.2.3p8 UB); harmless on mainstream ABIs (the
@@ -368,6 +381,11 @@ static int write_png_rgb(const char *path, const uint8_t *rgb, int w, int h) {
         }
     }
     if (!zbuf) {
+        /* every call site passes w,h >= 1 (--res clamps 16..4096, the
+         * 320x224 defaults, the interlace field/weave frames guarded
+         * >= 1 in sh1_raster.c), so rawlen >= 4 and the loop always
+         * emits >= 1 final stored block (RFC 1951) — a 0-dim input
+         * would yield an invalid empty stream; unreachable, not guarded. */
         size_t nblocks = (rawlen + 65534) / 65535;
         zlen = rawlen + nblocks * 5 + 6;
         zbuf = (uint8_t *)malloc(zlen);
@@ -392,7 +410,8 @@ static int write_png_rgb(const char *path, const uint8_t *rgb, int w, int h) {
     png_chunk(f, "IDAT", zbuf, zlen);
     free(zbuf); free(raw);
     png_chunk(f, "IEND", NULL, 0);
+    int ok = !ferror(f);
     fclose(f);
-    return 1;
+    return ok;
 }
 

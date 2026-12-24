@@ -1220,6 +1220,12 @@ typedef struct {
      * scene_merge realloc rule: recorded AFTER the final merge) */
     float   *sceneVerts;        /* the Scene.verts pointer (8 floats/v) */
     int      sceneVertBase;     /* this instance's first vertex index */
+    /* W148: the SubCharacter's OWN timer_C6 fade factor (chara.h:160 —
+     * the ending drivers' per-tick ramp; npc_main.c:364 passes the
+     * slot's own value at EVERY WorldGfx_CharaDraw). The renderer's
+     * vcol dim consumes it (draw.c:1250-1292: the chara dims to
+     * (1 - timer) * the tint while timer != 0). */
+    int32_t  timerC6;
 } AnmCharaInst;
 
 static AnmChara     g_anmCharas[ANM_MAX_CHARAS];
@@ -3012,6 +3018,12 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
         }
         int vertBase = dst->vertCount;
         if (!scene_merge(dst, &tmp)) {
+            /* W149: the loader now ACCEPTS a nodeful-but-meshless GLB
+             * (the empty-cell law) — scene_merge's itemCount<=0 refusal
+             * leaves tmp's fields allocated, so free them before the
+             * refusal returns (the sh1x_load_neighbors twin of this
+             * leak class). */
+            scene_free(&tmp);
             fprintf(stderr, "chara %s: scene merge failed\n", glbPath);
             return -1;
         }
@@ -3665,6 +3677,51 @@ void sh1_anm_player_set_status(int packedStatus) {
     }
 }
 
+/* W137: Player_ControlUnfreeze(true)'s idle pose (player.c:312-319) */
+void sh1_anm_player_idle_pose(void) {
+    for (int i = 0; i < g_anmInstCount; i++) {
+        AnmCharaInst *inst = &g_anmInsts[i];
+        if (!inst->c || !inst->c->isPlayer) continue;
+        AnmModel *half[2] = { &inst->lower, &inst->upper };
+        for (int k = 0; k < 2; k++) {
+            half[k]->anim.status = 53;   /* ANIM_STATUS(HarryAnim_Idle, true) */
+            half[k]->anim.keyframeIdx = 503;
+            half[k]->anim.time = ANM_Q12(503.0f);
+            half[k]->anim.alpha = ANM_Q12(1.0f);
+        }
+    }
+}
+
+int sh1_anm_player_keyframe(void) {
+    for (int i = 0; i < g_anmInstCount; i++)
+        if (g_anmInsts[i].c && g_anmInsts[i].c->isPlayer)
+            return g_anmInsts[i].lower.anim.keyframeIdx;
+    return -1;
+}
+
+/* W137: PlayerState_Unk134's case (sharedFunc_800CDAA8_0_s02.h, HSPTL5): his
+ * animation, once active, keeps the pace of the character he sits with:
+ * time = Q12(startKeyframeIdx) + npcs[0].time - Q12(npcStartKf) */
+void sh1_anm_player_follow(const char *charaName, int npcStartKf) {
+    int row = -1;
+    const AnmChara *c = charaName ? sh1_anm_chara_find(charaName, &row) : NULL;
+    const AnmCharaInst *npc = NULL;
+    for (int i = 0; c && i < g_anmInstCount && !npc; i++)
+        if (g_anmInsts[i].c == c && g_anmInsts[i].idRow == row) npc = &g_anmInsts[i];
+    if (!npc) return;
+    for (int i = 0; i < g_anmInstCount; i++) {
+        AnmCharaInst *inst = &g_anmInsts[i];
+        if (!inst->c || !inst->c->isPlayer || !(inst->lower.anim.status & 1)) continue;
+        int32_t time = (HARRY_BASE_ANIM_INFOS[inst->lower.anim.status].startKeyframeIdx
+                        - npcStartKf) * 4096 + npc->lower.anim.time;
+        AnmModel *half[2] = { &inst->lower, &inst->upper };
+        for (int k = 0; k < 2; k++) {
+            half[k]->anim.time = time;
+            half[k]->anim.keyframeIdx = time >> 12;
+        }
+    }
+}
+
 /* W118-P1a: the NPC instance status write — the engine's OWN law
  * (Event_CharaAnimCmdExecute(SetState, &NPC_CHARA(n), state) ->
  * charaAnimStateSet -> the chara's controller -> Model_AnimStatusSet,
@@ -3776,7 +3833,8 @@ void sh1_anm_npc_set_status(const char *charaName, int packedStatus) {
 /*     otherwise    -> Invalid                                        */
 /* Anim_DurationGet (anim.c:213-221): the constant duration, or the     */
 /* variable duration when the row flags it. Returns 1 = End, 0 =        */
-/* Active/Blend, -1 = Invalid (no chara / no table / status past it).   */
+/* Active, -2 = Blend, -1 = Invalid (no chara / no table / status      */
+/* past it) — the e_AnimPlaybackState values (anim.h:20-23).           */
 /* ==================================================================== */
 static int anm_playback_state_of(const AnmModel *model,
                                   const AnmInfo *infos, int infoCount) {
@@ -3792,11 +3850,12 @@ static int anm_playback_state_of(const AnmModel *model,
             return (kf == info->endKeyframeIdx) ? 1 : 0;
         return (kf == info->startKeyframeIdx) ? 1 : 0;
     }
-    if (info->playbackFunc == anm_play_loop) return 0;   /* PlayLoop: never End (the engine loop class)
-     * W127/F8 note: the PoC AnmInfo table has no BlendLinear playback twin
-     * (the blend class is the player two-pass, anm_player_two_pass) - the
-     * honest mapping: loop -> not-End, anything else -> Invalid. */
-    return -1;                                             /* Invalid */
+    if (info->playbackFunc == anm_blend_linear)
+        return -2;   /* AnimPlaybackState_Blend (chara_util.c:211-214) */
+    return -1;      /* PlayLoop/BlendEaseOut/other -> Invalid
+                     * (chara_util.c:214 — the engine never returns Active
+                     * for a loop; the old PoC returned 0 here and made an
+                     * AwaitAnimEnd wait on a loop that never reaches End) */
 }
 
 int sh1_anm_player_playback_end(void) {
@@ -3808,6 +3867,58 @@ int sh1_anm_player_playback_end(void) {
             (int)(sizeof(HARRY_BASE_ANIM_INFOS) / sizeof(AnmInfo)));
     }
     return -1;
+}
+
+/* ==================================================================== */
+/* W148: THE timer_C6 FADE SURFACE — the SubCharacter's own fade factor  */
+/* (chara.h:160 `q3_12 timer_C6`), set per tick by the ending drivers'  */
+/* ramp rows (sh1_dms.c's (b1.5) block) and consumed at the item draw   */
+/* (sh1_render.c's WorldGfx_CharaDraw dim law, draw.c:1250-1292: the    */
+/* chara's lighting dims to (1 - timer) * worldTintColor while timer != 0 */
+/* — LAST5 fn1 case 6's NPC4 0.25/s ramp to 1.0 = THE GOD'S BIRTH       */
+/* FADE-TO-BLACK, map7_s03_3.c:7147-7150).                              */
+/* ==================================================================== */
+static int32_t g_anmC6Any;   /* any instance faded — the render fast gate */
+
+void sh1_anm_npc_timer_c6(const char *charaName, int32_t c6Q12) {
+    if (!charaName || !charaName[0]) return;
+    int row = -1;
+    AnmChara *c = sh1_anm_chara_find(charaName, &row);
+    if (!c) return;
+    for (int k = 0; k < g_anmInstCount; k++) {
+        AnmCharaInst *inst = &g_anmInsts[k];
+        if (inst->c != c) continue;      /* every instance of the chara —
+                                          * the SubCharacter IS the slot */
+        inst->timerC6 = c6Q12;
+        if (c6Q12 != 0) g_anmC6Any = 1;
+    }
+}
+
+void sh1_anm_timer_c6_clear(void) {
+    for (int k = 0; k < g_anmInstCount; k++)
+        g_anmInsts[k].timerC6 = 0;
+    g_anmC6Any = 0;
+}
+
+int sh1_anm_timer_c6_active(void) {
+    return g_anmC6Any;
+}
+
+/* the fade factor owning a Scene item — the chara's render slice (the
+ * item's vbase/vcount span [inst->sceneVertBase, +vertCount)). 0 = no
+ * fade (a room item / an unfaded chara — the engine's timer == 0 law
+ * leaves the draw's tint untouched). */
+int32_t sh1_anm_item_timer_c6(int vbase) {
+    if (!g_anmC6Any) return 0;
+    for (int k = 0; k < g_anmInstCount; k++) {
+        const AnmCharaInst *inst = &g_anmInsts[k];
+        if (inst->timerC6 == 0 || !inst->c) continue;
+        int base = inst->sceneVertBase;
+        int span = inst->c->vertCount;
+        if (vbase >= base && vbase < base + span)
+            return inst->timerC6;
+    }
+    return 0;
 }
 
 int sh1_anm_npc_playback_end(const char *charaName) {
@@ -3937,7 +4048,12 @@ int sh1_anm_npc_rebind(const char *from, const char *to) {
             return 0;
         }
         int vertBase = sc->vertCount;
-        if (!scene_merge(sc, &tmp)) return 0;
+        if (!scene_merge(sc, &tmp)) {
+            /* W149: same meshless-src refusal class as sh1_chara_add
+             * above — tmp's fields must be freed, not leaked. */
+            scene_free(&tmp);
+            return 0;
+        }
         inst->c = dst;
         inst->sceneVertBase = vertBase;
         /* W134-A3: the TO identity row + its CURRENT ANM set (the cell

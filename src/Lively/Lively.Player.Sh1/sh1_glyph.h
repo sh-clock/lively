@@ -53,11 +53,11 @@
  * FOGPOC_GLYPH_TEST=1 uses input/FONT16.TIM; FOGPOC_GLYPH_TEST=<path.TIM>
  * (any value containing '/' or '.') loads that TIM instead.
  *
- * NOTE ON THE PNG WRITER: the PoC's own write_png_rgb (sh1_platform.c:325)
+ * NOTE ON THE PNG WRITER: the PoC's own write_png_rgb (sh1_platform.c:342)
  * is the engine's existing PNG writer but is TU-internal (static) — it
  * cannot be called from a module that must also compile standalone — so the
  * selftest embeds its exact no-zlib stored-deflate fallback branch
- * (sh1_platform.c:365-389) under glyph_-prefixed static names; the output
+ * (sh1_platform.c:374-400) under glyph_-prefixed static names; the output
  * is a genuine 8-bit RGB PNG, byte-verified against an independent decode.
  */
 #ifndef SH1_GLYPH_H

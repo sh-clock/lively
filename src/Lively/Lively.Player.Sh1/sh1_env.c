@@ -739,6 +739,41 @@ static float g_userLightOffset[3] = { SH_HARRY_OFF_GLTF_X, SH_HARRY_OFF_GLTF_Y,
                                       SH_HARRY_OFF_GLTF_Z };  /* glTF m, Q8 grid */
 static int   g_userLightCLI = 0;        /* 1 = the CLI authored the light  */
 
+/* W149 (the W148 census C8 residual, W89-f): the Custom(1) flare's BONE-
+ * FOLLOWING POSITION carrier — g_SysWork.lightBoneCoord + g_SysWork.
+ * lensFlareBoneCoord (game.h:389/:391, GsCOORDINATE2*). The engine's
+ * flashlight attribs setter arms the pair at Harry's bones
+ * (Game_FlashlightAttribsSet, effects.c:211-219: lightBoneCoord =
+ * playerBoneCoords[HarryBone_Torso] :214 — the POSITION feed,
+ * Gfx_FlashlightPositionUpdate's coord1 — lensFlareBoneCoord =
+ * playerBoneCoords[HarryBone_Root] :215 — the DIRECTION feed, coord0),
+ * the room loads call it (e.g. map6_s00.c:386-390: LensFlare_LensFlare-
+ * Enable + Game_FlashlightAttribsSet + lightIntensity Q12(1.0f)), and the
+ * scripted cutscene arms NULL both (the HIDDEN1-class driver arms,
+ * map7_s02_2.c:1841-1842) so the DMS "LIGHT" free light drives the
+ * position instead. The PoC's ONE-light anchor stood in with the camera
+ * frame (the v49/V53 anchor — the documented "no bone follows a character
+ * here"); this carrier points it at the LIVE player inst's composed bone
+ * world (sh1_anm_player_bone_world, the ANM skin write's GsGetLws product
+ * the engine's Vw_CoordHierarchyMatrixCompute consumes). Armed is the
+ * engine default (every room load); the cutscene LIGH takeover NULLs it
+ * and the restore re-arms (the Game_FlashlightAttribsSet-class restore,
+ * sh1_playback_selfview.c). The DIRECTION half (coord0, ApplyMatrixSV of
+ * the -15 deg lightRotation through lensFlareBoneCoord's matrix) KEEPS its
+ * documented camera-frame stand-in — the census's "the direction half
+ * stands"; only the position feed is ported here.                    */
+static int g_lensFlareBoneArmed = 1;   /* 1 = Game_FlashlightAttribsSet  */
+
+/* the bone-coord accessor — sh1_anm.c:2719 (the unity TU includes
+ * sh1_env.c BEFORE sh1_anm.c, so the sh1_preview.c declaration pattern
+ * carries the forward declaration; int32_t is live from sh1_platform.c) */
+int sh1_anm_player_bone_world(int boneIdx, int32_t outR[9], int32_t outT[3]);
+
+/* the cutscene-light wiring API — the engine's scripted NULL arms
+ * (map7_s02_2.c:1841-1842) and the Game_FlashlightAttribsSet-class
+ * restore (the cutscene end, e.g. map7_s01_2.c:461)          */
+void sh1_lens_flare_bone_arm(int on) { g_lensFlareBoneArmed = on; }
+
 /* v49 (THE FLASHLIGHT-CIRCLE-REFLECTION FIX): the ENGINE TRAILING ANCHOR.
  * The game's camera TRAILS the player 1.8-2.5 m (vc_main.c:2137-2151) and
  * Harry's flashlight rides the torso bone (Game_FlashlightAttribsSet,
@@ -856,6 +891,76 @@ static void sh_user_light_world_pos(v3 camPos, Quat camQ, float out[3]) {
     if (g_userLightHasOffset) {
         ox = g_userLightOffset[0]; oy = g_userLightOffset[1];
         oz = g_userLightOffset[2];
+    }
+    /* W149: the Custom(1) bone-following POSITION half — Gfx_Flashlight
+     * PositionUpdate's coord1 branch (bodyprog_80055028.c:261-275),
+     * VERBATIM in the engine's fixed point:
+     *   Vw_CoordHierarchyMatrixCompute(coord1, &mat);   <- the GsGetLws
+     *   product = sh1_anm_player_bone_world's composed bone world (R Q12
+     *   row-major, t Q8 m, engine y-down frame)
+     *   tempSvec.vx = Q12_TO_Q8(posX); ...   (the >>4 lattice)
+     *   ApplyMatrix(&mat, &tempSvec, &vec);  (the row-dot MAC law)
+     *   lightPos->vx = Q8_TO_Q12(vec.vx + mat.t[0]); ...   (the <<4 store)
+     * coord1 = g_SysWork.lightBoneCoord = playerBoneCoords[HarryBone_
+     * Torso] (bone 1, harry.h:82 — Game_FlashlightAttribsSet effects.c:
+     * 214). Mode 0 only — the authored surfaces (mode 1 world / mode 2
+     * camera+ahead) keep their own paths; the armed carrier + a live
+     * player inst takes precedence over the V53 look-at stand-in (the
+     * engine's light literally rides Harry's torso bone). The flip to
+     * glTF (x,-y,-z) happens only at the store, the same adaptation the
+     * whole env light uses.                                          */
+    if (g_lensFlareBoneArmed && g_userLightMode == 0) {
+        int32_t bR[9], bT[3];
+        if (sh1_anm_player_bone_world(1 /* HarryBone_Torso, harry.h:82 */,
+                                      bR, bT)) {
+            /* Q12_TO_Q8(lightPosition) (bodyprog_80055028.c:265-267):
+             * Game_FlashlightAttribsSet's Q12(-0.08f,-0.28f,0.12f) =
+             * (-327,-1146,491) >> 4 = (-21,-72,30) engine-local; the
+             * glTF-resolved offset (already the Q8 lattice, sh1_main.c:
+             * 6594-6604) flipped back to the engine frame BEFORE the
+             * quantization — the authored camdat/CLI surfaces are mode 2/
+             * mode 1 and never reach here, so every reachable offset is
+             * the engine lattice (the >>4 arithmetic shift = floor).   */
+            int32_t off[3] = { ((int32_t)( ox * 4096.0f)) >> 4,
+                               ((int32_t)(-oy * 4096.0f)) >> 4,
+                               ((int32_t)(-oz * 4096.0f)) >> 4 };
+            /* ApplyMatrix(&mat, &tempSvec, &vec) — the Q12 rotation rows
+             * on the Q8 offset: vec[i] = (R[i][0..2] . off) >> 12 (the
+             * row-dot MAC law, gte_rtir / sh1_anm.c's skin write)       */
+            int32_t vec[3];
+            for (int i = 0; i < 3; i++)
+                vec[i] = (int32_t)(((int64_t)bR[i * 3 + 0] * off[0] +
+                                    (int64_t)bR[i * 3 + 1] * off[1] +
+                                    (int64_t)bR[i * 3 + 2] * off[2]) >> 12);
+            /* lightPos = Q8_TO_Q12(vec + mat.t) (bodyprog_80055028.c:
+             * 272-274) — then the engine->glTF flip (x,-y,-z) at the store */
+            float px =  (float)((vec[0] + bT[0]) << 4) * (1.0f / 4096.0f);
+            float py = -(float)((vec[1] + bT[1]) << 4) * (1.0f / 4096.0f);
+            float pz = -(float)((vec[2] + bT[2]) << 4) * (1.0f / 4096.0f);
+            out[0] = px; out[1] = py; out[2] = pz;
+            /* FOGPOC_FLAREBONE: the W149 gate's trace — the bone branch's
+             * inputs (t, off, R — engine Q8/Q12) + the resolved glTF pos;
+             * the gate recomputes the law from the inputs and asserts the
+             * store (the flaredbg precedent, sh1_fx_pass.c:47)         */
+            if (getenv("FOGPOC_FLAREBONE") && getenv("FOGPOC_FLAREBONE")[0]) {
+                static int s_fbLine = 0;
+                fprintf(stderr, "[flarebone] %d bone=1 t=(%d,%d,%d) "
+                        "off=(%d,%d,%d) R=(%d,%d,%d,%d,%d,%d,%d,%d,%d) "
+                        "pos=(%.6f,%.6f,%.6f)\n",
+                        s_fbLine++,
+                        (int)bT[0], (int)bT[1], (int)bT[2],
+                        (int)off[0], (int)off[1], (int)off[2],
+                        (int)bR[0], (int)bR[1], (int)bR[2],
+                        (int)bR[3], (int)bR[4], (int)bR[5],
+                        (int)bR[6], (int)bR[7], (int)bR[8],
+                        px, py, pz);
+            }
+            return;
+        }
+        /* armed but no player inst / no skin write yet — the documented
+         * fallback chain below (the engine's pointer is set at room load
+         * and never NULLs on its own; a PoC scene with no staged chara
+         * has no bones to follow — the v49/V53 stand-in covers it)      */
     }
     /* V53: mode 0 anchors at the frame's LOOK-AT TARGET when one exists
      * (the framed subject = the Harry-torso emulation — see the

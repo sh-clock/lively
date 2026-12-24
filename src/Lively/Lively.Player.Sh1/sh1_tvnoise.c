@@ -5,7 +5,7 @@
 /* D_800DB874 were decoded VERBATIM from the compiled overlay            */
 /* VIN/MAP4_S03.BIN (load base g_OvlDynamic = 0x800C9578) — emitted as   */
 /* _TV_PAINT_SCREENS/_TV_PAINT_STYLES + the SH1X.tvPaint block          */
-/* (tools/ipd2gltf.py:457-496, _tv_paint_extras :750). The paint itself */
+/* (tools/ipd2gltf.py:485-514, _tv_paint_extras :768). The paint itself */
 /* is sh_tvpaint_collect (src/sh1_water.c — func_800D88C8: the GTE       */
 /* corner projections, the cross-wired corner pairs func_800D761C, the */
 /* 188/164/(pad&0xB) flicker, the LCG UV windows) sampling TV1/2/3.TIM  */
@@ -18,7 +18,8 @@
 /* per-state sub-walks (func_800D78F4:608-678 state 1, func_800D7AE0:   */
 /* 681-827 state 2, func_800D7F1C:830-958 state 3) and the duration/UV  */
 /* helpers (func_800D81FC/8230/826C/8354/84C0/85E4/8620/87AC/8874:     */
-/* 833-1230), for ONE tracked screen — the REF_NEAR near screen         */
+/* 964-1251), for the ALL-TEN-SCREEN master/channel machine + the      */
+/* tracked screen's quad paint — the REF_NEAR near screen              */
 /* (field_8[9], the D_800DB7D4-bound 3x3-subdivided one,                */
 /* func_800D7548:472).                                                  */
 /*                                                                      */
@@ -31,7 +32,7 @@
 /* and tvSlot cycles the TIM-slot index (the TV1/2/3.TIM slot->TIM      */
 /* binding itself is part of the blocked D_800DB874 data). The engine   */
 /* interleaves 10 screens (each painting 3 LCG draws per frame,        */
-/* func_800D88C8:1273-1276); this port draws the tracked screen's own   */
+/* func_800D88C8:1285-1287, re-lined); this port draws the tracked    */
 /* 3 paint-mirror LCG advances per tick so the single-screen sequence  */
 /* stays engine-shaped.                                                 */
 /* ==================================================================== */
@@ -53,7 +54,7 @@ static int sh_tv_lcg(Sh1xPropAnim *a, int dtRaw) {
     return (int)((unsigned short)a->lcgS1 & 0x7FFF);
 }
 
-/* func_800D81FC — the blank/off slot (map4_s03.c:833-843) */
+/* func_800D81FC — the blank/off slot (map4_s03.c:964-976) */
 static int sh_tv_81FC(Sh1xPropAnim *a, int si, int arg1, int dtRaw) {
     (void)dtRaw;
     if (a->tvTimer[si] == 0) a->tvDur[si] = arg1;
@@ -61,7 +62,7 @@ static int sh_tv_81FC(Sh1xPropAnim *a, int si, int arg1, int dtRaw) {
     return a->tvTimer[si] >= a->tvDur[si];
 }
 
-/* func_800D8230 — the picture-segment slot (map4_s03.c:845-858) */
+/* func_800D8230 — the picture-segment slot (map4_s03.c:978-990) */
 static int sh_tv_8230(Sh1xPropAnim *a, int si, int arg1, int arg2, int dtRaw) {
     (void)dtRaw;
     if (a->tvTimer[si] == 0) a->tvDur[si] = arg2;
@@ -70,7 +71,7 @@ static int sh_tv_8230(Sh1xPropAnim *a, int si, int arg1, int arg2, int dtRaw) {
 }
 
 /* func_800D826C — the static-noise slot with the v-offset ramp
- * (map4_s03.c:860-1003)                                                       */
+ * (map4_s03.c:992-1027)                                                       */
 static int sh_tv_826C(Sh1xPropAnim *a, int si, int arg1, int arg2, int dtRaw) {
     (void)dtRaw;
     if (a->tvTimer[si] == 0) a->tvDur[si] = arg2;
@@ -92,7 +93,7 @@ static int sh_tv_826C(Sh1xPropAnim *a, int si, int arg1, int arg2, int dtRaw) {
     return a->tvTimer[si] >= a->tvDur[si];
 }
 
-/* func_800D8354 — the signal-search segment (map4_s03.c:1005-1058)     */
+/* func_800D8354 — the signal-search segment (map4_s03.c:1029-1099)     */
 static int sh_tv_8354(Sh1xPropAnim *a, int si, int arg1, int arg2, int dtRaw) {
     int var_t0, sp10[4], var_v1, temp_a0;
     if (arg1 != 0) var_t0 = 1;
@@ -122,7 +123,7 @@ static int sh_tv_8354(Sh1xPropAnim *a, int si, int arg1, int arg2, int dtRaw) {
     return a->tvTimer[si] >= arg2;
 }
 
-/* func_800D84C0 — the rolling-brightness segment (map4_s03.c:1060-1130) */
+/* func_800D84C0 — the rolling-brightness segment (map4_s03.c:1101-1131) */
 static int sh_tv_84C0(Sh1xPropAnim *a, int si, int arg1, int arg2, int dtRaw) {
     if (a->tvTimer[si] == 0) a->tvDur[si] = arg2;
     a->tvU[si] = 0;
@@ -142,7 +143,7 @@ static int sh_tv_84C0(Sh1xPropAnim *a, int si, int arg1, int arg2, int dtRaw) {
     return !(a->tvTimer[si] < a->tvDur[si]);
 }
 
-/* func_800D85E4 — the blank hold slot 15 (map4_s03.c:1132-1144)        */
+/* func_800D85E4 — the blank hold slot 15 (map4_s03.c:1133-1145)        */
 static int sh_tv_85E4(Sh1xPropAnim *a, int si, int arg1, int dtRaw) {
     (void)dtRaw;
     if (a->tvTimer[si] == 0) a->tvDur[si] = arg1;
@@ -150,14 +151,14 @@ static int sh_tv_85E4(Sh1xPropAnim *a, int si, int arg1, int dtRaw) {
     return a->tvTimer[si] >= a->tvDur[si];
 }
 
-/* func_800D8874 — the pattern-change interval (map4_s03.c:1218-1230):
+/* func_800D8874 — the pattern-change interval (map4_s03.c:1242-1251):
  * Q12_MULT_PRECISE(Q12(0.5), Q12_FRACT(lcg)) + Q12(1.0) = 1.0..1.5 s   */
 static int sh_tv_8874(Sh1xPropAnim *a, int si, int dtRaw) {
     int temp2 = sh_tv_lcg(a, dtRaw) & 0xFFF;      /* Q12_FRACT */
     return fx_q12_mul(2048, temp2) + 4096;
 }
 
-/* func_800D87AC — the picture-pattern random walk (map4_s03.c:1188-1216) */
+/* func_800D87AC — the picture-pattern random walk (map4_s03.c:1197-1240) */
 static int sh_tv_87AC(Sh1xPropAnim *a, int si, int dtRaw) {
     int cond = 0, temp;
     if (a->tvTimer[si] == 0) {
@@ -178,7 +179,7 @@ static int sh_tv_87AC(Sh1xPropAnim *a, int si, int dtRaw) {
     return a->tvPat[si];
 }
 
-/* func_800D8620 — the wobble/picture slots (map4_s03.c:1146-1186)      */
+/* func_800D8620 — the wobble/picture slots (map4_s03.c:1147-1195)      */
 static int sh_tv_8620(Sh1xPropAnim *a, int si, int arg1, int arg2, int dtRaw) {
     if (a->tvTimer[si] == 0) a->tvDur[si] = arg2;
     if (arg1 == -1 /* NO_VALUE */) arg1 = sh_tv_87AC(a, si, dtRaw);
@@ -209,7 +210,7 @@ static int sh_tv_8620(Sh1xPropAnim *a, int si, int arg1, int arg2, int dtRaw) {
 }
 
 /* D_800CACA8 — the state-1 attract-sequence durations per screen
- * (map4_s03.c:601-609; the tracked near screen is index 9 = 0x4CC)     */
+ * (map4_s03.c:603-614; the tracked near screen is index 9 = 0x4CC)     */
 static const int sh_tv_caca8[10] = {
     0x00000B33, 0x00001E66, 0x00001999, 0x00001B33, 0x00002333,
     0x00000E66, 0x00001E66, 0x00001800, 0x00001CCC, 0x000004CC,
@@ -404,7 +405,7 @@ static void sh1x_waterfall_tick(Sh1x *sx, const CamPose *cam,
                     idxX, idxZ, gateX, gateZ, inChunk, a->gated,
                     a->seeded, a->wfDrops);
         if (!inChunk || a->gated) {
-            /* the despawn (water.c:94-107 / map1_s02.c:1560-1563)      */
+            /* the despawn (water.c:94-107 / map1_s02.c:1550-1557)      */
             if (a->seeded) {
                 for (int q = 0; q < 16; q++) a->wfAlive[q] = 0;
                 a->seeded = 0;
@@ -539,7 +540,7 @@ static void sh1x_anims_tick(Sh1x *sx, double dt, const v3 *camGltf) {
             if (a->driver == 11)
                 g_sh1xLightFlicker = 1.0f;  /* fresh: Q12(1.0) identity */
             /* v32 (S18): the waterfall despawns when the gate closes
-             * (map1_s02.c:1560-1563 — leaving chunk (-1,-2) runs
+             * (map1_s02.c:1550-1557 — leaving chunk (-1,-2) runs
              * sharedFunc_800CBD58_1_s02; the tick's gate-continue skips
              * gated anims, so the clear lives HERE) */
             if (a->driver == 22 && a->seeded) {
@@ -740,7 +741,7 @@ static void sh1x_anims_tick(Sh1x *sx, double dt, const v3 *camGltf) {
                     * one discrete step per 30Hz frame; the fall velocity
                     * D_800E9ED0 += g_GravitySpeed (= Q12_MULT(vCount,
                     * 10419) = 1337 raw at the 30Hz tick, vCount 526 —
-                    * game_main.c:295; v27.2 (B-5): was 10419 = 7.8x),
+                    * game_main.c:294; v27.2 (B-5): was 10419 = 7.8x),
                     * clamped Q12(5.0)=20480; PER-INSTANCE scatter
                     * (map7_s02_2.c:1179-1180): vy += Q12_MULT_PRECISE(dt,
                     * vel + FP_FROM(amp[i]*sin(ang[i]),12)); vz +=
@@ -879,7 +880,7 @@ static void sh1x_anims_tick(Sh1x *sx, double dt, const v3 *camGltf) {
                     * above for the full citations). v36: ALL TEN SCREENS
                     * tick (func_800D7718's loop map4_s03.c:554-558), each
                     * drawing its 3 paint LCG values per frame
-                    * (temp_s6/spB0/temp_s4, map4_s03.c:1284-1286) in loop
+                    * (temp_s6/spB0/temp_s4, map4_s03.c:1285-1287) in loop
                     * order — the shared LCG stream (D_800DB914/918) is
                     * consumed exactly at the engine's per-screen rate.
                     * The SCREEN QUAD PAINT itself is sh_tv_paint (below). */
@@ -913,7 +914,7 @@ static void sh1x_anims_tick(Sh1x *sx, double dt, const v3 *camGltf) {
                 }
                 /* the paint LCG draws: func_800D88C8 draws 3 LCG values
                  * per screen per frame (temp_s6 / spB0 / temp_s4,
-                 * map4_s03.c:1284-1286) — the u0 draw, the u1 draw and the
+                 * map4_s03.c:1285-1287) — the u0 draw, the u1 draw and the
                  * v0 draw, in the engine's own evaluation order; the
                  * values are STORED (tvR1/R2/R3) for the render pass's
                  * UV windows (sh_tvpaint_collect).                        */
@@ -1022,8 +1023,9 @@ static void sh1x_anims_tick(Sh1x *sx, double dt, const v3 *camGltf) {
                     * falls after EventFlag_320): first armed frame does
                     * D_800E05AE += Q12(1.0); then timer += dt;
                     * var = ratan2(Q12_ANGLE(360), FP_FROM(g_GravitySpeed*
-                    * Math_Cos(rot.vx), 12)) with g_GravitySpeed = 1337
-                    * raw (game_main.c Q12_MULT(526,10419)); damping
+                    * Math_Cos(rot.vx), 12)) with g_GravitySpeed LIVE
+                    * (game_main.c:294; the fallGrav split below; the
+                    * consumers at map4_s03.c:1701/:1706); damping
                     * var_a0 = MAX(0, Q12(1) - timer*2); torque =
                     * MULT_PRECISE(var_a0, torque + var); rot.vx +=
                     * MULT_PRECISE(dt, torque); fallVel = MIN(Q12(15),
@@ -1036,10 +1038,21 @@ static void sh1x_anims_tick(Sh1x *sx, double dt, const v3 *camGltf) {
                 a->fallVel += 4096;                     /* Q12(1.0f)   */
             }
             a->mvTimer += (float)dt;   /* D_800E05A8 raw Q12 accumulator */
+            /* W145: g_GravitySpeed is LIVE per frame — Q12_MULT(vCount,
+             * 10419) (game_main.c:294; vCount = MIN(GsGetVcount(), 1052)
+             * at :287): 1337 at the nominal 30Hz tick (vCount 526), 2675
+             * at the V_BLANKS_MAX stall frame (vCount 1052). Both
+             * consumers take it live (map4_s03.c:1701 the ratan2 torque
+             * draw, :1706 D_800E05AE = MIN(Q12(15), (D_800E05AE +
+             * g_GravitySpeed) + (g_GravitySpeed >> 4))) — the same split
+             * the waterfall already carries in this file (:464-474,
+             * dtRaw 136 => 1337 / 273 => 2675). The old pinned 1337 ran
+             * the stall frame at half the engine's rate. */
+            int fallGrav = (dtRaw > 204) ? 2675 : 1337;
             {
                 int rotVx = (int)(a->cur[0] * (4096.0f / 360.0f));
                 int cosV = sh_math_cos(rotVx);
-                int gx = (int)(((int64_t)1337 * cosV) >> 12);
+                int gx = (int)(((int64_t)fallGrav * cosV) >> 12);
                 /* engine map4_s03.c:1701: var = ratan2(Q12_ANGLE(360)=4096,
                  * gx) — the PSX BIOS A(8F) 257-entry quarter-wave arc-tan
                  * table. That table is EXTERN-ONLY in the decomp
@@ -1049,8 +1062,9 @@ static void sh1x_anims_tick(Sh1x *sx, double dt, const v3 *camGltf) {
                  * truncated to the same Q12 grid, sub-count) — V44 C-7
                  * documented deviation (identical policy to the R2
                  * self-view trackers that use the helper).
-                 * (The 1337 = the C-3 gravity fix, g_GravitySpeed =
-                 * Q12_MULT(526,10419), game_main.c:294.) */
+                 * (fallGrav = the C-3 gravity law, g_GravitySpeed =
+                 * Q12_MULT(vCount,10419), game_main.c:294 — LIVE per
+                 * frame, the 1337/2675 stall split above.) */
                 int var = r2_ratan2(4096, gx);
                 int varA0 = 4096 - (int)(a->mvTimer * 2.0f * 4096.0f);
                 if (varA0 < 0) varA0 = 0;
@@ -1060,7 +1074,7 @@ static void sh1x_anims_tick(Sh1x *sx, double dt, const v3 *camGltf) {
                 if (rotVx > 1024) rotVx = 1024;          /* Q12_ANGLE(90) */
                 a->cur[0] = (float)rotVx * (360.0f / 4096.0f);
             }
-            a->fallVel += 1337 + (1337 >> 4);            /* MIN(Q12(15),..) */
+            a->fallVel += fallGrav + (fallGrav >> 4);  /* MIN(Q12(15),..) */
             if (a->fallVel > 61440) a->fallVel = 61440;
             a->cur[1] += (float)(((int64_t)dtRaw * a->fallVel) >> 12)
                          / 4096.0f;
@@ -1081,6 +1095,14 @@ static void sh1x_anims_tick(Sh1x *sx, double dt, const v3 *camGltf) {
                     * Q12(-0.05), Q12(-140.0)) rotZ Q12(-0.25). v27 shipped
                     * driver 10 with NO tick case (A_SWEEP §4b-2).        */
             if (!g_animsDemo) break;   /* engine: cutscene case 13 only */
+            /* W145: g_GravitySpeed is LIVE per frame — Q12_MULT(vCount,
+             * 10419) (game_main.c:294; vCount = MIN(GsGetVcount(), 1052)
+             * at :287): 1337 at the nominal 30Hz tick, 2675 at the
+             * V_BLANKS_MAX stall frame. Both stone consumers take it
+             * live (map7_s01_2.c:1507 D_800E168E += g_GravitySpeed >> 1,
+             * :1539 D_800E168E += g_GravitySpeed) — the same split the
+             * waterfall already carries in this file (:464-474). */
+            int stoneGrav = (dtRaw > 204) ? 2675 : 1337;
             switch (a->stoneStep) {
             case 0:
                 a->stoneStep = 1;                     /* sfx 1647 kick  */
@@ -1101,7 +1123,7 @@ static void sh1x_anims_tick(Sh1x *sx, double dt, const v3 *camGltf) {
                 break;
             }
             case 2: {
-                a->stoneVel += 1337 >> 1;             /* D_800E168E += g_GravitySpeed>>1 (1337>>1=668; the old "1336>>1" comment text was the same 668) */
+                a->stoneVel += stoneGrav >> 1;        /* D_800E168E += g_GravitySpeed>>1 (map7_s01_2.c:1507; 668 at the 30Hz tick / 1337 at the stall frame; the old "1336>>1" comment text was the same 668) */
                 int vyQ = (int)(a->cur[1] * 4096.0f);
                 if (vyQ < -4300) {   /* vy < Q12(-1.05): the stone RISES */
                     vyQ += (int)(((int64_t)dtRaw * a->stoneVel) >> 12);
@@ -1133,7 +1155,7 @@ static void sh1x_anims_tick(Sh1x *sx, double dt, const v3 *camGltf) {
                 break;
             }
             case 4: {
-                a->stoneVel += 1337;
+                a->stoneVel += stoneGrav;  /* D_800E168E += g_GravitySpeed (map7_s01_2.c:1539) */
                 int rz = (int)(a->cur[0] * (4096.0f / 360.0f));
                 rz += (int)(((int64_t)dtRaw * -1365) >> 12);
                 /* dt*Q12_ANGLE(-120) = -1365 raw */

@@ -2609,7 +2609,7 @@ static CamPose vcam_pose_from_matrix(const Sh1Vcam *V) {
         col[2][i] = (i == 0 ? -Z[i] : Z[i]) / 4096.0;   /* back  = -(S*Z) */
     }
     /* rotation matrix with columns right|up|back -> quaternion (the
-     * Shepperd extraction of quat_from_lookat, sh1_math.c:126-157)        */
+     * Shepperd extraction of quat_from_basis, sh1_math.c:141-173)         */
     float m00 = (float)col[0][0], m10 = (float)col[0][1], m20 = (float)col[0][2];
     float m01 = (float)col[1][0], m11 = (float)col[1][1], m21 = (float)col[1][2];
     float m02 = (float)col[2][0], m12 = (float)col[2][1], m22 = (float)col[2][2];
@@ -2658,9 +2658,15 @@ CamPose vcam_tick_pose(Sh1Vcam *V, v3 feetGlb, v3 fwdGlb, double stepSec) {
      * per-second Q12 angle rate ((D << 8) / dt, :2524)                     */
     {
         int32_t dist = vc_ret_3d_length(px - V->prevPosQ12[0], py - V->prevPosQ12[1], pz - V->prevPosQ12[2]);
-        V->mvSpd = (int32_t)((int64_t)dist * 4096 / g_vc_delta_time);
         int32_t dyaw = vc_angle_normalize(yaw - V->prevYaw);
-        V->angSpd = (int32_t)(((int64_t)dyaw * 4096) / g_vc_delta_time);   /* << 12 of a negative dyaw is UB (W87-E2); the multiply is the same Q12 scale */
+        /* the engine gates the camera update on g_DeltaTime != 0
+         * (vc_main.c:802); a sub-Q12 boundary step truncates g_vc_delta_time
+         * to 0 (the W142-B self-view twin hit the same SIGFPE), so keep the
+         * previous rates rather than divide by zero. */
+        if (g_vc_delta_time > 0) {
+            V->mvSpd = (int32_t)((int64_t)dist * 4096 / g_vc_delta_time);
+            V->angSpd = (int32_t)(((int64_t)dyaw * 4096) / g_vc_delta_time);   /* << 12 of a negative dyaw is UB (W87-E2); the multiply is the same Q12 scale */
+        }
     }
     /* vcMoveAndSetCamera's normal-play inputs (vc_util.c:131-147): top =
      * feet - 1.7, bottom = feet (ev_cam_rate 0), grnd = the feet (no floor

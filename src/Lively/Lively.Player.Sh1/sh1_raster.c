@@ -87,7 +87,7 @@ static int frame_scale_nearest(const Frame *fb, int outW, int outH,
  *    mode (gpu.cpp:933-937: m_crtc_state.interlaced_field ^= 1), and
  *    the field scanned out during a frame is interlaced_field^1 with
  *    the drawing phase's active_line_lsb = (Y + field)&1 (gpu.cpp:
- *    918-921/:947-951; the display Y base 32 is even, so the parity IS
+ *    918-921/:951-952; the display Y base 32 is even, so the parity IS
  *    the field bit);
  *  - the game's DR_MODE-class packets leave draw-to-displayed-field
  *    disabled wherever it matters.  SetDrawMode(p, dfe, dtd, tpage,
@@ -449,8 +449,8 @@ static inline const uint8_t *tex_sample_engine(const uint8_t *tex, int tw, int t
                                                uint32_t uq24, uint32_t vq24) {
     int iu = (int)((uq24 >> 24) & 0xFFu);  /* Truncate8 — the u8 texcoord   */
     int iv = (int)((vq24 >> 24) & 0xFFu);
-    iu %= tw; if (iu < 0) iu += tw;        /* TWIN-mask wrap equivalent     */
-    iv %= th; if (iv < 0) iv += th;
+    iu %= tw; if (iu < 0) iu += tw;        /* identity TWIN fold at tw=256;  */
+    iv %= th; if (iv < 0) iv += th;        /* tw<256: the W103 :515-517 bend */
     return tex + ((size_t)iv * tw + iu) * 4;
 }
 
@@ -499,7 +499,7 @@ void sh1_gpu_texwindow(uint32_t value,
  *   Palette8Bit:  index = (VRAM(page_x+u/2, page_y+v)
  *                        >> ((u%2)*8)) & 0xFF;                    (:105-113)
  *   entry = VRAM(clut_x + index, clut_y) — the FIXED row, the u
- *           address alone wrapping % VRAM_WIDTH                   (:96/:111)
+ *           address alone wrapping % VRAM_WIDTH                   (:101/:112)
  * The converter folds the page base away (the standalone sheet at the
  * TIM's own origin — the page-local coordinate IS the sheet coordinate),
  * so the fetch reads the material's raw sheet bytes directly: the 4bpp
@@ -1403,7 +1403,7 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
                  * (bodyprog_80056D8C.c:1547): bits 0-3 = 0xD (x 832),
                  * bit 4 = 0 (y 0), bits 5-6 = 2 = ABR-2 B-F SUBTRACTIVE
                  * (swanstation GPUTransparencyMode::
-                 * BackgroundMinusForeground, gpu_sw_backend.cpp:182-189:
+                 * BackgroundMinusForeground, gpu_sw_backend.cpp:181-191:
                  * the blargg per-channel B5-F5 saturating at 0), bits 7-8
                  * = 2 = 15-bit DIRECT COLOR. F = modulate(liveTile T5,
                  * flat 56) — F8 = (T5*56)>>4 (the LUT INDEX is exact:
@@ -1420,7 +1420,7 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
                  * gpu_sw_backend.cpp:69-70/136-139 — the dither-off
                  * entry [2][3] = 0), THEN does the ABR-2 per-5-bit-
                  * channel saturating subtract (BackgroundMinusForeground,
-                 * :181-189) = max(0, B5 - F5). The old one-step 8-bit
+                 * :181-191) = max(0, B5 - F5). The old one-step 8-bit
                  * form subtracted F8 from expand(B5) = 8*B5 + B5>>2
                  * BEFORE the single >>3, so the background's replication
                  * low bits leaked through the truncation: one 5-bit level
@@ -1699,6 +1699,11 @@ static int32_t g_Cut_ProjDistNoFlag = 0;
     ((g_Screen_FadeStatus & 0x7) == ScreenFadeState_FadeOutComplete)
 #define Screen_IsFadeNone() \
     (g_Screen_FadeStatus == CUT_SCREEN_FADE_STATUS(ScreenFadeState_None, 0))
+/** fade.h:48-55's live-state predicates exposed for the walk's Wait/Auto
+ *  completion poll — Event_ScreenFadeCmd's Wait branch (events_util.c:
+ *  276-291) polls exactly these macros against g_Screen_FadeStatus. */
+int sh1_screen_is_fade_finished(void) { return Screen_IsFadeFinished(); }
+int sh1_screen_is_fade_none(void)     { return Screen_IsFadeNone(); }
 /** Screen_FadeStart(reset, fadeIn, isWhite) (fade.h:66-69) — verbatim. */
 static void Screen_FadeStart(int reset, int fadeIn, int isWhite) {
     g_Screen_FadeStatus =
@@ -1785,8 +1790,10 @@ int32_t sh1_cutscene_border_tick(int32_t dtQ12)
      * projection distance lerps SCREEN_GEOM_DIST -> 377 by the shade.
      * W133: APPLIED — vcChangeProjectionValue (vc_main.c:222-225) writes
      * vcWork.geom_screen_dist (the PoC's sh1_vcam_change_projection_value);
-     * the next tick's vc_pre_set_data_in_vc_work recomputes the half-angles
-     * and the LIM_UP far-watch adjust reads it. W134-A6/D2: the --cutscene
+     * the SAME tick's vcMoveAndSetCamera -> vcExecCamera (vc_util.c:149)
+     * -> vc_pre_set_data_in_vc_work (vc_main.c:823-824) recomputes the
+     * half-angles and the LIM_UP far-watch adjust reads it
+     * (game_sys_states.c:142 -> :151, one tick). W134-A6/D2: the --cutscene
      * boot arms the PER-CUTSCENE letterbox class (sh1_cutscene_presentation_
      * boot -> the sweep table) — the class's flag column gates this branch
      * exactly like the driver's own flag write does in the engine; the
@@ -1927,10 +1934,27 @@ void sh1_screen_fade_timestep_reset(void)
     Screen_FadeTimestepReset();
 }
 
+/** GameState_InGame_Update case 0 (game_sys_states.c:79-81) — VERBATIM:
+ *  the state-entry reveal the engine runs every time gameplay resumes
+ *  after an event/cutscene (the driver's default clause StateSetNext(
+ *  SysState_Gameplay) lands here): Screen_FadeStart(true, true, false)
+ *  + g_ScreenFadeTimestep = Q12(3.0f) — the 1/3 s default-speed reveal
+ *  out of whatever black the cutscene's fades left standing. The walk's
+ *  W148 fade fires make mid-cutscene black-outs real; without this site
+ *  the port stayed black after every cutscene that ended on one. */
+void sh1_gamestate_ingame_reveal(void)
+{
+    Screen_FadeStart(1 /*true*/, 1 /*true*/, 0 /*false*/);
+    g_ScreenFadeTimestep = 3 * 4096;
+}
+
 /** The Event_ScreenFadeCmd triggers the map drivers actually call
- *  (events_util.c:215-298). The --cutscene boot uses the CutsceneBorders
- *  START form (fadeType 3 + fadeOut=true) = CutsceneBorder_FadeInStart +
- *  SysFlag_CutsceneActive; the end uses the drivers' default-step pattern
+ *  (events_util.c:215-298). The type-3 form (fadeType 3 + fadeOut=true)
+ *  = CutsceneBorder_FadeInStart + SysFlag_CutsceneActive is kept
+ *  faithful-but-dead: post-W134 the --cutscene FADEIN-class boots arm
+ *  directly in sh1_cutscene_presentation_boot (the same end state,
+ *  events_util.c:249-253); no caller passes fadeType 3 / fadeOut=true
+ *  anymore. The end uses the drivers' default-step pattern
  *  (Event_ScreenFadeCmd(Start, false, ScreenBorders) -> the engine's
  *  CutsceneBorder_FadeOutStart, events_util.c:269 — e.g. map3_s06_2.c:
  *  375; the drivers never call CutsceneBorder_FadeOutStart directly,
@@ -1967,7 +1991,7 @@ void sh1_cutscene_event_fade_cmd(int cmdStart, int fadeOut, int fadeType,
  * 249-269 arms the border for both, sets the flag ONLY for type 3), and
  * the no-border entries (NURSE2: no CutsceneBorder arm, no flag -- its
  * entry is the black reveal Event_ScreenFadeCmd(Start, false, 0, Q12(0.0)),
- * map7_s01_2.c:429). The VERIFIED per-driver sweep (tools/gen_cutscene_
+ * map7_s01_2.c:427). The VERIFIED per-driver sweep (tools/gen_cutscene_
  * border_tab.py -- the A5 open-Q1 walk, the flag matched in BOTH idioms:
  * symbolic `|= SysFlag_CutsceneActive` and the raw bit `|= 1 << 3`, the
  * same flag, game.h:78): 43/44 letterboxed DMS entries SET the flag
@@ -2087,8 +2111,10 @@ static void cut_border_row(Frame *fb, int y, int y0, int y1,
      * color as floor(plane + 0.5) (the +2048 Q12 accumulator init,
      * gpu_sw_backend.cpp:495-497, read out >>24 at :389-391); every
      * other gouraud path in this project carries the bias
-     * (fx_blit_gouraud_tri :409's +-0.5, fx_blit_wsheet_q4 :476-484,
-     * raster_tri :763-768). The old plain truncation here read floor
+     * (fx_blit_gouraud_tri sh1_lens_flare.c:518's +-0.5 (fn :440),
+     * fx_blit_wsheet_q4 :476-484,
+     * raster_tri :881's +2048 color-accumulator init, UV pair :840-841).
+     * The old plain truncation here read floor
      * (plane), one 8-bit level low on every row whose interpolation
      * fraction >= 0.5 (e.g. 16->8's first row: GPU 16, this 15)
      * before the quantize8/ABR-2 subtract. */

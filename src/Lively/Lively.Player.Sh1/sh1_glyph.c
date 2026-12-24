@@ -686,10 +686,10 @@ int sh1_glyph_char_advance(int c)
 /* SELFTEST (env-gated FOGPOC_GLYPH_TEST) — see sh1_glyph.h for the docs  */
 /* ==================================================================== */
 /* a tiny stored-deflate PNG writer — the SAME algorithm as the PoC's own
- * write_png_rgb no-zlib fallback branch (sh1_platform.c:366-394: 8-bit
+ * write_png_rgb no-zlib fallback branch (sh1_platform.c:374-400: 8-bit
  * RGB IHDR, zlib stored blocks <= 65535 with len/~len, adler32 BE,
  * crc32 chunks).  The engine's write_png_rgb itself is TU-internal
- * (static, sh1_platform.c:338) — unreachable from a module that must
+ * (static, sh1_platform.c:342) — unreachable from a module that must
  * also compile standalone, so the identical fallback is embedded here
  * under glyph_-prefixed static names (no unity-build collisions). */
 static void glyph_put_u32be(FILE *f, uint32_t v)
@@ -753,7 +753,7 @@ static int glyph_png_write_rgb(const char *path, const uint8_t *rgb, int w, int 
         memcpy(raw + (size_t)y * (1 + (size_t)w * 3) + 1,
                rgb + (size_t)y * w * 3, (size_t)w * 3);
     }
-    /* stored deflate (sh1_platform.c:365-381) */
+    /* stored deflate (sh1_platform.c:374-400) */
     {
         size_t nblocks = (rawlen + 65534) / 65535;
         zbuf = (uint8_t *)malloc(rawlen + nblocks * 5 + 6);

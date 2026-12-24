@@ -10,7 +10,7 @@
  * = the raw 15-bit CLUT entry (bit 15 = STP) of CLUT row (224, row) —
  * row 0 = clut 0x000E (the dark pass, tpage 0x2D ABR-1), row 1 = clut
  * 0x004E (the bright pass, tpage 0x4D ABR-2). Regions: a 2x2 grid of
- * 64x64 glob sprites — cell (col, row) = (i & 1, i >> 1 & 2) of the glob
+ * 64x64 glob sprites — cell (col, row) = (i & 1, i & 2) of the glob
  * index i (acid.c:142-145 / :334-344). A SH1X.acidTex EXTRAs block can
  * OVERRIDE these at load. */
 static const unsigned char g_acidTimIdx[128][128] = {

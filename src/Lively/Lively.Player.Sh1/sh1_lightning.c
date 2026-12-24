@@ -2033,6 +2033,14 @@ static void ln_dolly_row(const LnDollyRow *row) {
 
     if (count > 50) g_lnRngSeed = 0;           /* Rng_SetSeed(0) */
 
+    /* W148: the E2E evidence line — the row's own spawn verdict (the
+     * engine's per-tick god-fx walk; count 0 ticks are the engine's own
+     * RNG-rejected ticks) */
+    if (count > 0 && getenv("FOGPOC_CUTTRACE"))
+        fprintf(stderr, "[cuttrace] the D_800ED8B0 row walks: %d god-fx "
+                "static patch spawn(s) (func_800DA774, map7_s03_3.c:"
+                "7209)\n", count);
+
     for (int i = 0; i < count; i++) ln_dolly_spawn(row);
 }
 

@@ -99,6 +99,14 @@
                           * sh1_smoke.c (the family order) and BEFORE
                           * sh1_render.c (the Renderer's `const Drool *drool`)
                           * and sh1_water.c (the collect). */
+#include "sh1_ufo.c"       /* W149 (ufo): the UFO family (ufo.c — the ENBAN
+                          * saucer sprite of the five Channeling-Stone
+                          * cutscenes MAP1_S03/M4S05/M5S01/M6S01/M6S02). The
+                          * W148 census's C3 gap: "the UFO family ... is
+                          * catalog-only: NO current consumer implements the
+                          * family". AFTER sh1_drool.c (the family order),
+                          * BEFORE sh1_render.c (the Renderer's `Ufo *ufo`)
+                          * and sh1_water.c (the collect + the beam paint). */
 #include "sh1_raster.c"
 #include "sh1_lens_flare.c"
 #include "sh1_lightning.c" /* W134-A5 (lightning): the map7_s03 finale's OWN

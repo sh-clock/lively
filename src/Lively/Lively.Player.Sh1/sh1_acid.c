@@ -22,8 +22,8 @@
 /*              Hard speeds are recorded in the header comment).         */
 /*   spawn      Particle_AcidSpawn(from, to) (acid.c:11-29) = the        */
 /*              monster's spit: the Twinfeeler throws from its head bone */
-/*              at the player (Twinfeeler_Control_6, twinfeeler.c:2282-  */
-/*              2294: from = the head bone's world position, to = the    */
+/*              at the player (Twinfeeler_Control_6, twinfeeler.c:2289-  */
+/*              2296: from = the head bone's world position, to = the    */
 /*              player position with y - Q12(1.0f)); the Floatstinger    */
 /*              throws 1 + (flag_0 ? 2) globs (floatstinger.c:457/:485). */
 /*              The spawn stores the launch point, the ratan2 heading    */
@@ -37,8 +37,11 @@
 /*                dead when the timer or the alpha reaches 0 (:63-68);   */
 /*                the glob count = ((field_C - 1) * CLAMP_HIGH(Q12_MULT_ */
 /*                PRECISE(field_0, field_8 - timer), field_A) / field_A) */
-/*                + 1 (:77-81) — 1 glob at the throw, 18 at the end of  */
-/*                the 6 s life; glob i sits field_158 = (i * field_A) /  */
+/*                + 1 (:77-81) — 1 glob at the throw; the count climbs    */
+/*                and saturates at 18 once Q12_MULT_PRECISE(field_0,     */
+/*                elapsed) >= field_A (644 Q12 ≈ 4.74 ticks ≈ 0.16 s into  */
+/*                the 6 s life at the 3.5 m/s config — NOT at the end);   */
+/*                glob i sits field_158 = (i * field_A) /                */
 /*                field_C along the (heading, pitch) ray BEHIND the head  */
 /*                (:83-90 — the stream trails back toward the thrower);  */
 /*                the per-glob projection + the culls SZ <= 0 / SZ>>3 >= */
@@ -162,7 +165,7 @@
 #define ACID_COUNT_MAX       250   /* MAP_PARTICLE_COUNT_MAX (map4_s03.h:15, map4_s05.h:17) */
 #define ACID_TS30            136   /* TIMESTEP_30_FPS = g_DeltaTime          */
 #define ACID_TS30_STALL      273   /* the V_BLANKS_MAX stall dt (fire parity) */
-#define ACID_GEOM_SCREEN     224   /* field_2C = SCREEN_GEOM_DIST (data.h:47) */
+#define ACID_GEOM_SCREEN     224   /* field_2C = SCREEN_GEOM_DIST (NTSC: data.h:49 + draw.c:35 = 224) */
 #define ACID_OT_SIZE         2048  /* ORDERING_TABLE_SIZE                     */
 #define ACID_TYPE            33    /* ParticleType_Acid                       */
 #define ACID_SPRAY_TYPE      34    /* ParticleType_AcidSpray                  */
@@ -405,6 +408,17 @@ static void acid_spray_advance(Acid *A, int idx, int32_t dt) {
  * BEFORE func_8005E89C on the same frame), then the per-slot dispatch
  * (func_8005E89C's loop order, buffer index 0..count-1) */
 static void acid_tick(Acid *A, int32_t dt) {
+    /* the collect's c == 0 verdict retires BEFORE the throw event: the
+     * engine's field_A = 0 latch (acid.c:134-137) lands mid-dispatch of
+     * frame N, and Game_NpcUpdate's frame N+1 throw (which runs BEFORE
+     * func_8005E89C, game_sys_states.c:183-184) may reuse the slot the
+     * same frame — FreeSlotGet reads field_A == 0 (env_effects.c:364) */
+    for (int i = 0; i < A->count; i++) {
+        if (A->p[i].killNext) {
+            A->p[i].type = 0;
+            A->p[i].killNext = 0;
+        }
+    }
     if (A->throwTick >= 0) {
         /* the staged throw(s): once at throwTick, then every everyTicks */
         int fireAt = A->throwTick + (A->everyTicks > 0 ? A->throwsDone * A->everyTicks : 0);
@@ -418,11 +432,6 @@ static void acid_tick(Acid *A, int32_t dt) {
         AcidPart *p = &A->p[i];
         p->draw = 0;
         if (p->type == 0) continue;
-        if (p->killNext) {                        /* the collect's c == 0 verdict */
-            p->type = 0;
-            p->killNext = 0;
-            continue;
-        }
         if (p->type == ACID_TYPE) acid_stream_advance(A, i, dt);
         else                      acid_spray_advance(A, i, dt);
         if (p->type != 0) live++;

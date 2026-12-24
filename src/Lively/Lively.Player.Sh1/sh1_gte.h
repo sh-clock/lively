@@ -18,7 +18,7 @@
 
 /* -------------------------------------------------------------------------- */
 /* sh1_gte_rtps — RTPS (perspective transform single vertex) on explicit      */
-/* register inputs. Body: swanstation gte.cpp:632-676 (RTPS), step-by-step    */
+/* register inputs. Body: swanstation gte.cpp:632-776 (RTPS), step-by-step    */
 /* citations inline in sh1_gte.c.                                             */
 /*                                                                            */
 /*   vx,vy,vz  V0 — s16, the mesh vertex in Q8 world units (256 = 1 m)        */
@@ -139,7 +139,7 @@ void sh1_gte_rtps(int16_t vx, int16_t vy, int16_t vz,
 /*   fogRamp[(neg<<7)>>shift] read (deterministic garbage off the adjacent     */
 /*   struct — NOT this engine's 255), and the OTZ MAX IGNORES the wrapped      */
 /*   far vertex (a >=128 m mixed quad is DRAWN on console, culled here).       */
-/*   The PoC consumers take the u16 view (sh1_render.c:1151-1152,              */
+/*   The PoC consumers take the u16 view (sh1_render.c:1161-1163,              */
 /*   sh1_fog.c:93-96, sh1_water.c:4247-4268) — a documented >=128 m            */
 /*   boundary divergence; the shipped chunks are 40 m-local so the class       */
 /*   is unreachable on the corpus (the W126-B hostile audit's verdict:         */
@@ -164,8 +164,10 @@ void sh1_gte_rtps(int16_t vx, int16_t vy, int16_t vz,
 /*   (4) the saturation windows — PushSXY [-1024,1023] (:353-380), PushSZ   */
 /*       [0,0xFFFF] (:382-399), SetOTZ [0,0xFFFF] (:337-351); the game's     */
 /*       own consumption: Gfx_MeshDraw bodyprog_80056D8C.c:707-734 (OTZ =    */
-/*       MAX of 4 SZ; <=0 skip; <=32 -> 32; > field_1C skip; addPrim(&tag[    */
-/*       (OTZ >> otShift) >> 2])). Result: 589,824 UNR cases + 400,000       */
+/*       MAX of 4 SZ; <=0 skip; <=32 -> 32; > field_1C skip) + the addPrim   */
+/*       bucket sites :856/:859/:863/:865/:874-875/:993 (the enum-0 mirrors  */
+/*       :1159-1175/:1317/:1408) — addPrim(&tag[(OTZ >> otShift) >> 2]).     */
+/*       Result: 589,824 UNR cases + 400,000                                */
 /*       randomized RTPS register sets (sf in {0,1}, lm in {0,1}) + all      */
 /*       four laws' targeted corners: 0 mismatches — the TU was already     */
 /*       behaviorally identical on every law; only this header's wording      */

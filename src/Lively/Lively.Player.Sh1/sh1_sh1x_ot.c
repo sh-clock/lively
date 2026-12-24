@@ -226,11 +226,26 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
         glb_walk_node(&g, nodes, (int)jat(roots, i)->num, ident, &sb, meshes, 0,
                       walkPath, 0);
 
-    if (sb.itn == 0) {
-        /* v43 (E-03-3): same quiet contract as above                  */
-        if (!quiet) fprintf(stderr, "GLB has no drawable meshes\n");
-        free(sb.v); free(sb.i); free(sb.it); glb_close(&g); return 0;
-    }
+    /* W149 (the RSU boot law): a NODEFUL but MESHLESS room GLB is NOT a
+     * parse failure — it is the v51 emission's authentic ZERO-MODEL
+     * chunk contract (ipd2gltf.py:9729-9751: a zero-model IPD —
+     * modelInfoCount == modelBufferCount == modelOrderSize == 0,
+     * include/bodyprog/formats/ipd.h:168-170, e.g. RSUFF05/RSUFF06 —
+     * emits ONE identity root node precisely so "the GLB must stay
+     * LOADABLE"). The engine's own law, verbatim: WorldMap_ChunkInit
+     * (decomp src/bodyprog/world/map.c:659-702, 0x80042C3C) loads every
+     * chunk with NO model-count gate, and WorldMap_Draw (map.c:1348,
+     * 0x80044090) iterates modelOrder — EMPTY for a zero-model IPD —
+     * ZERO times: the engine boots the room and draws NOTHING (the RSU
+     * cutscene map6_s00.c:170 func_800EB11C runs over a black screen).
+     * The old hard reject made the boot die before the walk could start
+     * ("GLB has no drawable meshes" -> return 0 -> sh1_main.c:5197
+     * return 1). ACCEPT the room: itemCount 0 — the render loop iterates
+     * zero times, exactly WorldMap_Draw's own zero iterations. The v43
+     * quiet family keeps its teeth: a GLB with NO scene nodes at all is
+     * still rejected above (nRoots == 0), and a meshless NEIGHBOR still
+     * merges nothing (scene_merge: src->itemCount <= 0 -> 0, the silent
+     * no-op — with its fields now scene_free()d by the caller). */
 
     /* ---- materials ---- */
     int nMats = jcount(materials);
@@ -537,6 +552,18 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
         }
     }
     s->bounds.bmin = bmin; s->bounds.bmax = bmax;
+    /* W149: an ACCEPTED empty cell (itemCount == 0 — the zero-model
+     * chunk the engine loads and never draws, WorldMap_Draw's zero
+     * modelOrder iterations, map.c:1348) leaves the sentinel box
+     * inverted (+/-1e30) — the loop above never ran. Collapse it to the
+     * degenerate zero box so every bounds consumer (the mapdata plane
+     * anchor sh1_main.c:5205, the camera fit sh1_main.c:5844) stays
+     * finite; the 10.0 diag floor below then applies. */
+    if (s->itemCount == 0) {
+        bmin.x = bmin.y = bmin.z = 0.0f;
+        bmax.x = bmax.y = bmax.z = 0.0f;
+        s->bounds.bmin = bmin; s->bounds.bmax = bmax;
+    }
     v3 szv = v3_sub(bmax, bmin);
     s->bounds.diag = v3_len(szv);
     if (s->bounds.diag <= 0.0f) s->bounds.diag = 10.0f;
@@ -671,7 +698,7 @@ static int scene_merge(Scene *dst, Scene *src) {
          * VALID destination index, so the render-time skip (matIdx < 0 ||
          * matIdx >= matCount) never fired and the quad drew with the
          * destination map's last material. First-party GLBs always emit
-         * "material" on every primitive (ipd2gltf.py:4566/:5559) — this
+         * "material" on every primitive (ipd2gltf.py:7133/:7721) — this
          * is the hand-edited/malformed-input class.                        */
         it.matIdx = (it.matIdx >= 0) ? it.matIdx + matOff : -1;
         it.vbase += vertOff;
@@ -894,7 +921,7 @@ static int sh1x_load_neighbors(Scene *sc, const char *glbPath) {
      * GLB ever sits) and EVERY neighbour probed missed: Windows boots
      * merged NOTHING and the street showed the map-edge cliff, while
      * the same build on POSIX (forward slashes) merged the full ring.
-     * The codebase's own Windows idiom (sh1_main.c:225-229,
+     * The codebase's own Windows idiom (sh1_main.c:333-335,
      * sh1_platform.c:244-247, sh1_camdat.c:584-588) takes the LAST
      * separator of EITHER kind; this TU was simply missed. The mingw
      * twin byte-copies this TU, so the fix carries bytewise. */
@@ -1013,6 +1040,15 @@ static int sh1x_load_neighbors(Scene *sc, const char *glbPath) {
                                 sc->sh1x.mapLink.chunkX + nb->dx,
                                 sc->sh1x.mapLink.chunkZ + nb->dz,
                                 firstItem, nItems);
+        } else {
+            /* W149: a meshless-but-loadable neighbor (the v51 empty-cell
+             * stub) reaches here — scene_merge returned 0 WITHOUT
+             * scene_free(src), so the old `free(ns)` alone would LEAK
+             * its tex/mat/item/verts/idxs/sh1x fields (pre-W149 the
+             * loader rejected such GLBs before this point, so the leak
+             * was unreachable). Free the fields too: the merged-nothing
+             * contract stays the silent no-op it always was. */
+            scene_free(ns);
         }
         free(ns);                     /* scene_free freed the fields */
     }

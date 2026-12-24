@@ -2793,6 +2793,14 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
     int nDroolCap = 0;
     if (R->drool && R->drool->enabled)
         nDroolCap += DROOL_COUNT_MAX_S05;
+    /* W149: the UFO headroom — the family's exact worst case (each live
+     * type-35 slot emits FOUR quads, ufo.c:99-153; the live slot count is
+     * bounded by the emitter set — 15 on MAP6_S02, one live per saucer at
+     * the engine's own steady state: the tick's head-free + the collect's
+     * field_A = 0 keep it there) = 15 * 4 = 60. */
+    int nUfoCap = 0;
+    if (R->ufo && R->ufo->enabled)
+        nUfoCap += 60;
     /* V45 B2-F1 (AUDIT_V45_B2.md F1; VERIFY_V45_V1.md finding 1): the
      * glass + TV headroom the W77/W89 accounting missed. Glass emits
      * ONE entry per live shard (the kind-7 collect below, loop bound
@@ -2813,9 +2821,10 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
      * quads + 72 kind-9 sheet quads = the g_fxWater/g_fxSheet caps). */
     PostEnt *post = (PostEnt *)malloc(sizeof(PostEnt) *
                                       (size_t)(nQuadMax + SNOW_COUNT_MAX + FIRE_COUNT_MAX +
-                                               nAcidSmokeCap + nDroolCap + nGlassTvCap + 65 + 112));
+                                               nAcidSmokeCap + nDroolCap + nUfoCap +
+                                               nGlassTvCap + 65 + 112));
     int nPostCap = nQuadMax + SNOW_COUNT_MAX + FIRE_COUNT_MAX +
-                   nAcidSmokeCap + nDroolCap + nGlassTvCap + 65 + 112;
+                   nAcidSmokeCap + nDroolCap + nUfoCap + nGlassTvCap + 65 + 112;
     int nPost = 0, seq = 0;
     int nFlake = 0;
     const Snow *S = R->snow;
@@ -2858,8 +2867,11 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
             float wy = S->datumM - sh_particle_pos_q8_snap((float)(p->pos[1])) * (1.0f / 4096.0f);
             float wz = sh_particle_pos_q8_snap((float)(S->boxZ + p->pos[2])) * (1.0f / 4096.0f);
             /* W80-a3: the flake center — the console's own rtps
-             * (particle.c:2024-2032: gte_ldv0(Q12_TO_Q8(p)), gte_rtps,
-             * gte_stsxy, gte_stszotz) with the world view matrix
+             * (particle.c:2562-2588 — Particle_SnowDraw's GTE chain:
+             * Q12_TO_Q8(pos), gte_ldv0, gte_rtps, gte_stsxy,
+             * gte_stszotz; W142: re-pointed from 2024-2032, which is the
+             * identical chain inside func_800CD8E8, the FIRE-family draw)
+             * with the world view matrix
              * (particle.c:879-885): the integer SXY2 center-relative +
              * the Q8 SZ3; NO cw/depth guard (the engine has none — the
              * zHalf bucket cull below is its own test; a behind-camera
@@ -2917,7 +2929,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
             } else {
                 /* particle.c:2594-2599 — the colored path verbatim: full
                  * SnowColor r/g/b, no fog term. SNOW_PRIM_BASE fallback =
-                 * MAP_EFFECTS_INFOS[1].field_21 {48,48,48} (all-equal —
+                 * WORLD_ENV_PRESETS[1].snowColor {48,48,48} (all-equal —
                  * the no-env boot is gray either way).                    */
                 const uint8_t *snowCol = R->env ? sh_env_snow_base(R->env)
                                                : NULL;
@@ -3705,6 +3717,150 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
     if (R->drool && R->drool->enabled && R->dbgItem < 0) {
         nPost = sh1x_drool_fx_collect(R, cam, &viewProj, &view, gteViewP,
                                       fb, post, nPost, nPostCap, &seq);
+    }
+
+    /* ---- W149: collect the UFO family (ufo.c sharedFunc_800CE688_1_s03,
+     * the projection + cull + size + OT half of the fused draw). The engine
+     * dispatches the family in func_8005E89C's slot loop for field_A 35
+     * (env_effects.c:650-651, the map headers' func_B4 slot — added AFTER
+     * the water/fire/glass/acid/smoke/drool families of the same loop), so
+     * the seq order is TV -> flakes -> water -> fire -> glass -> acid ->
+     * smoke -> drool -> ufo -> mesh. VERBATIM (ufo.c:63-153):
+     *   the slot head KILLS the particle first — field_A = 0 (:65, the
+     *   one-shot: the next frame's slot loop skips it);
+     *   field_B & 1 latches the full-screen BEAM (:66-97 — the paint is
+     *   the post-walk overlay pass below, the OT2.org[15] layer);
+     *   then FOUR quads (:99-153): quad 0 the exact particle position,
+     *   quads 1..3 jittered by Rng_SymmetricOffset(Rng_Rand16(),
+     *   (u16)field_C.s_0.field_2) per axis (:109-111 — the draw order x,
+     *   y, z) + polyV = (Rng_GenerateUInt(0,1) == 0) << 6 (:112 — the
+     *   sheet's stacked 0/64 frame row); the projection through the view
+     *   (the engine's worldToScreenMat at the PLAYER pos carries
+     *   (player-camera), so the absolute world point is the true view
+     *   position — the fire family's established equivalence); the culls
+     *   z <= 0 / (z >> 3) >= 0x800 / |sx| > 200 / |sy| > 160 (:124-129)
+     *   RETURN from the whole draw — the REMAINING quads die too (break);
+     *   halfSize = ((u16)field_C.s_0.field_0 * field_2C / z) >> 4 (:132 —
+     *   field_2C = gte_ReadGeomScreen, the LIVE H: gteViewP->h here, the
+     *   world-path 224 fallback on the float path); the quad the (sx, sy)
+     *   ± halfSize square (:136-139); the prim (0x40,0x40,0x40) HALF
+     *   modulate + RECT_BLEND (:141-143); the UVs u 128..255 / v polyV..
+     *   polyV+63 through the clut (768,128) and the tpage word 44 (4bpp
+     *   page 12, ABR-1 additive — ufo.c:145-148) = the ENBAN sheet-local
+     *   u 0..127 / the stacked frame row; the OT bucket z >> 3 (:150,
+     *   the mesh bucket space). Emitted as fire-blit kind 7 sheet 6 (the
+     *   ENBAN sheet, g_ufoTexIdx/g_ufoTexClut). */
+    int nUfoCand = 0, nUfoCull = 0, nUfoDraw = 0;
+    if (R->ufo && R->ufo->enabled && R->dbgItem < 0) {
+        Ufo *U = R->ufo;
+        U->beamThisFrame = 0;   /* the per-frame field_B & 1 latch (ufo.c:66
+                                 * — the beam pass's RGB output is the
+                                 * identity; the latch is carried state) */
+        float scaleX = R->enginePixScale > 1e-6f ? R->enginePixScale : 1.0f;
+        float scaleY = R->enginePixScaleY > 1e-6f ? R->enginePixScaleY : 1.0f;
+        /* field_2C = gte_ReadGeomScreen — the LIVE projection distance
+         * (ufo.c:132's divisor feed); the --modern float path has no GTE
+         * register state, so it takes the world-path constant 224 (the
+         * fire/drool collect's own documented stand-in). */
+        int H = gteViewP ? (gteViewP->h > 0 ? gteViewP->h : UFO_GEOM_SCREEN)
+                         : UFO_GEOM_SCREEN;
+        for (int i = 0; i < U->count && nPost < nPostCap; i++) {
+            UfoPart *p = &U->p[i];
+            if (p->type != UFO_TYPE) continue;   /* the slot loop's field_A gate */
+            p->type = 0;                          /* ufo.c:65 — field_A = 0 FIRST */
+            if (p->flags & 1) U->beamThisFrame = 1; /* ufo.c:66 — the beam latch */
+            nUfoCand++;
+            for (int q = 0; q < 4; q++) {
+                int jx = 0, jy = 0, jz = 0, polyV = 0;
+                if (q != 0) {
+                    jx = ufo_symmetric_offset(U, (uint16_t)p->jitterQ8); /* :109 */
+                    jy = ufo_symmetric_offset(U, (uint16_t)p->jitterQ8); /* :110 */
+                    jz = ufo_symmetric_offset(U, (uint16_t)p->jitterQ8); /* :111 */
+                    polyV = (ufo_gen(U, 0, 1) == 0) << 6;                /* :112 */
+                }
+                /* the world point: the particle Q8 + the jitter, engine
+                 * frame (x, y-down, z) -> glTF (x, -y, -z) metres          */
+                float wx = (float)(p->x + jx) * (1.0f / 256.0f);
+                float wy = (float)-(p->y + jy) * (1.0f / 256.0f);
+                float wz = (float)-(p->z + jz) * (1.0f / 256.0f);
+                float sx, sy, depth;
+                int ex, ey, rx, ry, SZ;
+                if (gteViewP) {
+                    int32_t sx2, sy2, sz3;
+                    gte_rtps_world(&sx2, &sy2, &sz3, gteViewP, wx, wy, wz);
+                    ex = (int)GTE_SCREEN_CX + sx2;   /* absolute engine px  */
+                    ey = (int)GTE_SCREEN_CY + sy2;
+                    rx = sx2; ry = sy2;               /* center-relative    */
+                    sx = (float)ex * scaleX;
+                    sy = (float)ey * scaleY;
+                    SZ = sz3;
+                    depth = (float)sz3 * (1.0f / 256.0f);
+                } else {
+                    float cx = viewProj.m[0]*wx + viewProj.m[4]*wy + viewProj.m[8]*wz  + viewProj.m[12];
+                    float cy = viewProj.m[1]*wx + viewProj.m[5]*wy + viewProj.m[9]*wz  + viewProj.m[13];
+                    float cw = viewProj.m[3]*wx + viewProj.m[7]*wy + viewProj.m[11]*wz + viewProj.m[15];
+                    if (cw <= 1e-6f) break;
+                    float vz = view.m[2]*wx + view.m[6]*wy + view.m[10]*wz + view.m[14];
+                    depth = -vz;
+                    if (depth <= 0.05f) break;
+                    sx = (cx / cw + 1.0f) * 0.5f * (float)fb->w;
+                    sy = (1.0f - (cy / cw + 1.0f) * 0.5f) * (float)fb->h;
+                    if (R->opts.ps1)
+                        gte_snap_screen(&sx, &sy, R->enginePixScale, R->enginePixScaleY);
+                    ex = (int)floorf(sx / scaleX);
+                    ey = (int)floorf(sy / scaleY);
+                    rx = ex - 160; ry = ey - 112;
+                    SZ = (int)floorf(depth * 256.0f);     /* gte_stsz: Q8 depth */
+                }
+                /* the culls verbatim (ufo.c:124-129) — a fail RETURNS from
+                 * the whole draw: the REMAINING quads die (break)         */
+                if (SZ <= 0 || (SZ >> 3) >= UFO_OT_SIZE) { nUfoCull++; break; }
+                if (rx > 200 || rx < -200 || ry > 160 || ry < -160) { nUfoCull++; break; }
+                /* halfSize = ((u16)field_C.s_0.field_0 * field_2C / z) >> 4
+                 * (ufo.c:132) — the s16 size store re-cast (u16) as the
+                 * engine's own store does                                           */
+                int halfSize = (int)(((uint32_t)(uint16_t)p->sizeQ12 *
+                                      (uint32_t)H) / (uint32_t)SZ) >> 4;
+                /* NO clamp: ufo.c:132 has none — a 0 halfSize emits the
+                 * engine's own degenerate zero-area quad (the GPU draws
+                 * nothing; this PoC's raster drops it at area == 0) */
+                int xe[4], ye[4];
+                xe[0] = 160 + rx - halfSize; ye[0] = 112 + ry - halfSize;
+                xe[1] = 160 + rx + halfSize; ye[1] = 112 + ry - halfSize;
+                xe[2] = 160 + rx - halfSize; ye[2] = 112 + ry + halfSize;
+                xe[3] = 160 + rx + halfSize; ye[3] = 112 + ry + halfSize;
+                PostEnt pe;
+                memset(&pe, 0, sizeof(pe));
+                pe.bucket = SZ >> 3; pe.seq = seq++; pe.kind = 7;
+                pe.item = -1; pe.tri0 = -1; pe.ntri = 0;
+                FireDraw *fd = &pe.fdraw;
+                fd->depth = depth;
+                fd->primR = fd->primG = fd->primB = 0x40; /* :141 — (0x40,0x40,0x40) */
+                fd->sheet = 6;                 /* the ENBAN sheet            */
+                fd->clutRow = 0;                /* the ONE (768,128) row      */
+                fd->ablend = 1;                 /* tpage 44's ABR-1 = B + F   */
+                fd->x0 = (int)floorf((float)xe[0] * scaleX); fd->y0 = (int)floorf((float)ye[0] * scaleY);
+                fd->x1 = (int)floorf((float)xe[1] * scaleX); fd->y1 = (int)floorf((float)ye[1] * scaleY);
+                fd->x2 = (int)floorf((float)xe[2] * scaleX); fd->y2 = (int)floorf((float)ye[2] * scaleY);
+                fd->x3 = (int)floorf((float)xe[3] * scaleX); fd->y3 = (int)floorf((float)ye[3] * scaleY);
+                /* the UVs (ufo.c:145-148) — page-local u 128..255 = the
+                 * sheet-local u 0..127; v = polyV..polyV+63 (the stacked
+                 * frame row); the corner map u spans x0->x1, v spans y0->y2 */
+                fd->u0 = 0;          fd->v0 = polyV;
+                fd->u1 = 127;         fd->v1 = polyV;
+                fd->u2 = 0;           fd->v2 = polyV + 63;
+                fd->u3 = 127;         fd->v3 = polyV + 63;
+                post[nPost++] = pe; nUfoDraw++;
+                if (R->snowDump)
+                    fprintf(R->snowDump, "ufo i=%d q=%d pos=(%d,%d,%d) j=(%d,%d,%d) "
+                            "sxy=(%d,%d) SZ=%d half=%d polyV=%d bucket=%d\n",
+                            i, q, p->x, p->y, p->z, jx, jy, jz, rx, ry, SZ,
+                            halfSize, polyV, SZ >> 3);
+            }
+        }
+        if (R->snowDump)
+            fprintf(R->snowDump, "ufo frame: live=%d candidates=%d culled=%d quads=%d beam=%d\n",
+                    U->liveCount, nUfoCand, nUfoCull, nUfoDraw, U->beamThisFrame);
     }
 
     /* ---- v14/v15: collect the QUADS (ALL materials) as per-quad OT entries --

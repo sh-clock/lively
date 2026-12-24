@@ -102,7 +102,8 @@ static uint32_t sh1_gte_unr_divide(uint32_t lhs, uint32_t rhs)
 /* ---- the RTPS helpers (swanstation gte.cpp) ------------------------ */
 
 /* SignExtendMACResult<1..3> — gte.cpp:71-80: sign-extend the low 44 bits */
-/* of the 64-bit product sum to int64 (the MAC1..3 width; MAC0 is 32-bit).  */
+/* of the 64-bit product sum to int64 (the MAC1..3 width; MAC0 is the   */
+/* low 31 bits — gte.cpp:78's shift 33, :75's own note).                  */
 /* The left shift is done in unsigned space (the C++ <20 UB note, :76-77)  */
 /* — kept exactly, it is well-defined in C99 for uint64_t too.             */
 static int64_t sh1_gte_sext44(int64_t v)
@@ -161,7 +162,7 @@ static int32_t sh1_gte_push_sxy(int32_t v)
     return v;
 }
 
-/* ---- RTPS — the perspective transform, gte.cpp:632-676 -------------- */
+/* ---- RTPS — the perspective transform, gte.cpp:632-776 -------------- */
 
 void sh1_gte_rtps(int16_t vx, int16_t vy, int16_t vz,
                   const int16_t RT[3][3], const int32_t TR[3],

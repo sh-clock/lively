@@ -381,11 +381,12 @@ static int jintb(const JValue *obj, const char *key, int def) {
 }
 /* w63 (f2, ex-W62-B "camdat env clamping"): JS ToInt32 — the `v | 0` of
  * the camtrack editor's sanitizeEnv/sanitizeTrack clamps (camtrack.html:
- * 6880/6920-6930: Math.max(0, Math.min(20, raw.pair[0] | 0)) etc). The C
+ * 8405/8542-8544: Math.max(0, Math.min(20, raw.pair[0] | 0)) etc). The C
  * mirror used to feed the raw JV_NUM double to `(int)`: a JSON 1e999
  * parses via strtod to inf (the mini parser's charset keeps e/E —
  * jparse_value), and (int)inf is OUT OF RANGE for the cast — UBSAN
- * float-cast-overflow (fog_poc.c:3870 pair cast, :580 jint), and where
+ * float-cast-overflow (sh1_camdat.c:632-633 pair cast, :320/:339/:361
+ * jint32), and where
  * the x86-64 cvttsd2si yields INT_MIN the -1..8/-1..6 clamps landed on
  * -1 where the editor's ToInt32(inf)=0 lands on 0 — the same hand-edited
  * file booted different weather in the editor preview and the engine

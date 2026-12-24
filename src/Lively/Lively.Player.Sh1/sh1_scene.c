@@ -302,7 +302,7 @@ typedef struct {
 } Sh1xMapLinkNb;
 /* v39: one waterfall stream segment — the s_MapOverlayHdr_94 emitter
  * table VERBATIM (include/bodyprog/map/map.h:341-360; the values from
- * map1_s02.c:1488-1522 Map_WorldObjectsInit). All raw Q12 (game y-down
+ * map1_s02.c:1488-1521 Map_WorldObjectsInit). All raw Q12 (game y-down
  * frame); heading = raw Q12 angle (4096/rev; 0=+Z, 90=+X). Fields follow
  * the decomp struct (field_0/10/18/28/30/34/3C/44/4C/5C/64/6c). */
 typedef struct {
@@ -336,7 +336,7 @@ typedef struct {
      * _room_prop_anims: "consumers render the driver effects regardless
      * of room cell — the engine updates them per overlay, not per room").
      * The room-cell chunk gate (the engine's PLAYER_IN_MAP_CHUNK,
-     * func_800DA3E0:1783-1786 for the TVs) is a PLAYER-position gate a
+     * func_800DA3E0:1779-1780 for the TVs) is a PLAYER-position gate a
      * single-room viewer cannot express — for manifest entries the
      * gate does not apply; the event gate still does. */
     int manifestLevel;
@@ -364,7 +364,7 @@ typedef struct {
                                      * temp_s6/spB0/temp_s4's rnd terms */
     char timNames[3][12];           /* the TV1/2/3.TIM slot list (catalog)   */
     int nTims;
-    /* ---- v31 rngWalk (map6_s03.c:375-444 VERBATIM — SITAI_NE, the only
+    /* ---- v31 rngWalk (map6_s03.c:266-336 VERBATIM — SITAI_NE, the only
      * rngWalk in the game; UNGATED ambient in chunk (1,0)):
      *   rwVy D_800DFEF0 rot offset (raw Q12 angle) + rwRotBase 0x800
      *   rwVz D_800DFEF2 vz offset (raw Q12 m) + rwVzBaseQ12 Q12(19.7)
@@ -389,7 +389,7 @@ typedef struct {
                                      * sharedRot re-walk must index the JSON
                                      * by this, not by the compacted k      */
     int count;                      /* v27: multi-instance count             */
-    /* lightFlicker (map1_s05.c:371-396 verbatim, raw Q12 state) */
+    /* lightFlicker (map1_s05.c:287-305 init, 336-360 update, raw Q12 state) */
     int flT0, flT1, flPer0, flPer1, flAmp;
     float flBase, flAmpA, flAmpB;
     int flRampThresh;
@@ -466,7 +466,7 @@ typedef struct {
      * strict <). Engine literals: ferris (vx,8.0,20.0)/(vz,-28.0,22.0)
      * (:3494), lissajous (vx,-16.0,20.0)/(vz,-64.0,20.0) (:3501); the
      * ripper emits them in the ferris entries' driveGate doc string
-     * (ipd2gltf.py:1441-1443). Stored as engine Q12 raw counts (the
+     * (ipd2gltf.py:1816-1818). Stored as engine Q12 raw counts (the
      * rects' decimal bases/tols are exact 1/4096 multiples). */
     int dgNear;                     /* 1 = both PLAYER_NEAR_POS rects parsed */
     int dgBaseXQ12, dgTolXQ12;      /* |vx - base| < tol (raw Q12)           */
@@ -486,11 +486,11 @@ typedef struct {
     int wrT[16], wrSel[16];
     int wrX[16], wrZ[16];
     /* waterfall droplets (water.c:20-107 logic): alive, x/y/z raw Q12,
-     * vy velocity, emitter idx 0..1 (map1_s02.c:1488-1526 VERBATIM)     */
+     * vy velocity, emitter idx 0..1 (map1_s02.c:1488-1521 VERBATIM)     */
     int wfAlive[16], wfX[16], wfY[16], wfZ[16], wfVy[16], wfEm[16];
     /* v39: the VERBATIM school waterfall (water.c:20-107 + 109-444 +
      * 446-711). The stream table (s_MapOverlayHdr_94, map1_s02.c:1488-
-     * 1522) parsed from the GLB's propAnims[].stream block (the v39
+     * 1521) parsed from the GLB's propAnims[].stream block (the v39
      * ripper) — wfSegCount/wfDrops default to the SAME verbatim values
      * so pre-v39 GLBs render identically. All positions/lengths raw Q12
      * (game y-down frame); headings raw Q12 angles (4096/rev).       */
@@ -522,7 +522,7 @@ typedef struct {
 /* decoded VERBATIM from VIN/MAP4_S03.BIN (the compiled map overlay,     */
 /* load base g_OvlDynamic 0x800C9578, main.c:26):                        */
 /*   D_800DB7C8  = (Q12(164), Q12(0), Q12(52))    the REF_NEAR worldobj */
-/*   anchor      = (Q12(160), Q12(0), Q12(40))    func_800D7718:535     */
+/*   anchor      = (Q12(160), Q12(0), Q12(40))    func_800D7718:536     */
 /*   D_800DB7D4  = {1847,-728,3423 | 1440,-295,3016} Q8 (the near big)  */
 /*   D_800DB7E4[3][3] (Q8 pairs) + D_800DB874[16] (see the ripper's      */
 /*   tvPaint emission). The corner cross-wiring is func_800D761C        */
@@ -668,6 +668,12 @@ typedef struct {
                                      * 1 MAP1_S06 (the boiler basement) — the
                                      * Split Head's drool (drool.c's two map
                                      * headers); -1 = a non-drool overlay    */
+    int ufoOverlay;                /* W149: 0 MAP1_S03, 1 MAP4_S05, 2 MAP5_S01,
+                                     * 3 MAP6_S01, 4 MAP6_S02 — the UFO family
+                                     * (ufo.c, the five Channeling-Stone
+                                     * cutscenes' ENBAN saucers) from
+                                     * env.overlay; -1 = a non-UFO overlay  */
+    int hasUfoTex;                 /* W149: SH1X.ufoTex EXTRAs parsed        */
     int hasDrWave;                 /* v45: the waterRefract payload loaded */
     Sh1xWaterZone waterZones[4];    /* s_WaterZone, max 4 (decomp has <=2)  */
     int nWaterZones;
@@ -886,7 +892,9 @@ static void sh_acidtex_default(void) {
  * smoke.c:111-114). smoke_tim_data.h carries the compiled-in VERBATIM region
  * (tools/extract_smoke_tim.py); a GLB SH1X.smokeTex EXTRAs block can OVERRIDE
  * it at load — the fireTex contract. g_smokeTexIdx[v][u] = the nibble at
- * sheet texel (u, v) = (VRAM x - 928, VRAM y - 160) of the 32x96 region. */
+ * page-local sheet texel (224+u, 160+v) of the 32x96 region — page-local
+ * texels (224..255, 160..255) = VRAM halfwords 760..767 (tpage 11 base
+ * 704 + 224/4..255/4), y 160..255. */
 #define SMOKE_TEX_W   32
 #define SMOKE_TEX_H   96
 static unsigned char g_smokeTexIdx[SMOKE_TEX_H][SMOKE_TEX_W];
@@ -899,6 +907,37 @@ static void sh_smoketex_default(void) {
     memcpy(g_smokeTexIdx, g_smokeTimIdx, sizeof(g_smokeTexIdx));
     memcpy(g_smokeTexClut, g_smokeTimClut, sizeof(g_smokeTexClut));
     g_smokeTexInit = 1;
+}
+
+/* W149 (ufo): the UFO family's sheet (ENBAN.TIM — the effect texture the
+ * five Channeling-Stone cutscene drivers load per map: map1_s03.c:1479 /
+ * map4_s05.c:360 / map5_s01.c:830 / map6_s01_2.c:725 / map6_s02_2.c:423,
+ * Fs_QueueStartReadTim(FILE_TIM_ENBAN_TIM) into each map's own s_FsImage-
+ * Desc). The draw's own constants fix the upload: the tpage word 44 =
+ * 0b0101100 = 4bpp page 12 (VRAM x 768, y 0 — dumpTPage's split,
+ * libgpu.h:266-270; fs_queue.c:657 x = u + ((tPage[1] & 0xF) << 6))
+ * with the prim UVs u 128..255 (ufo.c:146) -> the 128-texel-wide sheet
+ * sits at VRAM (896, 0) (u = 128: fs_queue.c:657 128 + 768), and the clut
+ * getClut(768, 128) (ufo.c:145) -> ONE 16-entry row at (768, 128).
+ * ufo_tim_data.h carries the
+ * compiled-in VERBATIM TIM (tools/extract_ufo_tim.py — the repo's
+ * input/ENBAN.TIM = the rip's TIM/ENBAN.TIM, the disc file
+ * TIM/ENBAN.TIM); a GLB SH1X.ufoTex EXTRAs block
+ * (the W149 ripper, _room_ufo_tex) OVERRIDES it at load — the fireTex
+ * contract. g_ufoTexIdx[v][u] = the nibble at sheet texel (u, v) =
+ * (page-12 u - 128, v). */
+#define UFO_TEX_W   128
+#define UFO_TEX_H   128
+static unsigned char g_ufoTexIdx[UFO_TEX_H][UFO_TEX_W];
+static unsigned short g_ufoTexClut[16];
+static int g_ufoTexInit = 0;   /* 0 = not yet; 1 = defaults; 2 = EXTRAs */
+static int g_ufoTexSrc = 0;    /* 0 = ufo_tim_data.h, 1 = SH1X.ufoTex */
+
+static void sh_ufoTex_default(void) {
+    if (g_ufoTexInit) return;
+    memcpy(g_ufoTexIdx, g_ufoTimIdx, sizeof(g_ufoTexIdx));
+    memcpy(g_ufoTexClut, g_ufoTimClut, sizeof(g_ufoTexClut));
+    g_ufoTexInit = 1;
 }
 
 static void sh_watertex_default(void) {
@@ -975,6 +1014,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
     sx->acidOverlay = -1;          /* W83: no SH1X.env -> no acid binding (0 is MAP4_S03)   */
     sx->smokeOverlay = -1;         /* W83: no SH1X.env -> no smoke binding (0 is MAP1_S01)  */
     sx->droolOverlay = -1;         /* W84: no SH1X.env -> no drool binding (0 is MAP1_S05)  */
+    sx->ufoOverlay = -1;           /* W149: no SH1X.env -> no UFO binding (0 is MAP1_S03)   */
     const JValue *scenes = jarr(json, "scenes");
     const JValue *sceneDef = jat(scenes, jint(json, "scene", 0));
     if (!sceneDef) return;
@@ -1198,6 +1238,17 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                  * func_6C/70/74/78) */
                 sx->droolOverlay = !strcmp(ov, "MAP1_S05") ? 0 :
                                    !strcmp(ov, "MAP1_S06") ? 1 : -1;
+                /* W149 (ufo): the five UFO overlays (ufo.c:10 — "UFO effect
+                 * included in M1S03, M4S05, M5S01, M6S01 and M6S02"; the
+                 * five map headers' func_B4 = sharedFunc_800CE688_1_s03:
+                 * map1_s03/header.c:92, map4_s05/header.c:79,
+                 * map5_s01/header.c:83, map6_s01/header.c:80,
+                 * map6_s02/header.c:80) */
+                sx->ufoOverlay = !strcmp(ov, "MAP1_S03") ? 0 :
+                                 !strcmp(ov, "MAP4_S05") ? 1 :
+                                 !strcmp(ov, "MAP5_S01") ? 2 :
+                                 !strcmp(ov, "MAP6_S01") ? 3 :
+                                 !strcmp(ov, "MAP6_S02") ? 4 : -1;
             }
         }
     }
@@ -1211,7 +1262,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
          * q11_4, map_info.c:389-401 raw 8) — convert Q4 -> ENGINE meters
          * here (Q4_TO_Q12 = <<8, so 4096 Q12 = 1 m => illum/16; the
          * engine posY = Q4_TO_Q12(waterZone->illumination), lens_flare.c:
-         * 88). The glTF use site NEGATES it (the engine frame is y-down).
+         * 93). The glTF use site NEGATES it (the engine frame is y-down).
          * The v30 code consumed the RAW 8 as glTF meters = a 16x plane. */
         sx->waterZones[sx->nWaterZones].illumination =
             (float)jnum(z, "illumination", 0.0) / 16.0f;
@@ -1452,6 +1503,48 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
         }
         free(sheet);
     }
+    /* W149 (ufo): SH1X.ufoTex — the UFO family's ENBAN.TIM sheet (4bpp
+     * nibbles, low nibble = even u, row-major from the VRAM (896,0) upload
+     * origin — the prim's page-12 u 128..255 = the sheet-local u 0..127;
+     * ONE CLUT row of 16 = the (768, 128) row). Overrides the compiled-in
+     * ufo_tim_data.h (the verbatim TIM) exactly like fireTex. The addressed
+     * region is the whole 128x128 sheet; a smaller block is ignored. */
+    const JValue *utx = jget(sh, "ufoTex");
+    if (utx && utx->type == JV_OBJ) {
+        int uw = jint(utx, "width", 0), uh = jint(utx, "height", 0);
+        int bpp = jint(utx, "bpp", 4);
+        int expect = (uw > 0 && uh > 0 && uw <= 1024 && uh <= 1024) ? (uw * uh) / 2 : -1;
+        const char *b64 = jstr(utx, "pixels", "");
+        unsigned char *sheet = expect > 0 ? (unsigned char *)malloc((size_t)expect) : NULL;
+        int nb = sheet ? sh_b64_decode(b64, sheet, expect) : -1;
+        const JValue *cl = jarr(utx, "clut");
+        if (sheet && nb == expect && bpp == 4 && uw >= UFO_TEX_W && uh >= UFO_TEX_H && jcount(cl) >= 1) {
+            sh_ufoTex_default();
+            memset(g_ufoTexIdx, 0, sizeof(g_ufoTexIdx));
+            for (int v = 0; v < UFO_TEX_H; v++) {
+                const unsigned char *row = sheet + (size_t)v * (uw / 2);
+                for (int ub = 0; ub < UFO_TEX_W / 2; ub++) {
+                    g_ufoTexIdx[v][ub * 2]     = row[ub] & 0xF;
+                    g_ufoTexIdx[v][ub * 2 + 1] = row[ub] >> 4;
+                }
+            }
+            const JValue *cr = jat(cl, 0);
+            for (int k = 0; k < 16 && cr; k++) {
+                const JValue *cv = jat(cr, k);
+                if (cv)
+                    g_ufoTexClut[k] = (unsigned short)((int)cv->num & 0xFFFF);
+            }
+            g_ufoTexInit = 2;
+            g_ufoTexSrc = 1;
+            sx->hasUfoTex = 1;
+        } else if (nb >= 0 || sheet) {
+            if (!quiet)
+                fprintf(stderr, "sh1x: ufoTex: decoded %d bytes for %dx%d "
+                                "(expect >= 128x128 4bpp + 1 clut row) — using the "
+                                "compiled-in default sheet\n", nb, uw, uh);
+        }
+        free(sheet);
+    }
     /* v45: SH1X.envEffects.waterRefract — the DR_WAVE payload (the sewer
      * water). The ripper emits the verbatim TIM: "pixels" = the 4096
      * img_data bytes (4bpp, LOW nibble = even u), "clut" = the 2 rows
@@ -1602,7 +1695,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                 /* W89 F-F hardening: clamp lensFlareIdx to the engine's
                  * e_LensFlareType range 0..5 (0 Default | 1 Custom |
                  * 2..5 Preset1..4 — the enum the --lensflare CLI guards,
-                 * sh1_main.c:1847-1853: out-of-range is rejected there;
+                 * sh1_main.c:3372-3383: out-of-range is rejected there;
                  * a hand-edited GLB must not index past the flare tables
                  * here, so out-of-range folds to 0 like the CLI's "bad
                  * --lensflare (0..5)" reject -> Default). */
@@ -1769,6 +1862,20 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
         else if (!strcmp(drv, "scrollBelt")) a->driver = 20;
         else if (!strcmp(drv, "waterRipple")) a->driver = 21; /* map5_s00 */
         else if (!strcmp(drv, "particles")) a->driver = 22;  /* waterfall */
+        else if (!strcmp(drv, "ufo")) a->driver = 24;   /* W149: the UFO
+                    family (ufo.c — the ENBAN saucers of the five
+                    Channeling-Stone cutscenes). The entry is a
+                    manifest-level row (pos None — the stateVar is
+                    cutscene .data); the family itself binds on
+                    SH1X.env.overlay (ufoOverlay, the five map headers'
+                    func_B4 slot), and the runtime lives in sh1_ufo.c —
+                    this branch carries the row so the catalog parse no
+                    longer skips the family (the W148 C3 gap: "driver
+                    ufo is catalog-only: NO current consumer"). NO tick
+                    here: the particle draw is one-shot (field_A = 0 at
+                    the draw's head, ufo.c:65) and the emitter cadence
+                    is the cutscene state machine (the glass family's
+                    event contract). */
         else if (!strcmp(drv, "cutscene"))  a->driver = 7;  /* idle default */
         else if (!strcmp(drv, "static"))   a->driver = 23; /* v40: the static
                     WorldObjects catalog — pose at rot0/pos (the pose fn's
@@ -1902,7 +2009,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
         a->kickPhase = 0;
         a->sharedLeader = -1;
         a->count = jint(e, "count", jint(e, "arms", jint(e, "bladeCount", 1)));
-        /* lightFlicker verbatim (map1_s05.c:319-341 init, 371-396 update):
+        /* lightFlicker verbatim (map1_s05.c:287-305 init, 336-360 update):
          * periods D_800D86FC[0..1] = 0x40 = 64, amplitude D_800D86FE = 48;
          * v27.2 (B-3): the v27 parse zeroed both periods (never flickered)
          * and mis-rounded the Q12 constants (5534/2458 vs the engine's
@@ -1951,9 +2058,9 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                               !strcmp(pol, "clear-or") ? 2 : 0;
             /* v31: the tvNoise family is LIVE-WHILE-CLEAR in the engine —
              * Map_WorldObjectsInit inits the TV system only while flag
-             * 324 is CLEAR (map4_s03.c:1630 !Get(324) -> func_800D7408)
+             * 324 is CLEAR (map4_s03.c:1631 !Get(324) -> func_800D7408)
              * and the tick runs ambient while in chunk (3|4,1)
-             * (func_800DA3E0:1783-1786). The catalog entry omits the
+             * (func_800DA3E0:1779-1780). The catalog entry omits the
              * polarity field (a ripper data gap — it writes plain
              * "eventGate": 324); default driver-2 to CLEAR so the state
              * machine is live at engine-fresh exactly like the engine.
@@ -1962,7 +2069,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                 a->eventGatePol = 1;
         }
         /* v31 rngWalk params (catalog: rotBase 0x800, vzBase 19.7,
-         * dirMask 0x1F, dirBias 0x20 — map6_s03.c:375-444 verbatim).
+         * dirMask 0x1F, dirBias 0x20 — map6_s03.c:266-336 verbatim).
          * v45 (audit D-2): the vz base is the ENGINE runtime constant
          * Q12(19.7f) = 80691 — float32(19.7) = 19.700000762939453125,
          * *4096 = 80691.203125 -> (s32) = 80691 (TO_FIXED truncation).
@@ -2090,7 +2197,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
          * emits the engine literals verbatim in the driveGate doc string
          * ("!Get(452) && PLAYER_NEAR_POS(vx,8.0,20.0) &&
          * PLAYER_NEAR_POS(vz,-28.0,22.0) && AABB visible", ipd2gltf.py:
-         * 1441-1443 — the exact map6_s04_2.c:3493-3495 literals). The
+         * 1816-1818 — the exact map6_s04_2.c:3493-3495 literals). The
          * !Get(452/453) half is the eventGate (parsed above); the AABB
          * screen test is a camera-frustum check (not ported); the RECTS
          * gate the ride tick (sh1x_anims_tick). Bases/tols quantized to
@@ -2112,9 +2219,10 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             }
         }
         /* The ripper catalog carries the driveGate field ONLY on the five
-         * FERRIS entries (FW1/FW2/FW3WIR/FWBOX1/FWBOX2, ipd2gltf.py:1441/
-         * 1452/1464/1488/1511) — the lissajous WHEEL_BA entry (:1515-1525)
-         * was never given one, and pre-field GLBs would lack it entirely.
+         * FERRIS entries (FW1/FW2/FW3WIR/FWBOX1/FWBOX2, ipd2gltf.py:1816/
+         * 1827/1839/1864/1888) — the lissajous WHEEL_BA entry (:1892-1902,
+         * no driveGate field) was never given one, and pre-field GLBs would
+         * lack it entirely.
          * Default BOTH ride families to their ENGINE literals (verbatim,
          * map6_s04_2.c:3494 ferris / :3501 lissajous); an explicit
          * driveGate field always wins (the !dgNear guard above). */
@@ -2182,7 +2290,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
         /* v32 (S18): the movement drivers start at the authored pose —
          * slideDoor z = resetZ (sharedFunc_800D15F0_3_s01.h:385-391),
          * fallOnce vy = the fence base, stoneChoreo y/z = the ledge pose
-         * (map7_s01_2.c:2192 STONE1_H -139.5,-1.35,-140.6 rot (0,90,0))
+         * (map7_s01_2.c:2152 STONE1_H -139.5,-1.35,-140.6 rot (0,90,0))
          * + rotZ slot cur[0] = rot0[2], binSpin vx = rot0[0], the belt
          * base z = pos[2] (g_WorldObject_UnkPos (100,0,-140)). */
         if (a->driver == 16) a->cur[2] = a->pos[2];
@@ -2199,7 +2307,20 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
          * saves start at 0 and the driver is cutscene-gated). */
         if (a->driver == 5 && g_animsDemo)
             a->rawVy = jint(e, "postEventVyRaw", 91);
-        a->lcgS1 = 0; a->lcgS2 = 0;      /* engine seeds D_800DB918 static 0 */
+        /* W145: the TV-noise LCG boots with the compiled overlay's .data
+         * bytes, extracted from VIN/MAP4_S03.BIN (overlay base 0x800C9578,
+         * file-backed .data — no .bss segment, configs/USA/maps/
+         * map4_s03.yaml): offset 0x1239C (D_800DB914) = 0, offset 0x123A0
+         * (D_800DB918) = 0x0007A120 = 500000. Per func_800D7394's body
+         * (map4_s03.c:406-415) lcgS1 <-> D_800DB914 (the returned masked
+         * state, computed FROM lcgS2) and lcgS2 <-> D_800DB918; only
+         * func_800D7394 writes them (the map init func_800D7408 does NOT
+         * reset them). Same law + precedent as the map7 strike LCG
+         * (sh1_lightning.c:215-218: D_800ED73C = 0 / D_800ED740 = 500000,
+         * BIN-extracted). The old s2=0 made every draw diverge from the
+         * engine from the FIRST one (control: draw1/draw2/draw3 =
+         * 13214/6976/27002 at s2=0 vs 2282/24948/6992 at s2=500000). */
+        a->lcgS1 = 0; a->lcgS2 = 500000;  /* D_800DB914 / D_800DB918     */
         a->tvChannel = 0;
         /* v31.4 (17-FIX1): --anims-demo = the engine state AFTER the story
          * events — with flag 332 set, the engine's chunk-entry hook does

@@ -713,6 +713,7 @@ static int dms_character_transform_get(int32_t posQ12[3], int32_t rotQ12[3],
 #include "sh1_dms_dr_tab.h"
 /* W123/E1: the generated NPC SetState->anim map (gen_npc_state_map.py) */
 #include "sh1_npc_state_map.h"
+#include "sh1_player_state_map.h"   /* W137: Harry's states */
 /* W130: the controller state-map SUPPLEMENT (the generator's three filter
  * gaps — the bare-numeric case label, the numeric anim arg, the non-switch
  * controller; hand-audited against the decomp, gated by tools/tests/
@@ -811,6 +812,11 @@ typedef struct {
 extern void sh1_anm_npc_set_status(const char *charaName, int packedStatus);
 extern const char *sh1_anm_dms_chara_name(const char *dmsName);
 extern void sh1_anm_player_set_status(int packedStatus);
+/* W148: the timer_C6 fade hand-off (sh1_anm.c — the per-instance
+ * SubCharacter fade factor the renderer consumes; unity include order
+ * hoists the prototype above the walk's first use) */
+extern void sh1_anm_npc_timer_c6(const char *charaName, int32_t c6Q12);
+extern void sh1_anm_timer_c6_clear(void);
 
 typedef struct { int step; int fnGroup; char target[12]; int state; } Sh1DmsSemState;
 typedef struct { int step; int fnGroup; char chara[24]; int kind; } Sh1DmsSemSpawn;
@@ -822,8 +828,16 @@ typedef struct {
 /* W128-C: timerGuardQ12 — the fade's mid-case arm guard (ENDC case 12,
  * map7_s03_3.c:7966-7969 `if (g_Cutscene_Timer > Q12(375.0f))` — the
  * ONLY guarded fade site in the 43 overlays): the fade arms only once
- * the timeline passes the guard; -1 = unguarded. */
-typedef struct { int step; int fnGroup; int fadeOut; double timestepF;
+ * the timeline passes the guard; -1 = unguarded.
+ * W148: cmd (e_ScreenFadeCmd — 0 Start / 1 Wait / 2 Auto) + fadeType
+ * (e_ScreenFadeType) + the verbatim fadeTimestep Q12: the walk FIRES the
+ * row's Event_ScreenFadeCmd (the Start dispatch, events_util.c:230-271)
+ * and completes Wait/Auto on the LIVE fade/border state the engine polls
+ * (events_util.c:276-291) — never on the timestep-as-duration: fade.c:
+ * 66-79 makes the timestep the Q12-units/SECOND speed (duration =
+ * 1/timestep s; 0 = the load-dependent Q12(3.0) default = 1/3 s). */
+typedef struct { int step; int fnGroup; int fadeOut; int cmd; int fadeType;
+                 double timestepF; int32_t timestepQ12;
                  int32_t timerGuardQ12; } Sh1DmsSemFade;
 /* the W127/F3 flat step lists — a per-row {step, fnGroup} (the legacy
  * embeds' bare ints ride as fnGroup 0) */
@@ -879,6 +893,19 @@ typedef struct { int step; int fnGroup; int npc; } Sh1DmsSemClear;
  * => End iff keyframeIdx == endKeyframeIdx). form 0 = the bare await,
  * 1 = the playtoend (fires its SetState at entry, then awaits). */
 typedef struct { int step; int fnGroup; int state; int form; char target[12]; } Sh1DmsSemAwait;
+/* W148: THE timer_C6 RAMP — the per-tick SubCharacter fade factor
+ * (chara.h:160 `q3_12 timer_C6`, written by the ending drivers' case
+ * bodies). THE CONSUMER is WorldGfx_CharaDraw's `timer` arg (draw.c:
+ * 1250-1292: CLAMP(0, 1); while timer != 0 the chara draw's lighting
+ * params run (1 - timer) * worldTintColor — the chara fades to black;
+ * the world tint restores after the draw). Every NPC draw passes its
+ * own slot's factor (npc_main.c:364). op: 0 grow (+rateQ12 * dt),
+ * 1 decay (-rateQ12 * dt), 2 set (valueQ12); capQ12/floorQ12 = -1 =
+ * no follow-up clamp block (LAST5 fn1 case 6, map7_s03_3.c:7147-7150:
+ * NPC4 += dt*0.25 capped at 1.0 — THE GOD'S BIRTH FADE-TO-BLACK). */
+typedef struct { int step; int fnGroup; int npc; int op;
+                 int32_t rateQ12, valueQ12;
+                 int32_t capQ12, floorQ12; } Sh1DmsSemTimerC6;
 /* W127/F11: THE DIRECT TIMER WRITE — g_Cutscene_Timer = Q12(x) (the
  * case body's own assignment, map7_s01_2.c:296 NURSE1 case 8's 21.0f):
  * applied verbatim at the step's entry, BEFORE any gate reads the
@@ -974,6 +1001,10 @@ typedef struct Sh1DmsPlayer {
      * = the active Event_WaitTimer's g_DeltaTimeRaw accumulator
      * (sysStateStepData[1], events_util.c:88-95). msg = the embedded
      * Gfx_MapMsg_Draw state (sh1_mapmsg.c). */
+    /* W137: PLAYER_EXTRA().state as the steps set it and the status it writes
+     * (New: 1 = not written yet, 2 = the idle pose without a blend); an
+     * AnimReset's request; the state his own state machine enters next tick */
+    int      semPlState, semPlStatus, semPlNew, semPlReset, semPlNext;
     int      drvPhase;
     double   phaseWait;
     Sh1MapMsg msg;
@@ -1028,6 +1059,12 @@ typedef struct Sh1DmsPlayer {
     Sh1DmsSemClear    semClears[SH1_DMS_SEM_SLOTS * 4];
     Sh1DmsSemAwait    semAwaits[SH1_DMS_SEM_WAITS];
     Sh1DmsSemTimerSet semTimerSets[SH1_DMS_SEM_TIMERS];
+    /* W148: the timer_C6 ramp rows + the per-slot fade state (the
+     * SubCharacter's own timer_C6 values — the draw consumes them) */
+    Sh1DmsSemTimerC6  semTimerC6[SH1_DMS_SEM_TIMERS];
+    int32_t           semNpcC6[SH1_DMS_SEM_SLOTS];
+    int               semTimerC6N;
+    int               semEpiStep;   /* the last D_800ED8B0 row fed below */
     /* W135-A1: the pre-switch skip gates + the click latch (the skip
      * bool — OPEN's default-clause steering, map0_s00_2.c:199-215) */
     Sh1DmsSemSkipGate semSkipGates[SH1_DMS_SEM_SKIPGATES];
@@ -1179,6 +1216,8 @@ static void sh1_dms_player_init(Sh1DmsPlayer *p, double rate) {
     p->semMsgIdx = -1;
     p->semAudioIdx = 0;
     p->semWaitAcc = p->semFadeAcc = p->semCrossAcc = p->semHoldAcc = 0.0;
+    p->semPlState = p->semPlStatus = p->semPlNew = 0;   /* W137: Harry's state (PlayerState_None) */
+    p->semPlReset = p->semPlNext = 0;
     p->semJumpsN = 0;
     p->semAGatesN = 0;
     /* W135-A1: the skip-gate state (the walk's own; the data loads at
@@ -1512,6 +1551,10 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                 p->semAGatesN = 0;
                 p->semDmsReadsN = p->semClearsN = 0;
                 p->semAwaitsN = p->semTimerSetsN = 0;
+                /* W148: the timer_C6 ramp state */
+                p->semTimerC6N = 0;
+                memset(p->semNpcC6, 0, sizeof(p->semNpcC6));
+                p->semEpiStep = -1;
                 /* W136-T4: the A7 families' walk state — the embed's own
                  * skipGates (previously the W135-A1 compiled-only patch)
                  * + the camera-feed state the new cams/camShifts rows own */
@@ -1749,19 +1792,35 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                     int fg = jint(fv, "fnGroup", 0);
                     int out = jintb(fv, "fadeOut", 0);
                     double ts = jnum(fv, "fadeTimestepF", 1.0);
-                    /* W128-C: the TIMER-GUARDED FADE (the extractor's
-                     * timerGuardQ12 — see the struct's note) */
+                    /* W148: the cmd/fadeType/timestepQ12 the Start dispatch
+                     * and the live-state poll need — the embed rows carry
+                     * them (glb_dms_embed.py's fade rows); a legacy
+                     * absent/null cmd rides the Start form (the pre-W148
+                     * walk treated every row as the plain gate). */
+                    const char *cmdS = jstr(fv, "cmd", "");
+                    int cmd = 0;
+                    if (!strcmp(cmdS, "ScreenFadeCmd_Wait")) cmd = 1;
+                    else if (!strcmp(cmdS, "ScreenFadeCmd_Auto")) cmd = 2;
+                    int ftype = jint(fv, "fadeType", 0);
+                    int32_t tsQ = (int32_t)jint(fv, "fadeTimestepQ12",
+                                                (int)(ts * 4096.0 + 0.5));
+                    /* W128-C: the TIMER-GUARDED FADE (see the struct's
+                     * note) */
                     int32_t tg = (int32_t)jint(fv, "timerGuardQ12", -1);
                     int dup = 0;
                     for (int e = 0; e < p->semFadesN && !dup; e++)
                         if (p->semFades[e].fnGroup == fg &&
                             p->semFades[e].step == step &&
                             p->semFades[e].fadeOut == out &&
+                            p->semFades[e].cmd == cmd &&
+                            p->semFades[e].fadeType == ftype &&
                             p->semFades[e].timestepF == ts) dup = 1;
                     if (dup) continue;
                     Sh1DmsSemFade *f = &p->semFades[p->semFadesN++];
                     f->step = step; f->fnGroup = fg;
                     f->fadeOut = out; f->timestepF = ts;
+                    f->cmd = cmd; f->fadeType = ftype;
+                    f->timestepQ12 = tsQ;
                     f->timerGuardQ12 = tg;
                 }
                 /* W127/F3: the flat step lists — the per-row {step,
@@ -1938,6 +1997,27 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                                       "playtoend") ? 1 : 0;
                     snprintf(r->target, sizeof(r->target), "%s",
                             jstr(rv, "target", "PLAYER"));
+                }
+                /* W148: THE timer_C6 RAMP ROWS (the SubCharacter fade
+                 * factor — WorldGfx_CharaDraw's `timer` arg, draw.c:
+                 * 1250-1292; the embed path's twin of the compiled
+                 * k_semCTimerC6s rows) */
+                const JValue *c6J = jarr(drv, "timerC6s");
+                for (int i = 0; i < jcount(c6J); i++) {
+                    const JValue *rv = jat(c6J, i);
+                    if (!rv || rv->type != JV_OBJ) continue;
+                    if (p->semTimerC6N >= SH1_DMS_SEM_TIMERS) break;
+                    Sh1DmsSemTimerC6 *r =
+                        &p->semTimerC6[p->semTimerC6N++];
+                    r->step = jint(rv, "step", 0);
+                    r->fnGroup = jint(rv, "fnGroup", 0);
+                    r->npc = jint(rv, "npc", 0);
+                    r->op = !strcmp(jstr(rv, "op", "grow"), "decay") ? 1
+                          : (!strcmp(jstr(rv, "op", "grow"), "set") ? 2 : 0);
+                    r->rateQ12 = (int32_t)jint(rv, "rateQ12", 0);
+                    r->valueQ12 = (int32_t)jint(rv, "valueQ12", 0);
+                    r->capQ12 = (int32_t)jint(rv, "capQ12", -1);
+                    r->floorQ12 = (int32_t)jint(rv, "floorQ12", -1);
                 }
                 /* W127/F11: THE DIRECT TIMER WRITES */
                 const JValue *tsJ = jarr(drv, "timerSets");
@@ -2697,6 +2777,11 @@ static void sh1_dms_sem_reset(Sh1DmsPlayer *p) {
     p->semJumpsN = p->semAGatesN = 0;
     p->semDmsReadsN = p->semClearsN = 0;
     p->semAwaitsN = p->semTimerSetsN = 0;
+    /* W148: the timer_C6 ramp state (the per-slot fade zeros with the
+     * driver's own boot — the SubCharacter's own fresh state) */
+    p->semTimerC6N = 0;
+    memset(p->semNpcC6, 0, sizeof(p->semNpcC6));
+    p->semEpiStep = -1;
     p->semSkipGatesN = 0;
     p->semAtStep = -1;
     memset(p->semMaxStep, 0, sizeof(p->semMaxStep));
@@ -2832,6 +2917,8 @@ static void sh1_dms_sem_load_compiled(Sh1DmsPlayer *p,
         Sh1DmsSemFade *ff = &p->semFades[p->semFadesN++];
         ff->step = f->step; ff->fnGroup = f->fnGroup;
         ff->fadeOut = f->fadeOut; ff->timestepF = f->timestepF;
+        ff->cmd = f->cmd; ff->fadeType = f->fadeType;
+        ff->timestepQ12 = f->timestepQ12;
         ff->timerGuardQ12 = f->timerGuardQ12;
     }
     for (int i = 0; i < d->nStepInc && p->semStepIncN < SH1_DMS_SEM_STEPS;
@@ -2915,6 +3002,22 @@ static void sh1_dms_sem_load_compiled(Sh1DmsPlayer *p,
         t->step = d->timerSets[i].step; t->fnGroup = d->timerSets[i].fnGroup;
         t->valueQ12 = d->timerSets[i].valueQ12;
         t->guard = d->timerSets[i].guard;
+    }
+    /* W148: THE timer_C6 RAMP ROWS — the SubCharacter fade factor the
+     * chara draw consumes (WorldGfx_CharaDraw's `timer` arg, draw.c:
+     * 1250-1292; LAST5 fn1 case 6's NPC4 grow 0.25/s cap 1.0 = the
+     * god's birth fade-to-black, map7_s03_3.c:7147-7150) */
+    for (int i = 0; i < d->nTimerC6s &&
+         p->semTimerC6N < SH1_DMS_SEM_TIMERS; i++) {
+        Sh1DmsSemTimerC6 *t = &p->semTimerC6[p->semTimerC6N++];
+        t->step = d->timerC6s[i].step;
+        t->fnGroup = d->timerC6s[i].fnGroup;
+        t->npc = d->timerC6s[i].npc;
+        t->op = d->timerC6s[i].op;
+        t->rateQ12 = d->timerC6s[i].rateQ12;
+        t->valueQ12 = d->timerC6s[i].valueQ12;
+        t->capQ12 = d->timerC6s[i].capQ12;
+        t->floorQ12 = d->timerC6s[i].floorQ12;
     }
     sh1_dms_sem_load_cams(p, d);
     /* the step bound + the slot seeding — the embed loader's own laws */
@@ -3607,6 +3710,7 @@ int sh1_dms_driver_anim_status(const Sh1DmsPlayer *p, int row) {
  * player instance; sh1_main.c:3956 precedes the anmCharaCount loop).
  * W102: the TABLE file's own map-ANM name/base (the files whose resolved
  * statuses are >= the map range 76; NULL = base-only statuses). */
+static const char *sem_player_map_anm(const Sh1DmsPlayer *p);
 const char *sh1_dms_driver_map_anm(const Sh1DmsPlayer *p, int *baseKf) {
     if (!p->driver) {
         /* W114-R2: the GLB driver's own map-ANM name/base FIRST. */
@@ -3614,14 +3718,15 @@ const char *sh1_dms_driver_map_anm(const Sh1DmsPlayer *p, int *baseKf) {
             if (baseKf) *baseKf = p->glbMapAnmBaseKf;
             return p->glbMapAnmName;
         }
-        if (p->tabIdx >= 0) {
+        if (p->tabIdx >= 0 && k_dmsTabFiles[p->tabIdx].mapAnmName) {
             const Sh1DmsTabFile *tf = &k_dmsTabFiles[p->tabIdx];
-            if (!tf->mapAnmName) { if (baseKf) *baseKf = 0; return NULL; }
             if (baseKf) *baseKf = tf->mapAnmBaseKf;
             return tf->mapAnmName;
         }
-        if (baseKf) *baseKf = 0;
-        return NULL;
+        /* W137: a cutscene without a timer row needs it for its states alone */
+        const char *anm = sem_player_map_anm(p);
+        if (baseKf) *baseKf = anm ? 676 : 0;
+        return anm;
     }
     if (!p->driver->mapAnmName) { if (baseKf) *baseKf = 0; return NULL; }
     if (baseKf) *baseKf = p->driver->mapAnmBaseKf;
@@ -3971,6 +4076,84 @@ static const char *sem_slot_chara(const Sh1DmsPlayer *p, int slot) {
     return p->semSlots[slot][0] ? p->semSlots[slot] : NULL;
 }
 
+/* W137: HARRY'S STATES. A SetState on the player changes PLAYER_EXTRA().state
+ * at its step (Player_AnimStateSet, player.c:597-629); the overlay's
+ * sharedFunc_800CDAA8_0_s02 runs that state's case on the same tick and
+ * writes the status once (k_playerStateMap; -1 = it writes nothing). */
+static int sem_is_drv(const Sh1DmsPlayer *p, const char *name, int fnGroup) {
+    const Sh1SemCDriver *cd = sem_cdrv(p);
+    return cd && fnGroup == p->semFnIdx && !strcmp(name, cd->name);
+}
+
+/* the map ANM his states play, HB_M<map>.ANM (NULL = none of them needs it) */
+static const char *sem_player_map_anm(const Sh1DmsPlayer *p) {
+    for (int i = 0; k_playerStateMap[i].name; i++)
+        if (k_playerStateMap[i].status >= 76 &&
+            sem_is_drv(p, k_playerStateMap[i].name, k_playerStateMap[i].fnGroup))
+            return k_playerStateMap[i].mapAnm;
+    return NULL;
+}
+
+static void sem_player_write(Sh1DmsPlayer *p, int step, int status, int pose) {
+    if (getenv("FOGPOC_CUTTRACE"))
+        printf("[cuttrace] step %d: the player's status %d%s\n", step, status,
+               pose ? " (the idle pose)" : "");
+    p->semPlStatus = status;
+    p->semPlNew = pose ? 2 : 1;
+}
+
+static void sem_player_state(Sh1DmsPlayer *p, int step, int state) {
+    p->semPlState = state;
+    p->semPlReset = p->semPlNext = 0;   /* g_Player_AnimResetRequest = false, :607 */
+    for (int i = 0; k_playerStateMap[i].name; i++)
+        if (k_playerStateMap[i].state == state && k_playerStateMap[i].status >= 0 &&
+            sem_is_drv(p, k_playerStateMap[i].name, k_playerStateMap[i].fnGroup)) {
+            sem_player_write(p, step, k_playerStateMap[i].status, 0);
+            return;
+        }
+}
+
+/* the calls that change his state without a SetState (k_playerControlCalls):
+ * once at the step's entry, or (AnimReset) on every tick of the step. 0 = none */
+static int sem_player_calls(Sh1DmsPlayer *p, int step, int everyTick) {
+    int n = 0;
+    for (int i = 0; k_playerControlCalls[i].name; i++) {
+        const Sh1PlayerCallRow *r = &k_playerControlCalls[i];
+        if (r->step != step || (r->kind == 1) != everyTick || !sem_is_drv(p, r->name, r->fnGroup))
+            continue;
+        n++;
+        if (r->kind == 0) {                /* Player_ControlFreeze, player.c:266 */
+            sem_player_state(p, step, 52);
+        } else if (r->kind == 1) {         /* Player_AnimReset, :631 */
+            p->semPlReset = 1;
+        } else {                           /* Player_ControlUnfreeze, :295-324 */
+            sem_player_state(p, step, 0);
+            sem_player_write(p, step, r->kind == 3 ? 53 : 52, r->kind == 3);
+        }
+    }
+    return n;
+}
+
+/* the player's half of the tick, before the animation update: the status to
+ * write (-1 = none). *steps = 0: no driver semantics, the timer rows stand. */
+int sh1_dms_player_step_status(Sh1DmsPlayer *p, int keyframeIdx, int *steps, int *pose) {
+    *steps = sem_cdrv(p) && (p->semMsgsN > 0 || p->semTimersN > 0 || p->semStatesN > 0);
+    if (!*steps) return -1;
+    if (p->semPlNext && !p->semPlNew) sem_player_state(p, p->semAtStep, p->semPlNext);
+    /* what the running case leaves for the next tick: Player_AnimStateReset
+     * grants a reset (player.h:569), a state may pass itself on */
+    p->semPlNext = p->semPlReset ? 52 : 0;
+    p->semPlReset = 0;
+    for (int i = 0; k_playerStateNext[i].name; i++)
+        if (k_playerStateNext[i].state == p->semPlState && k_playerStateNext[i].keyframe == keyframeIdx &&
+            sem_is_drv(p, k_playerStateNext[i].name, k_playerStateNext[i].fnGroup))
+            p->semPlNext = k_playerStateNext[i].next;
+    if (!p->semPlNew) return -1;
+    *pose = p->semPlNew == 2;
+    p->semPlNew = 0;
+    return p->semPlStatus;
+}
+
 /* the SetState application — the engine's write: Chara_AnimStateSet
  * (chara_util.c:58-66 — the CONTROL state + model.stateStep = 0, the
  * one-shot gate). W127/F5: NPCn resolves through THE SLOT TABLE (the
@@ -4038,17 +4221,7 @@ static void sem_setstate_apply(Sh1DmsPlayer *p, int step, const char *target,
                     "supplement) — the print-only law\n",
                     step, target, charaName, state);
     } else {
-        /* F14's honest note: the PLAYER SetState rows fire at their CASE
-         * steps, but the engine's own player anim-status writes ride the
-         * TIMER-THRESHOLD schedule the drivers' Event_CharaAnimCmdExecute
-         * sites drive (the resolved statuses at the wall moments the
-         * walk's timer law reaches — sh1_dms_driver_anim_state's
-         * last-atQ12<=timer law, the pre-W122 path that still stands
-         * below); the walk prints the case-step site and the anim rows
-         * own the write — a documented divergence, no behavior change
-         * (both fire at the same wall moment for the timer-advance
-         * steps; the class that differs is the msg-gated holds, where
-         * the engine's own SetState ALSO waits for the step). */
+        sem_player_state(p, step, state);   /* W137 */
         if (sh1_dms_step_trace()) printf("[cutscene] step %d: %s SetState %d (Chara_AnimStateSet,"
                " chara_util.c:58-66 — the anim row via the controller)\n",
                step, target, state);
@@ -4128,6 +4301,7 @@ static const Sh1SemLnHook k_semLnHooks[] = {
 static void sem_enter_step(Sh1DmsPlayer *p) {
     int step = p->semStep;
     p->semAtStep = step;   /* W137: this case's body runs now */
+    sem_player_calls(p, step, 1);
     if (step < 0 || step >= SH1_DMS_SEM_STEPS) return;
     if (p->semEntered[step]) return;
     p->semEntered[step] = 1;
@@ -4265,6 +4439,7 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
                          c->vxQ12, c->vyQ12, c->vzQ12);
         }
     }
+    sem_player_calls(p, step, 0);   /* W137 */
     for (int i = 0; i < p->semStatesN; i++) {
         const Sh1DmsSemState *s = &p->semStates[i];
         if (s->fnGroup != fn || s->step != step) continue;
@@ -4463,6 +4638,11 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
 void vcam_cutscene_end(void);
 void sh1_cutscene_event_fade_cmd(int cmdStart, int fadeOut, int fadeType,
                                   int32_t fadeTimestep);
+/* W148: the live-state poll the Wait branch runs (events_util.c:276-291)
+ * — sh1_raster.c's exports of fade.h:48-55 + the border state getter. */
+int sh1_screen_is_fade_finished(void);
+int sh1_screen_is_fade_none(void);
+int sh1_cutscene_border_state(void);
 void sh1_cutscene_light_restore(void);
 void sh1_lens_flare_enable(void);
 
@@ -4541,8 +4721,14 @@ static void sem_end(Sh1DmsPlayer *p) {
     /* W134-W2b: the cutscene's end clears the fx family (the engine's
      * map-exit reset family — func_800E16FC's own reset law) */
     sh1_lightning_reset();
+    /* W148: the timer_C6 fade state clears with the family (the next
+     * fn's own D_800F4820 = 0 + the master's restore — the SubCharacter
+     * state is the engine's map-exit reset class) */
+    sh1_anm_timer_c6_clear();
     if (p->ended) return;
     p->ended = 1;
+    if (!sem_player_calls(p, -1, 0) && p->semChain)
+        sem_player_write(p, -1, 53, 1);   /* W137: the finale's wrapper, :5494 */
     /* --- the ordered restore chain (map7_s03_3.c:5493-5522) ---------- */
     /* 1. Player_ControlUnfreeze(true) — :5494 (the false form AMUSE2's
      *     own default runs, map6_s04_2.c:3148) + the state hand-back */
@@ -4814,6 +5000,11 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
          * debounced Pad clicked flag). */
         sem_skip_gate(p);
         int step = p->semStep;
+        /* W148: set on the tick this step's fade row FIRES (the entry
+         * block / the post-wait fire below) — the completion poll skips
+         * that tick (Auto's sub-machine leg 0 runs the dispatch, leg 1
+         * polls on the NEXT tick). */
+        int fadeFiredNow = 0;
         if (sh1_dms_split_follow(p, step))
             continue;
         /* W136-T2 (CUTSCENE_LOADER_DESIGN.md §6 item 8 — THE PER-TICK
@@ -5039,6 +5230,39 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
             p->semWaitAcc = p->semFadeAcc = p->semHoldAcc = 0.0;
             return;   /* the engine's tick ends at the case's own break */
         }
+        /* W148: THE FADE FIRE — the engine's case body runs its
+         * Event_ScreenFadeCmd(Start/Auto, ...) call every tick the case
+         * holds: the Start dispatch arms Screen_FadeStart /
+         * CutsceneBorder_Fade* (+ the type-3 flag, events_util.c:230-271)
+         * and Auto's sub-machine leg 0 IS that dispatch. The walk arms it
+         * ONCE per step entry (semFadeAcc is zeroed by every advance's
+         * reset — the entry edge; the corpus has ZERO jumps onto fade
+         * rows, so a re-entered fade step re-fires exactly like the
+         * engine's body re-run), EXCEPT at a step carrying a wait row:
+         * those sites put the call AFTER Event_WaitTimer behind the
+         * `steps[0] != N` guard (HSPTL3 case 21, map3_s04_2.c:407-411;
+         * UFO5 case 12, map6_s02_2.c:535-540) — the fire lands on the
+         * wait's completion tick in (c) below (the engine fires it right
+         * after the increment). Wait-form rows never fire: their branch
+         * only polls (events_util.c:272-291). */
+        {
+            const Sh1DmsSemFade *ff = sem_fade_at(p, step);
+            if (ff && ff->cmd != 1 /*ScreenFadeCmd_Wait*/ &&
+                p->semFadeAcc == 0.0 /* not fired this entry */ &&
+                !sem_wait_at(p, step) &&
+                (ff->timerGuardQ12 < 0 ||
+                 p->timerQ12 > ff->timerGuardQ12)) {
+                if (getenv("FOGPOC_CUTTRACE"))
+                    fprintf(stderr, "[cuttrace] step %d: fade fire cmd=%d "
+                            "out=%d type=%d tsQ12=%d (the census row's "
+                            "Event_ScreenFadeCmd)\n", step, ff->cmd,
+                            ff->fadeOut, ff->fadeType, ff->timestepQ12);
+                sh1_cutscene_event_fade_cmd(1, ff->fadeOut, ff->fadeType,
+                                            ff->timestepQ12);
+                p->semFadeAcc = -1.0;   /* the fired-this-entry marker */
+                fadeFiredNow = 1;
+            }
+        }
         /* the immediate fall-through (SysWork_StateStepIncrement(0) —
          * the case ends with the increment; the NEXT case's body runs
          * within the same tick). W127: a step carrying an AUDIO GATE owns
@@ -5212,6 +5436,59 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                 }
             }
         }
+        /* (b1.5) W148: THE timer_C6 RAMP — the engine's own case-body
+         * order (Event_CutsceneTimerAdvance THEN the ramp, map7_s03_3.c:
+         * 7145-7151): the per-tick SubCharacter fade factor. The chara
+         * draw consumes it (WorldGfx_CharaDraw's `timer` arg, draw.c:
+         * 1250-1292 — the chara dims to (1 - timer) * worldTintColor
+         * while timer != 0, the world tint restoring after the draw);
+         * the ramp is the driver's own per-tick write so it rides the
+         * timer block's fall-through point, EVERY tick the step holds. */
+        for (int i = 0; i < p->semTimerC6N; i++) {
+            const Sh1DmsSemTimerC6 *tc = &p->semTimerC6[i];
+            if (tc->fnGroup != p->semFnIdx || tc->step != step) continue;
+            if (tc->npc < 0 || tc->npc >= SH1_DMS_SEM_SLOTS) continue;
+            int32_t prev = p->semNpcC6[tc->npc];
+            if (tc->op == 0)
+                p->semNpcC6[tc->npc] +=
+                    DMS_Q12_MULT_PRECISE(DMS_DT_Q12(dt), tc->rateQ12);
+            else if (tc->op == 1)
+                p->semNpcC6[tc->npc] -=
+                    DMS_Q12_MULT_PRECISE(DMS_DT_Q12(dt), tc->rateQ12);
+            else
+                p->semNpcC6[tc->npc] = tc->valueQ12;
+            if (tc->capQ12 >= 0 && p->semNpcC6[tc->npc] > tc->capQ12)
+                p->semNpcC6[tc->npc] = tc->capQ12;
+            if (tc->floorQ12 >= 0 && p->semNpcC6[tc->npc] < tc->floorQ12)
+                p->semNpcC6[tc->npc] = tc->floorQ12;
+            /* the draw-consume hand-off: the slot's live chara's ANM
+             * instances carry the factor (npc_main.c:364 passes the
+             * SubCharacter's own timer_C6 at EVERY draw) */
+            const char *c6chara = sem_slot_chara(p, tc->npc);
+            if (c6chara)
+                sh1_anm_npc_timer_c6(c6chara, p->semNpcC6[tc->npc]);
+            if ((prev == 0 && p->semNpcC6[tc->npc] != 0) ||
+                    (tc->capQ12 >= 0 && prev < tc->capQ12 &&
+                     p->semNpcC6[tc->npc] >= tc->capQ12) ||
+                    (tc->floorQ12 >= 0 && prev > tc->floorQ12 &&
+                     p->semNpcC6[tc->npc] <= tc->floorQ12))
+                printf("[cutscene] step %d: NPC_CHARA(%d).timer_C6 %s -> "
+                       "%0.3f %s (chara.h:160; the WorldGfx_CharaDraw dim "
+                       "law draw.c:1250-1292 — the SubCharacter fades to "
+                       "black; %s)\n", step, tc->npc,
+                       tc->op == 2 ? "= Q12" : (tc->op ? "-= rate*dt" :
+                       "+= rate*dt"),
+                       (double)p->semNpcC6[tc->npc] / 4096.0,
+                       tc->capQ12 >= 0 ? "cap armed" :
+                       (tc->floorQ12 >= 0 ? "floor armed" : "uncapped"),
+                       tc->op == 2 ? "the direct Q12(x) write" :
+                       "the Q12_MULT_FLOAT_PRECISE(g_DeltaTime, rate) ramp");
+            if (getenv("FOGPOC_CUTTRACE"))
+                fprintf(stderr, "[cuttrace] step %d: timer_C6 npc%d = "
+                        "%0.3f (op %d, rate %0.3f/s)\n", step, tc->npc,
+                        (double)p->semNpcC6[tc->npc] / 4096.0, tc->op,
+                        (double)tc->rateQ12 / 4096.0);
+        }
         /* (b2) the CAPPED-NON-AUTO TIMER fallback — the engine's own
          * await-anim gates (Event_CharaAnimPlayToEnd — events_util.c:
          * 110-128: the step advances when the chara's anim playback
@@ -5247,7 +5524,8 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
         if (aw) {
             int pb = -1;              /* 1 = End, 0 = active, -1 = no chara */
             if (!strcmp(aw->target, "PLAYER")) {
-                pb = sh1_anm_player_playback_end();
+                /* W137: sub-step 0 only sets the state (events_util.c:719-722) */
+                pb = p->semPlNew ? 0 : sh1_anm_player_playback_end();
             } else if (!strncmp(aw->target, "NPC", 3)) {
                 const char *chara = sem_slot_chara(
                     p, atoi(aw->target + 3));
@@ -5283,6 +5561,28 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
             if (p->semWaitAcc > floor(w->seconds * 4096.0 + 1e-3)) {
                 p->semStep = step + 1;
                 p->semWaitAcc = 0.0; p->semFadeAcc = p->semHoldAcc = 0.0;
+                /* W148: the guard-site fire — the increment made
+                 * steps[0] != N, so the body's guarded Start/Auto call
+                 * runs on THIS tick (HSPTL3 21 / UFO5 12); the entry
+                 * block skipped it while the wait was pending. */
+                {
+                    const Sh1DmsSemFade *fw = sem_fade_at(p, step);
+                    if (fw && fw->cmd != 1 &&
+                        (fw->timerGuardQ12 < 0 ||
+                         p->timerQ12 > fw->timerGuardQ12)) {
+                        if (getenv("FOGPOC_CUTTRACE"))
+                            fprintf(stderr, "[cuttrace] step %d: fade fire "
+                                    "(post-wait) cmd=%d out=%d type=%d "
+                                    "tsQ12=%d\n", step, fw->cmd,
+                                    fw->fadeOut, fw->fadeType,
+                                    fw->timestepQ12);
+                        sh1_cutscene_event_fade_cmd(1, fw->fadeOut,
+                                                    fw->fadeType,
+                                                    fw->timestepQ12);
+                        p->semFadeAcc = -1.0;
+                        fadeFiredNow = 1;
+                    }
+                }
                 if (!msgLive) continue;
                 /* W136-T2: a message is live — Event_WaitTimer's
                  * increment (events_util.c:88-95) fired INSIDE the case
@@ -5298,22 +5598,51 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                  * double-advancing) — the re-run law's own violation. */
             }
         }
-        /* (d) the FADE (Event_ScreenFadeCmd — events_util.c:215-291: the
-         * Wait branch advances the MAIN step at the fade's completion;
-         * the fadeTimestep is the fade's own duration — the Q12(0.0)
-         * form is instant). W128-C: THE TIMER-GUARDED FADE — a row
-         * carrying timerGuardQ12 >= 0 arms only once the timeline passes
-         * the guard (ENDC case 12, map7_s03_3.c:7965-7971: the engine
-         * walks the 124->400 row ~11.7 s BEFORE the 0.3 s fade arms
-         * past Q12(375.0f) — firing the fade at the first tick cut 117
-         * frames of the ending's timeline). */
+        /* (d) the FADE COMPLETION (Event_ScreenFadeCmd — events_util.c:
+         * 215-291). W148: the walk completes on the LIVE machine state
+         * the engine polls — Wait-form: the case body's own call;
+         * Auto-form: the sub-machine's leg 1 (sysStateSteps[2] == 1);
+         * Start-form: only a sole-gate site reaches this poll (the
+         * engine's direct Start NEVER advances MAIN — every other
+         * Start row's step is owned by its stepInc/wait/msg/timer; the
+         * poll here is the CAFE2 case-21 class, whose body falls into
+         * the default clause, map0_s01_events.c:729-737). The fire tick
+         * is skipped (Auto's leg 0 runs the dispatch; leg 1 polls on
+         * the NEXT tick). A wait row at the step owns the hold (the
+         * guard sites — the fire + advance ride (c)). fadeType 0/1
+         * polls Screen_IsFadeNone/IsFadeFinished (the fadeOut pairing),
+         * 2/3 the border None/Shown (events_util.c:276-291) — NEVER the
+         * timestep-as-duration: fade.c:66-79 makes the timestep the
+         * Q12-units/SECOND speed (duration = 1/timestep s; 0 = the
+         * load-dependent Q12(3.0) default = 1/3 s — the pre-W148
+         * `semFadeAcc >= timestepF` read it as seconds). W128-C: the
+         * timer guard still gates the row (ENDC case 12,
+         * map7_s03_3.c:7965-7971: the engine walks the 124->400 row
+         * ~11.7 s BEFORE the guarded call arms past Q12(375.0f)). */
         const Sh1DmsSemFade *f = sem_fade_at(p, step);
         if (f && (f->timerGuardQ12 < 0 ||
-                  p->timerQ12 > f->timerGuardQ12)) {
-            p->semFadeAcc += dt;
-            if (p->semFadeAcc >= f->timestepF) {
+                  p->timerQ12 > f->timerGuardQ12) &&
+            !sem_wait_at(p, step) && !fadeFiredNow) {
+            int done;
+            if (f->fadeType < 2 /*ScreenFadeType_ScreenBorders*/)
+                done = f->fadeOut ? sh1_screen_is_fade_finished()
+                                  : sh1_screen_is_fade_none();
+            else {
+                /* e_CutsceneBorderState (cutscene_border.h:5-17, verbatim
+                 * — the raster's own copy, sh1_raster.c:1623-1634; the
+                 * unity order puts sh1_dms.c first, so the raw values):
+                 * None = 1, Shown = Active+5 = 21 — the Wait branch's
+                 * border pairing (events_util.c:283-288). */
+                int st = sh1_cutscene_border_state();
+                done = f->fadeOut ? (st == 21 /*Shown*/)
+                                  : (st == 1 /*None*/);
+            }
+            if (done) {
                 p->semStep = step + 1;
                 p->semWaitAcc = 0.0; p->semFadeAcc = p->semHoldAcc = 0.0;
+                if (getenv("FOGPOC_CUTTRACE"))
+                    fprintf(stderr, "[cuttrace] step %d: fade complete "
+                            "(the live-state poll) — advance\n", step);
                 if (!msgLive) continue;
                 /* W136-T2: the break law — the ScreenFadeCmd Wait-form's
                  * increment (events_util.c:276-291) ends the tick at the
@@ -5416,6 +5745,9 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
             for (int i = 0; i < p->semAwaitsN && !anyRow; i++)
                 if (p->semAwaits[i].fnGroup == p->semFnIdx &&
                     p->semAwaits[i].step == step) anyRow = 1;
+            for (int i = 0; i < p->semTimerC6N && !anyRow; i++)
+                if (p->semTimerC6[i].fnGroup == p->semFnIdx &&
+                    p->semTimerC6[i].step == step) anyRow = 1;
             for (int i = 0; i < p->semTimerSetsN && !anyRow; i++)
                 if (p->semTimerSets[i].fnGroup == p->semFnIdx &&
                     p->semTimerSets[i].step == step) anyRow = 1;
@@ -5428,6 +5760,31 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                     p->semStep = step + 1;
                     if (!msgLive) continue;  /* W136-T2: the break law */
                 }
+            }
+        }
+        /* W148: THE E7380 TAIL FEED — the engine's OWN fn tail (map7_s03_
+         * 3.c:7196-7220): `if (D_800F4820 != 0) { func_800D7EF0(); if
+         * (D_800F4820) { ptr = D_800ED8B0[g_SysWork.sysStateSteps[0]];
+         * ... } }` runs EVERY TICK after the case body, indexing the
+         * god-fx dolly row by the CURRENT step (rows 6-11 carry the
+         * overlay — D_800CC5C8). The old port armed the family ONCE at
+         * the case-5 hook and g_lnEpilogueStep stayed 5 forever: the
+         * rows 6-11 (the god's birth static) NEVER walked. The feed:
+         * LAST5 fn1 (func_800E7380) at steps >= 5 (D_800F4820 armed at
+         * case 5 :7139, never cleared inside the fn) hands the CURRENT
+         * step to the lightning module's own tail every tick; the END
+         * restore (sem_end -> sh1_lightning_reset) is the next fn's
+         * own D_800F4820 = 0 (map7_s03_3.c:7539/:7592/:7781). */
+        if (!strcmp(p->semSegDms, "LAST5") && p->semFnIdx == 1 &&
+                p->semStep >= 5) {
+            sh1_lightning_epilogue(1, p->semStep);
+            if (p->semEpiStep != p->semStep) {
+                p->semEpiStep = p->semStep;
+                printf("[cutscene] step %d: D_800ED8B0[%d] — the god-fx "
+                       "dolly row walks the epilogue static family "
+                       "(map7_s03_3.c:7196-7220: D_800F4820 != 0 -> the "
+                       "per-step row; rows 6-11 carry D_800CC5C8)\n",
+                       p->semStep, p->semStep);
             }
         }
         /* no gate completed this tick — the step HOLDS (the engine's
@@ -5480,10 +5837,8 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
      * W122 fields (msgs/charaStates/timerSteps/...), the walk OWNS the
      * step machine + the timer + the `ended` flag (the engine's own
      * switch replay, message-gated — the audioCmds dialogue fires on each
-     * message Finish). The anim-status rows (the map-ANM writes — the
-     * timer-driven anims[] + the NPC rows) keep firing below UNCHANGED
-     * (their own timer-driven law: the statuses resolve at the same wall
-     * moments the walk's timer law reaches). The old timer-row walks
+     * message Finish). The walk fires the anim statuses at their steps too
+     * (sem_setstate_apply). The old timer-row walks
      * (the compiled driver / the GLB rows / the generated tables) stand
      * down — they are the no-semantics fallback. */
     int semWalk = (p->semMsgsN > 0 || p->semTimersN > 0 ||
@@ -6243,13 +6598,28 @@ int sh1_dms_light_sample(const Sh1DmsPlayer *p, int32_t posQ12[3],
     return have;
 }
 
-/* the aim math's magnitude term — Math_Vector2MagCalcSafeQ6 (the decomp's
- * safe 2D magnitude the drivers pass the XZ delta through; the Q6-safe
- * form's overflow guard only matters at the engine's 2^25 headroom, far
- * beyond any cutscene light pair — the plain integer form is used here,
- * documented at the caller) */
+/* the aim math's magnitude term — Math_Vector2MagCalcSafeQ6 VERBATIM
+ * (math.h:184-185): Q6_TO_Q12(SquareRoot0(SQUARE(Q12_TO_Q6(x)) +
+ * SQUARE(Q12_TO_Q6(z)))) — Q12_TO_Q6 is >>6 (fixed_point.h:391-392),
+ * SQUARE is (x)*(x) (arithmetic.h:9-10), SquareRoot0 is the GTE floor
+ * sqrt on u32 (libgte.h:429; the vc_sqrt0 idiom, sh1_vcam.c:175-181),
+ * Q6_TO_Q12 is <<6 (fixed_point.h:343-344). The products/sum are
+ * computed in uint32 to spell the engine's s32 wrap without UB (the
+ * DMS_S32_ADD idiom above); on the rip the Q6 square-sum peaks at
+ * 710573 (AMUSE2 keyframe deltas; <2^31 even under the Ending-state
+ * <2x extrapolation), so no wrap is reachable there. The old
+ * double-sqrt+0.5 form rounded the FULL-precision magnitude and
+ * differed from the engine on 87.9% of sampled LIGHT/L_IN pairs
+ * (pitch up to 22 Q12 units = 1.93 deg) — measured by the
+ * dms_light_aim harness (harnesses repo), 202795 pairs over the
+ * 25 rip DMS files carrying the pair. */
 static int32_t dms_vec2_mag(int32_t x, int32_t z) {
-    return (int32_t)(sqrt((double)x * (double)x + (double)z * (double)z) + 0.5);
+    uint32_t a = (uint32_t)(x >> 6), b = (uint32_t)(z >> 6);
+    uint32_t s = a * a + b * b;
+    uint32_t r = (uint32_t)sqrt((double)s);
+    while (r > 0 && (uint64_t)r * (uint64_t)r > (uint64_t)s) r--;
+    while ((uint64_t)(r + 1) * (uint64_t)(r + 1) <= (uint64_t)s) r++;
+    return (int32_t)(r << 6);
 }
 
 /** The VERBATIM light aim from the LIGH/L_IN pair (map7_s01_2.c:450-454):

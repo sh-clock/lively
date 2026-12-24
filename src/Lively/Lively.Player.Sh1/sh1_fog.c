@@ -2,26 +2,34 @@
 /* ENGINE FOG — 1:1 from silent-hill-decomp                              */
 /* ==================================================================== */
 typedef struct {
-    float fogDistanceM;           /* meters (engine Q12 / 4096)   */
-    uint8_t fogColor[3];          /* MAP_EFFECTS_INFOS[1]          */
+    int32_t fogDistanceQ12;       /* the table's INTEGER Q12 — engine form:
+                                   * map_info.c:37 .fogDistance = Q12(13.5f) =
+                                   * (s32)(13.5f * 4096) = 55296 (TO_FIXED trunc,
+                                   * fixed_point.h:30-31); the apply path passes
+                                   * it through UNCHANGED (effects.c:390/:915
+                                   * fogDistCpy = state->params.fogDistance ->
+                                   * :917 WorldEnvRender_FogDistanceSet) — no float
+                                   * re-derivation (a round form diverges +1 for any
+                                   * literal whose Q12 product has fraction >= 0.5) */
+    uint8_t fogColor[3];          /* WORLD_ENV_PRESETS[21] row [1] */
     uint32_t worldTintQ12[3];     /* Q12(0.95/1.00/1.08)           */
-    uint32_t field6Q12;           /* Q12(1.1) -> g_WorldEnvWork.field_20 */
+    uint32_t field6Q12;           /* Q12(1.1) -> g_WorldEnvRenderWork.field_20 */
 } FogPreset;
 
-/* MAP_EFFECTS_INFOS[1] — src/bodyprog/sys/map_info.c (THR outdoor street
- * preset, selected by world_effects.c D_800A9F80 = {1, 1})                  */
+/* WORLD_ENV_PRESETS[21] row [1] — src/bodyprog/sys/map_info.c:8/:27-44 (the
+ * THR outdoor street preset, selected by effects.c:23 D_800A9F80 = {1, 1}) */
 static const FogPreset FOG_PRESET_THR = {
-    13.5f,                       /* fogDistance Q12(13.5)          */
+    55296,                       /* fogDistance = Q12(13.5f) (map_info.c:37) */
     { 108, 100, 116 },           /* fogColor                       */
     { (uint32_t)(0.95f * 4096), (uint32_t)(1.00f * 4096), (uint32_t)(1.08f * 4096) },
     (uint32_t)(1.10f * 4096)     /* worldLightIntensity            */
 };
 
 typedef struct {
-    /* g_WorldEnvWork.fog (subset) */
+    /* g_WorldEnvRenderWork.fog (subset) — bodyprog_80055028.c:47 */
     int nearQ8, farQ8;            /* Q8: 256 units per meter */
     int depthShift;               /* 0x20 - Lzc(near-1)      */
-    uint8_t fogRamp[128];         /* WorldEnv_FogDistanceSet LUT */
+    uint8_t fogRamp[128];         /* WorldEnvRender_FogDistanceSet LUT */
     int fogIntensity;             /* Q12                     */
     int isFogEnabled;
     uint8_t fogColor[3];          /* 0..255                  */
@@ -41,7 +49,8 @@ static const int FOG_CURVE[17] = {
     0xB0, 0xBD, 0xD1, 0xDC, 0xE6, 0xF0, 0xF5, 0xFA, 0xFF
 };
 
-/* WorldEnv_FogDistanceSet(nearQ12, farQ12) — bodyprog_80055028.c 0x80055840 */
+/* WorldEnvRender_FogDistanceSet(nearQ12, farQ12) — bodyprog_80055028.c:346
+ * (0x80055840) */
 static void engine_fog_set_distances(EngineFog *f, int nearQ12, int farQ12) {
     int nearDist = nearQ12 >> 4;                    /* Q12_TO_Q8 */
     f->nearQ8 = nearDist;
@@ -89,7 +98,14 @@ static void engine_fog_update_intensity(EngineFog *f, int fogDistanceQ12) {
     f->fogIntensity = 4096 - engine_fog_ramp_lookup_q12(f, fogDistanceQ12);
 }
 
-/* func_80055A50-equivalent used by func_80057B7C: z is RAW Q8 (field_18C/SZ) */
+/* func_80055A50-equivalent used by func_80057B7C: z is RAW Q8 (field_18C/SZ).
+ * A HYBRID of the engine's two site forms: the raw-Q8 index is
+ * func_80057B7C's (bodyprog_80056D8C.c:565-567 — NO negative
+ * clamp there: a negative s16 SZ passes the `<` and reads
+ * fogRamp[negative], an engine OOB), while the `if (zQ8 < 0) zQ8 = 0;`
+ * clamp below is grounded ONLY in func_80055A90
+ * (bodyprog_80055028.c:468-472: arg3>>4; if (arg3 < 0) arg3 = 0) + the caller-side clamp in Gfx_FogOverlayQuadDraw (bodyprog_80056D8C.c:77-80).
+ * The PoC's shared helper takes the clamped form: composed laws proven identical for all z >= 0 at every consumer (the harness E1-E5 sweeps); behind-camera geometry returns fogRamp[0], the GTE SZ-saturation value the engine itself produces there. */
 static int engine_fog_vertex(const EngineFog *f, int zQ8) {
     if (zQ8 < 0) zQ8 = 0;
     if (zQ8 >= (1 << f->depthShift)) return 255;
@@ -104,20 +120,27 @@ static int engine_fog_80055A50(const EngineFog *f, int x) {
     return f->fogRamp[(temp << 7) >> f->depthShift];
 }
 
-/* WorldEnv_Init + WorldEnv_FogParamsSet + WorldEnv_FogLightingParamsUpdate
- * for the THR outdoor preset MAP_EFFECTS_INFOS[1].                            */
+/* WorldEnvRender_Init (bodyprog_80055028.c:49, 0x80055028) + the THR row's
+ * apply chain — WorldEnv_Apply (effects.c:903-919: WorldEnvRender_WorldLightingParamSet
+ * :912, WorldEnvRender_FogParamsSet :913, WorldEnvRender_FogDistanceSet :917) +
+ * WorldEnv_Update (effects.c:405-488, the func_80055814 intensity at :482)
+ * for the THR outdoor preset WORLD_ENV_PRESETS[21] row [1].           */
 static void engine_fog_init_from_preset(EngineFog *f, const FogPreset *p) {
-    f->isFogEnabled = 1;                       /* field_E = 1 */
+    f->isFogEnabled = 1;                       /* fogMode On (map_info.c:36
+                                                * WorldEnvFogMode_On) ->
+                                                * FogParamsSet(fogMode != Off)
+                                                * effects.c:913 */
     f->fogColor[0] = p->fogColor[0];
     f->fogColor[1] = p->fogColor[1];
     f->fogColor[2] = p->fogColor[2];
 
-    int nearQ12 = (int)(p->fogDistanceM * 4096.0f + 0.5f);
-    int farQ12 = nearQ12 + 4096;               /* + Q12(1.0) per FogLightingParamsUpdate */
+    int nearQ12 = p->fogDistanceQ12;             /* the table's integer Q12, verbatim */
+    int farQ12 = nearQ12 + 4096;               /* + Q12(1.0) per WorldEnv_Apply (effects.c:917) */
     engine_fog_set_distances(f, nearQ12, farQ12);
     engine_fog_update_intensity(f, nearQ12);
 
-    /* worldTintColor = tintQ12 >> 5  (WorldEnv_WorldLightingParamSet) */
+    /* worldTintColor = tintQ12 >> 5  (WorldEnvRender_WorldLightingParamSet,
+     * bodyprog_80055028.c:173-194, 0x80055330) */
     int tint[3];
     for (int c = 0; c < 3; c++) tint[c] = (int)p->worldTintQ12[c] >> 5;
     /* Gfx_MeshDraw pre-pass: field_8 = dpcs(DP=4096-field_20, RGB=tint, FC=0)

@@ -79,8 +79,17 @@
 /*              live slot by field_A AFTER the D_800C4414 family passes  */
 /*              (the glass sets no D_800C4414 bit — it is purely event-  */
 /*              driven), at the 30 Hz logic rate (g_DeltaTime = 136,     */
-/*              g_GravitySpeed = Q12_MULT(526, 10419) >> 12 = 1337 at   */
-/*              interval 2; the V_BLANKS_MAX stall frame 273 / 2675).    */
+/*              g_GravitySpeed = Q12_MULT(vCount, 10419) = 1337 at     */
+/*              interval 2 (the verbatim producer game_main.c:294,     */
+/*              Q12_MULT = FP_MULTIPLY = ((a)*(b)) >> 12 — the >> 12   */
+/*              is INSIDE the macro, fixed_point.h:87-88/:177-178;     */
+/*              vCount = 526 at interval 2 (2 x H_BLANKS_PER_TICK 263, */
+/*              game_main.c:131), H_BLANKS_GRAVITY_SCALE = Q12(9.8f *  */
+/*              H_BLANKS_TO_SEC_CONVERSION_FACTOR) = 10419             */
+/*              (game_main.c:134) — (526 * 10419) >> 12 = 1337; the     */
+/*              V_BLANKS_MAX stall frame 273 / 2675, vCount =           */
+/*              H_BLANKS_PER_FRAME_MIN 1052 (game_main.c:287) ->        */
+/*              (1052 * 10419) >> 12 = 2675).                           */
 /*   buffer     g_Particle_Buffer[MAP_PARTICLE_COUNT_MAX]: 300 (map0_s01.h:30), */
 /*              250 (map7_s01.h:34); Particle_FreeSlotGet starts at     */
 /*              g_Particle_ActiveCount and wraps (env_effects.c:346-380). */
@@ -106,14 +115,23 @@
 /*              two MAP0_S01 breaks 53 ticks apart (the cutscene timer  */
 /*              115 -> 146 at 18/s, map0_s01_events.c:693).            */
 /*                                                                      */
-/* DECOMP AMBIGUITY (ported as noted): the spawn walk's two `continue`s  */
-/* (glass.c:103 / :108) sit in a `for (var_s5 = -var_s1; var_s1 >= var_s5;)` */
-/* whose increment the decompiler moved into the body tail (:149-151) — a */
-/* literal `continue` would re-test the same var_s5 forever (the game    */
-/* hangs on the first rim skip). The original was a `for` header         */
-/* increment (the decompiler hoists header expressions that use body     */
-/* temporaries into the tail and renders `continue` as the jump to the  */
-/* condition), so the skip paths ADVANCE the walk here.                  */
+/* THE WALK'S CONTINUE LAW (binary-proven — MAP0_S01.BIN @ 0x800CCB8C,  */
+/* sha1 83a43c7f vs the decomp's splat map0_s01.yaml; the disasm      */
+/* re-derived in harness/glass_spawn_disasm.txt): BOTH skip paths      */
+/* RETRY the same cell — the disc cull's continue (glass.c:103) and     */
+/* the rim roll's continue (glass.c:108) branch straight to the loop   */
+/* condition (0x800CCDA8 / 0x800CCE04 -> 0x800CD154, the beqz after    */
+/* slt $v0, $fp, $s5 in the delay slot) and NOT through the increment  */
+/* (0x800CD12C-0x800CD14C, glass.c:149-151), which is the spawn path's  */
+/* fall-through ONLY. The rim roll consumes Rng_Rand16 (jal            */
+/* 0x800120E4) BEFORE its remainder test, so a skipped cell re-rolls   */
+/* with fresh RNG — the roll NEVER culls; every walk cell spawns (it   */
+/* only burns extra draws). The RNG-free DISC continue would re-test   */
+/* the same cell forever — but no shipped break uses disc mode (all    */
+/* three calls pass arg5 != 0 -> field_4C = 0, glass.c:64-69), so it    */
+/* never fires on the shipped corpus; the PoC ports the continue       */
+/* verbatim (a hypothetical disc pane would hang exactly like the       */
+/* binary).                                                            */
 /*                                                                      */
 /* PoC architecture (the fire family's split): the TICK (30 Hz) runs the */
 /* break events, the per-slot advance and the corner build (the fused    */
@@ -121,11 +139,16 @@
 /* RENDER (sh1_water.c pass 2) projects the corners through the PoC's   */
 /* GTE (gte_rtps_world), applies the culls / the OT bucket / the fog     */
 /* color, and the fire blit (sh1_render.c fire_blit_quad, sheet 1)      */
-/* rasterizes the quad from the GLASS sheet with the ABR-1 blend. The   */
-/* engine draws the particles from the PLAYER's integer-metre position  */
-/* (func_8005E89C posX/Y/Z + Vw_WorldScreenMatrixAtPositionGet); the PoC */
-/* projects from the real camera like every other particle family       */
-/* (the fire's documented deviation). Collision_SurfaceGet needs the    */
+/* rasterizes the quad from the GLASS sheet with the ABR-1 blend.        */
+/* r2_ratan2 is the double-atan2 Q12-grid APPROXIMATION of the linked    */
+/* PsyQ ratan2 (its own definition comment, sh1_playback_selfview.c:     */
+/* 835-848, admits the sub-unit difference) — consumed at the spawn      */
+/* pane angles, the spin sign tests (:424-425) and the decel heading     */
+/* (:452): a boundary-population +-1 flip class, not a 1:1 primitive.    */
+/* The engine draws the particles from the PLAYER's integer-metre       */
+/* position (func_8005E89C posX/Y/Z + Vw_WorldScreenMatrixAtPositionGet); */
+/* the PoC projects from the real camera like every other particle      */
+/* family (the fire's documented deviation). Collision_SurfaceGet needs */
 /* IPD collision mesh the PoC does not load — the Default-floor rule    */
 /* (y > 0 kills) is the stand-in.                                        */
 /* ==================================================================== */
@@ -349,19 +372,30 @@ static void glass_break(Glass *G, const GlassBreakCfg *c) {
     for (int32_t var_s7 = -c->halfW; c->halfW >= var_s7; ) {
         for (int32_t var_s5 = -var_s1; var_s1 >= var_s5; ) {
             int32_t sp20 = GLASS_SQUARE(var_s7 >> 6);
-            int skip = 0;
             if (disc && GLASS_SQUARE(c->halfW >> 6) < sp20 + GLASS_SQUARE(var_s5 >> 6)) {
-                skip = 1;                             /* the disc cull (:101-104) */
-            } else {
-                /* the rim sparsity roll (:106-109): 1/32 at the centre ->
-                 * ~1/8 at the rim. The modulus 0x20 - X is positive for every
-                 * pane the game ships (X <= 24); guarded against the MIPS
+                continue;              /* the disc cull (:101-104) — RNG-free, no advance */
+            }
+            {
+                /* the rim roll (:106-109): the modulus is 0x20 - X,
+                 * X = ((isqrt((var_s7>>6)^2+(var_s5>>6)^2) << 6) * 24) /
+                 * field44 — 32 at the centre, 8 at the rim (map0) and 7
+                 * (map7). The roll passes at (mod-1)/mod per pass; a
+                 * failed pass re-rolls the SAME cell with fresh RNG (the
+                 * binary's continue 0x800CCE04 -> 0x800CD154 re-tests with
+                 * no increment) — the roll NEVER culls, it only delays +
+                 * burns a draw. The modulus stays positive on every
+                 * shipped pane: X_max = 24 (map0, field44 2881/2241 -> min
+                 * mod 8) and 25 (map7's FIRST cell (-737, -819) on field44
+                 * 1025 -> min mod 7); guarded against the MIPS
                  * divide-by-zero otherwise. */
                 int32_t mod = 0x20 - (int32_t)(((int64_t)(glass_sqrt0((uint32_t)(sp20 + GLASS_SQUARE(var_s5 >> 6))) << 6) * 24) / field44);
                 if (mod <= 0) mod = 1;
-                if ((glass_rand16(G) % mod) == 0) skip = 1;
+                /* a failed roll re-rolls the SAME cell with fresh RNG
+                 * (the retry: 0x800CCE04 -> 0x800CD154, no increment) —
+                 * the roll never culls, it only delays + burns a draw   */
+                if ((glass_rand16(G) % mod) == 0) continue;
             }
-            if (!skip) {
+            {
                 int partIdx = glass_free_slot(G);
                 if (partIdx < 0) return;              /* NO_VALUE -> stop the walk */
                 GlassPart *p = &G->p[partIdx];
@@ -376,7 +410,9 @@ static void glass_break(Glass *G, const GlassBreakCfg *c) {
 
                 int32_t mag = glass_mag3(rv[0], rv[1], rv[2]);
                 /* the HOLD timer = min(dist / (force >> 10), Q12(1.0)) (:132)
-                 * — force >> 10 is 10 / 12 for the shipped configs (guarded) */
+                 * — force >> 10 is 10 / 12 / 9 for the shipped configs
+                 * (map0 b1 Q12(2.5f)=10240, b2 Q12(3.0f)=12288, map7
+                 * Q12(2.4f)=9830; guarded) */
                 int32_t forceDiv = c->force >> 10;
                 if (forceDiv <= 0) forceDiv = 1;
                 p->timerSpin = (uint16_t)glass_s16(GLASS_MIN(mag / forceDiv, 4096));
@@ -401,7 +437,10 @@ static void glass_break(Glass *G, const GlassBreakCfg *c) {
                 p->rotX = glass_s16(glass_add_gen(G, ang48, -255, 256));
                 p->rotY = glass_s16(glass_add_gen(G, ang4A, -255, 256));
             }
-            /* the walk step (:149-151; see the DECOMP AMBIGUITY note) */
+            /* the walk step (:149-151) — the increment is the spawn path's
+             * fall-through ONLY: both continues (0x800CCDA8 disc / 0x800CCE04
+             * rim) branch to the condition (0x800CD154) and bypass it — the
+             * skip paths retry the same cell (the header's continue law)   */
             var_s5 = var_s5 + ((GLASS_ABS((var_s5 * c->step) / var_s1) + sp24) >> 2);
         }
         var_s7 = var_s7 + ((GLASS_ABS((var_s7 * c->step) / c->halfW) + sp24) >> 2);
@@ -426,21 +465,31 @@ static void glass_advance(Glass *G, int idx, int32_t dt) {
             p->timerSpin = (uint16_t)spin;
             /* W87-c FIX: the engine's FIRST rate mag is
              * Math_Vector2MagCalcSafeQ6(field_C.s_0.field_2, field_10.s_0.field_0)
-             * = mag(vy, vz) — the YZ-plane speed (glass.c:196-198), feeding
+             * = mag(vy, vz) — the YZ-plane speed (glass.c:198-199), feeding
              * the LOW byte (the rotX spin rate). The W82 port wrote
              * mag(vz, vx) — the XZ-plane speed — feeding the rotX rate the
              * same magnitude the rotY rate gets one line below. */
             int32_t m = glass_mag2_q6(p->vy, p->vz);
             int32_t t1 = m >> 2, t3 = m >> 3;
+            /* glass.c:203 — the engine evaluates Rng_Rand16() INSIDE the add
+             * expression, BEFORE the `% temp_s1`: the draw is consumed even
+             * when temp_s1 == m>>2 == 0 (mag(vy,vz) == 0), where the MIPS
+             * divide-by-zero makes the add UNPREDICTABLE — treated as 0, but
+             * the DRAW still happens (the rr==0 guard precedent, PR #666:
+             * keep the engine's RNG stream, one draw on the guard path). */
+            uint32_t r = (uint32_t)glass_rand16(G);
             if (t1 > 0) {
-                uint32_t add = (uint32_t)GLASS_CLAMP_HIGH(m + (glass_rand16(G) % t1) - t3, 0x7FFF) / 256u;
+                uint32_t add = (uint32_t)GLASS_CLAMP_HIGH(m + (int32_t)(r % t1) - t3, 0x7FFF) / 256u;
                 p->timerSpin = (uint16_t)(p->timerSpin + add);
             }
             m = glass_mag2_q6(p->vx, p->vz);
             t1 = m >> 2;
             t3 = m >> 3;
+            /* glass.c:210 — the second rate's draw, same law as :203
+             * (mag(vx,vz) == 0 -> UB add treated as 0, draw consumed) */
+            r = (uint32_t)glass_rand16(G);
             if (t1 > 0) {
-                uint32_t add = (uint32_t)GLASS_CLAMP_HIGH(m + (glass_rand16(G) % t1) - t3, 0x7FFF) / 256u;
+                uint32_t add = (uint32_t)GLASS_CLAMP_HIGH(m + (int32_t)(r % t1) - t3, 0x7FFF) / 256u;
                 p->timerSpin = (uint16_t)(p->timerSpin + (add << 8));
             }
         }
