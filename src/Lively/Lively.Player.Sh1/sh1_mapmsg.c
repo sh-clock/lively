@@ -92,6 +92,7 @@
  *    the engine's parser consumes — same lines, same order).
  * ==================================================================== */
 
+#include "sh1_log.h" /* W155: the canonical log law */
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -506,7 +507,7 @@ void sh1_mapmsg_set_chain(Sh1MapMsg *m, const char *const *succ, int n)
      * struct end (the crash family). */
     if (n < 0) n = 0;
     if (n > MAPMSG_CHAIN_MAX) {
-        printf("[mapmsg] set_chain: %d successors exceed the %d-slot "
+        LOG_WARN("[mapmsg] set_chain: %d successors exceed the %d-slot "
                "chain — clamped (the caller's cap is %d pages; "
                "map_msg.c:229-283 chains one successor per Terminate)\n",
                n, MAPMSG_CHAIN_MAX, MAPMSG_CHAIN_MAX);

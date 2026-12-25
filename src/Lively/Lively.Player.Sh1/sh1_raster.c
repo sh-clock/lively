@@ -2002,6 +2002,7 @@ void sh1_cutscene_event_fade_cmd(int cmdStart, int fadeOut, int fadeType,
  * flag column + the W134-A6/D1 consumer: the engine's no-flag border
  * sites (the 31 ScreenBorders census) are room-entry fades + non-DMS
  * scripted cutscenes, which this DMS corpus never boots.               */
+#include "sh1_log.h" /* W155: the canonical log law */
 #include "sh1_cutscene_border_tab.h"
 
 /** Resolve one .DMS path's letterbox class row (NULL = not in the corpus:
@@ -2059,7 +2060,7 @@ void sh1_cutscene_presentation_boot(const char *dmsPath)
      * decomp cite the sweep pinned it to (unknown file -> the map0_s00
      * default, the pre-W134 behavior). For arm NONE the flag is MOOT --
      * the border never draws, the zoom gate is unreachable. */
-    printf("[cutscene] letterbox: %s%s (%s)\n",
+    LOG_INFO("[cutscene] letterbox: %s%s (%s)\n",
            arm == CUTBORDER_NONE ? "NONE (no bars)" :
            arm == CUTBORDER_FADEIN ? "FadeIn (the type-2/3 entry ramp)" :
            "ForceShow (the snap)",

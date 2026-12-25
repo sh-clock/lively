@@ -73,6 +73,22 @@ int sh1_audio_sfx_play(int sfxId, int sdVol, int balance);
  *          its own >= Q12(1.0) clamp — the source term carries the law) */
 int sh1_audio_sfx_play_at(int sfxId, int volQ8, double x, double y, double z);
 
+/* W155: Sfx_WithFlagsPlay(sfxId, &pos, vol, flags) (sfx.c:151-204) in the
+ * cutscene's own domain. The engine's TWO listeners differ:
+ *   * the distance attenuation is SOURCE-to-PLAYER (sfx.c:122-126:
+ *     `offset = PLAYER_CHARA().position - pos`), gated by the
+ *     camera-to-player curve (sfx.c:106-119, `camPos - playerPos`);
+ *   * the stereo balance is SOURCE-to-CAMERA (sfx.c:168 ->
+ *     Vc_StereoBalanceGet(pos), vc_util.c:377-380: `pos - camPos`).
+ * So the source position alone is not enough — pass all three. The
+ * SfxFlag bitmask follows sfx.h:9-12 (Mono 1, NoDistAtten 2,
+ * UpdateAttribs 4). */
+int sh1_audio_sfx_play_at_world(int sfxId, int volQ8,
+                                double sx, double sy, double sz,
+                                double px, double py, double pz,
+                                double cx, double cy, double cz,
+                                int flags);
+
 /* W136-T3: the pan law's listener basis — the view matrix's FIRST
  * COLUMN (the camera right axis; Vc_StereoBalanceGet's own input,
  * vc_util.c:384-385). The audio module's fire sites carry the
@@ -139,6 +155,30 @@ double sh1_audio_dialogue_xa_length(int sfxId);
  * contract; defined in sh1_audio.c): the XA one-stream play/stop pair. */
 int sh1_audio_dialogue_xa_fire(int sfxId);
 void sh1_audio_dialogue_xa_stop(void);
+
+/* W166: THE Sd_AudioStreamingCheck TWIN (sd_call.c:151-186) — the
+ * engine's exact per-tick ladder, driven by the XA task-pool timeline
+ * (the xaAudioIdx sync-set at the fire :840, the queued stop task's
+ * Cleanup clearing it :1127, the load walk's EnableAudio re-setting it
+ * :968). The returned class:
+ *   0 = None            (the pool idle, no pending task)
+ *   1 = XaPlaying       (xaAudioIdx != 0 — a line's fire..Cleanup window,
+ *                        then its EnableAudio..end window)
+ *   2 = XaLoadPending   (xaAudioIdx == 0, XaTaskPending — between the
+ *                        stop Cleanup and the load's StartRead)
+ *   3 = AudioTaskPending(idx == 0, no pending, a task still walks —
+ *                        the load's StartRead..EnableAudio tail)
+ * The engine's VabPlaying (a VAB/KDT load in flight) and XaLoading (the
+ * preload walk, xaPreLoadState) are NOT modelled on the dialogue path
+ * (no driver gate tests them; the documented deviation — the preload
+ * twin is the follow-up). */
+enum {
+    SH1_XA_CHK_NONE = 0,
+    SH1_XA_CHK_PLAYING = 1,
+    SH1_XA_CHK_LOAD_PENDING = 2,
+    SH1_XA_CHK_TASK_PENDING = 3
+};
+int sh1_audio_dialogue_xa_check(void);
 
 /* ---- THE W155 LAZY-VOICE SCAN CONTROL ---------------------------------
  * --scan-all: force the UNFILTERED chara-GLB corpus sweep (the pre-W155

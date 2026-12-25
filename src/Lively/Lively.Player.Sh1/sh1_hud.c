@@ -1,3 +1,4 @@
+#include "sh1_log.h" /* W155: the canonical log law */
 /* ==================================================================== */
 /* v9: WORLD-MODE SELECTION — HUD + on-screen browser                    */
 /*                                                                      */
@@ -211,7 +212,7 @@ static void live_apply_preset(LiveApp *A, int idx, const char *why) {
     A->modeCursor = idx;
     sh_env_set_pair(&A->env, idx, idx);
     const ShEffectsInfo *p = &SH_MAP_EFFECTS_INFOS[idx];
-    printf("[env] Gfx_MapEnvSet(%d,%d) via %s — %s\n"
+    LOG_DBG("[env] Gfx_MapEnvSet(%d,%d) via %s — %s\n"
            "      spot %d/4096  wLI %d/4096  tint %d/%d/%d  fog %s %d (%d,%d,%d)"
            "  maxB 0x%02X  enum-%d%s\n",
            idx, idx, why, SH_MODE_NAMES[idx],
@@ -231,7 +232,7 @@ static void live_apply_pair(LiveApp *A, int entry, const char *why) {
     A->pairCursor = entry;
     A->modeCursor = pr->p0;
     sh_env_set_pair(&A->env, pr->p0, pr->p1);
-    printf("[env] Gfx_MapEnvSet(%d,%d) via %s — %s (%s)%s%s\n",
+    LOG_DBG("[env] Gfx_MapEnvSet(%d,%d) via %s — %s (%s)%s%s\n",
            pr->p0, pr->p1, why, pr->name, pr->cite,
            pr->kind == 2 ? "  [load-screen blend target in the engine]" : "",
            A->env.isFlashlightUnavailable ?
@@ -647,7 +648,7 @@ static void user_light_nudge(LiveApp *A, int axis, float dir) {
     g_userLightWorld[0] = wp[0];
     g_userLightWorld[1] = wp[1];
     g_userLightWorld[2] = wp[2];
-    printf("[userlight] world pos now %.2f, %.2f, %.2f (mode 1)\n",
+    LOG_DBG("[userlight] world pos now %.2f, %.2f, %.2f (mode 1)\n",
            wp[0], wp[1], wp[2]);
     /* v49-audit (A3-4): while PAUSED no tick fires, so the FX anchor
      * (recomputed per output frame) would move but the mesh light stays

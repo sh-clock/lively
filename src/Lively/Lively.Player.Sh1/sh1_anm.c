@@ -108,6 +108,7 @@
  * main room's own floor plane, the charaSpawn vy datum */
 extern float g_mapdataPlaneY;
 /* W143 (the owner's log prune): the verbose tier accessor (sh1_main.c). */
+#include "sh1_log.h" /* W155: the canonical log law */
 extern int sh1_log_verbose(void);
 
 /* ==================================================================== */
@@ -167,7 +168,7 @@ static int sh1_anm_load_buf(Sh1Anm *a, uint8_t *buf, size_t len,
     memset(a, 0, sizeof(*a));
     snprintf(a->path, sizeof(a->path), "%s", label);
     if (len < 26) {
-        fprintf(stderr, "anm: %s: %zu B is not an ANM file\n", label, len);
+        LOG_ERR("anm: %s: %zu B is not an ANM file\n", label, len);
         free(buf);
         return 0;
     }
@@ -187,14 +188,14 @@ static int sh1_anm_load_buf(Sh1Anm *a, uint8_t *buf, size_t len,
     a->scaleLog2            = b[18];
     a->rootYOffset          = b[19];
     if (a->boneCount < 2 || a->boneCount > ANM_MAX_BONES) {
-        fprintf(stderr, "anm: %s: boneCount %d out of range\n", label, a->boneCount);
+        LOG_ERR("anm: %s: boneCount %d out of range\n", label, a->boneCount);
         free(buf); a->buf = NULL;
         return 0;
     }
     if (a->keyframeCount < 1 ||
         a->keyframeDataSize !=
             a->rotationBoneCount * 9 + a->translationBoneCount * 3) {
-        fprintf(stderr, "anm: %s: header inconsistent (keyframeDataSize %d "
+        LOG_ERR("anm: %s: header inconsistent (keyframeDataSize %d "
                 "!= %d*9+%d*3)\n", label, a->keyframeDataSize,
                 a->rotationBoneCount, a->translationBoneCount);
         free(buf); a->buf = NULL;
@@ -203,7 +204,7 @@ static int sh1_anm_load_buf(Sh1Anm *a, uint8_t *buf, size_t len,
     if ((size_t)(20 + a->boneCount * 6) > a->size ||
         (size_t)a->dataOffset +
             (size_t)a->keyframeDataSize * (size_t)a->keyframeCount > a->size) {
-        fprintf(stderr, "anm: %s: data overruns the %zu B buffer "
+        LOG_ERR("anm: %s: data overruns the %zu B buffer "
                 "(header fileSize %d)\n", label, a->size, a->fileSize);
         free(buf); a->buf = NULL;
         return 0;
@@ -223,7 +224,7 @@ static int sh1_anm_load_buf(Sh1Anm *a, uint8_t *buf, size_t len,
         if (a->parent[i] >= a->boneCount ||
             a->rotIdx[i] >= a->rotationBoneCount ||
             a->traIdx[i] >= a->translationBoneCount) {
-            fprintf(stderr, "anm: %s: bone %d's bind index out of range "
+            LOG_ERR("anm: %s: bone %d's bind index out of range "
                     "(parent %d / rot %d / tra %d vs %d bones, %d rot, "
                     "%d tra channels)\n", label, i, a->parent[i],
                     a->rotIdx[i], a->traIdx[i], a->boneCount,
@@ -232,7 +233,7 @@ static int sh1_anm_load_buf(Sh1Anm *a, uint8_t *buf, size_t len,
             return 0;
         }
     }
-    printf("[anm] %s: %d bones (%d rot + %d tra channels), %d keyframes, "
+    LOG_DBG("[anm] %s: %d bones (%d rot + %d tra channels), %d keyframes, "
            "kfDataSize %d, scaleLog2 %d, rootYOffset %d, activeBoneFlags "
            "0x%08X\n", a->path, a->boneCount, a->rotationBoneCount,
            a->translationBoneCount, a->keyframeCount, a->keyframeDataSize,
@@ -244,7 +245,7 @@ static int sh1_anm_load(Sh1Anm *a, const char *path) {
     long len = 0;
     uint8_t *buf = (uint8_t *)read_whole_file(path, &len);
     if (!buf) {
-        fprintf(stderr, "anm: cannot open %s (not an ANM file?)\n", path);
+        LOG_ERR("anm: cannot open %s (not an ANM file?)\n", path);
         return 0;
     }
     return sh1_anm_load_buf(a, buf, (size_t)len, path);
@@ -749,7 +750,7 @@ static int sh1_anm_map_table_arm(const char *mapAnmFile) {
                     mapAnmFile, n);
         return 1;
     }
-    fprintf(stderr, "[anm-chara] map table %s: no overlay table (unarmed)\n",
+    LOG_WARN("[anm-chara] map table %s: no overlay table (unarmed)\n",
             mapAnmFile);
     return 0;
 }
@@ -825,7 +826,7 @@ static int sh1_anm_weapon_table_arm(const AnmWeaponInfoTable *w) {
     int copied = 0;
     for (int i = 0; i < 20; i++) {
         if (w->rowOffset + i >= SH1_ANM_WEAPON_ROWS_MAX) {
-            fprintf(stderr, "[anm-chara] weapon %s: the 20-row copy's row "
+            LOG_WARN("[anm-chara] weapon %s: the 20-row copy's row "
                     "%d reads past HARRY_WEAPON_ANIM_INFOS' %d-row end (the "
                     "engine's own @bug, weapon_anim_data.c:15 — the slot "
                     "keeps its prior row)\n", w->attack,
@@ -984,7 +985,7 @@ static void anm_playback_exec(AnmModel *model, const Sh1Anm *anmHdr,
      * reconstructed drivers may ask a status past the armed table (the
      * pre-W113 CAFE SIGSEGV class). Loud skip, never a NULL deref. */
     if (!info || !info->playbackFunc) {
-        fprintf(stderr, "[anm] status %d: no anim-info row (past the armed "
+        LOG_WARN("[anm] status %d: no anim-info row (past the armed "
                         "map table) — skipped\n", model->anim.status);
         return;
     }
@@ -1262,12 +1263,12 @@ static void sh1_anm_alias_stage(AnmChara *c, const JValue *chInfo,
         if (!b64 || !b64[0])
             b64 = jstr(ent, "bytes", NULL);   /* the mapAnims key idiom */
         if (!chara[0] || !file[0] || !b64 || !b64[0]) {
-            fprintf(stderr, "[anm-chara] %s: aliasAnms entry %d carries no "
+            LOG_WARN("[anm-chara] %s: aliasAnms entry %d carries no "
                     "chara/file/anmRaw payload — skipped\n", path, si);
             continue;
         }
         if (c->aliasSetCount >= ANM_MAX_ALIAS_SETS) {
-            fprintf(stderr, "[anm-chara] %s: the alias-set roster is full "
+            LOG_WARN("[anm-chara] %s: the alias-set roster is full "
                     "(%d) — '%s' (%s) dropped\n", path, ANM_MAX_ALIAS_SETS,
                     chara, file);
             continue;
@@ -1292,7 +1293,7 @@ static void sh1_anm_alias_stage(AnmChara *c, const JValue *chInfo,
          * array the host's skin binds — a mismatched skeleton is refused
          * (reject-not-crash), not played */
         if (set->anm.boneCount != c->boneCount) {
-            fprintf(stderr, "[anm-chara] %s: alias set '%s' (%s) boneCount "
+            LOG_WARN("[anm-chara] %s: alias set '%s' (%s) boneCount "
                     "%d != the skin's %d joints — the set is refused "
                     "(reject-not-crash)\n", path, chara, file,
                     set->anm.boneCount, c->boneCount);
@@ -1306,7 +1307,7 @@ static void sh1_anm_alias_stage(AnmChara *c, const JValue *chInfo,
                                jintb(ent, "override", 0);
         c->aliasSetCount++;
         if (sh1_log_verbose())
-        printf("[anm-chara] %s: alias set '%s' (%s) decoded — its own "
+        LOG_DBG("[anm-chara] %s: alias set '%s' (%s) decoded — its own "
                "parse (%d kf, %d bones)%s\n", path, chara, file,
                set->anm.keyframeCount, set->anm.boneCount,
                set->runtimeOverride ? " [runtimeOverride]" : "");
@@ -1337,7 +1338,7 @@ static void sh1_anm_alias_stage(AnmChara *c, const JValue *chInfo,
             if (!strcmp(c->aliasRows[k].name, name)) dup = 1;
         if (dup) continue;
         if (c->aliasRowCount >= ANM_MAX_ALIAS_SETS) {
-            fprintf(stderr, "[anm-chara] %s: the alias-row registry is full "
+            LOG_WARN("[anm-chara] %s: the alias-row registry is full "
                     "(%d) — '%s' dropped\n", path, ANM_MAX_ALIAS_SETS, name);
             continue;
         }
@@ -1404,7 +1405,7 @@ static void sh1_anm_alias_stage(AnmChara *c, const JValue *chInfo,
             if (!strcmp(c->aliasRows[rr].name, nm)) have = 1;
         if (have) continue;
         if (c->aliasRowCount >= ANM_MAX_ALIAS_SETS) {
-            fprintf(stderr, "[anm-chara] %s: the alias-row registry is full "
+            LOG_WARN("[anm-chara] %s: the alias-row registry is full "
                     "(%d) — '%s' dropped\n", path, ANM_MAX_ALIAS_SETS, nm);
             continue;
         }
@@ -1557,21 +1558,21 @@ const char *sh1_anm_chara_anim_file_current(const char *charaName) {
  * the load, chara_anim.c:226). */
 int sh1_anm_chara_anim_file_swap(const char *charaName, const char *anmStem) {
     if (!charaName || !charaName[0] || !anmStem || !anmStem[0]) {
-        fprintf(stderr, "[anm-chara] anim file swap: no chara/stem given — "
+        LOG_WARN("[anm-chara] anim file swap: no chara/stem given — "
                 "refused\n");
         return 0;
     }
     int row = -1;
     AnmChara *host = sh1_anm_chara_find(charaName, &row);
     if (!host) {
-        fprintf(stderr, "[anm-chara] anim file swap for '%s': no staged "
+        LOG_WARN("[anm-chara] anim file swap for '%s': no staged "
                 "chara row — refused (func_800E94C0's target row is not "
                 "staged)\n", charaName);
         return 0;
     }
     AnmChara *setHost = NULL; int setIdx = -1;
     if (!sh1_anm_alias_set_find(charaName, anmStem, host, &setHost, &setIdx)) {
-        fprintf(stderr, "[anm-chara] anim file swap for '%s' -> '%s': no "
+        LOG_WARN("[anm-chara] anim file swap for '%s' -> '%s': no "
                 "staged alias set (the aliasAnms payload carries none) — "
                 "refused (reject-not-crash)\n", charaName, anmStem);
         return 0;
@@ -1592,7 +1593,7 @@ int sh1_anm_chara_anim_file_swap(const char *charaName, const char *anmStem) {
         anm_bones_init(sh1_anm_set_anm(setHost, setIdx), inst->bones);
         n++;
     }
-    printf("[anm-chara] %s: animFileIdx %s -> %s (func_800E94C0, "
+    LOG_DBG("[anm-chara] %s: animFileIdx %s -> %s (func_800E94C0, "
            "map7_s03_3.c:8106-8117 — the set's own keyframes, %d kf; "
            "%d instance%s re-pointed)%s\n", charaName, oldFile,
            setHost->aliasSets[setIdx].file,
@@ -1628,7 +1629,7 @@ void sh1_anm_chara_anim_file_restore(void) {
         int def = sh1_anm_row_cur_set(inst->c, inst->idRow);
         if (inst->anmSet != def) { inst->anmSet = def; instsRepointed++; }
     }
-    printf("[anm-chara] animFileIdx restored: %d row%s back to their static "
+    LOG_DBG("[anm-chara] animFileIdx restored: %d row%s back to their static "
            "files, %d instance%s re-pointed (func_800E94F4, "
            "map7_s03_3.c:8122-8140)\n", rowsReturned,
            rowsReturned == 1 ? "" : "s", instsRepointed,
@@ -1901,7 +1902,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
         }
     }
     if (meshNode < 0) {
-        fprintf(stderr, "chara %s: no skinned mesh node (the F1b chara "
+        LOG_ERR("chara %s: no skinned mesh node (the F1b chara "
                 "GLBs carry mesh+skin on one node)\n", path);
         return 0;
     }
@@ -2006,7 +2007,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
                 }
             if (s < 0) {
                 if (c->mapClipN >= 72) {
-                    fprintf(stderr, "[anm-chara] map-clip roster full at "
+                    LOG_WARN("[anm-chara] map-clip roster full at "
                             "'%s' (72 stems) — the clip is dropped from the "
                             "roster (the raw payload still serves)\n", nm);
                     continue;
@@ -2027,7 +2028,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
     const JValue *joints = jarr(skin, "joints");
     int nJoints = jcount(joints);
     if (nJoints < 2 || nJoints > ANM_MAX_BONES) {
-        fprintf(stderr, "chara %s: skin has %d joints\n", path, nJoints);
+        LOG_ERR("chara %s: skin has %d joints\n", path, nJoints);
         return 0;
     }
     int jointBone[ANM_MAX_BONES];
@@ -2038,7 +2039,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
         const JValue *bex = jget(jget(node, "extras"), "sh1xAnmBone");
         int boneIdx = bex ? (int)bex->num : -1;
         if (boneIdx < 0 || boneIdx >= ANM_MAX_BONES) {
-            fprintf(stderr, "chara %s: skin joint %d (node %d) carries no "
+            LOG_ERR("chara %s: skin joint %d (node %d) carries no "
                     "sh1xAnmBone extra\n", path, k, nodeIdx);
             return 0;
         }
@@ -2107,7 +2108,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
         AccView v;
         if (ibmAcc < 0 || !glb_accessor(g, ibmAcc, &v) || v.comps != 16 ||
             v.compType != GL_FLOAT || v.count < nJoints) {
-            fprintf(stderr, "chara %s: bad inverseBindMatrices\n", path);
+            LOG_ERR("chara %s: bad inverseBindMatrices\n", path);
             free(c->ibm); c->ibm = NULL;   /* B2-F5: the parse's own cleanup */
             return 0;
         }
@@ -2135,7 +2136,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
         }
         if (legacy) {
             if (sh1_log_verbose())
-            printf("[anm-chara] %s: legacy row-major inverseBindMatrices "
+            LOG_DBG("[anm-chara] %s: legacy row-major inverseBindMatrices "
                    "(pre-W97 emission) - normalized to the spec layout\n", path);
             for (int k = 0; k < nJoints; k++) {
                 float *m = &c->ibm[jointBone[k] * 16];
@@ -2150,7 +2151,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
     }
     /* the chara name print + the F1b bind check: at the bind all local
      * rotations are identity, so IBM[j] must be a pure -translation */
-    printf("[anm-chara] %s: '%s' (charaId %d), %d joints, bones 0..%d\n",
+    LOG_DBG("[anm-chara] %s: '%s' (charaId %d), %d joints, bones 0..%d\n",
            path, c->name, c->charaId, nJoints, c->boneCount - 1);
 
     /* the mesh primitives — the vertex walk (the glb_walk_node gates) */
@@ -2178,7 +2179,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
             /* W97: the spec's JOINTS_0 is VEC4 (one influence: (j,0,0,0));
              * comps 1 = the legacy pre-W97 SCALAR emission (same joint
              * index in component 0 — both read the same way) */
-            fprintf(stderr, "chara %s: primitive %d has no JOINTS_0 — but "
+            LOG_ERR("chara %s: primitive %d has no JOINTS_0 — but "
                     "its POSITION+TEXCOORD_0 gate means the scene MERGE "
                     "would include it: the vertex streams would desync "
                     "(B2-F12); refusing the parse\n", path, p);
@@ -2203,7 +2204,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
                           w3 = (float)acc_get(&wv, i, 3);
                     if (w1 != 0.0f || w2 != 0.0f || w3 != 0.0f ||
                         w0 < 0.999f || w0 > 1.001f) {
-                        fprintf(stderr, "chara %s: WEIGHTS_0 vertex %d = "
+                        LOG_ERR("chara %s: WEIGHTS_0 vertex %d = "
                                 "(%g,%g,%g,%g) — NOT the rigid 1-influence "
                                 "form the engine skin read implements; "
                                 "refusing\n", path, i, w0, w1, w2, w3);
@@ -2230,7 +2231,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
          * primitives parsing/binding/rendering (RC=0, the graceful
          * gate). */
         if (jv.count != pv.count) {
-            fprintf(stderr, "chara %s: primitive %d JOINTS_0 count %d != "
+            LOG_ERR("chara %s: primitive %d JOINTS_0 count %d != "
                     "POSITION count %d\n", path, p, jv.count, pv.count);
             continue;
         }
@@ -2244,7 +2245,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
             float *nnrm = (float *)realloc(nrm, cap * 3 * sizeof(float));
             uint8_t *njn = (uint8_t *)realloc(jn, cap);
             if (!npos || !nnrm || !njn) {
-                fprintf(stderr, "chara %s: out of memory\n", path);
+                LOG_ERR("chara %s: out of memory\n", path);
                 free(npos ? npos : pos); free(nnrm ? nnrm : nrm);
                 free(njn ? njn : jn);
                 free(c->ibm); c->ibm = NULL;
@@ -2267,7 +2268,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
             }
             int sj = (int)acc_get(&jv, i, 0);   /* the skin joint idx */
             if (sj < 0 || sj >= nJoints) {
-                fprintf(stderr, "chara %s: JOINTS_0 %d out of range\n", path, sj);
+                LOG_ERR("chara %s: JOINTS_0 %d out of range\n", path, sj);
                 free(pos); free(nrm); free(jn);
                 free(c->ibm); c->ibm = NULL;
                 return 0;
@@ -2277,7 +2278,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
         n += (size_t)pv.count;
     }
     if (n == 0) {
-        fprintf(stderr, "chara %s: no skinned vertices parsed\n", path);
+        LOG_ERR("chara %s: no skinned vertices parsed\n", path);
         free(pos); free(nrm); free(jn);
         free(c->ibm); c->ibm = NULL;
         return 0;
@@ -2631,7 +2632,7 @@ static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
                         static int s_npcWarned = 0;
                         if (!s_npcWarned) {
                             s_npcWarned = 1;
-                            fprintf(stderr, "[anm] NPC %s: status %d past "
+                            LOG_WARN("[anm] NPC %s: status %d past "
                                     "the chara's anim-info table (%d rows) "
                                     "— skipped\n",
                                     sh1_anm_row_name(c, inst->idRow),
@@ -2761,7 +2762,7 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
                          Scene *dst, int instances) {
     g_anmHostScene = dst;
     if (g_anmCharaCount >= ANM_MAX_CHARAS) {
-        fprintf(stderr, "chara: cap %d reached\n", ANM_MAX_CHARAS);
+        LOG_ERR("chara: cap %d reached\n", ANM_MAX_CHARAS);
         return -1;
     }
     if (g_anmCharaCount == 0 && g_anmInstCount == 0)
@@ -2773,7 +2774,7 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
     c->curSet = -1;
     Glb g;
     if (!glb_open(&g, glbPath)) {
-        fprintf(stderr, "cannot open chara GLB %s\n", glbPath);
+        LOG_ERR("cannot open chara GLB %s\n", glbPath);
         return -1;
     }
     if (!sh1anm_skin_parse(&g, c, glbPath)) {
@@ -2828,7 +2829,7 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
             }
         }
         if (!anmPathBuf[0] && !usedEmbedded)
-            printf("[anm-chara] %s: no %s found (the GLB's anmRaw extras, "
+            LOG_DBG("[anm-chara] %s: no %s found (the GLB's anmRaw extras, "
                    "input/, the GLB dir) - rendering the GLB bind pose\n",
                    glbPath, c->anmFile[0] ? c->anmFile : "ANM file");
     }
@@ -2844,7 +2845,7 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
                 return -1;
             }
             c->anmRawSize = 0;
-            printf("[anm-chara] %s: ANM from the GLB's own anmRaw extras "
+            LOG_DBG("[anm-chara] %s: ANM from the GLB's own anmRaw extras "
                    "(the GLB-alone law — only the GLB is necessary)\n",
                    glbPath);
         } else if (!sh1_anm_load(&c->anm, anmUse)) {
@@ -2852,7 +2853,7 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
         }
         c->hasAnm = 1;
         if (c->anm.boneCount != c->boneCount) {
-            fprintf(stderr, "chara %s: ANM boneCount %d != GLB joints %d\n",
+            LOG_ERR("chara %s: ANM boneCount %d != GLB joints %d\n",
                     glbPath, c->anm.boneCount, c->boneCount);
             return -1;
         }
@@ -2923,7 +2924,7 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
     if (c->hasAnm && !c->isPlayer)
         c->npcAnimInfos = sh1_anm_npc_table(c->name, &c->npcAnimCount);
     if (c->hasAnm && !c->isPlayer && c->npcAnimInfos) {
-        printf("[anm-chara] %s: the chara's own anim-info table armed "
+        LOG_DBG("[anm-chara] %s: the chara's own anim-info table armed "
                "(%d statuses — the DMS driver's NPC SetState rows resolve "
                "through it)\n", glbPath, c->npcAnimCount);
         c->kfStart = 0;               /* the engine's zeroed spawn state */
@@ -2939,7 +2940,7 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
              * engine's own kf bound, dms.c:316) - never an inverted
              * start > end range */
             c->kfStart = 0;
-            printf("[anm-chara] %s: %d kf < the Creeper Idle seed 94 - "
+            LOG_DBG("[anm-chara] %s: %d kf < the Creeper Idle seed 94 - "
                    "defaulting the NPC range to 0..%d (the ANM's own "
                    "count)\n", glbPath, c->anm.keyframeCount, c->kfEnd);
         }
@@ -2963,7 +2964,7 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
     if (instances > ANM_MAX_INSTANCES - g_anmInstCount)
         instances = ANM_MAX_INSTANCES - g_anmInstCount;
     if (instances < 1) {
-        fprintf(stderr, "chara %s: the %d instance slots are all in use — "
+        LOG_ERR("chara %s: the %d instance slots are all in use — "
                 "refusing the add (the engine's own actor slots are "
                 "bounded the same way; drop a --chara-count or a chara)\n",
                 glbPath, ANM_MAX_INSTANCES);
@@ -3013,7 +3014,7 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
     for (int i = 0; i < instances; i++) {
         Scene tmp;
         if (!scene_load_glb_q(&tmp, glbPath, 1)) {
-            fprintf(stderr, "chara %s: scene merge failed\n", glbPath);
+            LOG_ERR("chara %s: scene merge failed\n", glbPath);
             return -1;
         }
         int vertBase = dst->vertCount;
@@ -3024,7 +3025,7 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
              * refusal returns (the sh1x_load_neighbors twin of this
              * leak class). */
             scene_free(&tmp);
-            fprintf(stderr, "chara %s: scene merge failed\n", glbPath);
+            LOG_ERR("chara %s: scene merge failed\n", glbPath);
             return -1;
         }
         g_anmInsts[firstInst + i].sceneVertBase = vertBase;
@@ -3068,7 +3069,7 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
     /* the sanity: the merged slice must match the parsed vertex count */
     if (dst->vertCount - g_anmInsts[firstInst].sceneVertBase <
         g_anmInsts[firstInst].c->vertCount) {
-        fprintf(stderr, "chara %s: merged scene grew by %d verts but the "
+        LOG_ERR("chara %s: merged scene grew by %d verts but the "
                 "skin has %d\n", glbPath,
                 dst->vertCount - g_anmInsts[firstInst].sceneVertBase,
                 g_anmInsts[firstInst].c->vertCount);
@@ -3119,7 +3120,7 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
         }
     }
     if (sh1_log_verbose())
-    printf("[anm-chara] %s: %d instance(s) merged at vertex %d (%d verts)\n",
+    LOG_DBG("[anm-chara] %s: %d instance(s) merged at vertex %d (%d verts)\n",
            glbPath, instances, g_anmInsts[firstInst].sceneVertBase, c->vertCount);
     return g_anmCharaCount++;
 }
@@ -3269,7 +3270,7 @@ void sh1_chara_bind_dms(const Sh1Dms *dms) {
             g_anmInsts[k].dmsIdx = a;
             paired[k] = 1;
             if (sh1_log_verbose())
-            printf("[anm-chara] DMS entry '%s' -> chara '%s'\n",
+            LOG_DBG("[anm-chara] DMS entry '%s' -> chara '%s'\n",
                    dms->charas[a].name, g_anmInsts[k].c->name);
             break;
         }
@@ -3333,7 +3334,7 @@ static int sh1_anm_player_map_assign(const uint8_t *src, size_t len,
             snprintf(a->mapPath, sizeof(a->mapPath), "%s", label);
             serviced = 1;
             if (sh1_log_verbose())
-            printf("[anm-chara] map ANM %s overlays the block: %d new kf "
+            LOG_DBG("[anm-chara] map ANM %s overlays the block: %d new kf "
                    "+ %d retained (global %d, chara '%s')\n",
                    label, (int)(len / (size_t)a->keyframeDataSize),
                    (int)(prevLen / (size_t)a->keyframeDataSize),
@@ -3350,7 +3351,7 @@ static int sh1_anm_player_map_assign(const uint8_t *src, size_t len,
         snprintf(a->mapPath, sizeof(a->mapPath), "%s", label);
         serviced = 1;
         if (sh1_log_verbose())
-        printf("[anm-chara] map ANM %s: %d kf at global %d (chara '%s')\n",
+        LOG_DBG("[anm-chara] map ANM %s: %d kf at global %d (chara '%s')\n",
                label, a->mapKfCount, a->mapKfBase, c->name);
     }
     return serviced;
@@ -3371,7 +3372,7 @@ int sh1_anm_player_map_load(const char *path, int baseKf) {
         if (!buf) {
             buf = (uint8_t *)read_whole_file(path, &len);
             if (!buf || (size_t)len < (size_t)a->keyframeDataSize) {
-                fprintf(stderr, "[anm-chara] map ANM %s not usable\n", path);
+                LOG_WARN("[anm-chara] map ANM %s not usable\n", path);
                 free(buf);
                 return 0;
             }
@@ -3444,13 +3445,13 @@ int sh1_anm_player_map_load_glb(const char *name, int baseKf) {
                 break;
             }
         if (clips >= 0)
-            printf("[anm-chara] map ANM %s: %d clip(s) in the chara GLB's "
+            LOG_DBG("[anm-chara] map ANM %s: %d clip(s) in the chara GLB's "
                    "animations[] (the dedicated field — the GLB-first "
                    "resolution; W127)%s\n", name, c->mapClipCount[clips],
                    m >= 0 ? "" : " — NO raw payload in extras.chara."
                    "mapAnims (the disk probe is the decode source)");
         else if (m >= 0)
-            printf("[anm-chara] map ANM %s: no animations[] clips (the "
+            LOG_DBG("[anm-chara] map ANM %s: no animations[] clips (the "
                    "pre-W127 GLB vintage) — the extras.chara.mapAnims "
                    "payload serves it\n", name);
         if (m < 0) {
@@ -3494,7 +3495,7 @@ static int sh1_anm_player_weapon_assign(const uint8_t *src, size_t len,
             a->wepKfCount = ANM_WEP_KF_END - ANM_WEP_KF_BASE;
         snprintf(a->wepPath, sizeof(a->wepPath), "%s", label);
         serviced = 1;
-        printf("[anm-chara] weapon ANM %s: %d kf at global %d (chara '%s')\n",
+        LOG_DBG("[anm-chara] weapon ANM %s: %d kf at global %d (chara '%s')\n",
                label, a->wepKfCount, a->wepKfBase, c->name);
     }
     return serviced;
@@ -3518,7 +3519,7 @@ int sh1_anm_player_weapon_load_glb(const char *name) {
     const AnmWeaponInfoTable *w = sh1_anm_weapon_find(name, file,
                                                      sizeof(file));
     if (!w) {
-        fprintf(stderr, "[anm-chara] weapon '%s': no AttackType registry row "
+        LOG_WARN("[anm-chara] weapon '%s': no AttackType registry row "
                 "(the GameFs_WeaponInfoUpdate switch, player_control.c:8317-"
                 "8406, has no such weapon)\n", name);
         return 0;
@@ -3552,14 +3553,14 @@ int sh1_anm_player_weapon_load_glb(const char *name) {
                 break;
             }
         if (clips >= 0)
-            printf("[anm-chara] weapon ANM %s (%s): %d clip(s) in the chara "
+            LOG_DBG("[anm-chara] weapon ANM %s (%s): %d clip(s) in the chara "
                    "GLB's animations[] (the dedicated field — the W135-A3 "
                    "emission)%s\n", w->file, w->attack,
                    c->mapClipCount[clips],
                    m >= 0 ? "" : " — NO raw payload in extras.chara."
                    "mapAnims (the disk probe is the decode source)");
         else if (m >= 0)
-            printf("[anm-chara] weapon ANM %s (%s): no animations[] clips "
+            LOG_DBG("[anm-chara] weapon ANM %s (%s): no animations[] clips "
                    "(the pre-W135 GLB vintage) — the extras.chara.mapAnims "
                    "payload serves it\n", w->file, w->attack);
         if (m < 0) {
@@ -3580,7 +3581,7 @@ int sh1_anm_player_weapon_load_glb(const char *name) {
         break;   /* one assign services all (the shared region) */
     }
     if (!serviced) {
-        fprintf(stderr, "[anm-chara] weapon ANM %s: no player chara "
+        LOG_WARN("[anm-chara] weapon ANM %s: no player chara "
                 "payload served (the FS_BUFFER_12 assign found no target)\n",
                 w->file);
         return 0;
@@ -3613,14 +3614,14 @@ void sh1_anm_player_map_clip_served(const char *mapAnmFile, int status) {
             int idx = status >> 1;              /* ANIM_STATUS_IDX_GET */
             if (idx < 78 && c->mapClipPB[s][idx]) {
                 static const char *pbName[4] = {"", "once", "loop", "blend"};
-                printf("[anm-chara] %s: status %d (anim %d) served by the "
+                LOG_DBG("[anm-chara] %s: status %d (anim %d) served by the "
                        "chara GLB's animations[] clip '%s_st%d_%s' (the "
                        "dedicated field; %s row)\n",
                        mapAnmFile, status, idx, c->mapClipStem[s], idx,
                        pbName[c->mapClipPB[s][idx]],
                        (status & 1) ? "the play" : "the blend's linked play");
             } else {
-                printf("[anm-chara] %s: status %d (anim %d) has no "
+                LOG_DBG("[anm-chara] %s: status %d (anim %d) has no "
                        "animations[] clip (the row carries no own samples "
                        "— the W113 blend/rate-0 law; the armed C table + "
                        "the raw payload serve it)\n",
@@ -3828,7 +3829,7 @@ void sh1_anm_npc_set_status(const char *charaName, int packedStatus) {
     if (!c) {
         /* the engine's own spawn class: the driver's chara was never staged
          * (the auto-actor probe failed) — the loud note, never silence */
-        printf("[anm-chara] driver SetState -> '%s': no staged instance "
+        LOG_DBG("[anm-chara] driver SetState -> '%s': no staged instance "
                "(the write has no target)\n", charaName);
         return;
     }
@@ -3844,13 +3845,13 @@ void sh1_anm_npc_set_status(const char *charaName, int packedStatus) {
         infoCount = c->npcAnimCount;
     }
     if (!infos || infoCount <= 0) {
-        printf("[anm-chara] %s: driver SetState -> status %d — the chara "
+        LOG_DBG("[anm-chara] %s: driver SetState -> status %d — the chara "
                "has no own anim-info table (the synthetic range "
                "stands)\n", charaName, packedStatus);
         return;
     }
     if (packedStatus >= infoCount) {
-        fprintf(stderr, "[anm-chara] %s: driver SetState -> status %d "
+        LOG_WARN("[anm-chara] %s: driver SetState -> status %d "
                 "past the chara's anim-info table (%d rows) — "
                 "refused\n", charaName, packedStatus, infoCount);
         return;
@@ -3882,7 +3883,7 @@ void sh1_anm_npc_set_status(const char *charaName, int packedStatus) {
                  ", the fc48 time seed kf %d", seedKf);
     else
         seedNote[0] = 0;
-    printf("[anm-chara] %s: driver SetState -> anim status %d "
+    LOG_DBG("[anm-chara] %s: driver SetState -> anim status %d "
            "(%d instance%s%s)\n", charaName, packedStatus,
            written, written == 1 ? "" : "s", seedNote);
 }
@@ -4055,13 +4056,13 @@ int sh1_anm_npc_rebind(const char *from, const char *to) {
      * the row's cell — a swap active at the re-bind bakes the LAST set
      * exactly like the engine's load inside the 94C0..94F4 window) */
     if (!dst) {
-        printf("[anm-chara] model re-bind %s -> %s: the TO chara is not "
+        LOG_DBG("[anm-chara] model re-bind %s -> %s: the TO chara is not "
                "staged (the boot's load-row staging missed it) — the "
                "honest print-only\n", from, to);
         return 0;
     }
     if (!dst->glbPath[0]) {
-        printf("[anm-chara] model re-bind %s -> %s: the TO chara's "
+        LOG_DBG("[anm-chara] model re-bind %s -> %s: the TO chara's "
                "registry entry carries no staged GLB path — the honest "
                "print-only\n", from, to);
         return 0;
@@ -4094,7 +4095,7 @@ int sh1_anm_npc_rebind(const char *from, const char *to) {
             inst->lower.anim.keyframeIdx = 0;
             inst->upper.anim.time = 0;
             inst->upper.anim.keyframeIdx = 0;
-            printf("[anm-chara] model re-bind %s -> %s: the same host GLB — "
+            LOG_DBG("[anm-chara] model re-bind %s -> %s: the same host GLB — "
                    "the identity row + the current ANM set re-pointed (the "
                    "Ending* rows share the host's ILM, "
                    "chara_file_infos.c:34/:35)\n", from, to);
@@ -4109,7 +4110,7 @@ int sh1_anm_npc_rebind(const char *from, const char *to) {
          * + the item that draws the region — scene_merge's contract) */
         Scene tmp;
         if (!scene_load_glb_q(&tmp, dst->glbPath, 1)) {
-            fprintf(stderr, "[anm-chara] model re-bind %s -> %s: the TO "
+            LOG_WARN("[anm-chara] model re-bind %s -> %s: the TO "
                     "chara's staged GLB %s did not load — the re-bind "
                     "refused\n", from, to, dst->glbPath);
             return 0;
@@ -4226,7 +4227,7 @@ int sh1_anm_chara_slot_spawn(const char *charaName) {
     int row = -1;
     AnmChara *host = sh1_anm_chara_find(charaName, &row);
     if (!host) {
-        printf("[anm-chara] slot spawn %s: no staged chara row (the boot's "
+        LOG_DBG("[anm-chara] slot spawn %s: no staged chara row (the boot's "
                "load-row staging missed the host) — the engine's model "
                "never registered either (func_800E9260's PoC twin "
                "refuses; spawn.c:13-19)\n", charaName);
@@ -4236,7 +4237,7 @@ int sh1_anm_chara_slot_spawn(const char *charaName) {
         /* the host's own primary row: the staged instance IS the spawn —
          * the engine's same-ILM class (func_800E9444's charaId resolves
          * the registered model the host's own load staged) */
-        printf("[anm-chara] slot spawn %s: the host primary already "
+        LOG_DBG("[anm-chara] slot spawn %s: the host primary already "
                "staged — the identity row is the primary itself\n",
                charaName);
         return 1;
@@ -4247,12 +4248,12 @@ int sh1_anm_chara_slot_spawn(const char *charaName) {
      * FILE_INFOS[.animFileIdx] read the load chain walks) */
     int ok = sh1_anm_npc_rebind(host->name, charaName);
     if (ok)
-        printf("[anm-chara] slot spawn %s: the row-keyed rebind took the "
+        LOG_DBG("[anm-chara] slot spawn %s: the row-keyed rebind took the "
                "live %s instance (the god-birth staging, func_800E9444 "
                "map7_s03_3.c:8078-8085; incubator.c's controller form)\n",
                charaName, host->name);
     else
-        printf("[anm-chara] slot spawn %s: no live %s primary instance "
+        LOG_DBG("[anm-chara] slot spawn %s: no live %s primary instance "
                "took the row (the host never staged) — the honest "
                "print-only\n", charaName, host->name);
     return ok;
@@ -4299,7 +4300,7 @@ static void sh1_anm_dump_open(const char *path) {
     if (g_anmDump) fclose(g_anmDump);
     g_anmDump = fopen(path, "w");
     if (!g_anmDump) {
-        fprintf(stderr, "cannot write %s\n", path);
+        LOG_ERR("cannot write %s\n", path);
         return;
     }
     g_anmTick = 0;
@@ -4321,7 +4322,7 @@ static void sh1_anm_dump_close(void) {
     if (g_anmDump) {
         fclose(g_anmDump);
         g_anmDump = NULL;
-        printf("anm-dump: wrote the bone-matrix audit\n");
+        LOG_INFO("anm-dump: wrote the bone-matrix audit\n");
     }
 }
 

@@ -1,3 +1,4 @@
+#include "sh1_log.h" /* W155: the canonical log law */
 /* ==================================================================== */
 /* v24 — SH1X: the OT layer bases + the WorldMap_Draw painter window     */
 /* come from the GLB's scenes[0].extras.SH1X (the verbatim IPD payload   */
@@ -198,7 +199,7 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
     Glb g;
     if (!glb_open(&g, path)) {
         if (!quiet)
-            fprintf(stderr, "cannot open GLB %s (not a glTF 2.0 binary?)\n", path);
+            LOG_ERR("cannot open GLB %s (not a glTF 2.0 binary?)\n", path);
         return 0;
     }
     const JValue *meshes = jarr(g.json, "meshes");
@@ -217,7 +218,7 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
     if (nRoots == 0) {
         /* v43 (E-03-3): present-but-invalid neighbor GLBs are a SILENT
          * no-op (the scene_load_glb_q contract) — gate like 2731-2734    */
-        if (!quiet) fprintf(stderr, "GLB has no scene nodes\n");
+        if (!quiet) LOG_ERR("GLB has no scene nodes\n");
         glb_close(&g); return 0;
     }
     mat4 ident = mat4_identity();
@@ -311,16 +312,16 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
                                 ? (size_t)stride * (size_t)rh : 0;
                 if (bpp != 4 && bpp != 8) {
                     if (!quiet)
-                        fprintf(stderr, "sh1x: rawTex: bpp %d (expect 4 "
+                        LOG_ERR("sh1x: rawTex: bpp %d (expect 4 "
                                         "or 8) — RGBA8 fallback\n", bpp);
                 } else if (rw <= 0 || rw > 256 || rh <= 0 || rh > 256 ||
                            (rw & 1)) {
                     if (!quiet)
-                        fprintf(stderr, "sh1x: rawTex: %dx%d out of range "
+                        LOG_ERR("sh1x: rawTex: %dx%d out of range "
                                         "— RGBA8 fallback\n", rw, rh);
                 } else if (clN < (bpp == 4 ? 16 : 1)) {
                     if (!quiet)
-                        fprintf(stderr, "sh1x: rawTex: clut row has %d "
+                        LOG_ERR("sh1x: rawTex: clut row has %d "
                                         "entries — RGBA8 fallback\n", clN);
                 } else {
                     if (clN > 256) clN = 256;
@@ -332,7 +333,7 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
                                                   (int)expect) : -1;
                     if (!sheet || !clut || nb != (int)expect) {
                         if (!quiet)
-                            fprintf(stderr, "sh1x: rawTex: decoded %d of "
+                            LOG_ERR("sh1x: rawTex: decoded %d of "
                                             "%d sheet bytes — RGBA8 "
                                             "fallback\n", nb, (int)expect);
                         free(sheet); free(clut);
@@ -388,7 +389,7 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
                             if (rt->andX != dAndX || rt->orX != dOrX ||
                                 rt->andY != dAndY || rt->orY != dOrY) {
                                 if (!quiet)
-                                    fprintf(stderr, "sh1x: rawTex: twin "
+                                    LOG_ERR("sh1x: rawTex: twin "
                                                     "{%d,%d,%d,%d} disagrees "
                                                     "with reg 0x%x decode "
                                                     "{%d,%d,%d,%d} — the "
@@ -459,7 +460,7 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
                 /* the probe's failure set == the decode's: identical
                  * warning, identical w/h -1, identical draw-gate cull */
                 if (!quiet)
-                    fprintf(stderr, "warning: image %d failed to decode\n", i);
+                    LOG_WARN("warning: image %d failed to decode\n", i);
                 s->tex[i].w = s->tex[i].h = -1;
                 continue;
             }
@@ -472,7 +473,7 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
             /* v43 (E-03-3): image decode warnings go to stderr only for
              * the MAIN load — a neighbor probe with one corrupt PNG is a
              * silent no-op for that texture (tex w/h -1, skipped)       */
-            if (!quiet) fprintf(stderr, "warning: image %d failed to decode\n", i);
+            if (!quiet) LOG_WARN("warning: image %d failed to decode\n", i);
             s->tex[i].w = s->tex[i].h = -1;
             continue;
         }

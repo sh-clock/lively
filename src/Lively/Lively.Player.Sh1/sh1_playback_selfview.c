@@ -1,3 +1,4 @@
+#include "sh1_log.h" /* W155: the canonical log law */
 /* ==================================================================== */
 /* PLAYBACK — the camdat.html preview loop, verbatim                      */
 /*                                                                        */
@@ -46,6 +47,12 @@ int  sh1_dms_camera_targets(const Sh1DmsPlayer *p, int32_t posQ12[3],
                             int32_t lookQ12[3], int32_t *projOut);
 int  sh1_dms_bone_camera_at(const Sh1DmsPlayer *p, int32_t posQ12[3]);
 int32_t sh1_dms_actor_shift_x(const Sh1DmsPlayer *p);
+/* W155: the cutscene tick law (sh1_dms.c) — the MapEvent interval=1
+ * domain: nominal 68 Q12 @ 60 ticks/s, the V_BLANKS_MAX=4 stall ladder
+ * (68/136/204/273 Q12, one update per MainLoop iteration) */
+double sh1_dms_cutscene_tick_dt(int vblanks);
+double sh1_dms_cutscene_tick_nominal(void);
+int    sh1_dms_cutscene_domain(const void *cutPtr);
 
 /* W108: the cutscene-AUDIO lifecycle (sh1_main.c — a LATER unity TU,
  * the same forward-declaration discipline as the vcam set above):
@@ -142,7 +149,7 @@ void sh1_cutscene_anim_script_tick(Sh1DmsPlayer *cut) {
                         snprintf(s_cutMapAnm, sizeof(s_cutMapAnm),
                                  "%s", mn);
                     if (!ok)
-                        printf("[cutscene] map ANM %s not found — "
+                        LOG_WARN("[cutscene] map ANM %s not found — "
                                "the map-status write is SKIPPED "
                                "(the player keeps the previous "
                                "row's anim; the row is latched, "
@@ -375,7 +382,7 @@ static void sh1_cutscene_light_tick(Sh1DmsPlayer *p)
     static const Sh1DmsPlayer *lastNever = NULL;   /* the trace's once-note */
     if (cutlight_trace_on() && !w && p != lastNever) {
         lastNever = p;
-        printf("[light] %s: never armed — the driver never samples the "
+        LOG_INFO("[light] %s: never armed — the driver never samples the "
                "DMS light (the decomp sweep: no LIGHT write in its "
                "case blocks)\n", p->dms.path);
     }
@@ -405,7 +412,7 @@ static void sh1_cutscene_light_tick(Sh1DmsPlayer *p)
             s_cutLightBoot.boneArmed = g_lensFlareBoneArmed;
             sh1_lens_flare_bone_arm(0);
             if (cutlight_trace_on())
-                printf("[light] %s row %d: armed — the LIGH/L_IN pair "
+                LOG_INFO("[light] %s row %d: armed — the LIGH/L_IN pair "
                        "drives the light (the driver's own window)\n",
                        p->dms.path, tmu);
         }
@@ -440,7 +447,7 @@ static void sh1_cutscene_light_tick(Sh1DmsPlayer *p)
          * simply stands for the whole cutscene, exactly the engine's
          * own law (WorldEnv_Update keeps the room light). */
         if (cutlight_trace_on())
-            printf("[light] %s row %d: window exit — the boot light "
+            LOG_INFO("[light] %s row %d: window exit — the boot light "
                    "restored (%s)\n", p->dms.path, tmu,
                    p->ended ? "ended" : "the driver's own restore row");
         sh1_cutscene_light_restore();

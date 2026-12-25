@@ -214,15 +214,51 @@ static CamPose live_current_pose(const LiveApp *A) {
 /* advance the live/benchmark session by `dt` seconds of OUTPUT time on
  * the engine's whole-tick grid; returns the pose to render this frame  */
 static CamPose live_advance(LiveApp *A, double dt) {
-    const double tickDt = 1.0 / 30.0;
+    /* W155: THE CUTSCENE TICK DOMAIN — GameState_MapEvent_Update sets
+     * g_IntervalVBlanks = 1 (game_sys_states.c:1029-1035, 0x8003AA4C
+     * step 0) BEFORE the map event func runs: the cutscene state's
+     * present waits ONE vblank per MainLoop iteration (game_main.c:269-273
+     * `while (g_VBlanks < g_IntervalVBlanks)`), so the cutscene domain's
+     * NOMINAL tick is 263 hblanks -> g_DeltaTime = Q12_MULT(263, 1063)>>12
+     * = 68 Q12 @ 60 nominal ticks/s (TRUNCATED — the engine's own Q12
+     * law, never the float 1/60; 60x68/4096 = 0.99609 s per wall second,
+     * the engine's own under-run). Gameplay (SysState_Gameplay,
+     * game_sys_states.c:90) keeps interval=2 -> 526 hblanks -> 136 Q12
+     * @ 30 Hz — the map sessions stay on the 136 grid BYTE-IDENTICAL to
+     * the pre-W155 law. The V_BLANKS_MAX cap (game_main.c:133) is
+     * 4 VBLANKS on both grids: 2 map ticks, 4 cutscene ticks. */
+    const int csDomain = sh1_dms_cutscene_domain(A->ovr.cut);
+    const double tickDt = csDomain ? sh1_dms_cutscene_tick_nominal()
+                                   : (1.0 / 30.0);
+    const double tickCap = (csDomain ? 4.0 : 2.0) * tickDt;
     if (!A->play.paused) {
         A->tickPending += dt;
-        if (A->tickPending > 2.0 * tickDt)      /* V_BLANKS_MAX mirror */
-            A->tickPending = 2.0 * tickDt;
+        if (A->tickPending > tickCap)      /* V_BLANKS_MAX mirror (4 vblanks) */
+            A->tickPending = tickCap;
     }
     CamPose cp = live_current_pose(A);          /* the held tick state */
     int fired = 0;
     while (!A->play.paused && A->tickPending >= tickDt - 1e-9) {
+        int stall;
+        double stepT;
+        int csConsume = 0;    /* the cutscene ladder's own k-tick consume */
+        if (csDomain) {
+            /* W155: the engine NEVER fires two cutscene updates in one
+             * frame — ONE MainLoop iteration per presented frame
+             * (game_main.c:173-305): k elapsed vblanks -> ONE update of
+             * the ladder dt Q12_MULT(MIN(k,4)*263, 1063)>>12 (k=1 -> 68,
+             * 2 -> 136, 3 -> 204, >=4 -> 273, the V_BLANKS_MAX=4 vblank
+             * cap), while the vblank COUNT consumes the full k ticks
+             * (g_PrevVBlanks tracks the elapsed total — the tick grid
+             * advances, the dt is the capped one-update ladder). The
+             * per-tick families below (snow/env/water/vcam/R2) all read
+             * stepT = the engine's own single g_DeltaTime for the frame. */
+            int k = (int)((A->tickPending + 1e-9) / tickDt);
+            if (k < 1) k = 1;
+            stepT = sh1_dms_cutscene_tick_dt(k);
+            csConsume = k;
+            stall = 0;   /* the ladder IS the step — no separate stall form */
+        } else {
         /* v43 (E-09-4): a >= 2-tick catch-up in one output frame is the
          * engine's V_BLANKS_MAX stall frame (game_main.c:133-136, 284-292):
          * ONE update with g_DeltaTime = Q12_MULT(1052, 1063) = 273 — the
@@ -238,8 +274,9 @@ static CamPose live_advance(LiveApp *A, double dt) {
          * stall step that would cross it degrades to the whole tick
          * that still fits (not a stall frame, stall = 0), and the
          * boundary hold still fires NOTHING.                         */
-        int stall = (A->tickPending >= 2.0 * tickDt - 1e-9);
-        double stepT = stall ? 2.0 * tickDt : tickDt;
+        stall = (A->tickPending >= 2.0 * tickDt - 1e-9);
+        stepT = stall ? 2.0 * tickDt : tickDt;
+        }
         /* V42 D-2 (PR #67, gate RE-DERIVED — the branch's own form hung
          * the window: clamping the FRAME dt to a boundary epsilon left
          * dt > 0 with no tick able to fire, and live_done's exact >=
@@ -280,7 +317,14 @@ static CamPose live_advance(LiveApp *A, double dt) {
             stall = 0;
         }
         fired = 1;
-        A->tickPending -= stepT;
+        if (csConsume)
+            /* W155: the cutscene ladder consumes the FULL k-tick vblank
+             * count (g_PrevVBlanks tracks the elapsed total) while the
+             * update itself runs once with the capped ladder dt. */
+            A->tickPending -= csConsume * tickDt;
+        else
+            A->tickPending -= stepT;
+        if (A->tickPending < 0) A->tickPending = 0;
         /* v45 (N1-F1): this output frame actually advanced a game tick —
          * arm the flare-rate easing gate (the engine eases once per
          * MainLoop iteration, game_main.c:222; fx_pass consumes and

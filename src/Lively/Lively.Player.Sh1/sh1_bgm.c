@@ -249,6 +249,7 @@ static int g_bgmKeyOnSeq = 0;        /* the key-on ordinal               */
 
 static int g_bgmPlaying = 0;
 static int g_bgmDisabled = 0;        /* FOGPOC_AUDIO=0 (sh1_audio.c:69)   */
+#include "sh1_log.h" /* W155: the canonical log law */
 static double g_bgmClock = 0.0;
 /* W2-D: the Sd_BgmStop fade — the engine's BGM stop is a TASK step that
  * ramps volumeBgmToSet down by Q7(1/32) = 4 units per task update and
@@ -766,7 +767,7 @@ void sh1_bgm_tick(double dt) {
                 g_bgmCrossPending = 0;
                 g_bgmStopping = 0;
                 g_bgmSdFadeSpeed = 0;   /* Sd_BgmStopStep, sd_call.c:762 */
-                printf("[bgm] the crossfade completes: the pending song "
+                LOG_DBG("[bgm] the crossfade completes: the pending song "
                        "starts (%s -> %s, the Sd_BgmSet moment, "
                        "bgm_utils.c:51-58)\n",
                        g_bgmPrevCmd[0] ? g_bgmPrevCmd : "?",
@@ -999,7 +1000,7 @@ void sh1_bgm_fade_to_silence(void) {
     }
     g_bgmStopRate = 1.5;
     g_bgmSdFadeSpeed = 2;      /* SD_Call(23), sd_call.c:238-240        */
-    printf("[bgm] the fade-to-silence engages (SD_Call(23): "
+    LOG_DBG("[bgm] the fade-to-silence engages (SD_Call(23): "
            "bgmFadeSpeed = 2 — the 1.5/s master ramp to Sd_BgmStopStep,"
            " sd_call.c:239-241/:1739-1763)\n");
 }
@@ -1026,7 +1027,7 @@ int sh1_bgm_playing(void) { return g_bgmPlaying; }
  * song-change stop), credits.c:179. */
 void sh1_bgm_stop_task_add(void) {
     sh1_bgm_stop();   /* the pool task 8's body (the W2-D ramp law) */
-    printf("[bgm] SD_Call(18): the BGM stop task (Sd_BgmStopTaskAdd, "
+    LOG_DBG("[bgm] SD_Call(18): the BGM stop task (Sd_BgmStopTaskAdd, "
            "sd_call.c:733-737 -> the task 8 ramp, the -Q7(1/32)/update "
            "master walk to Sd_BgmStopStep, :739-755)%s\n",
            g_bgmStopping ? " - the ramp arms"
@@ -1065,7 +1066,7 @@ void sh1_bgm_fade_to_silence_speed1(void) {
     }
     g_bgmStopRate = 0.75;         /* 1/40 * 30 Hz — the speed-1 law    */
     g_bgmSdFadeSpeed = 1;         /* SD_Call(22), sd_call.c:232-236   */
-    printf("[bgm] the fade-to-silence engages (SD_Call(22): "
+    LOG_DBG("[bgm] the fade-to-silence engages (SD_Call(22): "
            "bgmFadeSpeed = 1 — the 0.75/s master ramp to Sd_BgmStopStep,"
            " sd_call.c:232-236/:1739-1763 — HALF the SD_Call(23) rate)\n");
 }
@@ -1094,7 +1095,7 @@ void sh1_bgm_setup_midi_channels(int task) {
         g_bgmMidiTask = task;      /* Sd_MidiChannelTaskUpdate, :704-708 */
         g_bgmMidiTaskToSet = 0;
         sh1_bgm_start();           /* SdSeqPlay(0,1,0) + the 40/40 reset */
-        printf("[bgm] SD_Call(%d): the MIDI channel set-up task "
+        LOG_DBG("[bgm] SD_Call(%d): the MIDI channel set-up task "
                "(Sd_SetupBgmMidiChannels, sd_call.c:711-718 -> func_"
                "80046A70 :720-731 — SdSeqPlay(0,1,0) + volumeBgm = "
                "volumeBgmToSet = 40)%s\n", task,
@@ -1273,7 +1274,7 @@ static void bgm_stash_restore(const BgmSongStash *s) {
 
 int sh1_bgm_pending_parse(const JValue *aud) {
     if (g_bgmHavePendingSlot) {
-        fprintf(stderr, "[bgm] a SECOND crossfade payload for one "
+        LOG_WARN("[bgm] a SECOND crossfade payload for one "
                 "cutscene — the loud reject (the one-pending-slot law, "
                 "W135-A6; the corpus carries at most one per cutscene)\n");
         return 0;
@@ -1292,7 +1293,7 @@ int sh1_bgm_pending_parse(const JValue *aud) {
     g_bgmPending = payload;
     g_bgmHavePendingSlot = 1;
     bgm_stash_restore(&keep);
-    printf("[bgm] the crossfade target staged: %s (the pending slot — "
+    LOG_DBG("[bgm] the crossfade target staged: %s (the pending slot — "
            "%d events, the EAGER arm-side parse)\n",
            g_bgmPending.cmd, g_bgmPending.eventCount);
     return 1;
@@ -1353,7 +1354,7 @@ void sh1_bgm_crossfade_begin(void) {
                                 * bgm_utils.c:46 -> sd_call.c:238-240   */
     g_bgmStopping = 1;
     g_bgmCrossPending = 1;
-    printf("[bgm] the crossfade fade engages: %s -> %s (the mute "
+    LOG_DBG("[bgm] the crossfade fade engages: %s -> %s (the mute "
            "request + SD_Call(23), bgm_utils.c:44-49; the 1.5/s master "
            "ramp — the 0.67 s engine law; a master already at 0 "
            "completes on the next tick, sd_call.c:1743-1747)\n",
@@ -1368,7 +1369,7 @@ void sh1_bgm_new_song_now(void) {
     snprintf(g_bgmPrevCmd, sizeof(g_bgmPrevCmd), "%s", g_bgmCmd);
     bgm_pending_swap();
     sh1_bgm_start();
-    printf("[bgm] the new song plays: %s -> %s (Bgm_NewSongPlay's "
+    LOG_DBG("[bgm] the new song plays: %s -> %s (Bgm_NewSongPlay's "
            "immediate Sd_BgmSet, bgm_utils.c:14-22)\n",
            g_bgmPrevCmd, g_bgmCmd);
 }

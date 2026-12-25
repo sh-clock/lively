@@ -273,3 +273,68 @@ twin tracks no PoC tools/): #762 (gen_driver_semantics/json),
 twin's own tools/tests set is the ported core, per the W128 record's
 law). Full per-PR detail: the wallpaper twin's CUSTOM.md W155 twin
 addenda.
+
+## SESSION W166 RECORD (2026-12-25) — THE W166 AGGREGATE TWIN CARRY (PoC main 1f4a22f8 — the FINAL PoC-main states of every shared engine TU)
+
+The T3-B aggregate, in ONE wave: 20 engine TUs + `sh1_log.h` (NEW —
+the #769 canonical log law header, included by 17 of the carried TUs)
+carried byte-identical from PoC main `1f4a22f8`. Every twin pre-carry
+state was verified to BE a pure PoC-main vintage first (md5-matched
+against the PoC blob history per file) — the diff vs PoC main IS the
+carry list.
+
+PoC-main waves folded in: the driver-law family (#737/#739/#754/#757 —
+falls/jumps/guard laws + the regen'd `sh1_dms_dr_tab.h`), the
+W152/W153/W155 jump-graph family (tick-boundary law, stepInc-move,
+chain-segment filter, guarded savegame-else rows), #775 the cutscene
+tick-domain law (MapEvent interval=1 grid, 68 Q12 @ 60 Hz), #777 the
+positional Sfx_WithFlagsPlay family (28 rows + the cam-attenuation
+constant fix), #778 the NURSE2 HERO block (HBM7_SLS.ANM), #760 the
+hand-written MIN-clamp timer advances (19 handMin rows, timerSteps
+324→343), #769 the canonical log law (~700 sites), #795 the W166
+Sd_AudioStreamingCheck twin, plus the post-#765/#770 table regens
+(the twin's dr_tab vintages — b817d46b here — verified advanced).
+
+md5 == PoC main `1f4a22f8` (pre-carry twin → PoC main):
+`sh1_anm.c` `5cae4522…`→`af5d8a2c…`, `sh1_audio.c`
+`c4a146f2…`→`6be462b4…`, `sh1_audio_sfx.h` `bd5eb0c5…`→`e211ba50…`,
+`sh1_bgm.c` `99564cfc…`→`62481eaf…`, `sh1_camdat.c`
+`6425a424…`→`8776ea3e…`, `sh1_dms.c` `74154ef8…`→`2cb10a66…`,
+`sh1_dms_dr_tab.h` `1b039f92…`→`c687040e…`, `sh1_glyph.c`
+`488ca9c8…`→`3bad19b7…`, `sh1_hud.c` `f44a4591…`→`bed742dc…`,
+`sh1_main.c` `ec4a8f68…`→`11ace0f6…`, `sh1_mapmsg.c`
+`afb94ac2…`→`f69268a5…`, `sh1_playback_selfview.c`
+`88eae664…`→`fbf9e5ae…`, `sh1_preview.c` `943e4b96…`→`cffadddd…`,
+`sh1_raster.c` `4997d2f4…`→`e00f76ca…`, `sh1_render.c`
+`e8a88451…`→`71033479…`, `sh1_scene.c` `9c0d0b81…`→`b34ebf7d…`,
+`sh1_sh1x_ot.c` `67b3bf8d…`→`a07bd34f…`, `sh1_tim_viewer.c`
+`031b4f73…`→`66e4c921…`, `sh1_vcam.c` `4a0ea744…`→`5fbcc219…`,
+`sh1_worldobj.c` `9fd09bc5…`→`140d889b…`; `sh1_log.h` NEW (md5
+`81a011417d2cb927b113f6efa95c764a`). Full table in the PR body.
+
+DIVERGED — NOT carried (reported, never force-carried):
+- `sh1_inflate.c`: the twin rides the PoC
+  `audit/w154-inflate-repeat-overrun` BRANCH state (the repeat-overrun
+  REJECTION law), which never merged to PoC main — a verbatim carry
+  would silently revert the twin's stricter law (same standing
+  divergence as the wallpaper twin; see its CUSTOM.md).
+- `fog_poc.c`: the twin's own LIVELY_PLAYER printf-silencer graft
+  (the clean-wire JSON IPC law, D5-1/W97/V46-F7) — the underlying
+  vintage is ALREADY PoC-main-current; the only delta is the twin
+  seam, so nothing to carry.
+- (wallpaper-side only) `tools/gen_driver_semantics.py` +
+  `tools/gen_map_anim_infos.py` — the lively twin tracks no PoC
+  tools/.
+
+Checks: byte-identity md5 verification — all 21 carried files
+md5-identical to PoC main `1f4a22f8`; PLUS the unity-TU syntax
+compile on the twin's own `fog_poc.c` (the LIVELY_PLAYER graft
+included): `cc -fsyntax-only -std=c99 -I src/Lively/Lively.Player.Sh1`
+rc=0, zero diagnostics.
+
+NOTE (the shared-tree session): a CONCURRENT W16X-A agent was editing
+`sh1_audio.c`/`sh1_main.c` live in the main working tree during this
+carry — this aggregate was committed from an isolated worktree
+(twin/w166-aggregate) so their uncommitted work is untouched; when
+the W16X-A embed lands, its base needs a re-graft onto these
+PoC-final states.
