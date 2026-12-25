@@ -27,6 +27,7 @@
  * frame with the exact axis map the ripper uses ((x, -y, -z), ipd2gltf.py)
  * at both ends, exactly like tools/camera_roads.py.
  * ==================================================================== */
+#include "sh1_log.h" /* W155: the canonical log law */
 #include "sh1_vcam.h"
 
 /* ====================================================================
@@ -3010,7 +3011,7 @@ int vcam_trace_open(Sh1Vcam *V, const char *path) {
     if (!path || !*path) return 0;
     FILE *f = fopen(path, "w");
     if (!f) {
-        fprintf(stderr, "--vcam-trace: cannot open %s for writing\n", path);
+        LOG_ERR("--vcam-trace: cannot open %s for writing\n", path);
         return 0;
     }
     V->trace = f;

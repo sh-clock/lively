@@ -1,6 +1,7 @@
 /* ==================================================================== */
 /* SCENE MODEL — GLTF-native (loaded straight from the GLB at runtime)    */
 /* ==================================================================== */
+#include "sh1_log.h" /* W155: the canonical log law */
 #include "sh1_vcam.h"   /* W82: VcRoadData — the SH1X.cameras.zones parse */
 typedef struct {
     int w, h;
@@ -1170,7 +1171,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                  * short waterTex/waterRefract pixels blob printed during
                  * the NEIGHBOR load). */
                 if (!quiet)
-                    fprintf(stderr, "[sh1x] env presetIdx {%d,%d} out of range"
+                    LOG_ERR("[sh1x] env presetIdx {%d,%d} out of range"
                             " (0..20) — ignored\n", p0, p1);
                 p0 = p1 = -1;
             }
@@ -1327,7 +1328,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             sx->hasWaterTex = 1;
         } else if (nb >= 0) {
             if (!quiet)
-                fprintf(stderr, "sh1x: waterTex: decoded %d bytes (expect "
+                LOG_ERR("sh1x: waterTex: decoded %d bytes (expect "
                                 "8192) — using the compiled-in default sheet\n",
                         nb);
         }
@@ -1371,7 +1372,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             sx->hasFireTex = 1;
         } else if (nb >= 0 || sheet) {
             if (!quiet)
-                fprintf(stderr, "sh1x: fireTex: decoded %d bytes for %dx%d "
+                LOG_ERR("sh1x: fireTex: decoded %d bytes for %dx%d "
                                 "(expect >= 128x136 4bpp) — using the "
                                 "compiled-in default sheet\n", nb, fw, fh);
         }
@@ -1412,7 +1413,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             sx->hasGlassTex = 1;
         } else if (nb >= 0 || sheet) {
             if (!quiet)
-                fprintf(stderr, "sh1x: glassTex: decoded %d bytes for %dx%d "
+                LOG_ERR("sh1x: glassTex: decoded %d bytes for %dx%d "
                                 "(expect >= 64x64 4bpp + 1 clut row) — using the "
                                 "compiled-in default sheet\n", nb, gw, gh);
         }
@@ -1455,7 +1456,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             sx->hasAcidTex = 1;
         } else if (nb >= 0 || sheet) {
             if (!quiet)
-                fprintf(stderr, "sh1x: acidTex: decoded %d bytes for %dx%d "
+                LOG_ERR("sh1x: acidTex: decoded %d bytes for %dx%d "
                                 "(expect >= 128x128 4bpp + 2 clut rows) — using the "
                                 "compiled-in default sheet\n", nb, aw, ah);
         }
@@ -1497,7 +1498,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             sx->hasSmokeTex = 1;
         } else if (nb >= 0 || sheet) {
             if (!quiet)
-                fprintf(stderr, "sh1x: smokeTex: decoded %d bytes for %dx%d "
+                LOG_ERR("sh1x: smokeTex: decoded %d bytes for %dx%d "
                                 "(expect >= 32x96 4bpp + 1 clut row) — using the "
                                 "compiled-in default sheet\n", nb, sw, sh_);
         }
@@ -1539,7 +1540,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             sx->hasUfoTex = 1;
         } else if (nb >= 0 || sheet) {
             if (!quiet)
-                fprintf(stderr, "sh1x: ufoTex: decoded %d bytes for %dx%d "
+                LOG_ERR("sh1x: ufoTex: decoded %d bytes for %dx%d "
                                 "(expect >= 128x128 4bpp + 1 clut row) — using the "
                                 "compiled-in default sheet\n", nb, uw, uh);
         }
@@ -1589,7 +1590,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                                                 fx_water_live_rgba) */
             } else if (nb >= 0) {
                 if (!quiet)
-                    fprintf(stderr, "sh1x: waterRefract: decoded %d bytes "
+                    LOG_ERR("sh1x: waterRefract: decoded %d bytes "
                                     "(expect 4096) — the compiled-in DR_WAVE "
                                     "default stands\n",
                             nb);

@@ -4,6 +4,7 @@
 /* consumption.                                                          */
 /* ==================================================================== */
 /* This component is #included from the tail of sh1_mapdata.c (the      */
+#include "sh1_log.h" /* W155: the canonical log law */
 /* unity-TU position: after every component it reads — sh1_dms.c's      */
 /* dms_character_transform_get + g_cutPlayer, sh1_scene.c's Sh1xMapData  */
 /* and kSineTable/sh_sin_q12/sh_cos_q12, sh1_lens_flare.c's fx_div_fast */
@@ -370,7 +371,7 @@ static int wobj_event_walk(const Sh1xMapData *md, int32_t posX,
         if (((ev->f4 >> 4) & 0xF) == 3) {
             if (k != wobj_evt_item_last) {
                 wobj_evt_item_last = k;
-                printf("[worldobj] event #%d: item trigger armed "
+                LOG_DBG("[worldobj] event #%d: item trigger armed "
                        "(requiredItemId %d, activationType Item) — the "
                        "inventory use is the controller domain\n",
                        k, (int)ev->requiredItemId);
@@ -390,7 +391,7 @@ static int wobj_event_walk(const Sh1xMapData *md, int32_t posX,
         if (((ev->w8 & 0x1F)) == 11) {   /* SysState_EventSetFlag */
             if (k != wobj_evt_setflag_last) {
                 wobj_evt_setflag_last = k;
-                printf("[worldobj] event fire #%d: EventSetFlag -> set "
+                LOG_DBG("[worldobj] event fire #%d: EventSetFlag -> set "
                        "%s (events_main.c:197-201 + the :210-212 loop-exit "
                        "clear; the savegame write is the controller "
                        "domain)\n",
@@ -419,20 +420,20 @@ static void wobj_event_fire_log(const Sh1xMapData *md, int k) {
     int param = (int)((ev->w8 >> 5) & 0xFF);
     int tflags = (int)((ev->w8 >> 13) & 0x3F);
     int mapIdx = (int)((ev->w8 >> 25) & 0x3F);
-    printf("[worldobj] event fire #%d: %s @ mapPoint[%d]%s -> sysState %s "
+    LOG_DBG("[worldobj] event fire #%d: %s @ mapPoint[%d]%s -> sysState %s "
            "param %d",
            k, wobj_trigger_name((int)(ev->f4 & 0xF)),
            (int)ev->mapPointIdx,
            pt ? "" : " (pt OOB)",
            wobj_sys_state_name(ss), param);
     if (pt)
-        printf(" (pt %.2f,%.2f)", (double)pt->x / 4096.0,
+        LOG_DBG(" (pt %.2f,%.2f)", (double)pt->x / 4096.0,
                (double)pt->z / 4096.0);
     if (ss == 10 && ev->eventFunc[0])
-        printf(" func %s", ev->eventFunc);
+        LOG_DBG(" func %s", ev->eventFunc);
     if (ss == 5 || ss == 6)
-        printf(" mapIdx %d transitionFlags %d", mapIdx, tflags);
-    printf("\n");
+        LOG_DBG(" mapIdx %d transitionFlags %d", mapIdx, tflags);
+    LOG_DBG("\n");
 }
 
 static void sh1_worldobj_mapdata_tick(Scene *sc) {
@@ -456,7 +457,7 @@ static void sh1_worldobj_mapdata_tick(Scene *sc) {
     if (!have) {
         if (!wobj_subject_logged) {
             wobj_subject_logged = 1;
-            printf("[worldobj] mapdata: no player subject (stage a chara "
+            LOG_INFO("[worldobj] mapdata: no player subject (stage a chara "
                    "or a cutscene) — the event/trigger walk idles\n");
         }
         return;
@@ -479,7 +480,7 @@ static void sh1_worldobj_mapdata_tick(Scene *sc) {
             md->mapType);
         if (i < ANM_MAX_INSTANCES && f != wobj_ctf_last[i]) {
             wobj_ctf_last[i] = (unsigned char)f;
-            printf("[worldobj] NPC %s: collision trigger flags -> 0x%x "
+            LOG_DBG("[worldobj] NPC %s: collision trigger flags -> 0x%x "
                    "(Map 1 | Objects 2 | Block 4; the per-NPC location law "
                    "draw.c:39-66, npc_main.c:354-358)\n",
                    inst->c->name, f);
@@ -499,13 +500,13 @@ static void sh1_worldobj_mapdata_tick(Scene *sc) {
                                                nearTrig, 20);
         if (n != lastNearby) {
             lastNearby = n;
-            printf("[worldobj] collision triggers nearby: %d of %d "
+            LOG_DBG("[worldobj] collision triggers nearby: %d of %d "
                    "(the Q12(16) AABB_BUFFER collect, collision.c:44-81)\n",
                    n, md->nCollTriggers);
             if (n > 0) {
-                printf("[worldobj]   trigger idx:");
-                for (int q = 0; q < n; q++) printf(" %d", nearTrig[q]);
-                printf(" (x %d..%d z %d..%d h %.2f)\n",
+                LOG_DBG("[worldobj]   trigger idx:");
+                for (int q = 0; q < n; q++) LOG_DBG(" %d", nearTrig[q]);
+                LOG_DBG(" (x %d..%d z %d..%d h %.2f)\n",
                        sh1x_ct_x(md->collTriggers[nearTrig[0]].raw),
                        sh1x_ct_x(md->collTriggers[nearTrig[0]].raw) +
                            sh1x_ct_size_x(md->collTriggers[nearTrig[0]].raw),
@@ -534,7 +535,7 @@ static void sh1_worldobj_mapdata_tick(Scene *sc) {
         int zt = sh1x_speed_zone_type_get(md, x, z);
         if (zt != wobj_zone_last) {
             wobj_zone_last = zt;
-            printf("[worldobj] speed zone: %s -> run cap %.1f m/s "
+            LOG_DBG("[worldobj] speed zone: %s -> run cap %.1f m/s "
                    "(Map_SpeedZoneTypeGet draw.c:146-175 + GET_MOVE_SPEED "
                    "player_control.c:4603-4605; the walk-speed consumer "
                    "needs the player controller)\n",

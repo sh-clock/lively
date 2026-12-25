@@ -60,6 +60,7 @@
  * The one extra function binds this module to that same raster (pass
  * fb->w, fb->h, fb->rgb).  The three specified signatures are untouched.
  */
+#include "sh1_log.h" /* W155: the canonical log law */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -275,7 +276,7 @@ int sh1_glyph_font16_load(const char *timPath)
          * probe loop may call up to 4x — the owner's log counted 3      */
         if (!s_failReported) {
             s_failReported = 1;
-            fprintf(stderr, "glyph16: FONT16.TIM not found (probed the rip "
+            LOG_WARN("glyph16: FONT16.TIM not found (probed the rip "
                     "law <glbdir>/TIM|<glbdir>|<glbdir>/1ST|TIM|1ST, then "
                     "%s, input/anim, input, .)\n", timPath ? timPath : "-");
         }
@@ -286,31 +287,31 @@ int sh1_glyph_font16_load(const char *timPath)
         static int s_failReported2 = 0;
         if (!s_failReported2) {
             s_failReported2 = 1;
-            fprintf(stderr, "glyph16: FONT16.TIM unreadable at %s\n", resolved);
+            LOG_ERR("glyph16: FONT16.TIM unreadable at %s\n", resolved);
         }
         return 1;
     }
     /* the ONE clean success line — the resolved path + the file size    */
-    printf("glyph16: FONT16.TIM loaded from %s (%ld bytes)\n", resolved, len);
+    LOG_INFO("glyph16: FONT16.TIM loaded from %s (%ld bytes)\n", resolved, len);
     if (len < 8) {
-        fprintf(stderr, "glyph16 %s: truncated header (%ld bytes)\n", resolved, len);
+        LOG_ERR("glyph16 %s: truncated header (%ld bytes)\n", resolved, len);
         free(d);
         return 1;
     }
     memcpy(&magic, d, 4);
     memcpy(&flag, d + 4, 4);
     if (magic != 0x10u) { /* the TIM magic (sh1_tim_viewer.c:14) */
-        fprintf(stderr, "glyph16 %s: bad TIM magic %08x\n", resolved, magic);
+        LOG_ERR("glyph16 %s: bad TIM magic %08x\n", resolved, magic);
         free(d);
         return 1;
     }
     if ((flag & 3u) != 0u) { /* must be PMODE=0: 4bpp (flag 0x8, the file's own) */
-        fprintf(stderr, "glyph16 %s: not a 4bpp TIM (flag %08x)\n", resolved, flag);
+        LOG_ERR("glyph16 %s: not a 4bpp TIM (flag %08x)\n", resolved, flag);
         free(d);
         return 1;
     }
     if ((flag & 8u) == 0u) { /* must carry a CLUT block */
-        fprintf(stderr, "glyph16 %s: no CLUT block (flag %08x)\n", resolved, flag);
+        LOG_ERR("glyph16 %s: no CLUT block (flag %08x)\n", resolved, flag);
         free(d);
         return 1;
     }
@@ -318,7 +319,7 @@ int sh1_glyph_font16_load(const char *timPath)
     /* --- the CLUT block: [bnum][dx,dy][w,h][w*h u16 entries] --- */
     p = 8;
     if ((size_t)len < p + 12) {
-        fprintf(stderr, "glyph16 %s: truncated CLUT block header\n", resolved);
+        LOG_ERR("glyph16 %s: truncated CLUT block header\n", resolved);
         free(d);
         return 1;
     }
@@ -327,13 +328,13 @@ int sh1_glyph_font16_load(const char *timPath)
     memcpy(&cw, d + p + 8, 2); memcpy(&ch, d + p + 10, 2);
     if ((uint64_t)blen < 12ull + 2ull * cw * ch ||
         (uint64_t)p + blen > (uint64_t)len) {
-        fprintf(stderr, "glyph16 %s: CLUT block (%u bytes) exceeds file (%ld)\n",
+        LOG_ERR("glyph16 %s: CLUT block (%u bytes) exceeds file (%ld)\n",
                 resolved, blen, len);
         free(d);
         return 1;
     }
     if ((int)cw * (int)ch < 16) { /* the 4bpp font needs 16 entries */
-        fprintf(stderr, "glyph16 %s: CLUT too small (%ux%u)\n", resolved,
+        LOG_ERR("glyph16 %s: CLUT too small (%ux%u)\n", resolved,
                 (unsigned)cw, (unsigned)ch);
         free(d);
         return 1;
@@ -350,7 +351,7 @@ int sh1_glyph_font16_load(const char *timPath)
      * (idx/21)|16, v 0xF0..0xFF (text_draw.c:280-283/:300). */
     p += blen;
     if ((size_t)len < p + 12) {
-        fprintf(stderr, "glyph16 %s: truncated pixel block header\n", resolved);
+        LOG_ERR("glyph16 %s: truncated pixel block header\n", resolved);
         free(d);
         return 1;
     }
@@ -359,7 +360,7 @@ int sh1_glyph_font16_load(const char *timPath)
     memcpy(&pw, d + p + 8, 2); memcpy(&ph, d + p + 10, 2);
     if ((int)pw * 4 < 4 * FONT_12X16_PAGE_TEXELS || (int)ph < FONT_12X16_SIZE_Y) {
         /* the atlas must cover 4 pages x 256 texels x 16 rows */
-        fprintf(stderr, "glyph16 %s: pixel block %ux%u is not a FONT16 atlas "
+        LOG_ERR("glyph16 %s: pixel block %ux%u is not a FONT16 atlas "
                         "(need %d x %d texels)\n",
                 resolved, (unsigned)(pw * 4), (unsigned)ph,
                 4 * FONT_12X16_PAGE_TEXELS,
@@ -368,7 +369,7 @@ int sh1_glyph_font16_load(const char *timPath)
         return 1;
     }
     if ((uint64_t)p + 12 + 2ull * pw * FONT_12X16_SIZE_Y > (uint64_t)len) {
-        fprintf(stderr, "glyph16 %s: pixel block (%ux%u) exceeds file (%ld)\n",
+        LOG_ERR("glyph16 %s: pixel block (%ux%u) exceeds file (%ld)\n",
                 resolved, (unsigned)pw, (unsigned)ph, len);
         free(d);
         return 1;
@@ -559,7 +560,7 @@ void sh1_glyph_string_draw(const char *text, int displayChars, int colorId,
     if (!g_glyphLoaded) {
         if (!warnedLoad) {
             warnedLoad = 1;
-            fprintf(stderr, "glyph16: font not loaded "
+            LOG_WARN("glyph16: font not loaded "
                             "(sh1_glyph_font16_load first)\n");
         }
         return;
@@ -567,7 +568,7 @@ void sh1_glyph_string_draw(const char *text, int displayChars, int colorId,
     if (colorId < 0 || colorId >= STRING_COLOR_COUNT) {
         if (!warnedId) {
             warnedId = 1;
-            fprintf(stderr, "glyph16: colorId %d out of range 0..%d, "
+            LOG_ERR("glyph16: colorId %d out of range 0..%d, "
                             "clamped to White\n", colorId, STRING_COLOR_COUNT - 1);
         }
         colorId = 7; /* StringColorId_White, text_draw.h:48 */

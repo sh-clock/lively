@@ -3,6 +3,7 @@
 /* PSX TIM decoder (4bpp/8bpp + CLUT) — lets the user inspect the original */
 /* BG_ETC/FLAME/WATER.TIM pages; NOT required by the scene (GLTF only).   */
 /* ==================================================================== */
+#include "sh1_log.h" /* W155: the canonical log law */
 typedef struct {
     int w, h;                 /* pixel dimensions */
     uint16_t clut[16][256];   /* [palette][entry] (4bpp uses 16) */
@@ -34,7 +35,7 @@ static int tim_load(TimImage *t, const char *path) {
          * load TIM %s" and exits 1. Valid TIMs — blen == 12+2*cw*ch, pixel
          * block 12+2*pw*ph bytes fully present — load byte-identically. */
         if ((size_t)len < p + 12) {
-            fprintf(stderr, "tim %s: truncated CLUT block header\n", path);
+            LOG_ERR("tim %s: truncated CLUT block header\n", path);
             free(d); return 0;
         }
         uint32_t blen; memcpy(&blen, d + p, 4);
@@ -42,12 +43,12 @@ static int tim_load(TimImage *t, const char *path) {
         memcpy(&cx, d + p + 4, 2); memcpy(&cy, d + p + 6, 2);
         memcpy(&cw, d + p + 8, 2); memcpy(&ch, d + p + 10, 2);
         if ((uint64_t)blen < 12ull + 2ull * cw * ch) {
-            fprintf(stderr, "tim %s: CLUT block (%u bytes) shorter than its %ux%u palette table\n",
+            LOG_ERR("tim %s: CLUT block (%u bytes) shorter than its %ux%u palette table\n",
                     path, blen, cw, ch);
             free(d); return 0;
         }
         if ((uint64_t)p + blen > (uint64_t)len) {
-            fprintf(stderr, "tim %s: CLUT block (%u bytes) exceeds file length (%ld)\n",
+            LOG_ERR("tim %s: CLUT block (%u bytes) exceeds file length (%ld)\n",
                     path, blen, len);
             free(d); return 0;
         }
@@ -59,7 +60,7 @@ static int tim_load(TimImage *t, const char *path) {
         p += blen;
     }
     if ((size_t)len < p + 12) {
-        fprintf(stderr, "tim %s: truncated pixel block header\n", path);
+        LOG_ERR("tim %s: truncated pixel block header\n", path);
         free(d); return 0;
     }
     uint32_t plen; memcpy(&plen, d + p, 4);
@@ -75,25 +76,25 @@ static int tim_load(TimImage *t, const char *path) {
      * 262,139 bytes past it (ASan-proven heap-buffer-overflow). A pixel
      * block with no pixels is malformed: reject loudly. */
     if (!t->w || !t->h) {
-        fprintf(stderr, "tim %s: zero pixel dimensions\n", path);
+        LOG_ERR("tim %s: zero pixel dimensions\n", path);
         free(d); return 0;
     }
     /* the decode loop below reads exactly 12 + 2*pw*ph bytes (one u16 per
      * halfword column x row) — plen stays advisory-only; what must fit is
      * the data actually read */
     if ((uint64_t)p + 12 + 2ull * pw * ph > (uint64_t)len) {
-        fprintf(stderr, "tim %s: pixel block (%ux%u) exceeds file length (%ld)\n",
+        LOG_ERR("tim %s: pixel block (%ux%u) exceeds file length (%ld)\n",
                 path, pw, ph, len);
         free(d); return 0;
     }
     if ((size_t)t->w * (size_t)t->h > 64u * 1024u * 1024u) {
-        fprintf(stderr, "tim %s: unreasonable pixel dimensions %dx%d\n",
+        LOG_ERR("tim %s: unreasonable pixel dimensions %dx%d\n",
                 path, t->w, t->h);
         free(d); return 0;
     }
     t->indices = (uint8_t *)malloc((size_t)t->w * t->h);
     if (!t->indices && t->w && t->h) {
-        fprintf(stderr, "tim %s: out of memory for %dx%d indices\n",
+        LOG_ERR("tim %s: out of memory for %dx%d indices\n",
                 path, t->w, t->h);
         free(d); return 0;
     }

@@ -92,6 +92,7 @@
  * primary's walk wiring point (sh1_dms.c's SD_Call dispatch) is the
  * header's own banner contract. */
 #include "sh1_audio_sfx.h"
+#include "sh1_log.h" /* W155: the canonical log law */
 
 /* W143 (the owner's log prune): the verbose tier accessor (defined in
  * sh1_main.c, included later in the unity build — the extern is the
@@ -458,6 +459,45 @@ static int g_dlgStreamGen = 0;    /* the stream generation — the fire re-
                                    * arms g_dlgStreamLeft; the machine must
                                    * not end a NEWER line's stream      */
 static int g_xaStopGen = 0;       /* the generation the machine stopped    */
+/* W166: THE Sd_AudioStreamingCheck TWIN's TASK-POOL TIMELINE — the
+ * engine's own variables, verbatim roles (sd_call.c):
+ *   g_xaIdxEngine   = g_Sd_AudioWork.xaAudioIdx  — the XaPlaying flag:
+ *                     set SYNCHRONOUSLY at the fire (Sd_XaAudioPlayTaskAdd
+ *                     :840, BEFORE the queued tasks run), cleared by the
+ *                     queued stop walk's Cleanup (:1127), re-set by the
+ *                     load walk's EnableAudio (:968) for the line's own
+ *                     window, cleared again by the line-end auto-stop.
+ *   g_xaTaskPending = g_Sd_XaTaskPending (:834) — true from the fire
+ *                     until the load walk's StartRead (:962).
+ *   g_xaStopTicks   = the queued stop task's remaining walk ticks
+ *                     (Sd_TaskPoolAdd(2) at the fire :838 — the engine
+ *                     queues the stop FIRST on EVERY play fire; the walk:
+ *                     FadeOut -24/tick until < 2, Mute, PauseDisc,
+ *                     Cleanup — 1/tick, first-try CD).
+ *   g_xaLoadTicks   = the queued play task's remaining walk ticks
+ *                     (Sd_TaskPoolAdd(1) :842; the walk: Initialize,
+ *                     SetMode, PrepareFilter, SetFilter, CalculateLba,
+ *                     Seek, StartRead (pending=false), EnableAudio —
+ *                     8 states, 1/tick, first-try CD).
+ *   g_xaIdxQueued   = g_Sd_AudioWork.xaAudioIdxCheck — the play task's
+ *                     line (re-set at EnableAudio).
+ * The POOL ORDER is the engine's: the stop walk runs to completion
+ * BEFORE the load walk starts (pool[0]=2 pops at Cleanup's
+ * Sd_TaskPoolUpdate, sd_call.c:1126-1136). */
+static int g_xaIdxEngine = 0;    /* g_Sd_AudioWork.xaAudioIdx            */
+static int g_xaTaskPending = 0;  /* g_Sd_XaTaskPending                    */
+static int g_xaStopTicks = 0;    /* the stop task's walk countdown        */
+static int g_xaLoadTicks = 0;    /* the play task's walk countdown        */
+static int g_xaIdxQueued = 0;    /* xaAudioIdxCheck — the queued line     */
+
+/* the stop walk's tick count from a standing serial volume — the
+ * engine's own FadeOut law (sd_call.c:1094-1103): -24/tick while
+ * >= 2, then Mute, PauseDisc, Cleanup (1/tick each, first-try CD) */
+static int xa_stop_walk_ticks(int vol) {
+    int t = 0;
+    while (vol >= 2) { vol -= 24; t++; }
+    return t + 3;
+}
 static Sh1AudioBedRow g_bed[SH1_AUDIO_MAX_BED];
 static int g_bedCount = 0;
 static int g_muted = 0;
@@ -671,7 +711,7 @@ static void vab_payload_load(const JValue *aud) {
                     return;     /* the embed wins — no disk probe at all */
                 }
                 free(raw);
-                fprintf(stderr, "sh1_audio: vab.vabBytes invalid (magic/"
+                LOG_ERR("sh1_audio: vab.vabBytes invalid (magic/"
                                 "header/closure) — the bank not retained\n");
             }
         }
@@ -703,7 +743,7 @@ static void vab_payload_load(const JValue *aud) {
             if (!vab_bank_parse(raw, fsz)) raw = NULL;   /* freed inside */
         }
         free(buf);
-        if (g_vabRaw) printf("[audio] vab %s: the bank from the DISK "
+        if (g_vabRaw) LOG_INFO("[audio] vab %s: the bank from the DISK "
                              "fallback %s (the GLB carried no vabBytes — "
                              "the anmRaw candidate law)\n", g_vabName, path);
     }
@@ -988,7 +1028,7 @@ static int bed_rows_parse(const JValue *bed) {
             /* W104-F: the TOTAL pool bound (was: no bound — over-read)  */
             if (g_voiceCount >= SH1_AUDIO_VOICE_POOL) {
                 if (!poolWarned) {
-                    fprintf(stderr, "sh1_audio: voice pool full (%d) - "
+                    LOG_ERR("sh1_audio: voice pool full (%d) - "
                             "extra bed voices dropped\n",
                             SH1_AUDIO_VOICE_POOL);
                     poolWarned = 1;
@@ -1788,7 +1828,7 @@ static void sfx_base_bank_load(void) {
             Sh1VabBankDb b;
             if (vab_bank_parse_into(raw, fsz, &b)) {
                 g_vabBase = b;
-                printf("[sfx] BASE.VAB retained from %s (ps=%d ts=%d vs=%d "
+                LOG_INFO("[sfx] BASE.VAB retained from %s (ps=%d ts=%d vs=%d "
                        "mvol=%d pan=%d) — the engine's boot slot-0 law, "
                        "task 160 (game_main.c:36-41), kept for the session\n",
                        path, b.ps, b.ts, b.vs, b.mvol, b.pan);
@@ -1797,7 +1837,7 @@ static void sfx_base_bank_load(void) {
         free(buf);
     }
     if (!g_vabBase.raw)
-        printf("[sfx] BASE.VAB not staged (probed input/SND, input, the "
+        LOG_WARN("[sfx] BASE.VAB not staged (probed input/SND, input, the "
                "GLB dir) — the BaseAudio rows fall back to the retained "
                "ambient bank (the ripper's own cross-type law)\n");
 }
@@ -1906,14 +1946,14 @@ static int sfx_loop_verdict(int sfxId) {
 static int sfx_keyon_dispatch(int sfxId, int sdVol, int balance) {
     if (g_disabled) return -1;
     if (sfxId == 1280) {   /* Sfx_Base — NO_VALUE (sd_call.c:414-417) */
-        printf("[sfx] %d REJECT: Sfx_Base itself — NO_VALUE (sd_call.c:414-417)\n", sfxId);
+        LOG_DBG("[sfx] %d REJECT: Sfx_Base itself — NO_VALUE (sd_call.c:414-417)\n", sfxId);
         return -1;
     }
     int idx = sfxId - 1280;                       /* sd_call.c:419 */
     if (idx < 0 || idx >= 420) {
         /* the table's own domain: 420 rows (ids 1280..1699). The engine
          * would read past g_Vab_InfoTable — the port rejects. */
-        printf("[sfx] %d REJECT: id out of the 420-row g_Vab_InfoTable "
+        LOG_DBG("[sfx] %d REJECT: id out of the 420-row g_Vab_InfoTable "
                "domain (1280..1699, sd_dat.c:815)\n", sfxId);
         return -1;
     }
@@ -1947,7 +1987,7 @@ static int sfx_keyon_dispatch(int sfxId, int sdVol, int balance) {
                       "BASE.VAB not staged)";
         }
     } else if (type == 1 || type == 3) {
-        printf("[sfx] %d REJECT: the %s slot's bank is not loaded by the "
+        LOG_DBG("[sfx] %d REJECT: the %s slot's bank is not loaded by the "
                "port (the %s VAB loads at %s — outside the port's bank "
                "scope; the engine's failed-task form)\n",
                sfxId, type == 1 ? "Weapon" : "MusicKeys",
@@ -1957,21 +1997,21 @@ static int sfx_keyon_dispatch(int sfxId, int sdVol, int balance) {
         return -1;
     }
     if (!bank) {
-        printf("[sfx] %d REJECT: no VAB bank in scope for the row's type "
+        LOG_DBG("[sfx] %d REJECT: no VAB bank in scope for the row's type "
                "%d (the room carries no retained bank — the engine's "
                "failed-task form)\n", sfxId, type);
         return -1;
     }
     int vh = 0xA20 + bank->ps * 0x200;
     if (prog > 127 || 0x20 + prog * 16 + 5 > vh) {
-        printf("[sfx] %d REJECT: prog %d out of the bank's program table\n",
+        LOG_DBG("[sfx] %d REJECT: prog %d out of the bank's program table\n",
                sfxId, prog);
         return -1;
     }
     const unsigned char *pa = bank->raw + 0x20 + prog * 16;
     int tones = pa[0];                              /* ProgAtr.tones */
     if (tones <= 0) {
-        printf("[sfx] %d REJECT: program %d carries no tones in %s\n",
+        LOG_DBG("[sfx] %d REJECT: program %d carries no tones in %s\n",
                sfxId, prog, bankTag);
         return -1;
     }
@@ -1998,7 +2038,7 @@ static int sfx_keyon_dispatch(int sfxId, int sdVol, int balance) {
     int loopVerdict = sfx_loop_verdict(sfxId);
     int fired = 0;
     int dropped = 0;   /* the 24-voice NO_VALUE form (smf_snd.c:1287-1290) */
-    printf("[sfx] %d fires (SdVoKeyOn: type %d prog %d note %d volMin %d, "
+    LOG_DBG("[sfx] %d fires (SdVoKeyOn: type %d prog %d note %d volMin %d, "
            "%s): walking the program's %d tone(s)%s\n",
            sfxId, type, prog, note, row->volMin, bankTag, tones,
            loopVerdict ? " [the LOOPED form — the bed-row verdict]" : "");
@@ -2028,7 +2068,7 @@ static int sfx_keyon_dispatch(int sfxId, int sdVol, int balance) {
         unsigned vagAddr = vagOff * 8;              /* :1439 */
         int vagLen = (szTab[vag * 2] | (szTab[vag * 2 + 1] << 8)) * 8;
         if ((long long)vagAddr + vagLen > (long long)bank->size - vh) {
-            printf("[sfx]   tone %d REJECT: VAG %d runs past the bank body\n",
+            LOG_DBG("[sfx]   tone %d REJECT: VAG %d runs past the bank body\n",
                    tone, vag);
             continue;
         }
@@ -2054,11 +2094,11 @@ static int sfx_keyon_dispatch(int sfxId, int sdVol, int balance) {
              * (sd_call.c:488-496). The engine drops just THIS tone. */
             if (!g_spu24Printed) {
                 g_spu24Printed = 1;
-                fprintf(stderr, "sh1_audio: the 24-voice law held (all SPU "
+                LOG_ERR("sh1_audio: the 24-voice law held (all SPU "
                         "voices busy + tracked — later drops are silent, "
                         "smf_snd.c:1261-1290)\n");
             }
-            printf("[sfx]   tone %d DROP: no SPU voice — all 24 busy and "
+            LOG_DBG("[sfx]   tone %d DROP: no SPU voice — all 24 busy and "
                    "tracked, NO_VALUE (smf_snd.c:1261-1290 + "
                    "sd_call.c:488-496)\n", tone);
             dropped++;
@@ -2075,7 +2115,7 @@ static int sfx_keyon_dispatch(int sfxId, int sdVol, int balance) {
                 sh1_adsr_set_regs(&old->adsr, 0, 0);  /* rr_off's pair */
                 old->playing = 0;                     /* the hard cut    */
                 old->counter = 0;
-                printf("[sfx]   tone %d STEAL: SPU voice %d taken "
+                LOG_DBG("[sfx]   tone %d STEAL: SPU voice %d taken "
                        "(stat_16==0, smf_snd.c:1271-1285) — the old sound "
                        "cut (rr_off, smf_io.c:808-816 + the key-off wait, "
                        "smf_snd.c:1420-1426; the restart, spu.cpp:972-988)\n",
@@ -2087,7 +2127,7 @@ static int sfx_keyon_dispatch(int sfxId, int sdVol, int balance) {
          * vc above is the law's own slot — W104-F's pool bound remains
          * the player-side container) ---- */
         if (g_voiceCount >= SH1_AUDIO_VOICE_POOL) {
-            fprintf(stderr, "sh1_audio: voice pool full (%d) — SFX %d "
+            LOG_ERR("sh1_audio: voice pool full (%d) — SFX %d "
                     "tone %d dropped\n", SH1_AUDIO_VOICE_POOL, sfxId, tone);
             continue;      /* the port's own storage bound — the engine's
                              * 24-voice law above is the accurate gate */
@@ -2095,7 +2135,7 @@ static int sfx_keyon_dispatch(int sfxId, int sdVol, int balance) {
         Sh1AudioVoice *v = &g_voices[g_voiceCount];
         memset(v, 0, sizeof(*v));
         if (!vag_bytes_decode(bank->raw + vh + vagAddr, vagLen, v)) {
-            printf("[sfx]   tone %d REJECT: VAG %d undecodable (%d B)\n",
+            LOG_DBG("[sfx]   tone %d REJECT: VAG %d undecodable (%d B)\n",
                    tone, vag, vagLen);
             continue;
         }
@@ -2121,7 +2161,7 @@ static int sfx_keyon_dispatch(int sfxId, int sdVol, int balance) {
         spu24_bind(vc, g_voiceCount, sfxId);          /* smf_port bind :1456-1467 */
         g_voiceCount++;
         fired++;
-        printf("[sfx]   tone %d: VAG %d @ vh+%u len %d -> %d frames, "
+        LOG_DBG("[sfx]   tone %d: VAG %d @ vh+%u len %d -> %d frames, "
                "pitch 0x%X, gain %.3f, adsr 0x%X/0x%X, loop %d, "
                "spu %d, rev %d\n",
                tone, vag, vagAddr, vagLen, v->frames, v->pitch,
@@ -2129,17 +2169,17 @@ static int sfx_keyon_dispatch(int sfxId, int sdVol, int balance) {
                vc, v->reverbOn);
     }
     if (!fired && !dropped)
-        printf("[sfx] %d REJECT: no tone of program %d covers note %d "
+        LOG_DBG("[sfx] %d REJECT: no tone of program %d covers note %d "
                "in %s (the key-range gate, smf_snd.c:1254)\n",
                sfxId, prog, note, bankTag);
     else if (!fired) {
         sfx_bind_clear(sfxId);   /* the unconditional clear, sd_call.c:477-484 */
-        printf("[sfx] %d: 0 voice(s) fired, %d tone(s) dropped — NO_VALUE "
+        LOG_DBG("[sfx] %d: 0 voice(s) fired, %d tone(s) dropped — NO_VALUE "
                "(the 24-voice law, smf_snd.c:1261-1290; Sd_SfxPlay returns "
                "NO_VALUE, sd_call.c:488-499)\n", sfxId, dropped);
     }
     else
-        printf("[sfx] %d: %d voice(s) fired (Sd_SfxPlay sd_call.c:406-500; "
+        LOG_DBG("[sfx] %d: %d voice(s) fired (Sd_SfxPlay sd_call.c:406-500; "
                "SdVoKeyOn's 24-voice law, smf_snd.c:1259-1290%s)\n", sfxId,
                fired, dropped ? "; the drop form" : "");
     return fired;
@@ -2302,6 +2342,76 @@ int sh1_audio_sfx_play_at(int sfxId, int volQ8, double x, double y,
      * normalize + the view-matrix first-column dot + CLAMP(-127,127)). */
     int balance = sfx_stereo_balance_get(x, y, z);
     return sfx_keyon_dispatch(sfxId, sdVol, balance);
+}
+
+/* W155: Sfx_WithFlagsPlay(sfxId, &pos, vol, flags) — src/bodyprog/sound/
+ * sfx.c:151-204, in the cutscene's own domain (the source position is a
+ * literal Q12_VECTOR3, and the two listeners are the cutscene's player
+ * and camera). The engine's law, VERBATIM:
+ *
+ *   Sfx_DistanceAttenuatedVolumeGet (sfx.c:98-149):
+ *     vwGetViewPosition(&g_Sfx_CameraPosition);
+ *     g_Sfx_PlayerPosition = &PLAYER_CHARA().position;
+ *     offset = camPos - playerPos;
+ *     camDistAtten = Math_Pow2NegClamped((Sqrt12(|offset|^2) - Q12(2.5f)) / 10);
+ *     if (camDistAtten > Q12(1.0f)) camDistAtten = Q12(1.0f);      // :116-119
+ *     offset = playerPos - pos;
+ *     srcDistAtten = Math_Pow2NegClamped((Sqrt12(|offset|^2) - Q12(6.0f)) / 4);
+ *     adjVol = Q12_MULT_PRECISE(camDistAtten, srcDistAtten);
+ *     if (adjVol > Q8(32.0f)) adjVol = Q8(32.0f); else if (adjVol < 0) 0;
+ *     adjVol = Q12_MULT_PRECISE(vol, adjVol);
+ *     if (adjVol > Q8_CLAMPED(1.0f)) ... ; if (adjVol < 0) 0;
+ *
+ *   Sfx_WithFlagsAndPitchPlay (sfx.c:156-204):
+ *     balance = (flags & SfxFlag_Mono || g_GameWork.config.soundType)
+ *             ? Q7(0.0f) : Vc_StereoBalanceGet(pos);              // :158-166
+ *     vol = CLAMP(vol, Q8_CLAMPED(0.0f), Q8_CLAMPED(1.0f));       // :168-176
+ *     adjVol = (flags & SfxFlag_NoDistAtten) ? vol
+ *            : Sfx_DistanceAttenuatedVolumeGet(pos, vol);         // :178-185
+ *     if (adjVol > Q8_CLAMPED(1.0f)) adjVol = Q8_CLAMPED(1.0f);   // :187-191
+ *     Sd_SfxPlay(sfxId, balance, ~adjVol);                        // :201-203
+ *
+ * The two listeners DIFFER (source-to-player for the attenuation,
+ * source-to-camera for the balance), so the source position alone is not
+ * enough — the caller passes all three. */
+int sh1_audio_sfx_play_at_world(int sfxId, int volQ8,
+                                double sx, double sy, double sz,
+                                double px, double py, double pz,
+                                double cx, double cy, double cz,
+                                int flags) {
+    /* the volume clamp (sfx.c:168-176): Q8_CLAMPED(0.0f) .. Q8_CLAMPED(1.0f) */
+    if (volQ8 < 0) volQ8 = 0;
+    if (volQ8 > 255) volQ8 = 255;
+    long long adjVol;
+    if (flags & 2) {                       /* SfxFlag_NoDistAtten (sfx.c:178) */
+        adjVol = volQ8;
+    } else {
+        /* the camera-to-player curve (sfx.c:106-119) */
+        double cdx = cx - px, cdy = cy - py, cdz = cz - pz;
+        long long camD = (long long)(sqrt(cdx * cdx + cdy * cdy + cdz * cdz)
+                                     * 4096.0 + 0.5);
+        int camAtten = sfx_pow2neg_clamped((int)((camD - 10240) / 10));
+        if (camAtten > 4096) camAtten = 4096;      /* :116-119 */
+        /* the source-to-player curve (sfx.c:122-126) */
+        double sdx = px - sx, sdy = py - sy, sdz = pz - sz;
+        long long srcD = (long long)(sqrt(sdx * sdx + sdy * sdy + sdz * sdz)
+                                     * 4096.0 + 0.5);
+        int srcAtten = sfx_pow2neg_clamped((int)((srcD - 6 * 4096) / 4));
+        adjVol = ((long long)camAtten * srcAtten) >> 12;   /* :128 */
+        if (adjVol > 32 * 256) adjVol = 32 * 256;          /* :129-132 */
+        else if (adjVol < 0) adjVol = 0;
+        adjVol = ((long long)volQ8 * adjVol) >> 12;        /* :138 */
+        if (adjVol > 255) adjVol = 255;                    /* :139-146 */
+        else if (adjVol < 0) adjVol = 0;
+    }
+    /* the final clamp (sfx.c:187-191) */
+    if (adjVol > 255) adjVol = 255;
+    /* the balance (sfx.c:158-166): Mono (or the mono soundType) -> 0 */
+    int balance = 0;
+    if (!(flags & 1)) {                     /* SfxFlag_Mono */
+        balance = sfx_stereo_balance_get(sx - cx, sy - cy, sz - cz);
+    }
+    return sfx_keyon_dispatch(sfxId, (int)(255 - adjVol), balance);
 }
 
 /* ==================================================================== */
@@ -2504,7 +2614,7 @@ static void spu_reverb_boot_dump(void) {
  * reverbDepth is the same table's value; the print carries the law. */
 static void spu_reverb_room_depth(int depth) {
     if (depth < 0) return;
-    printf("[reverb] room depth %d (Sd_SetReverbDepth, sd_call.c:1256-1264"
+    LOG_DBG("[reverb] room depth %d (Sd_SetReverbDepth, sd_call.c:1256-1264"
            " — gSDVolConfig.reverbDepth = %d, SdUtSetReverbDepth(%d, %d)"
            " -> vLOUT/vROUT 0x%X; the ambient task law sd_call.c:1314-1321"
            ")\n", depth, depth, depth, depth,
@@ -2536,7 +2646,7 @@ void sh1_audio_sfx_stop(int sfxId) {
                 spu24_owner_clear(vc);   /* stat_16 = 0, smf_snd.c:1317 */
         stopped++;
     }
-    printf("[sfx] SFX %d stop: %d voice(s) released (Sd_SfxStopStep, "
+    LOG_DBG("[sfx] SFX %d stop: %d voice(s) released (Sd_SfxStopStep, "
            "sd_call.c:663-678; the ports freed, smf_snd.c:1317)\n",
            sfxId, stopped);
 }
@@ -2570,7 +2680,7 @@ void sh1_audio_sfx_stop_all(void) {
     }
     for (int vc = 0; vc < SH1_SPU_VOICE_COUNT; vc++)
         spu24_owner_clear(vc);        /* every port: stat_16 = 0 */
-    printf("[sfx] stop-all: %d voice(s) released (Sd_AllSfxWithRRStop, "
+    LOG_DBG("[sfx] stop-all: %d voice(s) released (Sd_AllSfxWithRRStop, "
            "sd_call.c:690-698; all 24 ports freed)\n", stopped);
 }
 
@@ -2677,6 +2787,13 @@ void sh1_audio_free(void) {
     g_xaStopState = XaStopState_FadeOut;
     g_xaVol = 0;
     g_xaVolToSet = 0;
+    /* W166: the task-pool timeline dies with the pool too (the same
+     * CD-reset class — xaAudioIdx/pending/the tasks all clear) */
+    g_xaIdxEngine = 0;
+    g_xaTaskPending = 0;
+    g_xaStopTicks = 0;
+    g_xaLoadTicks = 0;
+    g_xaIdxQueued = 0;
     g_bedCount = 0;
     g_active = 0;
     g_vabName[0] = 0;
@@ -2742,7 +2859,7 @@ void sh1_audio_bed_start(int weatherRain) {
                 if (vc != -1)
                     spu24_bind(vc, r->voiceIdx[k], r->sfxId);
                 else
-                    printf("[sfx] bed row %s: voice %d claims no SPU voice "
+                    LOG_WARN("[sfx] bed row %s: voice %d claims no SPU voice "
                            "(all 24 busy — the engine's boot key-on would "
                            "drop it, smf_snd.c:1287-1290)\n",
                            r->sfx, k);
@@ -3189,7 +3306,7 @@ int sh1_audio_xa_register_raw(int sfxId, const char *xaB64) {
     for (int i = 0; i < g_xaCount; i++)
         if (g_xa[i].sfxId == sfxId) return 1;    /* idempotent */
     if (g_xaCount >= SH1_AUDIO_MAX_XA) {
-        fprintf(stderr, "sh1_audio: XA registry full (%d) — line %d "
+        LOG_ERR("sh1_audio: XA registry full (%d) — line %d "
                 "dropped\n", SH1_AUDIO_MAX_XA, sfxId);
         return 0;
     }
@@ -3203,7 +3320,7 @@ int sh1_audio_xa_register_raw(int sfxId, const char *xaB64) {
         pcm = xa_raw_decode(raw, (size_t)nb, &frames);
     free(raw);
     if (!pcm || frames <= 0) {
-        fprintf(stderr, "sh1_audio: XA sfxId %d: raw payload undecodable"
+        LOG_ERR("sh1_audio: XA sfxId %d: raw payload undecodable"
                 " (%s)\n", sfxId,
                 (nb % XA_SECTOR_PAYLOAD) ? "not sector-aligned" : "decode");
         free(pcm);
@@ -3227,7 +3344,7 @@ int sh1_audio_xa_register(int sfxId, const char *wavB64) {
     for (int i = 0; i < g_xaCount; i++)
         if (g_xa[i].sfxId == sfxId) return 1;    /* idempotent */
     if (g_xaCount >= SH1_AUDIO_MAX_XA) {
-        fprintf(stderr, "sh1_audio: XA registry full (%d) — line %d "
+        LOG_ERR("sh1_audio: XA registry full (%d) — line %d "
                 "dropped\n", SH1_AUDIO_MAX_XA, sfxId);
         return 0;
     }
@@ -3240,7 +3357,7 @@ int sh1_audio_xa_register(int sfxId, const char *wavB64) {
     int ok = nb > 0 && xa_wav_parse(raw, nb, &pcm, &frames, &rate);
     free(raw);
     if (!ok) {
-        fprintf(stderr, "sh1_audio: XA sfxId %d: WAV payload unparseable\n",
+        LOG_ERR("sh1_audio: XA sfxId %d: WAV payload unparseable\n",
                 sfxId);
         return 0;
     }
@@ -3327,7 +3444,7 @@ static void sfx_room_events_eager(const JValue *aud) {
     for (int i = 0; i < nIds && !missing; i++)
         if (!cs_xa_id_registered(ids[i])) missing = 1;
     if (missing) {
-        printf("[audio] the eager speaker pass: the ROOM's events[] XA "
+        LOG_DBG("[audio] the eager speaker pass: the ROOM's events[] XA "
                "row carries no staged payload — the corpus scan runs NOW "
                "(the room BOOT, never mid-playback; the A4 root-cause-D "
                "freeze family)\n");
@@ -3405,7 +3522,7 @@ static void sh1_audio_system_set(int isStereo) {
     /* CdMix(&vol) (:282/:298) — the CD-to-SPU routing write: the port's
      * record-only surface (one mono-summed bus — the matrix never feeds
      * it; documented, never faked). */
-    printf("[audio] SD_Call(%d): the audio system set to %s "
+    LOG_DBG("[audio] SD_Call(%d): the audio system set to %s "
            "(Sd_AudioSystemSet, sd_call.c:265-304 — CdMix [%d,%d,%d,%d], "
            "volumeSe %d — the mono-summed port records the state; the "
            "serial channel mode is the mixer's own standing form)\n",
@@ -3428,7 +3545,7 @@ static void sh1_audio_system_set(int isStereo) {
  * task 3; :313/:323 (the unpause + the debug save-combo) fire task 4. */
 static void sh1_audio_mute_game(int on) {
     sh1_audio_mute(on);
-    printf("[audio] SD_Call(%d): muteGame = %s (sd_call.c:242-248 — the "
+    LOG_DBG("[audio] SD_Call(%d): muteGame = %s (sd_call.c:242-248 — the "
            "port's existing mute surface, the hard skip; the engine's own "
            "consumer is the progressive globalVolumeGame ramp, "
            "sd_call.c:1799-1825 — documented divergence)\n",
@@ -3555,14 +3672,14 @@ void sh1_audio_bgm_track_switch(const char *track, int law) {
     const char *fn = law ? "Bgm_NewSongPlay" : "Bgm_CrossfadeToTrack";
     const char *cur = sh1_bgm_track();
     if (cur && cur[0] && strcmp(cur, track) == 0) {
-        printf("[bgm] %s(%s) — the ALREADY-ACTIVE branch (Sd_ActiveBgm"
+        LOG_DBG("[bgm] %s(%s) — the ALREADY-ACTIVE branch (Sd_ActiveBgm"
                "Check false, %s): the target IS this segment's armed "
                "song — no switch\n", fn, track,
                law ? "bgm_utils.c:16-19" : "bgm_utils.c:34-38");
         return;
     }
     if (!sh1_bgm_pending_is(track)) {
-        printf("[bgm] %s(%s) — the target's payload is not staged (the "
+        LOG_DBG("[bgm] %s(%s) — the target's payload is not staged (the "
                "data-only row: no crossfades[].bgm embed for this boot) "
                "— the trace-only fire\n", fn, track);
         return;
@@ -3676,6 +3793,14 @@ static void sfx_dispatch_selftest(void) {
 /* under the sweep can resolve differently under the filter.              */
 /* ==================================================================== */
 static int s_xaCorpusScanned = 0;
+/* W155 (the canonical log law): the corpus scan's completion counters —
+ * ONE aggregate INFO line at the scan's end replaces the per-GLB lines
+ * at the default tier (the per-GLB form rides --verbose).  Log-only
+ * bookkeeping: the scan/registration logic itself is untouched (the
+ * W155 lazy-scan twin owns that side). */
+static int s_xaCorpusGlbs = 0, s_xaCorpusRows = 0, s_xaCorpusReg = 0;
+static int s_xaCorpusRawXa = 0, s_xaCorpusWav44 = 0;
+static int s_xaCorpusDataOnly = 0, s_xaCorpusFailed = 0;
 
 /* W155: returns the rows registered from this GLB (the ok count — the
  * idempotent re-registers count too, exactly the old aggregate line's
@@ -3732,16 +3857,20 @@ static int cs_xa_corpus_register(const char *path) {
                        xab64 ? " [the raw-xa form]" : "");
         } else {
             failed++;
-            printf("[audio] voiceline REGISTER FAILED from %s: sfxId %d "
+            LOG_ERR("[audio] voiceline REGISTER FAILED from %s: sfxId %d "
                    "(%s, %s)\n", path, sfxId,
                    jstr(v, "sfxEnum", "?"), jstr(v, "speaker", "?"));
         }
     }
-    if (n > 0 && sh1_log_verbose())
-        printf("[audio] chara voices (corpus scan): %s — %d/%d rows "
+    if (n > 0)
+        LOG_DBG("[audio] chara voices (corpus scan): %s — %d/%d rows "
                "(%d raw-xa, %d wav44, %d data-only)%s\n",
                path, reg, n, rawXa, wav44, dataOnly,
                failed ? " — FAILED REGISTRATIONS ABOVE" : "");
+    s_xaCorpusGlbs++;   /* W155: the scan-completion aggregate's input */
+    s_xaCorpusRows += n; s_xaCorpusReg += reg; s_xaCorpusRawXa += rawXa;
+    s_xaCorpusWav44 += wav44; s_xaCorpusDataOnly += dataOnly;
+    s_xaCorpusFailed += failed;
     glb_close(&g);
     return reg;
 }
@@ -3992,6 +4121,14 @@ static void cs_xa_corpus_scan(const char *const *want, int nWant) {
                swept ? ": full sweep" : "", list, opened, nReg, ms);
     }
     sh1_perf_exit();   /* W128-F: CORPUS_SCAN */
+    /* W155 (the canonical log law): the audio-scan COMPLETION — ONE
+     * aggregate INFO line (major milestone).  The per-GLB lines ride
+     * --verbose (LOG_DBG above); failures stay loud (LOG_ERR above). */
+    if (s_xaCorpusGlbs > 0)
+        LOG_INFO("[audio] chara voices corpus scan: %d GLB(s) — %d/%d rows registered (%d raw-xa, %d wav44, %d data-only)%s\n",
+                 s_xaCorpusGlbs, s_xaCorpusReg, s_xaCorpusRows,
+                 s_xaCorpusRawXa, s_xaCorpusWav44, s_xaCorpusDataOnly,
+                 s_xaCorpusFailed ? " — FAILED REGISTRATIONS ABOVE" : "");
 }
 
 /* W155: the id-driven targeted form the five call sites use — resolve
@@ -4099,7 +4236,7 @@ static int xa_pool_bind(int sfxId) {
         if (g_xa[k].sfxId == sfxId) { x = k; break; }
     if (x < 0) return -1;
     if (g_voiceCount >= SH1_AUDIO_VOICE_POOL) {
-        fprintf(stderr, "sh1_audio: voice pool full — XA row sfxId %d "
+        LOG_ERR("sh1_audio: voice pool full — XA row sfxId %d "
                 "dropped\n", sfxId);
         return -1;
     }
@@ -4295,14 +4432,14 @@ static void mapevent_arm(const Sh1MapEventXaSite *s, int forced,
         r->voiceIdx = xa_pool_bind(s->sfxId[i]);
         sh1_perf_exit();
         r->fired = 0;
-        printf("[audio] map-event XA sfxId %d registered to fire at t=%.2f "
+        LOG_DBG("[audio] map-event XA sfxId %d registered to fire at t=%.2f "
                "(machine %s, %s)%s\n", r->sfxId, r->at, s->machine, s->cite,
                r->voiceIdx < 0 ? " — no payload staged, data-only" : "");
     }
     snprintf(g_meName, sizeof g_meName, "%s", s->machine);
     g_meArmed = 1;
     g_active = 1;    /* the dump gate + the mix walk see the machine      */
-    printf("[audio] map-event machine %s armed (%s): %s%s\n",
+    LOG_INFO("[audio] map-event machine %s armed (%s): %s%s\n",
            s->machine, s->overlay, s->trigger,
            forced ? " [FORCED arm — the mapEvents row not required; the "
                    "headless proof gate (the machine's map is not locally "
@@ -4337,7 +4474,7 @@ static void mapevent_boot_arm(const JValue *json) {
         if (s->worldObject) {
             /* the world-object law: no mapEvents row exists — the honest
              * refusal (the ripper-side gap REPORTED, never invented data) */
-            printf("[audio] map-event machine %s: WORLD-OBJECT law — no world-object table in the room GLB's mapData; payload registered, the fire needs the world-object port [%s]\n", s->machine, s->cite);
+            LOG_WARN("[audio] map-event machine %s: WORLD-OBJECT law — no world-object table in the room GLB's mapData; payload registered, the fire needs the world-object port [%s]\n", s->machine, s->cite);
             if (sh1_log_verbose())
             printf("  (the firing condition needs the runtime world-cell/"
                        "player-position law — the ripper-side gap)\n");
@@ -4345,7 +4482,7 @@ static void mapevent_boot_arm(const JValue *json) {
         }
         const JValue *mapData = sh1_mapdata_node(json);
         if (!forced && !mapevent_row_exists(mapData, s->machine)) {
-            printf("[audio] map-event machine %s: the booted map's "
+            LOG_WARN("[audio] map-event machine %s: the booted map's "
                    "mapEvents carries no %s row — the machine belongs to "
                    "%s (the arm refused; use the trailing-'!' force only "
                    "for the headless proof gate)\n",
@@ -4355,7 +4492,7 @@ static void mapevent_boot_arm(const JValue *json) {
         mapevent_arm(s, forced, mapData);
         return;
     }
-    fprintf(stderr, "[audio] FOGPOC_MAPEVENT: unknown machine '%s' (the "
+    LOG_ERR("[audio] FOGPOC_MAPEVENT: unknown machine '%s' (the "
             "ported law table: %d sites)\n", name,
             SH1_MAPEVENT_XA_SITES_N);
     s_meArmedOnce = 1;    /* an unknown name reports once too */
@@ -4406,7 +4543,7 @@ static void cs_xa_resolve(void) {
         if (vi < 0) continue;
         g_csXa[i].voiceIdx = vi;
         Sh1AudioVoice *v = &g_voices[vi];
-        printf("[audio] cutscene XA sfxId %d bound (row %d): %d frames "
+        LOG_DBG("[audio] cutscene XA sfxId %d bound (row %d): %d frames "
                "@ %d Hz, pitch 0x%X, gain %.3f (Q7 serial %d/128)\n",
                g_csXa[i].sfxId, i, v->frames, v->rate, v->pitch,
                (double)v->gain, (int)((double)v->gain * 128.0 + 0.5));
@@ -4420,7 +4557,7 @@ void sh1_audio_cutscene_xa_resolve(void) {
     cs_xa_resolve();
     for (int i = 0; i < g_csXaCount; i++)
         if (g_csXa[i].voiceIdx < 0)
-            printf("[audio] cutscene XA sfxId %d at t=%.1f: no chara-GLB "
+            LOG_DBG("[audio] cutscene XA sfxId %d at t=%.1f: no chara-GLB "
                    "voice payload staged — data-only (the ripper's "
                    "data-only row contract)\n",
                    g_csXa[i].sfxId, g_csXa[i].at);
@@ -4533,7 +4670,7 @@ int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
                     !strncmp(kv->key, want, strlen(want)) &&
                     kv->key[strlen(want)] == '@') {
                     node = kv;
-                    printf("[audio] cutscene program %s: the @-suffixed "
+                    LOG_DBG("[audio] cutscene program %s: the @-suffixed "
                            "twin row (the same DMS under another overlay)\n",
                            kv->key);
                     break;
@@ -4585,7 +4722,7 @@ int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
                 g_csAt[i] = 1e30;      /* never on the timeline */
                 g_csStop[i] = -1.0;
                 g_csRepeat[i] = 0.0;
-                printf("[audio] cutscene bed row sfxId %d (%s) suppressed "
+                LOG_DBG("[audio] cutscene bed row sfxId %d (%s) suppressed "
                        "— the W122 walk fires the same site (the W123 "
                        "double-fire law's W134-A9 SFX extension)\n",
                        g_bed[i].sfxId, g_bed[i].sfx);
@@ -4667,7 +4804,7 @@ int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
             if (!cs_xa_id_registered(semCov[t])) missing = 1;
         }
         if (missing) {
-            printf("[audio] the eager speaker pass: a walk-fired XA id "
+            LOG_DBG("[audio] the eager speaker pass: a walk-fired XA id "
                    "carries no staged payload — the corpus scan runs NOW "
                    "(the cutscene BOOT, never mid-playback; the A4 "
                    "root-cause-D freeze family)\n");
@@ -4694,7 +4831,7 @@ int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
             for (int t = 0; t < semCovN; t++)
                 if (semCov[t] == id) covered = 1;
             if (covered) {
-                printf("[audio] cutscene XA row sfxId %d suppressed (the "
+                LOG_DBG("[audio] cutscene XA row sfxId %d suppressed (the "
                        "W122 walk fires it — the driver's own site, not "
                        "double-fired)\n", id);
                 continue;
@@ -4893,7 +5030,7 @@ int sh1_audio_dialogue_xa_fire(int sfxId) {
         vi = xa_pool_bind(sfxId);
         sh1_perf_exit();
         if (vi < 0) {
-            printf("[audio] dialogue XA sfxId %d: no payload staged — "
+            LOG_DBG("[audio] dialogue XA sfxId %d: no payload staged — "
                    "data-only\n", sfxId);
             return -1;
         }
@@ -4904,6 +5041,23 @@ int sh1_audio_dialogue_xa_fire(int sfxId) {
         }
     }
     Sh1AudioVoice *v = &g_voices[vi];
+    /* W166: THE TASK-POOL TIMELINE ARM — the engine's own fire order
+     * (Sd_XaAudioPlayTaskAdd, sd_call.c:828-844): the stop task (2)
+     * queues FIRST, from the OLD standing volumeXa (the play's
+     * Initialize resets the vol LATER, in the load walk); the compaction
+     * law (Sd_TaskPoolAdd(2), :1203-1220) removes any standing play
+     * task and clears the pending flag; xaAudioIdx is set SYNCHRONOUSLY
+     * (:840 — Sd_AudioStreamingCheck returns XaPlaying THIS tick); the
+     * play task (1) queues behind (the 8-state load walk). */
+    {
+        g_xaStopTicks = xa_stop_walk_ticks(g_xaVol);   /* TaskPoolAdd(2) */
+        g_xaLoadTicks = 0;              /* the compaction's task-1 removal */
+        g_xaTaskPending = 0;             /* the compaction's pending clear   */
+        g_xaIdxEngine = sfxId;           /* :840 — the sync xaAudioIdx set   */
+        g_xaTaskPending = 1;             /* :834 — armed for the load walk   */
+        g_xaIdxQueued = sfxId;           /* xaAudioIdxCheck                  */
+        g_xaLoadTicks = 8;               /* TaskPoolAdd(1): the load walk    */
+    }
     /* W153-A: the play's Initialize law (sd_call.c:900-901): EVERY play
      * writes volumeXa = volumeXaToSet = the line's value — a stale
      * stepped gain (the machine's partial walk on this same voice) never
@@ -4935,7 +5089,7 @@ int sh1_audio_dialogue_xa_fire(int sfxId) {
                              * machine's Cleanup ends only the stream it
                              * stopped, never a newer fire's clock       */
     }
-    printf("[audio] dialogue XA fires: sfxId %d (%.2f s line, gain %.3f)\n",
+    LOG_DBG("[audio] dialogue XA fires: sfxId %d (%.2f s line, gain %.3f)\n",
            sfxId, (double)v->frames / (double)v->rate, (double)v->gain);
     return vi;
 }
@@ -4955,6 +5109,16 @@ void sh1_audio_dialogue_xa_stop(void) {
      * compaction (Sd_TaskPoolAdd's same-task removal, sd_call.c:1208-
      * 1220): the walk CONTINUES from its standing state — only an idle
      * machine arms fresh. */
+    /* W166: the task-pool compaction twin (Sd_TaskPoolAdd(2),
+     * sd_call.c:1203-1220): a standing play task is REMOVED and the
+     * pending flag cleared — a STOP issued during a pending play
+     * cancels it (the check's pending classes die with it); the stop
+     * walk itself then clears xaAudioIdx at its Cleanup. */
+    if (g_xaLoadTicks > 0) {
+        g_xaLoadTicks = 0;
+        g_xaTaskPending = 0;
+    }
+    g_xaStopTicks = xa_stop_walk_ticks(g_xaVol);   /* the stop task queues */
     if (!g_xaStopping) {
         g_xaStopping = 1;                       /* isXaStopping, :1090     */
         g_xaStopGen = g_dlgStreamGen;            /* the stream it stops    */
@@ -4969,7 +5133,7 @@ void sh1_audio_dialogue_xa_stop(void) {
          * sd_call.c:900) while the line plays, 0 after a completed stop
          * (the Mute's write) — the engine's own single variable, never
          * re-read here. */
-        printf("[audio] SD_Call(19): the XA stop task arms — volumeXa %d,"
+        LOG_DBG("[audio] SD_Call(19): the XA stop task arms — volumeXa %d,"
                " the machine walks (FadeOut -24/tick -> Mute -> PauseDisc "
                "-> Cleanup, sd_call.c:1088-1142)\n", g_xaVol);
     }
@@ -4994,12 +5158,68 @@ int sh1_audio_dialogue_xa_active(void) {
     return !g_disabled && g_dlgStreamLeft >= 0.0;
 }
 
+/* W166: Sd_AudioStreamingCheck (sd_call.c:151-186) — the exact ladder
+ * on the twin timeline. The audible playback stays fire-synchronous
+ * (the port's documented W122 approximation — the engine's audible
+ * start is EnableAudio, ~the teardown+load walk later); THIS check is
+ * what the drivers' exit gates consult, and it carries the engine's
+ * per-tick class exactly:
+ *   xaAudioIdx != 0                          -> XaPlaying       (:156)
+ *   isAudioLoading (VAB/KDT)                 -> VabPlaying       (:159;
+ *     not modelled on the dialogue path — no driver gate tests it)
+ *   xaPreLoadState != 0                      -> XaLoading        (:163;
+ *     the preload twin is the documented follow-up)
+ *   !XaTaskPending && currentTask == 0       -> None             (:171)
+ *   !XaTaskPending (a task still walks)      -> AudioTaskPending (:176)
+ *   else (XaTaskPending)                     -> XaLoadPending    (:182) */
+int sh1_audio_dialogue_xa_check(void) {
+    if (g_xaIdxEngine != 0)
+        return SH1_XA_CHK_PLAYING;
+    if (!g_xaTaskPending) {
+        if (g_xaStopTicks == 0 && g_xaLoadTicks == 0)
+            return SH1_XA_CHK_NONE;
+        return SH1_XA_CHK_TASK_PENDING;
+    }
+    return SH1_XA_CHK_LOAD_PENDING;
+}
+
 /* one game tick of the stream clock (the walk's own dt) + the W153-A
  * stop machine's ONE STATE PER GAME TICK (the engine's one Sd_XaAudioStop
  * step per Sd_TaskPoolExecute per MainLoop iteration, sd_call.c:1686-
  * 1714 — the 30 Hz walk tick, this clock's own cadence) */
 void sh1_audio_dialogue_xa_clock(double dt) {
+    int wasStreaming = (g_dlgStreamLeft >= 0.0);
     if (g_dlgStreamLeft >= 0.0) g_dlgStreamLeft -= dt * 60.0;
+    /* W166: THE TIMELINE WALK — one pool task per tick, the engine's own
+     * order (Sd_TaskPoolExecute, sd_call.c:1686-1714: the stop task (2)
+     * runs to its Cleanup BEFORE the play task (1) starts):
+     *   the stop walk's last tick = the Cleanup state (sd_call.c:1124-
+     *   1136): xaAudioIdx = 0 (:1127) — the XaPlaying window CLOSES.
+     *   the load walk's tick 2-from-end = StartRead (:955-963): the
+     *   pending flag clears; its last tick = EnableAudio (:965-976):
+     *   xaAudioIdx = the line's idx (:968) — the XaPlaying window for
+     *   the line's own duration OPENS. */
+    if (g_xaStopTicks > 0) {
+        g_xaStopTicks--;
+        if (g_xaStopTicks == 0) {
+            g_xaIdxEngine = 0;            /* the Cleanup: :1127           */
+        }
+    } else if (g_xaLoadTicks > 0) {
+        g_xaLoadTicks--;
+        if (g_xaLoadTicks == 1)
+            g_xaTaskPending = 0;          /* StartRead: :962             */
+        if (g_xaLoadTicks == 0)
+            g_xaIdxEngine = g_xaIdxQueued; /* EnableAudio: :968           */
+    }
+    /* W166: THE LINE-END AUTO-STOP — the executor's own length tail
+     * (sd_call.c:1790-1830: xaAudioPlayCurrentTime > xaAudioLength ->
+     * the stop task queues; its Cleanup clears xaAudioIdx) — armed the
+     * tick the stream clock expires. */
+    if (wasStreaming && g_dlgStreamLeft < 0.0) {
+        g_xaStopTicks = xa_stop_walk_ticks(g_xaVol);
+        g_xaLoadTicks = 0;
+        g_xaTaskPending = 0;
+    }
     if (!g_xaStopping) return;
     Sh1AudioVoice *v = (g_xaStopVoice >= 0 && g_xaStopVoice < g_voiceCount
                         && g_voices[g_xaStopVoice].pcm)
@@ -5034,7 +5254,7 @@ void sh1_audio_dialogue_xa_clock(double dt) {
 
     case XaStopState_Cleanup:                  /* sd_call.c:1125-1137      */
         xa_stop_machine_complete();
-        printf("[audio] the XA stop completes (Cleanup: isXaStopping false,"
+        LOG_DBG("[audio] the XA stop completes (Cleanup: isXaStopping false,"
                " xaAudioIdx 0, volumeBgm restore gated on bgmFadeSpeed —"
                " sd_call.c:1125-1137)\n");
         break;
@@ -5098,7 +5318,7 @@ void sh1_audio_cutscene_tick(double t) {
             v->playing = 1;
             g_csXa[i].fired = 1;
             g_active = 1;
-            printf("[audio] cutscene XA sfxId %d fires at t=%.1f "
+            LOG_DBG("[audio] cutscene XA sfxId %d fires at t=%.1f "
                    "(%.2f s line, gain %.3f)\n",
                    g_csXa[i].sfxId, g_csXa[i].at,
                    (double)v->frames / (double)v->rate,
@@ -5299,7 +5519,7 @@ static void mix_frame_at(short *out, int nOut) {
                     v->playing = 1;
                     r->fired = 1;
                     g_active = 1;
-                    printf("[audio] map-event XA sfxId %d fires at t=%.2f "
+                    LOG_DBG("[audio] map-event XA sfxId %d fires at t=%.2f "
                            "(machine %s; %.2f s line, gain %.3f)\n",
                            r->sfxId, r->at, g_meName,
                            (double)v->frames / (double)v->rate,
@@ -5625,7 +5845,7 @@ int sh1_audio_device_open(int rate) {
     if (g_waveout) return 1;
 #endif
     if (g_disabled) {
-        fprintf(stderr, "audio: disabled (FOGPOC_AUDIO=0) — no device "
+        LOG_WARN("audio: disabled (FOGPOC_AUDIO=0) — no device "
                 "will open\n");
         return 0;
     }
@@ -5634,7 +5854,7 @@ int sh1_audio_device_open(int rate) {
 #if defined(_WIN32)
     if (wo_open()) { g_backend = "waveOut"; return 1; }
 #endif
-    fprintf(stderr, "audio: no device (SDL2 and waveOut both failed) — "
+    LOG_WARN("audio: no device (SDL2 and waveOut both failed) — "
             "silent session\n");
     return 0;
 }

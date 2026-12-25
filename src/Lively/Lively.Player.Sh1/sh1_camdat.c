@@ -1,3 +1,4 @@
+#include "sh1_log.h" /* W155: the canonical log law */
 /* ==================================================================== */
 /* CAMDAT — the CamTrack Editor camera-track format (camdat.json)         */
 /* verbatim model of camtrack.html's trackToJSON()/sanitizeTrack() fields */
@@ -574,13 +575,13 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
     long len = 0;
     uint8_t *data = read_whole_file(path, &len);
     if (!data) {
-        fprintf(stderr, "cannot open camdat %s\n", path);
+        LOG_ERR("cannot open camdat %s\n", path);
         return 0;
     }
     JValue *root = json_parse((const char *)data, (size_t)len);
     free(data);
     if (!root) {
-        fprintf(stderr, "camdat %s: JSON parse error\n", path);
+        LOG_ERR("camdat %s: JSON parse error\n", path);
         return 0;
     }
     const char *baseName = glbName;
@@ -834,14 +835,14 @@ static void camdat_resolve_fixcams(Camdat *cd, const Sh1x *sx) {
         CamTrack *t = &cd->tracks[i];
         if (t->fixCam < 0) continue;
         if (!sx || !sx->hasCameras) {
-            fprintf(stderr, "camdat track %d '%s': fixCam %d ignored — "
+            LOG_WARN("camdat track %d '%s': fixCam %d ignored — "
                     "the booted GLB has no SH1X.cameras block (authored "
                     "fields stand)\n", i, t->name, t->fixCam);
             t->fixCam = -1;
             continue;
         }
         if (t->type != TRK_FIXED) {
-            fprintf(stderr, "camdat track %d '%s': fixCam %d ignored — "
+            LOG_WARN("camdat track %d '%s': fixCam %d ignored — "
                     "fixCam is a FIXED-track reference (this track is %s; "
                     "authored fields stand)\n", i, t->name, t->fixCam,
                     camtrack_type_name(t->type));
@@ -853,7 +854,7 @@ static void camdat_resolve_fixcams(Camdat *cd, const Sh1x *sx) {
              * split carries the chase previews in the same concatenated
              * list, so the count is the whole room's camera list, not
              * just its true fixed angles. */
-            fprintf(stderr, "camdat track %d '%s': fixCam %d out of range — "
+            LOG_WARN("camdat track %d '%s': fixCam %d out of range — "
                     "the GLB has %d room camera(s) (authored fields "
                     "stand)\n", i, t->name, t->fixCam, sx->camFixCount);
             t->fixCam = -1;
@@ -891,7 +892,7 @@ static void camdat_resolve_fixcams(Camdat *cd, const Sh1x *sx) {
         t->fovDeg = fc->fovDeg;
         if (t->fovDeg < 5) t->fovDeg = 5;        /* the loader clamp kept */
         if (t->fovDeg > 140) t->fovDeg = 140;
-        printf("camdat track %d '%s': fixCam %d <- game camera (zone %d, "
+        LOG_INFO("camdat track %d '%s': fixCam %d <- game camera (zone %d, "
                "eye %.2f,%.2f,%.2f fov %.4f)%s\n", i, t->name, t->fixCam,
                fc->zone, fc->eye[0], fc->eye[1], fc->eye[2], t->fovDeg,
                /* W86-d: the preview class rides the resolve line too —
