@@ -140,4 +140,11 @@ double sh1_audio_dialogue_xa_length(int sfxId);
 int sh1_audio_dialogue_xa_fire(int sfxId);
 void sh1_audio_dialogue_xa_stop(void);
 
+/* ---- THE W155 LAZY-VOICE SCAN CONTROL ---------------------------------
+ * --scan-all: force the UNFILTERED chara-GLB corpus sweep (the pre-W155
+ * behavior on demand — the targeted scan is the default; the sweep stays
+ * the automatic fallback whenever a needed id is not in the voice index
+ * or is still missing after the targeted pass). */
+void sh1_audio_scan_all_set(int on);
+
 #endif /* SH1_AUDIO_SFX_H */

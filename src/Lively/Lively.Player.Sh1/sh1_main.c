@@ -3122,6 +3122,13 @@ int main(int argc, char **argv) {
              * headless harnesses/tests can opt in without a CLI edit. */
             g_verbose = 1;
         }
+        else if (!strcmp(a, "--scan-all")) {
+            /* W155: the explicit FULL corpus sweep — the lazy-voice scan
+             * (only the required chara GLBs open; the voice index maps
+             * the needed ids) is the default; this flag restores the
+             * pre-W155 behavior (every staged .glb) on demand. */
+            sh1_audio_scan_all_set(1);
+        }
         else if (!strcmp(a, "--camdat") && i + 1 < argc) camdatPath = argv[++i];
         else if (!strcmp(a, "--no-camdat-env")) camdatEnvOff = 1;
         else if (!strcmp(a, "--input") && i + 1 < argc) inputDir = argv[++i];

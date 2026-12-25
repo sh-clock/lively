@@ -2582,7 +2582,13 @@ void sh1_audio_sfx_stop_all(void) {
  * sh1_audio_parse. */
 static void sfx_dispatch_selftest(void);
 static void sfx_room_events_eager(const JValue *aud);
-static void cs_xa_corpus_scan(void);   /* defined below (the XA section) */
+/* W155: the filtered corpus scan (want = the chara-GLB basenames to
+ * open, NULL/n<=0 = the full sweep) + the id-driven form the callers
+ * use (the voice index resolves each needed sfxId to its GLB).  Both
+ * are defined in the W114/W155 section below (the XA half). */
+static void cs_xa_corpus_scan(const char *const *want, int nWant);
+static void cs_xa_corpus_scan_ids(const int *ids, int nIds);
+static int cs_xa_id_registered(int sfxId);
 
 /* ==================================================================== */
 /* W117: the armed map-event machine's rows — the state variables live    */
@@ -3298,30 +3304,34 @@ double sh1_audio_dialogue_xa_length(int sfxId) {
  * with an unregistered payload pull the corpus scan at the room BOOT
  * (the A4 root-cause-D family — the same law the cutscene arm runs
  * over the walk's ids; the shipped corpus carries empty room events
- * so this pass is the future-proofing no-op) */
+ * so this pass is the future-proofing no-op).  W155: the pull is
+ * TARGETED — only the chara GLBs the room's own events[] ids live in
+ * open (the voice index maps them); a room with no XA events scans
+ * NOTHING at all. */
 static void sfx_room_events_eager(const JValue *aud) {
     if (!aud || aud->type != JV_OBJ) return;
     const JValue *evs = jarr(aud, "events");
     int nEv = jcount(evs);
-    int missing = 0;
-    for (int i = 0; i < nEv && !missing; i++) {
+    int ids[128], nIds = 0;
+    for (int i = 0; i < nEv; i++) {
         const JValue *ev = jat(evs, i);
         if (!ev || ev->type != JV_OBJ) continue;
         const char *kind = jstr(ev, "kind", "");
         if (!kind || strcmp(kind, "xa")) continue;
         int id = jint(ev, "sfxId", 0);
         if (id < 4096) continue;             /* the SFX family (not XA) */
-        int have = 0;
-        for (int k = 0; k < g_xaCount; k++)
-            if (g_xa[k].sfxId == id) { have = 1; break; }
-        if (!have) missing = 1;
+        if (nIds < 128) ids[nIds++] = id;
     }
+    if (nIds <= 0) return;
+    int missing = 0;
+    for (int i = 0; i < nIds && !missing; i++)
+        if (!cs_xa_id_registered(ids[i])) missing = 1;
     if (missing) {
         printf("[audio] the eager speaker pass: the ROOM's events[] XA "
                "row carries no staged payload — the corpus scan runs NOW "
                "(the room BOOT, never mid-playback; the A4 root-cause-D "
                "freeze family)\n");
-        cs_xa_corpus_scan();
+        cs_xa_corpus_scan_ids(ids, nIds);
     }
 }
 
@@ -3653,12 +3663,26 @@ static void sfx_dispatch_selftest(void) {
 /* resolve then binds by sfxId exactly as the staged path does. A user's */
 /* explicit --chara staging still wins (the register is idempotent,      */
 /* first-come).                                                          */
+/*                                                                        */
+/* W155 (the lazy-voice law): the scan is now FILTERED — the callers pass */
+/* the ids they actually need (the cutscene arm's walk ids, the room     */
+/* events[] rows, the map-event machine's rows, the resolve/fire gap     */
+/* laws) and a tiny ripper-side VOICE INDEX (voice_index.json beside the */
+/* chara corpus) resolves each id to its chara GLB, so ONLY the required */
+/* GLBs open at boot (the full 38-GLB / ~376 MB sweep was the owner's    */
+/* "slow loading time" report).  The full sweep stays the fallback —     */
+/* no index, an unmapped id, an id still missing after the targeted      */
+/* pass, or the explicit --scan-all flag — so nothing that resolved      */
+/* under the sweep can resolve differently under the filter.              */
 /* ==================================================================== */
 static int s_xaCorpusScanned = 0;
 
-static void cs_xa_corpus_register(const char *path) {
+/* W155: returns the rows registered from this GLB (the ok count — the
+ * idempotent re-registers count too, exactly the old aggregate line's
+ * "reg"); the scan's ONE always-on summary names the GLBs + these. */
+static int cs_xa_corpus_register(const char *path) {
     Glb g;
-    if (!glb_open(&g, path)) return;
+    if (!glb_open(&g, path)) return 0;
     const JValue *scenes = jarr(g.json, "scenes");
     const JValue *sceneDef = jat(scenes, jint(g.json, "scene", 0));
     const JValue *chInfo = jget(jget(sceneDef, "extras"), "chara");
@@ -3667,7 +3691,9 @@ static void cs_xa_corpus_register(const char *path) {
     /* W143 (the owner's log prune): ONE aggregate line per chara GLB —
      * the per-row form was the corpus-scan half of the 617-line boot
      * spam.  Per-row detail rides --verbose (FOGPOC_VERBOSE); failed
-     * registrations stay loud. */
+     * registrations stay loud.  W155: the aggregate line itself joins
+     * the per-row detail under --verbose — the always-on surface is
+     * now ONE summary per scan (see cs_xa_corpus_scan below). */
     int reg = 0, rawXa = 0, wav44 = 0, failed = 0, dataOnly = 0;
     for (int i = 0; i < n; i++) {
         const JValue *v = jat(voices, i);
@@ -3711,65 +3737,308 @@ static void cs_xa_corpus_register(const char *path) {
                    jstr(v, "sfxEnum", "?"), jstr(v, "speaker", "?"));
         }
     }
-    if (n > 0)
+    if (n > 0 && sh1_log_verbose())
         printf("[audio] chara voices (corpus scan): %s — %d/%d rows "
                "(%d raw-xa, %d wav44, %d data-only)%s\n",
                path, reg, n, rawXa, wav44, dataOnly,
                failed ? " — FAILED REGISTRATIONS ABOVE" : "");
     glb_close(&g);
+    return reg;
 }
 
-static void cs_xa_corpus_scan(void) {
-    sh1_perf_enter(SH1_PERF_CORPUS_SCAN);   /* W128-F: the chara-GLB sweep */
-    if (s_xaCorpusScanned) { sh1_perf_exit(); return; }
-    s_xaCorpusScanned = 1;
-    /* the staged chara corpus dir (the same first search dir the
-     * --cutscene auto-actor probes, sh1_main.c:4940).
-     * W115: + the BOOTED GLB's own dir (sh1_main_glb_dir()) — the
-     * auto-actor's own third dir (sh1_main.c:4972's dirs[] law).  On the
-     * ANDROID twin the chara GLBs sit BESIDE the booted room GLB (the
-     * flat assets staging; the JNI passes --input <filesDir>/sh1 but
-     * never chdir's, so a CWD-relative "glbs_chara" can never resolve
-     * on-device) — without this dir the speaker corpus scan finds
-     * nothing on-device and EVERY voiceline sits data-only (the
-     * "most voicelines missing" family).  Desktop boots: the booted
-     * GLB's dir is the repo/zip root — the same place glbs_chara
-     * already lives, a harmless duplicate probe. */
-    const char *dirs[3];
-    int nd = 0;
-    dirs[nd++] = "glbs_chara";
+/* W155: the lazy-voice scan state.  Idempotency is PER FILE now (the old
+ * once-per-process s_xaCorpusScanned flag made every later trigger a dir
+ * re-listing for nothing): a scanned-basename set carries what already
+ * opened, the registry itself was always idempotent (sh1_audio_xa_
+ * register's first-come early return), and the voice index caches for
+ * the process.  s_xaCorpusScanned itself stays as the marker the FIRST
+ * full sweep sets (the diagnostics surface: "the sweep already ran"). */
+#define CS_XA_SCANNED_MAX 96
+static char s_xaScanned[CS_XA_SCANNED_MAX][32];   /* the opened GLB names */
+static int  s_nXaScanned = 0;
+static JValue *s_voiceIndexRoot = NULL;          /* the id -> GLB map tree */
+static const JValue *s_voiceIndex = NULL;         /* its "voices" object   */
+static int  s_voiceIndexTried = 0;
+static int  g_scanAll = 0;             /* --scan-all: the explicit sweep   */
+
+void sh1_audio_scan_all_set(int on) { g_scanAll = on ? 1 : 0; }
+
+static int cs_xa_scanned_has(const char *name) {
+    for (int i = 0; i < s_nXaScanned; i++)
+        if (!strcmp(s_xaScanned[i], name)) return 1;
+    return 0;
+}
+static void cs_xa_scanned_add(const char *name) {
+    if (cs_xa_scanned_has(name)) return;
+    if (s_nXaScanned >= CS_XA_SCANNED_MAX) return;   /* the cap: no dedupe */
+    snprintf(s_xaScanned[s_nXaScanned++], 32, "%s", name);
+}
+
+/* the scan's two probe dirs — the SAME law the W114 sweep always had
+ * (W115: + the BOOTED GLB's own dir — sh1_main_glb_dir().  On the
+ * ANDROID twin the chara GLBs sit BESIDE the booted room GLB (the flat
+ * assets staging; the JNI passes --input <filesDir>/sh1 but never
+ * chdir's, so a CWD-relative "glbs_chara" can never resolve on-device)
+ * — without this dir the speaker corpus scan finds nothing on-device
+ * and EVERY voiceline sits data-only (the "most voicelines missing"
+ * family).  Desktop boots: the booted GLB's dir is the repo/zip root —
+ * the same place glbs_chara already lives, a harmless duplicate probe). */
+static void cs_xa_scan_dirs(const char *dirs[3], int *nd) {
+    int n = 0;
+    dirs[n++] = "glbs_chara";
     {
         const char *boot = sh1_main_glb_dir();
-        if (boot) dirs[nd++] = boot;
+        if (boot) dirs[n++] = boot;
     }
-    for (int d = 0; d < nd; d++) {
-#ifndef _WIN32
-        DIR *dp = opendir(dirs[d]);
-        if (!dp) continue;
-        struct dirent *e;
-        while ((e = readdir(dp)) != NULL) {
-            size_t nl = strlen(e->d_name);
-            if (nl < 5 || strcmp(e->d_name + nl - 4, ".glb")) continue;
-            char cand[600];
-            snprintf(cand, sizeof(cand), "%s/%s", dirs[d], e->d_name);
-            cs_xa_corpus_register(cand);
+    *nd = n;
+}
+
+/* the W155 VOICE INDEX — the tiny ripper-side sidecar beside the chara
+ * corpus (glbs_chara/voice_index.json, {"schema":"SH1X-VOICEINDEX",
+ * "voices":{"<sfxId>":"<GLB basename>"}} — a few KB).  Emitted by
+ * tools/ilm2gltf.py --all-chara (the chara factory's own emission data,
+ * no GLB re-writing) or regenerated for any staged vintage by
+ * tools/gen_voice_index.py (reads the GLBs' extras.chara.voices[] rows
+ * and writes the sidecar alone).  Probed from the SAME two dirs the
+ * sweep lists (the Android twin's flat staging carries it beside the
+ * room GLB); absent or unparsable => no index, and every caller falls
+ * back to the full sweep — the pre-W155 law verbatim.  The parsed tree
+ * is kept for the process (a boot-time table, freed never — the same
+ * lifetime class as the staged VAB bank). */
+static void cs_xa_voice_index_load(void) {
+    if (s_voiceIndexTried) return;
+    s_voiceIndexTried = 1;
+    const char *dirs[3];
+    int nd = 0;
+    cs_xa_scan_dirs(dirs, &nd);
+    for (int d = 0; d < nd && !s_voiceIndex; d++) {
+        char cand[600];
+        snprintf(cand, sizeof(cand), "%s/voice_index.json", dirs[d]);
+        long len = 0;
+        unsigned char *buf = read_whole_file(cand, &len);
+        if (!buf) continue;
+        JValue *root = json_parse((const char *)buf, (size_t)len);
+        free(buf);
+        if (!root) continue;
+        const JValue *v = jget(root, "voices");
+        if (v && v->type == JV_OBJ) {
+            s_voiceIndexRoot = root;      /* owns the tree (never freed) */
+            s_voiceIndex = v;
+            if (sh1_log_verbose())
+                printf("[audio] voices: the voice index %s — %d mapped id(s)"
+                       " (the W155 lazy-scan map)\n", cand, v->count);
+        } else {
+            jfree(root);
         }
-        closedir(dp);
+    }
+}
+
+static const char *cs_xa_voice_index_name(int sfxId) {
+    cs_xa_voice_index_load();
+    if (!s_voiceIndexRoot || !s_voiceIndex) return NULL;
+    char key[16];
+    snprintf(key, sizeof(key), "%d", sfxId);
+    const JValue *v = jget(s_voiceIndex, key);
+    if (!v || v->type != JV_STR || !v->str || !v->str[0]) return NULL;
+    return v->str;
+}
+
+static int cs_xa_id_registered(int sfxId) {
+    for (int k = 0; k < g_xaCount; k++)
+        if (g_xa[k].sfxId == sfxId) return 1;
+    return 0;
+}
+
+/* a monotonic read for the scan's own summary line (the sh1_perf.c zone
+ * table is the profiler's; the summary wants its own elapsed ms even
+ * when FOGPOC_STALLTAB is unset).  Same form as perf_now() (QPC on
+ * Windows, CLOCK_MONOTONIC elsewhere). */
+static double cs_xa_scan_now(void) {
+#ifdef _WIN32
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart;
 #else
-        char pat[600];
-        snprintf(pat, sizeof(pat), "%s/*.glb", dirs[d]);
-        WIN32_FIND_DATAA fd;
-        HANDLE h = FindFirstFileA(pat, &fd);
-        if (h == INVALID_HANDLE_VALUE) continue;
-        do {
-            char cand[600];
-            snprintf(cand, sizeof(cand), "%s/%s", dirs[d], fd.cFileName);
-            cs_xa_corpus_register(cand);
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1.0e-9 * (double)ts.tv_nsec;
 #endif
+}
+static double cs_xa_scan_now_s(void) {
+#ifdef _WIN32
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return (double)f.QuadPart;
+#else
+    return 1.0;
+#endif
+}
+
+/* ==================================================================== */
+/* W155: THE FILTERED CORPUS SCAN.  want = the chara-GLB basenames to     */
+/* open (NULL / nWant <= 0 = the full sweep, the W114 law verbatim).      */
+/* Only the named GLBs are opened+registered; the per-GLB aggregate line  */
+/* rides --verbose (W143's prune law) and ONE always-on summary per scan  */
+/* names what opened, the rows registered, and the elapsed ms (the       */
+/* owner's evidence surface for the lazy-loading fix).  Idempotency:      */
+/* per FILE (the scanned-name set) — a second trigger with new names     */
+/* opens those, a re-trigger with old names costs a dir probe at most.   */
+/* ==================================================================== */
+static void cs_xa_corpus_scan(const char *const *want, int nWant) {
+    sh1_perf_enter(SH1_PERF_CORPUS_SCAN);   /* W128-F: the chara-GLB sweep */
+    double t0 = cs_xa_scan_now();
+    const char *dirs[3];
+    int nd = 0;
+    cs_xa_scan_dirs(dirs, &nd);
+    /* the summary's material: the GLBs opened THIS call + their rows */
+    char names[CS_XA_SCANNED_MAX][32];
+    int rows[CS_XA_SCANNED_MAX];
+    int opened = 0, nReg = 0;
+    int swept = (want == NULL || nWant <= 0);
+    if (swept) {
+        if (s_xaCorpusScanned) { sh1_perf_exit(); return; }
+        s_xaCorpusScanned = 1;
+        for (int d = 0; d < nd; d++) {
+#ifndef _WIN32
+            DIR *dp = opendir(dirs[d]);
+            if (!dp) continue;
+            struct dirent *e;
+            while ((e = readdir(dp)) != NULL) {
+                size_t nl = strlen(e->d_name);
+                if (nl < 5 || strcmp(e->d_name + nl - 4, ".glb")) continue;
+                char base[32];
+                snprintf(base, sizeof(base), "%s", e->d_name);
+                char *dot = strrchr(base, '.');
+                if (dot) *dot = 0;      /* the basename (no .glb) */
+                if (cs_xa_scanned_has(base)) continue;
+                char cand[600];
+                snprintf(cand, sizeof(cand), "%s/%s", dirs[d], e->d_name);
+                int r = cs_xa_corpus_register(cand);
+                cs_xa_scanned_add(base);
+                if (opened < CS_XA_SCANNED_MAX) {
+                    snprintf(names[opened], 32, "%s", base);
+                    rows[opened++] = r;
+                }
+                nReg += r;
+            }
+            closedir(dp);
+#else
+            char pat[600];
+            snprintf(pat, sizeof(pat), "%s/*.glb", dirs[d]);
+            WIN32_FIND_DATAA fd;
+            HANDLE h = FindFirstFileA(pat, &fd);
+            if (h == INVALID_HANDLE_VALUE) continue;
+            do {
+                char base[32];
+                snprintf(base, sizeof(base), "%s", fd.cFileName);
+                char *dot = strrchr(base, '.');
+                if (dot) *dot = 0;
+                if (cs_xa_scanned_has(base)) continue;
+                char cand[600];
+                snprintf(cand, sizeof(cand), "%s/%s", dirs[d], fd.cFileName);
+                int r = cs_xa_corpus_register(cand);
+                cs_xa_scanned_add(base);
+                if (opened < CS_XA_SCANNED_MAX) {
+                    snprintf(names[opened], 32, "%s", base);
+                    rows[opened++] = r;
+                }
+                nReg += r;
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+#endif
+        }
+    } else {
+        for (int i = 0; i < nWant; i++) {
+            if (!want[i] || !want[i][0]) continue;
+            if (cs_xa_scanned_has(want[i])) continue;
+            for (int d = 0; d < nd; d++) {
+                char cand[600];
+                snprintf(cand, sizeof(cand), "%s/%s.glb", dirs[d], want[i]);
+                FILE *f = fopen(cand, "rb");
+                if (!f) continue;
+                fclose(f);
+                int r = cs_xa_corpus_register(cand);
+                cs_xa_scanned_add(want[i]);
+                if (opened < CS_XA_SCANNED_MAX) {
+                    snprintf(names[opened], 32, "%s", want[i]);
+                    rows[opened++] = r;
+                }
+                nReg += r;
+                break;
+            }
+        }
+    }
+    if (opened > 0) {
+        /* W155: ONE always-on summary per scan — the per-GLB aggregate
+         * lines are --verbose now; this line is the boot's own evidence
+         * (which GLBs opened, how many rows registered, what it cost). */
+        double ms = (cs_xa_scan_now() - t0) / cs_xa_scan_now_s() * 1000.0;
+        if (ms < 0.0) ms = 0.0;
+        char list[1200];
+        int off = 0;
+        for (int i = 0; i < opened && off < (int)sizeof(list) - 40; i++) {
+            /* the sweep's voiceless GLBs carry no registration evidence —
+             * the opened count already tells them; a TARGETED miss stays
+             * named (the index pointed at it — worth seeing) */
+            if (swept && rows[i] == 0) continue;
+            int w = snprintf(list + off, sizeof(list) - (size_t)off,
+                             "%s%s %d rows", i ? ", " : "", names[i],
+                             rows[i]);
+            if (w < 0) break;
+            off += w;
+        }
+        printf("[audio] voices (corpus scan%s): %s — %d GLB(s) opened, "
+               "%d rows, %.0f ms\n",
+               swept ? ": full sweep" : "", list, opened, nReg, ms);
     }
     sh1_perf_exit();   /* W128-F: CORPUS_SCAN */
+}
+
+/* W155: the id-driven targeted form the five call sites use — resolve
+ * each NEEDED sfxId through the voice index and scan ONLY the chara
+ * GLBs the lines live in.  The full sweep stays the explicit fallback,
+ * exactly the three cases the lazy law allows:
+ *   --scan-all (the old behavior on demand);
+ *   no index / an id the index does not map (the sidecar is absent, or
+ *     the id belongs to a GLB the sidecar never knew — a synthetic row
+ *     embedded in the booted room GLB itself);
+ *   an id STILL unregistered after the targeted pass (the belt-and-
+ *     braces contract: nothing that ever resolved under the sweep can
+ *     resolve differently under the filter).
+ * Ids already registered cost nothing — a cutscene whose lines are all
+ * staged (the auto-actor roster's own registration) scans NOTHING. */
+static void cs_xa_corpus_scan_ids(const int *ids, int nIds) {
+    if (nIds <= 0 || !ids) return;
+    int needed = 0;
+    for (int i = 0; i < nIds; i++)
+        if (ids[i] > 0 && !cs_xa_id_registered(ids[i])) needed++;
+    if (!needed) return;              /* nothing missing — no scan at all */
+    if (g_scanAll) { cs_xa_corpus_scan(NULL, 0); return; }
+    const char *names[24];
+    int nNames = 0, mapped = 1;
+    for (int i = 0; i < nIds && mapped; i++) {
+        if (ids[i] <= 0 || cs_xa_id_registered(ids[i])) continue;
+        const char *nm = cs_xa_voice_index_name(ids[i]);
+        if (!nm) { mapped = 0; break; }       /* the mapping miss */
+        int dup = 0;
+        for (int k = 0; k < nNames && !dup; k++)
+            if (!strcmp(names[k], nm)) dup = 1;
+        if (dup) continue;
+        if (nNames >= 24) { mapped = 0; break; }   /* over the cap: sweep */
+        names[nNames++] = nm;
+    }
+    if (!mapped || nNames == 0) { cs_xa_corpus_scan(NULL, 0); return; }
+    cs_xa_corpus_scan(names, nNames);
+    /* the belt-and-braces re-check: an id STILL missing after the
+     * targeted pass pulls the one full sweep (a genuinely data-only row
+     * stays data-only after it — the ripper's data-only row contract;
+     * the per-file set makes every later demand a no-open re-list at
+     * most). */
+    for (int i = 0; i < nIds; i++)
+        if (ids[i] > 0 && !cs_xa_id_registered(ids[i])) {
+            cs_xa_corpus_scan(NULL, 0);
+            break;
+        }
 }
 
 /* ==================================================================== */
@@ -4010,7 +4279,12 @@ static int mapevent_row_exists(const JValue *mapData,
  * rows bind pool voices and fire on the machine clock in mix_frame_at. */
 static void mapevent_arm(const Sh1MapEventXaSite *s, int forced,
                          const JValue *mapData) {
-    cs_xa_corpus_scan();     /* the speaker payloads (idempotent)          */
+    /* W155: the machine's OWN sfxIds drive a targeted scan — only the
+     * chara GLBs the machine's lines live in open (the speaker payloads,
+     * idempotent).  The belt-and-braces contract inside scan_ids keeps
+     * the full sweep as the fallback for anything the index cannot
+     * resolve, exactly the W114 speaker-staging law. */
+    cs_xa_corpus_scan_ids(s->sfxId, s->nRows);
     g_meXaCount = 0;
     g_meT = 0.0;
     for (int i = 0; i < s->nRows && g_meXaCount < 4; i++) {
@@ -4111,12 +4385,18 @@ static void cs_xa_resolve(void) {
      * (the speaker-staging law above) BEFORE the bind loop — the scan is
      * one-shot and idempotent, so an already-scanned corpus costs
      * nothing and a genuinely-absent payload stays data-only (the
-     * ripper's data-only row contract) */
-    for (int i = 0; i < g_csXaCount; i++) {
-        int have = 0;
-        for (int k = 0; k < g_xaCount; k++)
-            if (g_xa[k].sfxId == g_csXa[i].sfxId) { have = 1; break; }
-        if (!have) { cs_xa_corpus_scan(); break; }
+     * ripper's data-only row contract).  W155: the pull is TARGETED —
+     * the ids of THIS cutscene's still-unbound rows map to their own
+     * chara GLBs (the voice index); the full sweep stays the fallback
+     * for an unmapped id or one still missing after the targeted pass. */
+    {
+        int ids[SH1_AUDIO_MAX_XA], nIds = 0;
+        for (int i = 0; i < g_csXaCount; i++)
+            if (g_csXa[i].voiceIdx < 0 &&
+                !cs_xa_id_registered(g_csXa[i].sfxId) &&
+                nIds < SH1_AUDIO_MAX_XA)
+                ids[nIds++] = g_csXa[i].sfxId;
+        if (nIds > 0) cs_xa_corpus_scan_ids(ids, nIds);
     }
     for (int i = 0; i < g_csXaCount; i++) {
         if (g_csXa[i].voiceIdx >= 0) continue;
@@ -4372,24 +4652,26 @@ int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
      * ms freeze, and the OOM class on memory-tight targets) NEVER runs
      * mid-cutscene at the first dialogue fire (the LAST5 skip family:
      * the EndingCybil line binds via the corpus scan because the
-     * speaker is staged hard-coded, outside the DMS roster).  The scan
-     * is once-per-process (s_xaCorpusScanned); this pass makes its
-     * FIRST run happen at the arm. */
+     * speaker is staged hard-coded, outside the DMS roster).  W155: the
+     * pass is TARGETED — the walk's own ids map to their chara GLBs
+     * through the voice index, and only THOSE open (the roster's own
+     * auto-actor registration lands right after, idempotent first-come);
+     * the full sweep stays the fallback for an unmapped id or one still
+     * missing after the targeted pass. */
     {
         int missing = 0;
-        for (int t = 0; t < semCovN && !missing; t++) {
+        int ids[SH1_AUDIO_MAX_XA], nIds = 0;
+        for (int t = 0; t < semCovN; t++) {
             if (semCov[t] < 4096) continue;      /* the SFX family */
-            int have = 0;
-            for (int k = 0; k < g_xaCount; k++)
-                if (g_xa[k].sfxId == semCov[t]) { have = 1; break; }
-            if (!have) missing = 1;
+            if (nIds < SH1_AUDIO_MAX_XA) ids[nIds++] = semCov[t];
+            if (!cs_xa_id_registered(semCov[t])) missing = 1;
         }
         if (missing) {
             printf("[audio] the eager speaker pass: a walk-fired XA id "
                    "carries no staged payload — the corpus scan runs NOW "
                    "(the cutscene BOOT, never mid-playback; the A4 "
                    "root-cause-D freeze family)\n");
-            cs_xa_corpus_scan();
+            cs_xa_corpus_scan_ids(ids, nIds);
         }
     }
     /* W110: the XA VOICELINE events (the ripper's data-only rows — the
@@ -4584,7 +4866,11 @@ int sh1_audio_dialogue_xa_fire(int sfxId) {
         int have = 0;
         for (int i = 0; i < g_xaCount; i++)
             if (g_xa[i].sfxId == sfxId) { have = 1; break; }
-        if (!have) cs_xa_corpus_scan();      /* the payloads (the gap law) */
+        /* W155: the gap law is TARGETED — THIS line's id maps to its own
+         * chara GLB (the voice index) and only that GLB opens; the full
+         * sweep stays the fallback (no index / unmapped id / still
+         * missing after the targeted pass — scan_ids' contract). */
+        if (!have) cs_xa_corpus_scan_ids(&sfxId, 1);  /* the payloads */
     }
     /* THE XA EXCLUSIVITY LAW: the engine's CD-XA channel is ONE stream —
      * a new Sd_XaAudioPlayTaskAdd REPLACES the playing line (the drive
