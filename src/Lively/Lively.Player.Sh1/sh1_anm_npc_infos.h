@@ -654,7 +654,7 @@ static const AnmInfo NPC_DAHLIA_ANIM_INFOS[] = {
     { anm_play_once, ANIM_STATUS(25, 1), 0, ANIM_STATUS(24, 1), NPCINF_Q12(0.0f), 260, 296 },
 };
 
-/* NPC_ENDINGDAHLIA_ANIM_INFOS — DA2.ANM, 45 statuses (binary decode: VIN/MAP7_S03.BIN .data VA 0x800EA5E0-0x800EA9) */
+/* NPC_ENDINGDAHLIA_ANIM_INFOS — DA2.ANM, 52 statuses (binary decode: VIN/MAP7_S03.BIN .data VA 0x800EA5E0-0x800EA9) */
 static const AnmInfo NPC_ENDINGDAHLIA_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), ANM_NO_VALUE, 1 },
@@ -677,6 +677,13 @@ static const AnmInfo NPC_ENDINGDAHLIA_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(9, 0), 0, ANIM_STATUS(9, 1), NPCINF_Q12(10.0f), ANM_NO_VALUE, 264 },
     { anm_play_once, ANIM_STATUS(9, 1), 0, ANIM_STATUS(9, 1), NPCINF_Q12(6.0f), 264, 304 },
     { anm_blend_linear, ANIM_STATUS(10, 0), 0, ANIM_STATUS(10, 1), NPCINF_Q12(10.0f), ANM_NO_VALUE, 305 },
+    { anm_play_once, ANIM_STATUS(10, 1), 0, ANIM_STATUS(10, 1), NPCINF_Q12(10.0f), 305, 335 },
+    { anm_blend_linear, ANIM_STATUS(11, 0), 0, ANIM_STATUS(11, 1), NPCINF_Q12(10.0f), ANM_NO_VALUE, 336 },
+    { anm_play_once, ANIM_STATUS(11, 1), 0, ANIM_STATUS(11, 1), NPCINF_Q12(10.0f), 336, 349 },
+    { anm_blend_linear, ANIM_STATUS(12, 0), 0, ANIM_STATUS(12, 1), NPCINF_Q12(10.0f), ANM_NO_VALUE, 350 },
+    { anm_play_loop, ANIM_STATUS(12, 1), 0, ANM_NO_VALUE, NPCINF_Q12(10.0f), 350, 369 },
+    { anm_blend_linear, ANIM_STATUS(13, 0), 0, ANIM_STATUS(13, 1), NPCINF_Q12(10.0f), ANM_NO_VALUE, 370 },
+    { anm_play_once, ANIM_STATUS(13, 1), 0, ANIM_STATUS(13, 1), NPCINF_Q12(10.0f), 370, 395 },
     { anm_blend_linear, ANIM_STATUS(14, 0), 0, ANIM_STATUS(14, 1), NPCINF_Q12(10.0f), ANM_NO_VALUE, 16 },
     { anm_play_once, ANIM_STATUS(14, 1), 0, ANIM_STATUS(14, 1), NPCINF_Q12(15.0f), 16, 80 },
     { anm_blend_linear, ANIM_STATUS(15, 0), 0, ANIM_STATUS(15, 1), NPCINF_Q12(10.0f), ANM_NO_VALUE, 81 },
@@ -1510,7 +1517,7 @@ ANM_CHARA_NPC_INFOS_ALL[] = {
     { "DummyDoctor", NPC_DUMMYDOCTOR_ANIM_INFOS, 1 },
     { "DummyNurse", NPC_DUMMYNURSE_ANIM_INFOS, 1 },
     { "EndingCybil", NPC_ENDINGCYBIL_ANIM_INFOS, 63 },
-    { "EndingDahlia", NPC_ENDINGDAHLIA_ANIM_INFOS, 45 },
+    { "EndingDahlia", NPC_ENDINGDAHLIA_ANIM_INFOS, 52 },
     { "EndingKaufmann", NPC_ENDINGKAUFMANN_ANIM_INFOS, 34 },
     { "Flauros", NPC_FLAUROS_ANIM_INFOS, 4 },
     { "Floatstinger", NPC_FLOATSTINGER_ANIM_INFOS, 25 },

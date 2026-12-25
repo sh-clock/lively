@@ -90,6 +90,10 @@
 #define LN_Q12_MULT_FLOAT(a, f) LN_Q12_MULT(a, (int32_t)((f) * 4096.0f))
 #define LN_Q12_MULT_FLOAT_PRECISE(a, f) \
     LN_Q12_MULT_PRECISE(a, (int32_t)((f) * 4096.0f))
+/* Q12_DIV (fixed_point.h:125-126 FP_DIVIDE / :224-225): ((a) << 12) / b
+ * — the 32-bit shift-divide law, wrap included (the PS1 int wraps for
+ * |a| >= 2^19; the reachable bolt deltas stay below it). */
+#define LN_Q12_DIV(a, b) ((int32_t)((uint32_t)(a) << LN_Q12_SHIFT) / (b))
 #define LN_Q12(x) ((int32_t)((x) * 4096.0f))
 #define LN_Q8(x) ((int32_t)((x) * 256.0f))
 #define LN_Q12_TO_Q8(x) ((x) >> 4)     /* fixed_point.h:399 */
@@ -1073,9 +1077,8 @@ static void ln_bolt_matrix(int32_t out[3][3], const int32_t rot0[3], const int32
     int32_t sp5C = LN_Q12_MULT(temp_s6, temp_s6);
     int32_t temp_s2 = ln_sqrt12(temp_a3 + temp_a0);   /* the horizontal run */
     if (temp_s2 != 0) {
-        sp64 = LN_Q12_MULT_PRECISE(var_s1d << LN_Q12_SHIFT, temp_s2) / LN_Q12_ONE; /* Q12_DIV(dx, run) */
-        sp64 = (int32_t)(((int64_t)var_s1d << LN_Q12_SHIFT) / temp_s2);
-        var_fp = (int32_t)(((int64_t)angle0d << LN_Q12_SHIFT) / temp_s2);
+        sp64   = LN_Q12_DIV(var_s1d, temp_s2);   /* DB6D0:2977 */
+        var_fp = LN_Q12_DIV(angle0d, temp_s2);  /* DB6D0:2978 */
     } else {
         sp64 = var_s4; var_fp = var_s5;
     }
@@ -1091,8 +1094,8 @@ static void ln_bolt_matrix(int32_t out[3][3], const int32_t rot0[3], const int32
     }
     dist = ln_sqrt12(sp5C + temp_a3 + temp_a0);
     if (dist != 0) {
-        var_s4 = -(int32_t)(((int64_t)temp_s6 << LN_Q12_SHIFT) / dist);
-        var_s1 = (int32_t)(((int64_t)temp_s2 << LN_Q12_SHIFT) / dist);
+        var_s4 = -LN_Q12_DIV(temp_s6, dist);    /* DB6D0:3012 (-FP_TO/div) */
+        var_s1 = LN_Q12_DIV(temp_s2, dist);    /* DB6D0:3013 */
     } else {
         var_s4 = sp68; var_s1 = sp6C;
     }
@@ -2176,15 +2179,21 @@ static void ln_world_draw_flat(LnWorld *w) {
  * 2, the 0.7 s timer resets, the node pick), the D9114 decay, the draws.
  * The 5-spark landing splash (func_800D997C x5, D9DF8:2287-2291) and the
  * noise-grid paint (func_800D7D08 behind the D_800F4838 gate) are the
- * documented open items — with the D9C20 case-1 tick's own sub-spawn
- * pair: the terminator riser (func_800D9AA0, D9DF8:2307-2310's node-walk
- * D_800EC34C return gates D9C20:2220-2223) and the 1/32768 upward riser
- * (func_800D9B90, D9C20:2225-2228 — the tick's Rng_Rand16() consumption
- * IS ported, the spawn it gates is not). */
+ * documented open items — with the ticks' own sub-spawn family: the
+ * faller's terminator riser (func_800D982C, gated at D9DF8:2307-2310 on
+ * the D88E8 walk's D_800EC3EC return), the landed flicker's terminator
+ * riser (func_800D9AA0, gated at D9C20:2220-2223 on the D_800EC34C
+ * return) and the 1/32768 upward riser (func_800D9B90, D9C20:2225-2228 —
+ * the tick's Rng_Rand16() consumption IS ported, the spawn it gates is
+ * not). */
 /* one slot's pass: the update sub-walk (D9DF8/D9C20), the D9114 decay
  * (loop 1 only — the engine's promotion loop has no D9114 call), the
  * timer tail, the draw. Shared by D917C's two loops. */
 static void ln_world_one(LnWorld *w, int decay) {
+    /* W167/F1: the update's return descriptor (D9DF8's ret) — NULL only
+     * on the case-1 re-arm tick; D917C's draw gate (:1898) is
+     * ptr1 != NULL && field_48 != NULL, never a field_4 re-check */
+    int retNull = 0;
     if (w->updateMode == 0) {
         /* func_800D9DF8 (:2252-2323): case 0 the fall, case 1 the
          * post-landing re-arm (field_C = 0, timer 5 s, field_44 =
@@ -2196,13 +2205,16 @@ static void ln_world_one(LnWorld *w, int decay) {
             if (w->pos[1] > LN_Q12(5.0f)) {
                 w->active = 0;
                 w->pending = 0;
-                return;
-            }
-            /* the floor landing (Collision_SurfaceGet -> the flat
-             * y=0 model): vy = floor, field_48 = NULL (the draw
-             * kill — D9C20's case 0 restores it next tick), the 5 s
-             * timer, substate 1 */
-            if (0 < w->pos[1]) {
+                /* W167/F1: no early return — the engine's kill tick
+                 * still walks the node (D9DF8:2305) and D917C still
+                 * draws the last sprite + runs the D9114 decay (the
+                 * draw gate never re-checks field_4); the slot is
+                 * skipped only from the NEXT tick */
+            } else if (0 < w->pos[1]) {
+                /* the floor landing (Collision_SurfaceGet -> the flat
+                 * y=0 model): vy = floor, field_48 = NULL (the draw
+                 * kill — D9C20's case 0 restores it next tick), the 5 s
+                 * timer, substate 1 */
                 w->pos[1] = 0;
                 w->drawMode = -1;         /* field_48 = NULL */
                 w->timer = LN_Q12(5.0f);
@@ -2211,11 +2223,15 @@ static void ln_world_one(LnWorld *w, int decay) {
                  * :2287-2291) — the documented open item */
             }
         } else {
-            /* D9DF8 case 1 (:2303-2310) */
+            /* D9DF8 case 1 (:2313-2318) — the re-arm: ret stays NULL
+             * (:2261) — no D88E8 walk this tick, so D917C's ptr1 ==
+             * NULL gate skips BOTH the draw and the node walk (the
+             * only ret == NULL tick) */
             w->substate = 0;
             w->timer = LN_Q12(5.0f);
             w->updateMode = 1;            /* field_44 = func_800D9C20 */
             w->sizeScale *= 2;            /* field_14 *= 2 */
+            retNull = 1;
         }
     } else {
         /* func_800D9C20 (:2192-2250) */
@@ -2265,22 +2281,32 @@ static void ln_world_one(LnWorld *w, int decay) {
         }
     }
 
-    if (decay) ln_world_decay(w);   /* func_800D9114 — loop 1 only */
     w->timer -= g_lnDt;             /* the update's own tail (D9C20:2248) */
 
-    if (w->active == 0) return;
-    if (w->drawMode == 0)      ln_world_draw_rot(w);
-    else if (w->drawMode == 1) ln_world_draw_flat(w);
-    else {
-        /* drawMode == -1 (the landed hold, field_48 = NULL): the engine's
-         * UPDATE still walks the node chain each tick (D9DF8's D88E8 at
-         * :2305-2310) — the sprite stays invisible but its texture cycle
-         * keeps moving; the port runs the same walk so the re-shown
-         * sprite's cycle position matches the engine's. */
-        LnWalk hold = { w->node, w->countdown, w->isB };
-        (void)ln_node_walk(&hold, g_lnDt);
-        w->node = hold.node; w->countdown = hold.countdown;
+    /* W167/F1: D917C:1898's gate carried verbatim — ptr1 != NULL (the
+     * re-arm's ret) && field_48 != NULL (drawMode); the engine never
+     * re-checks field_4, so the kill ticks (D9DF8 case 0's vy > 5,
+     * D9C20 case 2's timer kill) still draw + walk their last sprite */
+    if (!retNull) {
+        if (w->drawMode == 0)      ln_world_draw_rot(w);
+        else if (w->drawMode == 1) ln_world_draw_flat(w);
+        else {
+            /* drawMode == -1 (the landed hold, field_48 = NULL): the engine's
+             * UPDATE still walks the node chain each tick (D9DF8's D88E8 at
+             * :2305-2310) — the sprite stays invisible but its texture cycle
+             * keeps moving; the port runs the same walk so the re-shown
+             * sprite's cycle position matches the engine's. */
+            LnWalk hold = { w->node, w->countdown, w->isB };
+            (void)ln_node_walk(&hold, g_lnDt);
+            w->node = hold.node; w->countdown = hold.countdown;
+        }
     }
+    /* W167/order: D9114 runs AFTER the draw (D917C:1910 follows the
+     * :1898-1901 draw call) and unconditionally per loop-1 slot — the
+     * re-arm tick (ret == NULL, no draw) still decays. The old position
+     * (before the draw) painted every sprite one greyDecay step darker
+     * than the engine. */
+    if (decay) ln_world_decay(w);   /* func_800D9114 — loop 1 only */
 }
 
 /* func_800D917C (:1878-1943) — the 80-slot pool walk, VERBATIM shape:
@@ -2357,6 +2383,22 @@ void sh1_lightning_ground_static(int on) {
  * (:7196-7220). step = the driver's g_SysWork.sysStateSteps[0] (the row
  * index; the D_800ED8B0 rows 6-11 carry the overlay). */
 void sh1_lightning_epilogue(int on, int step) {
+    /* W167/F3: the arm-site pool re-init — func_800D947C (the E7380
+     * case-5 arm, map7_s03_3.c:7136; body :1982-2008: all 80 slots'
+     * field_4/field_6 = 0 + the (64, 0, -64) anchor — the port's const
+     * — + D_800F3D8C = 0, unmodeled): a re-arm must not resume fallers
+     * frozen by a gate-down. The engine's arm runs once per case-5
+     * entry (the step machine moves off 5 the same tick); the port's
+     * driver re-calls this every tick for the E7380 tail feed (W148),
+     * so the clear rides the 0 -> 1 transition of the gate.
+     * func_800D7E50 (:7135) re-inits the noise-grid family (FS_BUFFER_25
+     * -> func_800D7D08) — the documented open item, no port state. */
+    if (on && !g_lnEpilogueStatic) {
+        for (int i = 0; i < 80; i++) {     /* func_800D947C's pool clear */
+            g_lnWorld[i].active = 0;
+            g_lnWorld[i].pending = 0;
+        }
+    }
     g_lnEpilogueStatic = (on != 0) ? 1 : 0;   /* D_800F4820 */
     g_lnEpilogueStep = step;
 }

@@ -1227,6 +1227,16 @@ typedef struct {
      * vcol dim consumes it (draw.c:1250-1292: the chara dims to
      * (1 - timer) * the tint while timer != 0). */
     int32_t  timerC6;
+    /* W159: THE DESPAWN — chara->model.charaId == Chara_None. The engine's
+     * Game_NpcUpdate skips such a slot ENTIRELY (`if (curNpc->model.
+     * charaId == Chara_None || curNpc->model.charaId == Chara_Padlock)
+     * continue;`, npc_main.c:256-260) — no charaUpdateFunc (no animation
+     * advance) and no WorldGfx_CharaDraw (npc_main.c:362-364). Set by
+     * Chara_ModelCharaIdClear (spawn.c:139) and func_800E9490
+     * (map7_s03_3.c:8089); cleared again by Chara_Spawn's own
+     * `model.charaId = charaId` + `anim.flags |= AnimFlag_Visible`
+     * (spawn.c:117-121) / func_800E9444 (map7_s03_3.c:8078-8085). */
+    int      despawned;
 } AnmCharaInst;
 
 static AnmChara     g_anmCharas[ANM_MAX_CHARAS];
@@ -1714,6 +1724,18 @@ static const struct { const char *dms; const char *chara; } ANM_DMS_NAMES[] = {
     { "BAR",  "BloodyIncubator" },  /* map7_s03_3.c:5217 (NPC5) */
     { "LITL", "LittleIncubus" },    /* map7_s03_3.c:5221 (NPC0) */
     { "BOS",  "Incubus" },          /* map7_s03_3.c:5225 (NPC2) */
+    /* W167 (POOL1 audit): the Mumbler's own DMS track name — POOL1's
+     * driver loads Chara_Mumbler (map5_s02_2.c:536, model FILE_CHARA_
+     * CLD4_ILM per chara_file_infos.c:17) into NPC1 and reads its TRS
+     * from the "CLD4" entry every tick (map5_s02_2.c:836). Without this
+     * row the name resolved to NOTHING: sh1_chara_bind_dms never paired
+     * the Mumbler instance to the CLD4 entry (dmsIdx stayed -1), so he
+     * held his spawn pose for the whole bar-fight cutscene while the
+     * Kaufmann/hero tracks played. CLD4 is the ONLY unmapped NPC-track
+     * name in the 44-file DMS census (the rest are the LIGH/L_IN light
+     * pair, the world-object tracks ADOO/SFLA/BIN/BABY and KITCHEN1's
+     * never-queried ENEM). */
+    { "CLD4", "Mumbler" },        /* POOL1 (map5_s02_2.c:836, NPC1; load :536) */
     { NULL, NULL }
 };
 /* e_CharaId (chara.h:69-125) — the full roster (W110: the corpus is now
@@ -2516,6 +2538,7 @@ static void sh1_anm_vert_dump_rows(const AnmChara *c, int instIdx,
 }
 
 int32_t sh1_dms_actor_shift_x(const Sh1DmsPlayer *p);   /* sh1_dms.c */
+int32_t sh1_dms_actor_rot_y_add(const Sh1DmsPlayer *p); /* sh1_dms.c */
 static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
     if (g_anmInstCount == 0) return;
     /* V54: the engine's own dt law (game_main.c:287-292) — vCount =
@@ -2539,6 +2562,12 @@ static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
     for (int i = 0; i < g_anmInstCount; i++) {
         AnmCharaInst *inst = &g_anmInsts[i];
         AnmChara *c = inst->c;
+        /* W159: charaId == Chara_None — Game_NpcUpdate's own skip
+         * (npc_main.c:256-260 `continue;`): the despawned NPC runs NO
+         * charaUpdateFunc, so its ANM does not advance and its DMS
+         * transform is not re-read. The actor freezes where the clear
+         * left it and stops drawing (sh1_render.c's item gate). */
+        if (inst->despawned) continue;
         /* 1. the actor TRS: the DMS timeline per tick (the drivers'
          * Dms_CharacterTransformGet, map0_s00_2.c:229) */
         if (cut && inst->dmsIdx >= 0) {
@@ -2561,8 +2590,19 @@ static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
              * actor half of the shift the camera targets carry (:1048-
              * 1049). 0 in every other cutscene and while the timer is
              * negative. */
-            if (c->isPlayer)
+            if (c->isPlayer) {
                 inst->posQ12[0] += sh1_dms_actor_shift_x(cut);
+                /* W167 (HALLWAY audit): the hero-rotation offset on
+                 * the FRESH sample (PLAYER_CHARA().rotation.vy +=
+                 * Q12_ANGLE(16.88f) inside the feed,
+                 * map7_s02_2.c:2255; LOOKAR twin map6_s04_2.c:3404):
+                 * the sample was just overwritten above, so the
+                 * offset never accumulates; the Q3.12 angle wraps
+                 * mod 4096 exactly as the engine's q3_12 does. */
+                inst->rotQ312[1] =
+                    (inst->rotQ312[1] + sh1_dms_actor_rot_y_add(cut))
+                    & 0xFFF;
+            }
         } else if (inst->hasSpawn) {
             /* the charaSpawn fallback: position + the q0_8 heading
              * (npc_main.c:147-151); rotY Q8 -> Q12 = <<4 (Q8_TO_Q12) */
@@ -3357,18 +3397,53 @@ static int sh1_anm_player_map_assign(const uint8_t *src, size_t len,
     return serviced;
 }
 
+/* W161: the decomp's GameFs_PlayerMapAnimLoad law (player_control.c:
+ * 8290-8306, func_8007EB64). The map ANM is re-read into FS_BUFFER_4 when
+ * the map CHANGES (g_GameWork.mapAnimIdx != mapIdx) OR UNCONDITIONALLY
+ * for the three force-reload maps (HB_M6S04 / HB_M7S01 / HB_M7S02 — the
+ * PS1 quirk, the decomp's own `|| mapIdx == (FILE_ANIM_HB_M7S01_ANM -
+ * BASE_FILE_IDX)` terms). The SAME map (not a force-reload map) is NOT
+ * re-read — the retained buffer tail serves it. The port's file-path
+ * loader mirrors this: it tracks the last-loaded map ANM name (the
+ * decomp's mapAnimIdx) and re-loads (overlay via sh1_anm_player_map_assign,
+ * which keeps the retained tail) only when the name differs OR the name
+ * is a force-reload map. The pre-W161 form skipped EVERY re-load once a
+ * mapBuf existed, so a cutscene booted on a map whose ANM differed from
+ * the previously-loaded one kept the OLD map's keyframe bytes — the
+ * player's map-status anims (status >= 76) resolved against the wrong
+ * map (NURSE2's HB_M7S01 states 156/157/158 = statuses 112/114/116). */
+static char s_mapAnmFile[32];
+
+/* the decomp's force-reload quirk: these three maps are re-read even when
+ * mapAnimIdx already matches (player_control.c:8294-8296) */
+static int sh1_anm_map_anm_force_reload(const char *name) {
+    return !strcasecmp(name, "HB_M6S04.ANM") ||
+           !strcasecmp(name, "HB_M7S01.ANM") ||
+           !strcasecmp(name, "HB_M7S02.ANM");
+}
+
 int sh1_anm_player_map_load(const char *path, int baseKf) {
     /* B2-F4: service EVERY player chara (see sh1_anm_player_map_assign).
      * W113: arms the CURRENT map's anim-info table (the engine's own
-     * func_8007E8C0 copy law — the file's own name selects the overlay). */
+     * func_8007E8C0 copy law — the file's own name selects the overlay).
+     * W161: the GameFs_PlayerMapAnimLoad map-change re-load law (above). */
     int serviced = 0;
     long len = 0;
     uint8_t *buf = NULL;
+    const char *base = strrchr(path, '/');
+#ifdef _WIN32
+    { const char *bs = strrchr(path, '\\'); if (bs && (!base || bs > base)) base = bs; }
+#endif
+    const char *fname = base ? base + 1 : path;
+    /* the decomp's `mapAnimIdx != mapIdx` test: the SAME map (not a
+     * force-reload map) already loaded is NOT re-read */
+    int sameMap = s_mapAnmFile[0] && !strcasecmp(s_mapAnmFile, fname) &&
+                  !sh1_anm_map_anm_force_reload(fname);
     for (int i = 0; i < g_anmCharaCount; i++) {
         AnmChara *c = &g_anmCharas[i];
         if (!c->name[0] || !c->isPlayer || !c->hasAnm) continue;
         Sh1Anm *a = &c->anm;
-        if (a->mapBuf) { serviced = 1; continue; }
+        if (a->mapBuf && sameMap) { serviced = 1; continue; }
         if (!buf) {
             buf = (uint8_t *)read_whole_file(path, &len);
             if (!buf || (size_t)len < (size_t)a->keyframeDataSize) {
@@ -3380,12 +3455,10 @@ int sh1_anm_player_map_load(const char *path, int baseKf) {
         break;   /* one read services all (the shared assign) */
     }
     if (buf) {
-        const char *base = strrchr(path, '/');
-#ifdef _WIN32
-        { const char *bs = strrchr(path, '\\'); if (bs && (!base || bs > base)) base = bs; }
-#endif
-        sh1_anm_map_table_arm(base ? base + 1 : path);
+        sh1_anm_map_table_arm(fname);
         serviced = sh1_anm_player_map_assign(buf, (size_t)len, path, baseKf);
+        if (serviced)
+            snprintf(s_mapAnmFile, sizeof(s_mapAnmFile), "%s", fname);
     }
     free(buf);
     return serviced;
@@ -3888,6 +3961,48 @@ void sh1_anm_npc_set_status(const char *charaName, int packedStatus) {
            written, written == 1 ? "" : "s", seedNote);
 }
 
+/* W160-F6: ModelAnim_StatusIncrement(&NPC_CHARA(n).model.anim) — the
+ * engine's inline anim->status++ (include/bodyprog/chara/model.h:157-160).
+ * It writes ONLY the status: no time or keyframe seed (the fc48 seed of
+ * sh1_anm_npc_set_status is NOT applied). The next playback tick reads
+ * the new anim-info row, as Anim_InfoGet does (anim.c:192-200). An
+ * increment past the chara's own table would read the engine's map
+ * table (anim.c:198-199), which the PoC does not model: refused loudly. */
+void sh1_anm_npc_status_increment(const char *charaName) {
+    if (!charaName || !charaName[0]) return;
+    int row = -1;
+    AnmChara *c = sh1_anm_chara_find(charaName, &row);
+    if (!c) {
+        LOG_DBG("[anm-chara] ModelAnim_StatusIncrement %s: no staged instance\n",
+               charaName);
+        return;
+    }
+    const AnmInfo *infos;
+    int infoCount;
+    if (row >= 0) {
+        infos     = c->aliasRows[row].infos;
+        infoCount = c->aliasRows[row].infoCount;
+    } else {
+        infos     = c->npcAnimInfos;
+        infoCount = c->npcAnimCount;
+    }
+    int written = 0;
+    for (int k = 0; k < g_anmInstCount; k++) {
+        if (g_anmInsts[k].c != c || g_anmInsts[k].idRow != row) continue;
+        int next = (int)g_anmInsts[k].lower.anim.status + 1;
+        if (!infos || next >= infoCount) {
+            LOG_WARN("[anm-chara] %s: ModelAnim_StatusIncrement -> status %d "
+                    "past the chara's anim-info table (%d rows) — refused\n",
+                    charaName, next, infoCount);
+            continue;
+        }
+        g_anmInsts[k].lower.anim.status = (uint8_t)next;
+        written++;
+    }
+    LOG_DBG("[anm-chara] %s: ModelAnim_StatusIncrement (%d instance%s)\n",
+           charaName, written, written == 1 ? "" : "s");
+}
+
 /* ==================================================================== */
 /* W127/F8: the playback-End queries — Player_AnimPlaybackStateGet /    */
 /* Chara_AnimPlaybackStateGet's PoC twins. THE LAW (both getters,       */
@@ -3947,6 +4062,10 @@ int sh1_anm_player_playback_end(void) {
 /* FADE-TO-BLACK, map7_s03_3.c:7147-7150).                              */
 /* ==================================================================== */
 static int32_t g_anmC6Any;   /* any instance faded — the render fast gate */
+/* W159: any instance despawned (charaId == Chara_None) — the render fast
+ * gate, the g_anmC6Any pattern (a room with no cutscene clear pays one
+ * branch). */
+static int     g_anmDespawnAny;
 
 void sh1_anm_npc_timer_c6(const char *charaName, int32_t c6Q12) {
     if (!charaName || !charaName[0]) return;
@@ -4247,6 +4366,16 @@ int sh1_anm_chara_slot_spawn(const char *charaName) {
      * row, the zeroed anim state, the row's CURRENT ANM set — the CHARA_
      * FILE_INFOS[.animFileIdx] read the load chain walks) */
     int ok = sh1_anm_npc_rebind(host->name, charaName);
+    /* W159: the spawn UNDOES the despawn — Chara_Spawn writes
+     * `model.charaId = charaId` + `anim.flags |= AnimFlag_Visible`
+     * (spawn.c:117-121), func_800E9444 the same pair (map7_s03_3.c:
+     * 8082-8084); the slot is back in Game_NpcUpdate's loop. */
+    for (int k = 0; k < g_anmInstCount; k++) {
+        AnmCharaInst *inst = &g_anmInsts[k];
+        if (!inst->c || inst->c != host) continue;
+        if (row >= 0 && inst->idRow != row) continue;
+        inst->despawned = 0;
+    }
     if (ok)
         LOG_DBG("[anm-chara] slot spawn %s: the row-keyed rebind took the "
                "live %s instance (the god-birth staging, func_800E9444 "
@@ -4257,6 +4386,70 @@ int sh1_anm_chara_slot_spawn(const char *charaName) {
                "took the row (the host never staged) — the honest "
                "print-only\n", charaName, host->name);
     return ok;
+}
+
+/* W159: THE DESPAWN — Chara_ModelCharaIdClear / func_800E9490's own law.
+ * Both are the single write `chara->model.charaId = Chara_None;`
+ * (spawn.c:139 / map7_s03_3.c:8089), and Chara_None is what removes the
+ * character from the game: Game_NpcUpdate's per-NPC loop continues past
+ * such a slot (npc_main.c:256-260) so its charaUpdateFunc never runs (no
+ * animation advance) and WorldGfx_CharaDraw never draws it (npc_main.c:
+ * 362-364). Returns the number of live instances the write reached (0 =
+ * the chara never staged one — the engine's own no-op class, since
+ * clearing an empty slot only rewrites a zeroed SubCharacter). */
+int sh1_anm_chara_slot_despawn(const char *charaName) {
+    if (!charaName || !charaName[0]) return 0;
+    int row = -1;
+    AnmChara *c = sh1_anm_chara_find(charaName, &row);
+    if (!c) return 0;
+    int n = 0;
+    for (int k = 0; k < g_anmInstCount; k++) {
+        AnmCharaInst *inst = &g_anmInsts[k];
+        if (inst->c != c) continue;
+        if (row >= 0 && inst->idRow != row) continue;
+        inst->despawned = 1;
+        n++;
+    }
+    if (n > 0) {
+        g_anmDespawnAny = 1;
+        printf("[anm-chara] %s: despawned (model.charaId = Chara_None — "
+               "%d instance(s) out of Game_NpcUpdate's loop, npc_main.c:"
+               "256-260; no anim advance, no WorldGfx_CharaDraw)\n",
+               charaName, n);
+    }
+    return n;
+}
+
+/* W159: is this chara's live instance despawned (charaId == Chara_None)?
+ * The DMS-entry-keyed form of the same question, for the draw path's
+ * sh1_cutscene_npc_cleared item gate. 0 = not staged / not despawned. */
+int sh1_anm_chara_is_despawned(const char *charaName) {
+    if (!g_anmDespawnAny || !charaName || !charaName[0]) return 0;
+    int row = -1;
+    AnmChara *c = sh1_anm_chara_find(charaName, &row);
+    if (!c) return 0;
+    for (int k = 0; k < g_anmInstCount; k++) {
+        const AnmCharaInst *inst = &g_anmInsts[k];
+        if (inst->c != c) continue;
+        if (row >= 0 && inst->idRow != row) continue;
+        if (inst->despawned) return 1;
+    }
+    return 0;
+}
+
+/* W159: does this Scene item belong to a despawned instance? The item's
+ * vbase/vcount span IS the instance's render slice (the timer_C6 lookup's
+ * own addressing, sh1_anm_item_timer_c6). 0 = draw it. */
+int sh1_anm_item_despawned(int vbase) {
+    if (!g_anmDespawnAny) return 0;
+    for (int k = 0; k < g_anmInstCount; k++) {
+        const AnmCharaInst *inst = &g_anmInsts[k];
+        if (!inst->despawned || !inst->c) continue;
+        int base = inst->sceneVertBase;
+        int span = inst->c->vertCount;
+        if (vbase >= base && vbase < base + span) return 1;
+    }
+    return 0;
 }
 
 /* the charaSpawns fallback: one instance per matching spawn (COC-bearing

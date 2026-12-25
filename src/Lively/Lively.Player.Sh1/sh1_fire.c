@@ -89,7 +89,11 @@
 #define FIRE_COUNT_MAX      500   /* MAP_PARTICLE_COUNT_MAX (map1_s05.h:9)  */
 #define FIRE_TS30           136   /* TIMESTEP_30_FPS = g_DeltaTime Q12(1/30) */
 #define FIRE_TS30_STALL     273   /* the V_BLANKS_MAX stall dt (snow parity) */
-#define FIRE_GEOM_SCREEN    224   /* SCREEN_GEOM_DIST = SCREEN_HEIGHT (data.h:47) */
+#define FIRE_GEOM_SCREEN    224   /* field_2C = SCREEN_GEOM_DIST (screen/data.h:49 — NTSC
+                                 * g_GameWork.gsScreenHeight; :47 is the PAL
+                                 * SCREEN_HEIGHT=240 branch; the 224 value =
+                                 * FRAMEBUFFER_HEIGHT_PROGRESSIVE, :17, via
+                                 * draw.c:35)                              */
 #define FIRE_OT_SIZE        2048  /* ORDERING_TABLE_SIZE                      */
 #define FIRE_SEED_DEFAULT   1u    /* fixed RNG seed (see header)              */
 
