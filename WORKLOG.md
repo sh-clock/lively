@@ -338,3 +338,66 @@ carry — this aggregate was committed from an isolated worktree
 (twin/w166-aggregate) so their uncommitted work is untouched; when
 the W16X-A embed lands, its base needs a re-graft onto these
 PoC-final states.
+
+## SESSION W164 RECORD (2026-12-25) — THE W164 AGGREGATE TWIN CARRY (PoC main 7dad0192 — the W164/W167 wave)
+
+The T3-B aggregate, in ONE wave: 11 shared engine TUs/headers carried
+byte-identical from PoC main `7dad0192` (the W164/W167 merge wave since
+`1f4a22f8`). Every twin pre-carry state was verified to BE a pure
+PoC-main vintage first (md5-matched against the PoC blob history per
+file — all pre-carry states below are the PoC-main `1f4a22f8` blobs,
+the twin's own W166-aggregate carry) — the diff vs PoC main IS the
+carry list.
+
+PoC-main waves folded in: the W159 family (#781/#782 — the driver
+roster union + the charaId=Chara_None despawn law across
+`sh1_anm.{c,h}`/`sh1_dms.c`), the W156 cutscene-row family
+(#784/#785/#786/#787 — dmsLoads cast, fades dedupe, jump-graph steps,
+fn-local alias clears), #789/#799/#804/#805 the AMUSE1 laws (the
+bed-row PLAY predicate, the NUMERIC AnimFlag_Visible census,
+Sd_SfxStop-once, the statusInc row), #800 the DAHLIA 52-row anim-info
+fix, #806 the POOL1 CLD4 Mumbler bind, #808 the HALLWAY hero-rotY
+consumer (`sh1_dms_actor_rot_y_add`), #809 the NURSE2 chain-residue
+law, #812 the W161 map-ANM re-load, #797 the W16X-A SH1X-AMBIENT
+marker (`sh1_main.c`/`sh1_audio.c` — the g_audioFormat status tail),
+the W167 family (#810 the WorldMap Q8 floor, #814-#818 the epilogue
+lightning/bolt/world-pool laws + the FIRE_GEOM_SCREEN 224 cite), and
+the table regens (`sh1_dms_dr_tab.h`).
+
+md5 == PoC main `7dad0192` (pre-carry twin → PoC main):
+`sh1_anm.c` `af5d8a2c…`→`92bb8c15…`, `sh1_audio.c`
+`6be462b4…`→`de4baf68…`, `sh1_dms.c` `2cb10a66…`→`56d68a68…`,
+`sh1_dms_dr_tab.h` `c687040e…`→`e38d4c82…`, `sh1_main.c`
+`11ace0f6…`→`c0b07e65…`; beyond the #72-precedent mapping, the wave's
+interlocking laws required 6 more pure-vintage shared files:
+`sh1_anm.h` `e85917a5…`→`98591d28…` (the W159 despawn decls the
+carried `sh1_anm.c`/`sh1_dms.c` call — the unity build FAILS without
+it), `sh1_anm_npc_infos.h` `0aa7276b…`→`f67af74f…` (#800),
+`sh1_player_state_map.h` `f19ca6e6…`→`03c5c348…` (W167 #810),
+`sh1_fire.c` `86274e76…`→`4c88104f…` (#818), `sh1_lightning.c`
+`37612936…`→`6159f994…` (W167 #814-#817), `sh1_water.c`
+`f7be983a…`→`6c9073fe…` (#810/#782). Already at parity (16 of the
+mapped 21 — skipped): `sh1_audio_sfx.h` `sh1_bgm.c` `sh1_camdat.c`
+`sh1_glyph.c` `sh1_hud.c` `sh1_log.h` `sh1_mapmsg.c`
+`sh1_playback_selfview.c` `sh1_preview.c` `sh1_raster.c`
+`sh1_render.c` `sh1_scene.c` `sh1_sh1x_ot.c` `sh1_tim_viewer.c`
+`sh1_vcam.c` `sh1_worldobj.c`.
+
+DIVERGED — NOT carried (reported, never force-carried):
+- `sh1_inflate.c`: unchanged from the W166 report — the twin rides the
+  PoC `audit/w154-inflate-repeat-overrun` BRANCH state (the
+  repeat-overrun REJECTION law), still absent from PoC main (md5
+  53203f52 vs the twin's 7831939c). Left as-is.
+- `fog_poc.c`: the twin's own LIVELY_PLAYER printf-silencer graft —
+  the underlying vintage is ALREADY PoC-main-current (PoC main's
+  fog_poc.c is unchanged since 1f4a22f8, md5 e715e3ff) — nothing to
+  carry; the graft rides the current base, no re-graft needed.
+- `sh1_main.c` divergence-check: none found — the twin's pre-carry
+  state (11ace0f6) IS the pure PoC 1f4a22f8 vintage, so the carry is
+  verbatim (no hunk-level graft).
+
+Checks: the unity-TU syntax compile on the twin's own `fog_poc.c`
+(the LIVELY_PLAYER graft included) `cc -fsyntax-only -std=c99 -I
+src/Lively/Lively.Player.Sh1` rc=0, zero diagnostics — re-run under
+`-Wall -Wextra -Wno-unused-parameter`: rc=0, zero diagnostics. All
+11 carried files md5-identical to PoC main 7dad0192.

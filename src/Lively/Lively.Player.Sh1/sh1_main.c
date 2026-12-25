@@ -2012,7 +2012,7 @@ static int run_window_win32(LiveApp *A, int winW, int winH) {
      * winmm waveOut (needs nothing shipped). Absent both = a silent
      * no-op, never an error — the run_window_sdl contract.          */
     if (sh1_audio_device_open(44100)) {
-        char ast[128];
+        char ast[192];
         sh1_audio_status(ast, (int)sizeof(ast));
         LOG_INFO("realtime: ambient bed audio ON (X mutes) — %s\n", ast);
     }
@@ -2179,7 +2179,7 @@ static int run_window_sdl(LiveApp *A, int winW, int winH) {
     /* W95: the dynamic SDL2 audio device (the same dlopen contract as
      * the window itself: absent SDL2 audio = a silent no-op). */
     if (sh1_audio_device_open(44100)) {
-        char ast[128];
+        char ast[192];
         sh1_audio_status(ast, (int)sizeof(ast));
         LOG_INFO("realtime: ambient bed audio ON (X mutes) — %s\n", ast);
     }
@@ -2650,7 +2650,7 @@ static int run_window_x11(LiveApp *A) {
      * The same silent-no-op contract as the win32/SDL loops: try the
      * device, print the status, re-print on failure. */
     if (sh1_audio_device_open(44100)) {
-        char ast[128];
+        char ast[192];
         sh1_audio_status(ast, (int)sizeof(ast));
         LOG_INFO("realtime: ambient bed audio ON (X mutes) — %s\n", ast);
     }
@@ -6983,7 +6983,7 @@ int main(int argc, char **argv) {
         sh1_audio_bed_start(bclass & 2 ? 1 : 0);
         sh1_bgm_start();    /* W99-G: the KDT BGM arms with the bed     */
         if (audioMute) sh1_audio_mute(1);
-        char astat[128];
+        char astat[192];
         sh1_audio_status(astat, (int)sizeof(astat));
         LOG_INFO("[audio] %s\n", astat);
         /* W105: --audio-test arms the bisection beep — it rides the SAME
@@ -7010,7 +7010,7 @@ int main(int argc, char **argv) {
      * mixer the SDL device path uses; identical bytes on every platform
      * — the md5 gate material). --audio-status prints and exits. */
     if (audioStatus) {
-        char astat[128];
+        char astat[192];
         sh1_audio_status(astat, (int)sizeof(astat));
         LOG_INFO("%s\n", astat);
         return 0;

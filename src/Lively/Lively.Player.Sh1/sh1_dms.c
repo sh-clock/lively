@@ -811,6 +811,7 @@ typedef struct {
 /* sh1_anm.c NPC twins (unity include order: sh1_dms.c precedes sh1_anm.c - hoisted
  * above the first use at the sem-slot walk; W127 seam fix) */
 extern void sh1_anm_npc_set_status(const char *charaName, int packedStatus);
+extern void sh1_anm_npc_status_increment(const char *charaName);
 extern const char *sh1_anm_dms_chara_name(const char *dmsName);
 extern void sh1_anm_player_set_status(int packedStatus);
 /* W148: the timer_C6 fade hand-off (sh1_anm.c — the per-instance
@@ -832,9 +833,11 @@ extern int sh1_audio_sfx_play_at_world(int sfxId, int volQ8,
                                        int flags);
 
 typedef struct { int step; int fnGroup; char target[12]; int state; } Sh1DmsSemState;
-typedef struct { int step; int fnGroup; char chara[24]; int kind; } Sh1DmsSemSpawn;
+typedef struct { int step; int fnGroup; char chara[24]; int kind;
+                int rosterShared; } Sh1DmsSemSpawn;
 typedef struct { int step; int fnGroup; double seconds; } Sh1DmsSemWait;
-typedef struct { int step; int fnGroup; int sfxId; int form; } Sh1DmsSemSfx;  /* W157: form 0 SD_Call / 1 Sd_SfxStop / 2 WithFlagsPlay(NULL,Mono|NoDistAtten) */
+typedef struct { int step; int fnGroup; int sfxId; int form;
+                  int tgQ12; int tgOp; int pend; } Sh1DmsSemSfx;  /* W157: form 0 SD_Call / 1 Sd_SfxStop / 2 WithFlagsPlay(NULL,Mono|NoDistAtten); W159-F2: tgQ12/tgOp = the timer guard (0 none, 1 >=, 2 <, 3 >, 4 <=), pend = the deferred fire */
 typedef struct {
     int step; int fnGroup; int32_t fromQ12, rateQ12, capQ12; int clamp, autoAdv;
     int handMin;   /* W156: the hand-written MIN advance (below) */
@@ -882,8 +885,19 @@ typedef struct { int fnGroup; int lo; int hi; int fired; } Sh1DmsSemRumble;
  * 16 jumps to 19 (map7_s01_2.c:512) so cases 17/18 NEVER run in the
  * engine — the linear walk ran case 18's SD_Call(19) and cut Lisa's
  * 4662 line 2.195 s early. target < 0 (NO_VALUE) = the END (the next
- * tick walks the switch's DEFAULT clause). */
-typedef struct { int step; int target; int fnGroup; int guard; } Sh1DmsSemJump;
+ * tick walks the switch's DEFAULT clause). W156-D: guard 5 = the
+ * COUNTER-gated form (a bespoke static accrues g_DeltaTime inside the
+ * case body and the branch fires at the guard's Q12 threshold —
+ * HSPTL2 case 8, map3_s06_2.c:224-231 `D_800D2734 += g_DeltaTime;
+ * if (D_800D2734 > Q12(2.0f) && steps[0] == 8) StateStepSet(0, 9)`;
+ * UFO5 case 10, map6_s02_2.c:514-521 with the post-switch accrual
+ * block :196-200); holdQ12 carries the threshold and the fire lives
+ * in the walk's counter stage (NOT the entry loop — the threshold
+ * needs the step's own hold). guard 6 = the counter form's flag-TRUE
+ * branch (Savegame_EventFlagGet without an else side) — the headless
+ * flags-FALSE default never fires it, the loud-reject class. */
+typedef struct { int step; int target; int fnGroup; int guard;
+                 int holdQ12; } Sh1DmsSemJump;
 /* W127: THE AUDIO-STREAMING GATE — Sd_AudioStreamingCheck() (the
  * CD-XA drive state). cls 0 = `none` (the step advances when NO
  * dialogue line streams — NURSE2 case 14's hold-while-playing,
@@ -904,7 +918,7 @@ typedef struct { int step; int fnGroup; int npc; char name[8]; } Sh1DmsSemDmsRea
 /* W127/F5: THE SLOT FREE — Chara_ModelCharaIdClear(&NPC_CHARA(n))
  * (spawn.c:128-140): the slot n is freed for the next spawn
  * (AMUSE2 case 29 frees slot 1 before Dahlia's case-45 spawn). */
-typedef struct { int step; int fnGroup; int npc; } Sh1DmsSemClear;
+typedef struct { int step; int fnGroup; int npc; int op; } Sh1DmsSemClear;  /* W160-F6: op 1 = ModelAnim_StatusIncrement (anim.status++), 0 = Chara_ModelCharaIdClear */
 /* W127/F8: THE AWAIT-ANIM GATE — Event_CharaAnimPlayToEnd(&chara,
  * animState) / Event_CharaAnimCmdExecute(CharaAnimCmd_AwaitAnimEnd,
  * &chara, ...) (events_util.c:715-731 / :110-133): the step advances
@@ -1118,6 +1132,13 @@ typedef struct Sh1DmsPlayer {
     int             semMsgIdx;
     int             semAudioIdx;
     double          semWaitAcc, semFadeAcc, semCrossAcc, semHoldAcc;
+    /* W156-D: the counter-jump stage's own accumulator — the bespoke
+     * static the guard tests accrues g_DeltaTime inside the case body;
+     * the (step, fn) pair re-arms it (a self-resetting law: the engine's
+     * counter keeps its value across the corpus's linear walks, and no
+     * corpus driver re-enters its counter step) */
+    double          semCountAcc;
+    int             semCountStep, semCountFn;
     /* W134-W2a: THE CHAIN + THE COMPILED SEMANTICS SOURCE — the A7
      * fields the W127-era GLB embeds do not carry (chain, spawns2,
      * dmsLoads, machineSets, dmsIndexWrites, the fnGroups'
@@ -1172,6 +1193,15 @@ typedef struct Sh1DmsPlayer {
     int      semCamArmed, semCamWarp;
     unsigned char semFeedFn[SH1_DMS_SEM_FNS];
     int32_t  semCamShiftXQ12;
+    /* W167 (HALLWAY audit): the hero-rotation offset -- the
+     * PLAYER_CHARA().rotation.vy += Q12_ANGLE(deg) twin of the
+     * camShift family (map7_s02_2.c:2255 +192 HALLWAY;
+     * map6_s04_2.c:3404 +256 LOOKAR): a CONSTANT Q3.12 angular
+     * offset on the HERO actor's DMS-rotation sample, applied
+     * inside the feed under the same gates as the camShift actor
+     * twin (the sample is overwritten every feed tick, so the
+     * += never accumulates). 0 = no write (42 drivers). */
+    int32_t  semHeroRotYQ12;
     /* W136-T4: the embed's OWN A7 row families (cams/boneCams/dmsLoads/
      * machines/dmsIndex/spawns2 — the malloc'd kinds; jumps/agates/
      * skipGates ride the existing fixed arrays). NULL/0 = the embed
@@ -1240,6 +1270,7 @@ static void sh1_dms_player_init(Sh1DmsPlayer *p, double rate) {
     p->semWaitAcc = p->semFadeAcc = p->semCrossAcc = p->semHoldAcc = 0.0;
     p->semPlState = p->semPlStatus = p->semPlNew = 0;   /* W137: Harry's state (PlayerState_None) */
     p->semPlReset = p->semPlNext = 0;
+    p->semCountAcc = 0.0; p->semCountStep = -1; p->semCountFn = -1;
     p->semJumpsN = 0;
     p->semAGatesN = 0;
     p->semFallsN = 0;
@@ -1272,6 +1303,7 @@ static void sh1_dms_player_init(Sh1DmsPlayer *p, double rate) {
     p->semCamWarp = 0;
     memset(p->semFeedFn, 0, sizeof(p->semFeedFn));
     p->semCamShiftXQ12 = 0;
+    p->semHeroRotYQ12 = 0;
     sh1_mapmsg_clear();
     p->rateQ12 = (int32_t)(rate * (double)(1 << DMS_Q12_SHIFT));
     if (p->rateQ12 < 1) p->rateQ12 = 1;    /* 0 would freeze the cutscene */
@@ -1601,10 +1633,45 @@ static int sem_guard_comp_fires_in_default(const char *comp) {
 /* the guard class from the branch law: 0 none; 1 = some component
  * requires a savegame flag TRUE (the loud reject); 2 = every component
  * fires under all-flags-FALSE; 3 = the Sd_AudioStreamingCheck hold; 4 =
- * another guarded form. Mirrors tools/gen_cutscene_drivers.py's
- * guard_class — the two implementations must agree. */
+ * another guarded form; W156-D: 5/6 = the counter form (a bespoke
+ * D_8.. static vs a Q12 threshold — 6 = the savegame flag-TRUE branch,
+ * 5 = the else side or no flag clause). Mirrors
+ * tools/gen_cutscene_drivers.py's guard_class — the two implementations
+ * must agree. */
+static int sem_guard_is_counter(const char *g) {
+    /* W156-D: the counter form — a bespoke D_8.. static tested against a
+     * Q12 threshold (the generator's guardcls regex
+     * r"\bD_\w+\s*>\s*Q12\(" — the same corpus: D_800D2734 > Q12(2.0f),
+     * D_800D3C8C > Q12(8.0f)). g_Cutscene_Timer comparisons (the W123
+     * timer-cond class) never match — the lvalue must be a D_-static. */
+    if (!g) return 0;
+    for (const char *p = strstr(g, "D_"); p; p = strstr(p + 1, "D_")) {
+        if (p != g && (isalnum((unsigned char)p[-1]) || p[-1] == '_'))
+            continue;                 /* the \\b: D_ must start its word */
+        const char *q = p + 2;
+        while (*q && (isalnum((unsigned char)*q) || *q == '_')) q++;
+        if (q == p + 2) continue;     /* \\w+ needs at least one char */
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q == '>') {
+            q++;
+            while (*q == ' ' || *q == '\t') q++;
+            if (!strncmp(q, "Q12(", 4)) return 1;
+        }
+    }
+    return 0;
+}
+
 static int sem_guard_class(const char *g) {
     if (!g || !g[0]) return 0;
+    if (sem_guard_is_counter(g)) {
+        /* W156-D: class 6 = the savegame flag-TRUE branch (the headless
+         * flags-FALSE default rejects); class 5 = the else side or no
+         * flag clause (fires at the threshold in the walk's counter
+         * stage — never in the entry loop). */
+        if (strstr(g, "Savegame_EventFlagGet") && !strstr(g, "else (of"))
+            return 6;
+        return 5;
+    }
     if (strstr(g, "Savegame_EventFlagGet")) {
         /* split the chain at depth-0 " && " (round-paren depth only —
          * len(" && ") is 4: space, &, &, space) and evaluate every
@@ -1639,6 +1706,16 @@ static int sem_guard_class(const char *g) {
     }
     if (strstr(g, "Sd_AudioStreamingCheck")) return 3;
     return 4;
+}
+
+static int sem_guard_hold(const char *g) {
+    /* W156-D: the counter threshold as raw Q12 (0 = not a counter row) —
+     * the first `> Q12(x)` in the guard text; the generator's
+     * counterhold() twin (round(float(x) * 4096)). */
+    if (!g) return 0;
+    const char *c = strstr(g, "> Q12(");
+    if (!c) return 0;
+    return (int)(atof(c + 6) * 4096.0 + 0.5);
 }
 
 /* the loader: the room GLB's cutscenes.<NAME>.driver -> the player's GLB
@@ -1761,6 +1838,7 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                 p->semSpawn2s = NULL;   p->semSpawn2sN = 0;
                 memset(p->semFeedFn, 0, sizeof(p->semFeedFn));
                 p->semCamShiftXQ12 = 0;
+                p->semHeroRotYQ12 = 0;
                 memset(p->semMaxStep, 0, sizeof(p->semMaxStep));
                 p->semFnGroups = 0;
                 p->semFnIdx = 0;
@@ -1905,6 +1983,17 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                     s->fnGroup = fg;
                     snprintf(s->chara, sizeof(s->chara), "%s", ch);
                     s->kind = kdv;
+                    /* W164-A (the #781 union row): the roster-union
+                     * rows (rosterSharedFrom) belong to the OTHER
+                     * DMS's window — the OWNING walk never reaches
+                     * their step. They ride for the slot-SEEDING
+                     * consumer only (the driverSpawned check); the
+                     * walk's anyRow source and the spawn-firing stage
+                     * must skip them (else the walk parks at a step
+                     * with no advancing row — the AMUSE2 45-stall the
+                     * clock gate's A3 caught). */
+                    s->rosterShared =
+                        jget(sv, "rosterSharedFrom") != NULL;
                 }
                 const JValue *waJ = jarr(drv, "waits");
                 for (int i = 0; i < jcount(waJ); i++) {
@@ -1941,18 +2030,26 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                     const char *formS = jstr(fv, "form", "");
                     int form = !strcmp(formS, "stop") ? 1
                                : !strcmp(formS, "withFlagsMonoNoDist") ? 2 : 0;
+                    /* W159-F2: the timer guard (absent = unguarded) */
+                    int tgQ12 = jint(fv, "timerGuardQ12", 0);
+                    int tgOp  = jint(fv, "timerGuardOp", 0);
                     int dup = 0;
                     for (int e = 0; e < p->semSfxN && !dup; e++)
                         if (p->semSfx[e].fnGroup == fg &&
                             p->semSfx[e].step == step &&
                             p->semSfx[e].sfxId == id &&
-                            p->semSfx[e].form == form) dup = 1;
+                            p->semSfx[e].form == form &&
+                            p->semSfx[e].tgOp == tgOp &&
+                            p->semSfx[e].tgQ12 == tgQ12) dup = 1;
                     if (dup) continue;
                     Sh1DmsSemSfx *s = &p->semSfx[p->semSfxN++];
                     s->step = step;
                     s->fnGroup = fg;
                     s->sfxId = id;
                     s->form = form;
+                    s->tgQ12 = tgQ12;
+                    s->tgOp = tgOp;
+                    s->pend = 0;
                 }
                 const JValue *tmJ = jarr(drv, "timerSteps");
                 for (int i = 0; i < jcount(tmJ); i++) {
@@ -2141,9 +2238,17 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                     const char *cond = jstr(jv, "cond", "");
                     /* W155: the guarded (savegame) stepSet rows ride too —
                      * the guard class is derived from the verbatim guard
-                     * text (the same guardcls law as the compiled rows) */
+                     * text (the same guardcls law as the compiled rows).
+                     * W156-D: the counter rows ride as well — a bespoke
+                     * static tested against a Q12 threshold
+                     * (`D_800D2734 > Q12(2.0f)`, map3_s06_2.c:226;
+                     * `D_800D3C8C > Q12(8.0f)`, map6_s02_2.c:514) — the
+                     * class derives from the branch side (the flag-TRUE
+                     * branch = 6, the else side or no flag clause = 5)
+                     * and the threshold parses out of the same text. */
                     if (!cond || (strcmp(cond, "unconditional") != 0 &&
-                                  strcmp(cond, "savegame") != 0))
+                                  strcmp(cond, "savegame") != 0 &&
+                                  strcmp(cond, "counter") != 0))
                         continue;
                     int step = jint(jv, "step", 0);
                     int target = jint(jv, "target", 0);
@@ -2152,8 +2257,12 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                     /* W155-A (the T2-A repair): the guard class rides the
                      * BRANCH law (sem_guard_class above) — the same rule
                      * tools/gen_cutscene_drivers.py's guard_class applies
-                     * to the compiled rows; the two must agree. */
+                     * to the compiled rows; the two must agree. W156-D:
+                     * the counter threshold rides its own helper
+                     * (sem_guard_hold) — class 5/6 rows fire in the
+                     * walk's counter stage, not the entry loop. */
                     int gc = sem_guard_class(g);
+                    int hold = sem_guard_hold(g);
                     if (step < 0) continue;   /* the pre-switch pad sites */
                     int dup = 0;
                     for (int e = 0; e < p->semJumpsN && !dup; e++)
@@ -2165,6 +2274,7 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                         p->semJumps[p->semJumpsN].target = target;
                         p->semJumps[p->semJumpsN].fnGroup = fg;
                         p->semJumps[p->semJumpsN].guard = gc;
+                        p->semJumps[p->semJumpsN].holdQ12 = hold;
                         p->semJumpsN++;
                     }
                 }
@@ -2214,6 +2324,7 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                     r->step = jint(rv, "step", 0);
                     r->fnGroup = jint(rv, "fnGroup", 0);
                     r->npc = jint(rv, "npc", 0);
+                    r->op = !strcmp(jstr(rv, "op", ""), "statusInc") ? 1 : 0;
                 }
                 /* W127/F8: THE AWAIT-ANIM GATES */
                 const JValue *awJ = jarr(drv, "awaitAnims");
@@ -2390,6 +2501,17 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                         if ((int)jint(sv, "axis", 0) != 0) continue;
                         p->semCamShiftXQ12 =
                             (int32_t)jint(sv, "deltaQ12", 0);
+                    }
+                    /* W167 (HALLWAY audit): heroRotYs -- the ONE
+                     * pending offset row when present (the compiled
+                     * twin latches the same value; the embed wins
+                     * when carried, exactly the camShifts law) */
+                    const JValue *hrJ = jarr(drv, "heroRotYs");
+                    for (int i = 0; i < jcount(hrJ); i++) {
+                        const JValue *hv = jat(hrJ, i);
+                        if (!hv || hv->type != JV_OBJ) continue;
+                        p->semHeroRotYQ12 =
+                            (int32_t)jint(hv, "deltaQ12", 0);
                     }
                 }
                 {
@@ -3040,6 +3162,7 @@ static void sh1_dms_sem_reset(Sh1DmsPlayer *p) {
     p->semCamWarp = 0;
     memset(p->semFeedFn, 0, sizeof(p->semFeedFn));
     p->semCamShiftXQ12 = 0;
+    p->semHeroRotYQ12 = 0;
     /* W136-T4: the embed's malloc'd A7 rows — the compiled loader's
      * reset frees them so the compiled route serves under the chain (a
      * fresh copy would be a second owner of the same rows) */
@@ -3076,6 +3199,11 @@ static void sh1_dms_sem_load_cams(Sh1DmsPlayer *p, const Sh1SemCDriver *d) {
         const Sh1SemCCamShift *s = &d->camShifts[i];
         if (s->axis != 0) continue;   /* the vx family (the only form) */
         p->semCamShiftXQ12 = s->deltaQ12;
+    }
+    /* W167 (HALLWAY audit): the compiled hero-rotation offset (the
+     * one pending row; 0 rows for 42 drivers) */
+    for (int i = 0; i < d->nHeroRotYs; i++) {
+        p->semHeroRotYQ12 = d->heroRotYs[i].deltaQ12;
     }
 }
 
@@ -3130,6 +3258,7 @@ static void sh1_dms_sem_load_compiled(Sh1DmsPlayer *p,
         s->step = d->spawns[i].step; s->fnGroup = d->spawns[i].fnGroup;
         s->kind = d->spawns[i].kind;
         snprintf(s->chara, sizeof(s->chara), "%s", d->spawns[i].chara);
+        s->rosterShared = d->spawns[i].rosterShared;  /* W164-A */
     }
     for (int i = 0; i < d->nWaits && p->semWaitsN < SH1_DMS_SEM_WAITS; i++) {
         Sh1DmsSemWait *w = &p->semWaits[p->semWaitsN++];
@@ -3140,6 +3269,8 @@ static void sh1_dms_sem_load_compiled(Sh1DmsPlayer *p,
         Sh1DmsSemSfx *s = &p->semSfx[p->semSfxN++];
         s->step = d->sfx[i].step; s->fnGroup = d->sfx[i].fnGroup;
         s->sfxId = d->sfx[i].sfxId; s->form = d->sfx[i].form;
+        s->tgQ12 = d->sfx[i].timerGuardQ12; s->tgOp = d->sfx[i].timerGuardOp;
+        s->pend = 0;
     }
     for (int i = 0; i < d->nTimers && p->semTimersN < SH1_DMS_SEM_TIMERS;
          i++) {
@@ -3194,6 +3325,7 @@ static void sh1_dms_sem_load_compiled(Sh1DmsPlayer *p,
         j->step = d->jumps[i].step; j->fnGroup = d->jumps[i].fnGroup;
         j->target = d->jumps[i].target;
         j->guard = d->jumps[i].guard;   /* W155: the compiled guard class */
+        j->holdQ12 = d->jumps[i].holdQ12;   /* W156-D: the counter threshold */
     }
     /* W135-A1: THE SKIP GATES — the compiled pre-switch Pad blocks
      * (k_semCSkipGates <- tools/driver_semantics.json's skipGates[];
@@ -3232,6 +3364,7 @@ static void sh1_dms_sem_load_compiled(Sh1DmsPlayer *p,
         Sh1DmsSemClear *c = &p->semClears[p->semClearsN++];
         c->step = d->clears[i].step; c->fnGroup = d->clears[i].fnGroup;
         c->npc = d->clears[i].npc;
+        c->op = d->clears[i].op;
     }
     for (int i = 0; i < d->nAwaits && p->semAwaitsN < SH1_DMS_SEM_WAITS;
          i++) {
@@ -3473,6 +3606,13 @@ static int sem_guard_pass(int guard) {
     case 1: return 0;              /* TRUE branch — the flags-default reject */
     case 2: return 1;              /* the FALSE else-branch — fires */
     case 3: return !sh1_audio_dialogue_xa_active();   /* no stream = pass */
+    case 5: return 1;              /* W156-D: the counter form's
+                                    * flags-FALSE default branch — the
+                                    * threshold lives in the walk's
+                                    * counter stage, not here */
+    case 6: return 0;              /* W156-D: the counter form's flag-TRUE
+                                    * branch — the headless flags-FALSE
+                                    * default never fires it */
     default: return 0;             /* another guard — the loud reject */
     }
 }
@@ -3546,6 +3686,11 @@ static void sem_spawn2_fire(Sh1DmsPlayer *p, int step, int kind, int slot,
         if (sh1_dms_step_trace()) printf("[cutscene] step %d: func_800E9490(&NPC_CHARA(%d)) — "
                "the slot despawn (model.charaId = Chara_None)\n",
                step, slot);
+        /* W159: func_800E9490 is `chara->model.charaId = Chara_None;`
+         * and nothing else (map7_s03_3.c:8087-8090) — the SAME despawn
+         * law as Chara_ModelCharaIdClear (spawn.c:139). The port freed
+         * the name only, so the instance kept drawing. */
+        if (p->semSlots[slot][0]) sh1_anm_chara_slot_despawn(p->semSlots[slot]);
         p->semSlots[slot][0] = 0;
         break;
     case 3:   /* the anmRestore — func_800E94F4 */
@@ -4357,6 +4502,18 @@ static const char *sem_slot_chara(const Sh1DmsPlayer *p, int slot) {
     return p->semSlots[slot][0] ? p->semSlots[slot] : NULL;
 }
 
+/* W160-F6: the ModelAnim_StatusIncrement(&NPC_CHARA(n).model.anim) row
+ * (map6_s04_2.c:2554, AMUSE1 case 12): the slot's chara gets the engine's
+ * anim->status++ (model.h:157-160) — status only, no time seed. */
+static void sem_status_inc(const Sh1DmsPlayer *p, int step, int npc) {
+    if (npc < 0 || npc >= SH1_DMS_SEM_SLOTS) return;
+    const char *chara = sem_slot_chara(p, npc);
+    if (sh1_dms_step_trace())
+        printf("[cutscene] step %d: ModelAnim_StatusIncrement(&NPC_CHARA(%d).model.anim) — %s\n", step, npc,
+               chara ? chara : "no chara in the slot");
+    if (chara) sh1_anm_npc_status_increment(chara);
+}
+
 /* W137: HARRY'S STATES. A SetState on the player changes PLAYER_EXTRA().state
  * at its step (Player_AnimStateSet, player.c:597-629); the overlay's
  * sharedFunc_800CDAA8_0_s02 runs that state's case on the same tick and
@@ -4856,6 +5013,8 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
     for (int i = 0; i < p->semSpawnsN; i++) {
         const Sh1DmsSemSpawn *s = &p->semSpawns[i];
         if (s->fnGroup != fn || s->step != step) continue;
+        if (s->rosterShared) continue;  /* W164-A: the union row is the
+                                        * OTHER window's own row */
         const char *chara = (!strncmp(s->chara, "Chara_", 6) &&
                              s->chara[6]) ? s->chara + 6 : s->chara;
         if (s->kind == 0) {
@@ -4923,21 +5082,46 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
         }
     }
     /* W127/F5: the SLOT FREE — Chara_ModelCharaIdClear(&NPC_CHARA(n))
-     * (spawn.c:128-140): the slot empties for the next spawn
-     * (AMUSE2 case 29 frees slot 1 before Dahlia's case-45 spawn). */
+     * (spawn.c:127-140): the slot empties for the next spawn
+     * (AMUSE2 case 29 frees slot 1 before Dahlia's case-45 spawn).
+     *
+     * W159: THE DESPAWN IS THE CHARAID, NOT THE BOOKKEEPING. The engine's
+     * whole clear is
+     *     if (chara->model.charaId <= CHARA_LAST_ENEMY_ID)
+     *         CLEAR_FLAG(g_SysWork.field_228C, chara->attackingNpcIdx);
+     *     chara->model.charaId = Chara_None;              (spawn.c:139)
+     * and it is `Chara_None` that REMOVES the character: Game_NpcUpdate's
+     * per-NPC loop skips it outright (`if (curNpc->model.charaId ==
+     * Chara_None || curNpc->model.charaId == Chara_Padlock) continue;`,
+     * npc_main.c:256-260) — no charaUpdateFunc (so no animation advance)
+     * and no WorldGfx_CharaDraw (npc_main.c:362-364). The port freed the
+     * slot-name string ONLY, so the spawned instance stayed in the scene,
+     * kept ticking its ANM and kept drawing for the rest of the cutscene.
+     * Measured against the original code's own log (harnesses/
+     * cutscene-emulator): NURSE2's BloodyLisa stops existing on the very
+     * tick case 8 runs (tick 299) while the port's ran on past it. The
+     * instance is despawned here; a later Chara_Spawn re-arms it
+     * (spawn.c:117-121 sets the charaId back + AnimFlag_Visible). */
     for (int i = 0; i < p->semClearsN; i++) {
         const Sh1DmsSemClear *c = &p->semClears[i];
         if (c->fnGroup != fn || c->step != step) continue;
         if (c->npc < 0 || c->npc >= SH1_DMS_SEM_SLOTS) continue;
+        if (c->op == 1) { sem_status_inc(p, step, c->npc); continue; }
         if (sh1_dms_step_trace()) printf("[cutscene] step %d: Chara_ModelCharaIdClear(&NPC_CHARA(%d))"
                " — slot %d freed (%s)\n", step, c->npc, c->npc,
                p->semSlots[c->npc][0] ? p->semSlots[c->npc] : "already free");
+        /* W159: chara->model.charaId = Chara_None — the live instance
+         * dies with the slot (spawn.c:139 + npc_main.c:256-260) */
+        if (p->semSlots[c->npc][0]) sh1_anm_chara_slot_despawn(p->semSlots[c->npc]);
         p->semSlots[c->npc][0] = 0;
     }
     for (int i = 0; i < p->semSfxN; i++) {
-        const Sh1DmsSemSfx *s = &p->semSfx[i];
+        Sh1DmsSemSfx *s = &p->semSfx[i];
         if (s->fnGroup != fn || s->step != step) continue;
         if (sem_exit_call(p, step, 0, s->sfxId, "")) continue;
+        /* W159-F2: a timer-guarded row defers to the per-tick gate below
+         * (the case body tests the timer before its advance) */
+        if (s->tgOp != 0) { s->pend = 1; continue; }
         /* W157: the trace names the row's own engine form */
         if (sh1_dms_step_trace())
             printf("[cutscene] step %d: %s(%d%s)\n", step,
@@ -5191,8 +5375,12 @@ static void sem_end(Sh1DmsPlayer *p) {
         const Sh1DmsSemClear *c = &p->semClears[i];
         if (c->step != -1 || c->npc < 0 || c->npc >= SH1_DMS_SEM_SLOTS)
             continue;
+        if (c->op == 1) { sem_status_inc(p, -1, c->npc); continue; }
         LOG_INFO("[cutscene] the END: Chara_ModelCharaIdClear(&NPC_CHARA(%d))"
                " — slot %d freed\n", c->npc, c->npc);
+        /* W159: the default-clause clear despawns the instance too
+         * (spawn.c:139 + npc_main.c:256-260) */
+        if (p->semSlots[c->npc][0]) sh1_anm_chara_slot_despawn(p->semSlots[c->npc]);
         p->semSlots[c->npc][0] = 0;
     }
     /* 8. LensFlare_LensFlareEnable() — lens_flare.c:41-44 (AMUSE2's own
@@ -5647,6 +5835,10 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
              * map7_s03_3.c:6838-6856: `if (EventFlag_449) {...
              * StateStepIncrement} else { SysWork_StateStepSet(0, 38); }` —
              * the default walk jumps 33 -> 38 (cases 34-37 never run). */
+            if (p->semJumps[i].guard >= 5)
+                continue;   /* W156-D: the counter rows fire in the walk's
+                             * counter stage — the threshold needs the
+                             * step's own hold, not the entry tick */
             if (!sem_guard_pass(p->semJumps[i].guard)) continue;
             if (getenv("FOGPOC_CUTTRACE"))
                 fprintf(stderr, "[cuttrace] step %d: StateStepSet -> %d "
@@ -5698,6 +5890,31 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
          * SysWork_StateStepIncrement(0) at :2963, then the fall into
          * case 34). The block moved to just before the W152 tick-
          * boundary block below, after the (a)-(f) gates. */
+        /* W159-F2: THE TIMER-GUARDED SFX ROWS — the engine's case body
+         * tests `g_Cutscene_Timer` BEFORE its trailing
+         * Event_CutsceneTimerAdvance (AMUSE1 case 13, map6_s04_2.c:2559-
+         * 2568: the 1624 play while timer < Q12(202.0f), else
+         * Sd_SfxStop(1624)), so the test runs here, ahead of the gates.
+         * The row fires once when its guard passes (the stop is
+         * idempotent, so the engine's per-tick re-run needs no re-fire). */
+        for (int i = 0; i < p->semSfxN; i++) {
+            Sh1DmsSemSfx *s = &p->semSfx[i];
+            if (!s->pend || s->fnGroup != p->semFnIdx || s->step != step)
+                continue;
+            int pass = (s->tgOp == 1) ? p->timerQ12 >= s->tgQ12
+                     : (s->tgOp == 2) ? p->timerQ12 <  s->tgQ12
+                     : (s->tgOp == 3) ? p->timerQ12 >  s->tgQ12
+                     : (s->tgOp == 4) ? p->timerQ12 <= s->tgQ12 : 0;
+            if (!pass) continue;
+            s->pend = 0;
+            if (sh1_dms_step_trace())
+                printf("[cutscene] step %d: timer-guarded %s(%d) fires "
+                       "(timer %d, guard op %d Q12 %d)\n", step,
+                       s->form == 1 ? "Sd_SfxStop"
+                       : s->form == 2 ? "Sfx_WithFlagsPlay" : "SD_Call",
+                       s->sfxId, p->timerQ12, s->tgOp, s->tgQ12);
+            sem_sfx_dispatch(s->form, s->sfxId);
+        }
         /* the gates — the engine's case-body order                       */
         /* (a) the MESSAGE (Event_DisplayMapMsgWithAudio — events_util.c:
          * 564-576): the display blocks the step; each Finish fires the
@@ -6173,8 +6390,52 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
             if (p->semCrossAcc >= 4.0 / 30.0) {
                 p->semStep = step + 1;
                 p->semWaitAcc = p->semFadeAcc = p->semCrossAcc = p->semHoldAcc = 0.0;
+    p->semCountAcc = 0.0; p->semCountStep = -1; p->semCountFn = -1;
                 advanced = 1;  /* W152 */  /* W136-T2: the break law */
             }
+        }
+        /* (f0) W156-D: THE COUNTER STAGE — the bespoke static the
+         * guard tests accrues g_DeltaTime INSIDE the case body every
+         * tick, and the branch fires at the guard's Q12 threshold:
+         * HSPTL2 case 8, map3_s06_2.c:224-231
+         * `D_800D2734 += g_DeltaTime; if (D_800D2734 > Q12(2.0f) &&
+         * steps[0] == 8) SysWork_StateStepSet(0, 9);` (the accrual is
+         * the case's own — the walk had NO advance at 8 and the timer
+         * row at the step defeated the rowless fallback: the cutscene
+         * stalled forever); UFO5 case 10, map6_s02_2.c:514-521 — the
+         * accrual rides the post-switch block :196-200 (steps 10/12/13)
+         * and the flags-FALSE default takes the flag469-else branch to
+         * 11 after the 8.0 s hold. The accrual runs in the engine's raw
+         * Q12 dt (the same DMS_DT_Q12 law the waits run), the test is
+         * the engine's strict >, and the fire is the W127 jump law
+         * (the re-point + the accumulator resets + the tick ends at the
+         * case's own break). The accumulator re-arms on the (step, fn)
+         * pair — the corpus's counter steps are linear, never
+         * re-entered. */
+        for (int i = 0; i < p->semJumpsN; i++) {
+            if (p->semJumps[i].guard != 5) continue;
+            if (p->semJumps[i].fnGroup != p->semFnIdx) continue;
+            if (p->semJumps[i].step != step) continue;
+            if (p->semCountStep != step || p->semCountFn != p->semFnIdx) {
+                p->semCountStep = step;
+                p->semCountFn = p->semFnIdx;
+                p->semCountAcc = 0.0;
+            }
+            p->semCountAcc += (double)DMS_DT_Q12(dt);
+            if (p->semCountAcc > (double)p->semJumps[i].holdQ12) {
+                if (getenv("FOGPOC_CUTTRACE"))
+                    fprintf(stderr, "[cuttrace] step %d: the counter "
+                            "crossed %d (Q12) -> StateStepSet -> %d "
+                            "(W156-D — the bespoke static's own "
+                            "threshold)\n", step,
+                            p->semJumps[i].holdQ12,
+                            p->semJumps[i].target);
+                p->semStep = p->semJumps[i].target;
+                p->semWaitAcc = p->semFadeAcc = p->semHoldAcc = 0.0;
+                p->semCountStep = -1; p->semCountFn = -1;
+                return;   /* the engine's tick ends at the case's break */
+            }
+            break;   /* one counter row per step owns the hold */
         }
         /* (f) the ROWLESS step — no gate of any extracted kind: the
          * engine's own bespoke condition (CAFE's case 12 `if (timer ==
@@ -6205,7 +6466,8 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                 if (p->semStates[i].fnGroup == p->semFnIdx &&
                     p->semStates[i].step == step) anyRow = 1;
             for (int i = 0; i < p->semSpawnsN && !anyRow; i++)
-                if (p->semSpawns[i].fnGroup == p->semFnIdx &&
+                if (!p->semSpawns[i].rosterShared &&
+                    p->semSpawns[i].fnGroup == p->semFnIdx &&
                     p->semSpawns[i].step == step) anyRow = 1;
             for (int i = 0; i < p->semSfxN && !anyRow; i++)
                 if (p->semSfx[i].fnGroup == p->semFnIdx &&
@@ -6221,6 +6483,16 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                     p->semTimerSets[i].step == step) anyRow = 1;
             if (p->semAGatesN > 0 && sem_agate_at(p, step))
                 anyRow = 1;    /* W127: the audio gate owns the hold */
+            for (int i = 0; i < p->semJumpsN && !anyRow; i++)
+                if (p->semJumps[i].guard >= 5 &&
+                    p->semJumps[i].fnGroup == p->semFnIdx &&
+                    p->semJumps[i].step == step)
+                    anyRow = 1;    /* W156-D: the counter row owns the
+                                    * hold — the rowless fallback must
+                                    * never race the threshold (UFO5
+                                    * case 10 is otherwise rowless and
+                                    * the 1.0 s fallback would fire
+                                    * 7 s early) */
             if (!anyRow &&
                 sem_step_in(p, p->semStepInc, p->semStepIncN, step))
                 anyRow = 1;    /* W152-stepInc-move: a stepInc case body
@@ -6991,6 +7263,29 @@ int32_t sh1_dms_actor_shift_x(const Sh1DmsPlayer *p)
     return p->semCamShiftXQ12;
 }
 
+/** The ROTATION twin of the actor shift -- W167 (HALLWAY audit):
+ *  PLAYER_CHARA().rotation.vy += Q12_ANGLE(16.88f) INSIDE
+ *  func_800DF21C's DMS feed tail (map7_s02_2.c:2255) and the
+ *  LOOKAR twin +Q12_ANGLE(22.5f) (map6_s04_2.c:3404): a CONSTANT
+ *  Q3.12 angular offset added to the HERO actor's DMS-rotation
+ *  sample on every feed tick. The engine overwrites the chara's
+ *  rotation from the DMS sample each tick (dms.c:300-330), so
+ *  the += lands ON the sample and never accumulates -- the
+ *  consumer applies it to the freshly copied sample under the
+ *  same gates as sh1_dms_actor_shift_x. (LOOKAR's write also
+ *  sits under its own sysStateSteps >= 4 sub-gate; the feed
+ *  gate is the port's existing approximation for that whole
+ *  tail block, camera targets included.) */
+int32_t sh1_dms_actor_rot_y_add(const Sh1DmsPlayer *p)
+{
+    if (!p || !p->semHeroRotYQ12) return 0;
+    int fn = (p->semFnIdx >= 0 && p->semFnIdx < SH1_DMS_SEM_FNS)
+             ? p->semFnIdx : 0;
+    if (!(fn < SH1_DMS_SEM_FNS && p->semFeedFn[fn])) return 0;
+    if (p->timerQ12 < 0 || p->semDmsOff) return 0;
+    return p->semHeroRotYQ12;
+}
+
 /* The render camera: DMS engine frame (Y-down, meters Q12) -> the PoC's
  * GLB frame (x, -y, -z — the camera_roads.py axis map) + fovDeg =
  * 2*atan(112/projDist) (the 224-line NTSC progressive half-height; the
@@ -7260,7 +7555,7 @@ int sh1_dms_worldobj_sample(const Sh1DmsPlayer *p, const char *entry,
     return 0;
 }
 
-/* ---- W117: the drivers' case-table NPC MODEL-CLEAR laws -------------------
+/* ---- W117 -> W159: the drivers' NPC MODEL-CLEAR law ------------------------
  * The overlay drivers REMOVE their own cutscene NPC mid-scene — the engine's
  * "the actress leaves the stage" beat. NURSE2 case 8, VERBATIM
  * (map7_s01_2.c:472-476):
@@ -7269,57 +7564,66 @@ int sh1_dms_worldobj_sample(const Sh1DmsPlayer *p, const char *entry,
  *       Chara_ModelCharaIdClear(&NPC_CHARA(0), 0, 0);
  *       Sfx_WithFlagsPlay(Sfx_DoorCloseM7S01, &g_WorldObject_Door.position, ...);
  *       SysWork_StateStepIncrement(0);
- * Chara_ModelCharaIdClear (spawn.c:128-142) sets model.charaId = Chara_None;
- * the draw law is npc_main.c:251-260 (`if (curNpc->model.charaId ==
- * Chara_None || ...) continue;` — the whole record is skipped, the :362-365
- * WorldGfx_CharaDraw never runs; the same loop runs during the cutscene,
- * game_sys_states.c:182-183). The cleared NPC is the driver's own case-0
- * spawn (map7_s01_2.c:415 Chara_Spawn(Chara_BloodyLisa, ...) — the "BLS"
- * DMS entry's chara). The timing: case 7's Event_CutsceneTimerAdvance(...
- * Q12(100.0f), true, true) (map7_s01_2.c:469) autoAdvances at timer > 100
- * (Event_CutsceneTimerAdvance.h:31-41, STRICT >); the case-8 body runs the
- * NEXT tick — the tick with the timer held at exactly 100.0 still draws her,
- * the clear is live from the first tick past it. clearAtQ12 is that
- * boundary: cleared iff timer > clearAtQ12 (STRICT).                    */
-static const struct {
-    const char *dms;          /* the DMS base name (the driver's file)     */
-    const char *entry;         /* the 4-char NPC entry the driver clears   */
-    int32_t     clearAtQ12;    /* the case-8 boundary (timer > this)       */
-} k_dmsNpcClear[] = {
-    /* NURSE2: case 8 at the 100.0 boundary — the door-slam tick (the
-     * Sfx_DoorCloseM7S01 fires the same case; the ADOOR track's own kf 25
-     * = rot 0, the slammed door, lands on the same frame). */
-    { "NURSE2", "BLS", DMS_Q12(100.0f) },
-};
-
-/** The cutscene's NPC MODEL-CLEAR (the engine's Chara_ModelCharaIdClear law
- *  at the driver's own case boundary). Returns 1 when the chara paired to
- *  the named DMS entry is model-cleared at the player's timer (the chara's
- *  draw is skipped — npc_main.c:256's `continue`); 0 = drawn (no law for
- *  the file, the entry is not the driver's NPC, or the timer has not passed
- *  the case boundary — the boundary tick itself still draws).
- *  FOGPOC_NPCLEAR=1 is the A/B EVIDENCE toggle (default OFF = the engine
- *  law verbatim): it bypasses the clear so a shot can show what the law
- *  removes — at NURSE2's t=10+ the slammed door (ADOOR kf 25, rot 0)
- *  already covers her region, so the toggled frame shows the closed-door
- *  room exactly like the engine's own post-clear frames. */
+ * Chara_ModelCharaIdClear (spawn.c:127-140) sets model.charaId = Chara_None;
+ * the removal itself is npc_main.c:256-260 (`if (curNpc->model.charaId ==
+ * Chara_None || curNpc->model.charaId == Chara_Padlock) continue;`) — the
+ * WHOLE record is skipped, so neither the charaUpdateFunc (no animation
+ * advance) nor the :362-364 WorldGfx_CharaDraw runs; the same loop runs
+ * during the cutscene (game_sys_states.c:182-183). func_800E9490 is the
+ * finale's identical one-liner (map7_s03_3.c:8087-8090).
+ *
+ * W159: W117 modelled this law with a ONE-ROW HARDCODED TABLE keyed on a
+ * timer threshold —
+ *     static const ... k_dmsNpcClear[] = { { "NURSE2", "BLS",
+ *                                            DMS_Q12(100.0f) } };
+ *     ... return p->timerQ12 > k_dmsNpcClear[i].clearAtQ12;
+ * — which (a) covered exactly 1 of the corpus's 43 Chara_ModelCharaIdClear
+ * sites (16 drivers carry them: AMUSE1/AMUSE2/AMUSE2B/GARAGE1/HALLWAY/
+ * HIDDEN1/HP1F03/HSPTL2/HSPTL4/HSPTL5/LOCKER/NURSE1/NURSE2/PARK/POOL1/SIP,
+ * each cited in tools/driver_semantics.json's charaClears rows), so the
+ * other 42 clears did NOTHING — the actor stayed on screen and kept
+ * animating; and (b) was a timer guess standing in for an EVENT (the
+ * driver's own case body), so even NURSE2's clear landed on "the first
+ * tick the timer passes 100.0" rather than on the tick case 8 runs, and
+ * gated the DRAW only while the chara tick kept advancing her ANM.
+ * The law now runs where the engine runs it — at the driver's own clear
+ * row (sh1_dms.c's semClears fire -> sh1_anm_chara_slot_despawn) — and
+ * reaches BOTH consumers, exactly like npc_main.c's single `continue`.
+ * sh1_dms_npc_model_cleared stays as the chara-instance query the draw
+ * path asks (the item's vert slice -> its instance -> the flag).         */
 int sh1_dms_npc_model_cleared(const Sh1DmsPlayer *p, const char *dmsEntryName)
 {
     {
         static int s_npclear = -1;
         if (s_npclear < 0) s_npclear = getenv("FOGPOC_NPCLEAR") ? 1 : 0;
-        if (s_npclear) return 0;
+        if (s_npclear) return 0;   /* the A/B evidence toggle (W117) */
     }
     if (!p || !p->dms.buf || !dmsEntryName) return 0;
-    char base[64];
-    dms_base_name(p->dms.path, base, sizeof(base));
-    for (int i = 0; i < (int)(sizeof(k_dmsNpcClear) / sizeof(k_dmsNpcClear[0]));
-         i++) {
-        if (strcmp(base, k_dmsNpcClear[i].dms) != 0) continue;
-        if (strncmp(dmsEntryName, k_dmsNpcClear[i].entry, 4) != 0) continue;
-        return p->timerQ12 > k_dmsNpcClear[i].clearAtQ12;
+    /* W159: THE ENGINE'S OWN PREDICATE — has the driver's clear row for
+     * this chara fired? semSlots[] is the live slot roster the clear row
+     * empties (and Chara_Spawn/func_800E9444 refill), so a chara the
+     * driver spawned and has since cleared is exactly "no longer in the
+     * roster" while its instance still exists. The per-instance flag
+     * sh1_anm_chara_slot_despawn set is the draw/tick gate itself; this
+     * query answers the same question for the DMS-entry-keyed caller.
+     * W159-fix: semSlots[] holds FULL chara names ("BloodyLisa", the
+     * sh1_anm_dms_chara_name fill), while dmsEntryName is the 4-char DMS
+     * code ("BLS") — the roster comparison must go through the same
+     * name mapping the spawn path uses, else the "still live" arm never
+     * fires and the predicate always hands off (the audit's dead-law
+     * find, now wired). */
+    const char *entryChara = sh1_anm_dms_chara_name(dmsEntryName);
+    for (int n = 0; n < SH1_DMS_SEM_SLOTS; n++) {
+        if (!p->semSlots[n][0]) continue;
+        if (strncmp(p->semSlots[n], entryChara, strlen(entryChara)) == 0)
+            return 0;
     }
-    return 0;
+    /* the entry is in the DMS but in no live slot: cleared — BUT only for
+     * a chara the driver ever OWNED. An entry the driver never spawned
+     * (a DMS actor the room GLB never staged) must keep drawing, so the
+     * question is handed to the instance layer, which knows whether it
+     * despawned anything. */
+    return sh1_anm_chara_is_despawned(dmsEntryName);
 }
 
 /* ---- W90b: --cutscene-light-dump — the cutscene light-state audit ------

@@ -2,8 +2,11 @@
  * (Harry's cutscene state -> packed anim status, per driver; NEVER
  * hand-edit). -1: the engine writes nothing. The consumer: sh1_dms.c's
  * sem_player_state.
- * mapAnm: the overlay's own file, HB_M<map>.ANM (GameFs_PlayerMapAnimLoad,
- * player_control.c:8290-8306) */
+ * mapAnm: the cutscene_anim_status.json mapAnm name when the driver
+ * owns one (its own Fs_QueueStartRead swap site, cited there --
+ * e.g. NURSE1/NURSE2 HBM7_SLS, PARK HBM6_S4B, LOOKAR HBM6_S4C);
+ * otherwise the overlay's own file, HB_M<map>.ANM
+ * (GameFs_PlayerMapAnimLoad, player_control.c:8290-8306) */
 typedef struct { const char *name; int fnGroup, state, status; const char *mapAnm; } Sh1PlayerStateRow;
 static const Sh1PlayerStateRow k_playerStateMap[] = {
     { "AMUSE1", 0, 52, 52, "HB_M6S04.ANM" },   /* direct */
@@ -137,29 +140,29 @@ static const Sh1PlayerStateRow k_playerStateMap[] = {
     { "LOCKER", 0, 52, 52, "HB_M1S01.ANM" },   /* direct */
     { "LOCKER", 0, 85, 104, "HB_M1S01.ANM" },   /* fb94 361 */
     { "LOCKER", 0, 122, 107, "HB_M1S01.ANM" },   /* fc48 398 */
-    { "LOOKAR", 0, 52, 52, "HB_M6S04.ANM" },   /* direct */
-    { "LOOKAR", 0, 53, 4, "HB_M6S04.ANM" },   /* direct */
-    { "LOOKAR", 0, 70, 140, "HB_M6S04.ANM" },   /* fb94 342 */
-    { "NURSE1", 0, 51, 103, "HB_M7S01.ANM" },   /* fc48 400 */
-    { "NURSE1", 0, 52, 52, "HB_M7S01.ANM" },   /* direct */
-    { "NURSE1", 0, 72, 100, "HB_M7S01.ANM" },   /* fb94 340 */
-    { "NURSE1", 0, 155, 110, "HB_M7S01.ANM" },   /* fb94 430 */
-    { "NURSE2", 0, 52, 52, "HB_M7S01.ANM" },   /* direct */
-    { "NURSE2", 0, 156, 112, "HB_M7S01.ANM" },   /* fb94 431 */
-    { "NURSE2", 0, 157, 114, "HB_M7S01.ANM" },   /* fb94 432 */
-    { "NURSE2", 0, 158, 116, "HB_M7S01.ANM" },   /* fb94 433 */
+    { "LOOKAR", 0, 52, 52, "HBM6_S4C.ANM" },   /* direct */
+    { "LOOKAR", 0, 53, 4, "HBM6_S4C.ANM" },   /* direct */
+    { "LOOKAR", 0, 70, 140, "HBM6_S4C.ANM" },   /* fb94 342 */
+    { "NURSE1", 0, 51, 103, "HBM7_SLS.ANM" },   /* fc48 400 */
+    { "NURSE1", 0, 52, 52, "HBM7_SLS.ANM" },   /* direct */
+    { "NURSE1", 0, 72, 100, "HBM7_SLS.ANM" },   /* fb94 340 */
+    { "NURSE1", 0, 155, 110, "HBM7_SLS.ANM" },   /* fb94 430 */
+    { "NURSE2", 0, 52, 52, "HBM7_SLS.ANM" },   /* direct */
+    { "NURSE2", 0, 156, 112, "HBM7_SLS.ANM" },   /* fb94 431 */
+    { "NURSE2", 0, 157, 114, "HBM7_SLS.ANM" },   /* fb94 432 */
+    { "NURSE2", 0, 158, 116, "HBM7_SLS.ANM" },   /* fb94 433 */
     { "OPEN", 0, 52, 52, "HB_M0S00.ANM" },   /* direct */
     { "OPEN", 0, 53, 4, "HB_M0S00.ANM" },   /* direct */
     { "OPEN", 0, 74, 104, "HB_M0S00.ANM" },   /* fb94 350 */
-    { "PARK", 0, 51, 79, "HB_M6S04.ANM" },   /* fc48 400 */
-    { "PARK", 0, 52, 52, "HB_M6S04.ANM" },   /* direct */
-    { "PARK", 0, 113, 118, "HB_M6S04.ANM" },   /* fb94 389 */
-    { "PARK", 1, 52, 52, "HB_M6S04.ANM" },   /* direct */
-    { "PARK", 1, 167, 130, "HB_M6S04.ANM" },   /* fb94 442 */
-    { "PARK", 1, 168, 132, "HB_M6S04.ANM" },   /* fb94 443 */
-    { "PARK", 2, 52, 52, "HB_M6S04.ANM" },   /* direct */
-    { "PARK", 2, 162, 126, "HB_M6S04.ANM" },   /* fb94 437 */
-    { "PARK", 3, 52, 52, "HB_M6S04.ANM" },   /* direct */
+    { "PARK", 0, 51, 79, "HBM6_S4B.ANM" },   /* fc48 400 */
+    { "PARK", 0, 52, 52, "HBM6_S4B.ANM" },   /* direct */
+    { "PARK", 0, 113, 118, "HBM6_S4B.ANM" },   /* fb94 389 */
+    { "PARK", 1, 52, 52, "HBM6_S4B.ANM" },   /* direct */
+    { "PARK", 1, 167, 130, "HBM6_S4B.ANM" },   /* fb94 442 */
+    { "PARK", 1, 168, 132, "HBM6_S4B.ANM" },   /* fb94 443 */
+    { "PARK", 2, 52, 52, "HBM6_S4B.ANM" },   /* direct */
+    { "PARK", 2, 162, 126, "HBM6_S4B.ANM" },   /* fb94 437 */
+    { "PARK", 3, 52, 52, "HBM6_S4B.ANM" },   /* direct */
     { "POOL1", 0, 51, 101, "HB_M5S02.ANM" },   /* fc48 400 */
     { "POOL1", 0, 52, 52, "HB_M5S02.ANM" },   /* direct */
     { "POOL1", 0, 70, 98, "HB_M5S02.ANM" },   /* fb94 342 */

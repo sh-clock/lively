@@ -2596,7 +2596,17 @@ static int sh1x_drool_fx_collect(const Renderer *R, const CamPose *cam,
  * instance's slice IS that chara's skin — the same test the QD diag uses).
  * Returns 1 = skip the item's draw (the engine's record-level `continue`). */
 static int sh1_cutscene_npc_cleared(const DrawItem *it) {
-    if (!g_cutPlayer.dms.buf || it->vcount <= 0) return 0;
+    if (it->vcount <= 0) return 0;
+    /* W159: THE DESPAWN GATE, ENGINE-LAW FIRST. The instance this item
+     * skin-belongs to carries its own despawn flag (model.charaId ==
+     * Chara_None, set by the driver's own Chara_ModelCharaIdClear /
+     * func_800E9490 row through sh1_anm_chara_slot_despawn). That flag IS
+     * npc_main.c:256-260's `continue`, so it answers for EVERY driver in
+     * the corpus — not just the one row the old hardcoded NURSE2 timer
+     * table covered. It also answers for the NON-cutscene callers (the
+     * flag lives on the instance, not on the DMS player). */
+    if (sh1_anm_item_despawned(it->vbase)) return 1;
+    if (!g_cutPlayer.dms.buf) return 0;
     for (int ci = 0; ci < g_anmInstCount; ci++) {
         int lo = g_anmInsts[ci].sceneVertBase;
         int hi = lo + g_anmInsts[ci].c->vertCount;
@@ -3949,8 +3959,28 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
          * engine-space curPosX/curPosZ, so the camera's engine position is
          * (x, -z) of the glTF camera. Chunk edges/box Q7.8 values are in
          * engine units as stored.                                      */
-        int curPosX = (int)floorf(cam->pos.x * 256.0f + 0.5f);
-        int curPosZ = (int)floorf(-cam->pos.z * 256.0f + 0.5f);
+        /* W167 — the camera's Q8 HERE must be the ENGINE's Q12_TO_Q8, which
+         * is an ARITHMETIC SHIFT (a floor), never a round:
+         *   fixed_point.h:399-400  #define Q12_TO_Q8(x) ((x) >> (Q12_SHIFT - Q8_SHIFT))
+         * (Q12_SHIFT 12 / Q8_SHIFT 8 — constants.h:10-12 -> >>4), consumed by
+         * WorldMap_Draw as
+         *   map.c:1358-1359  curPosX = Q12_TO_Q8(posX); cutPosZ = Q12_TO_Q8(posZ);
+         * The old form (floorf(pos*256.0f + 0.5f)) was ROUND-HALF-UP: it
+         * returned curPosX+1 for every camera whose Q8 fraction is >= 0.5 —
+         * 50.0% of the Q12 grid (tools/tests/campos_q8_floor_test.py check C).
+         * So this window and the chunk-stream gate (sh1x_chunkstream_gate,
+         * :4206) consumed a camera ONE Q8 unit (1/256 m) away from the camera
+         * the SAME frame renders with: the GTE view matrix's own camQ8 already
+         * takes this exact floor-then-shift form (sh1_render.c:389-391,
+         * sh_f2i_sat(floorf(camPos->x * 4096.0f)) >> 4). One unit flips
+         * FLOOR_TO_STEP(curPosX - chunkEdgeX, Q8(SUBCHUNK_SIZE)) on a subcell
+         * boundary (map.c:1370-1379, arithmetic.h:113-114) and the STRICT
+         * per-buffer range verdicts relX > minX && relX < maxX
+         * (map.c:1450-1454) on any subchunkRange edge — i.e. WHICH model
+         * buffers the frame draws. sh_f2i_sat keeps the hostile-input
+         * saturation the reference site uses (value-identical in range). */
+        int curPosX = sh_f2i_sat(floorf(cam->pos.x * 4096.0f)) >> 4;
+        int curPosZ = sh_f2i_sat(floorf(-cam->pos.z * 4096.0f)) >> 4;
         /* w64-s2: the plain signed multiply is UB on a hostile out-of-s8
          * chunkX (300000*10240 > INT_MAX — UBSAN signed-integer-overflow,
          * reproduced on the chunkX GLB). The unsigned-multiply idiom (the
