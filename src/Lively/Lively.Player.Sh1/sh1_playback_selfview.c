@@ -612,28 +612,86 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
             sh1_cutscene_light_tick(ovr->cut);
             if (ovr->cutDynamics) {
                 /* W90b --cutscene-dynamics: the camera rides the engine's
-                 * own per-tick law (vcUserCamTarget/vcUserWatchTarget with
-                 * warp=true EVERY tick -> vcExecCamera's warp branches
-                 * hard-glue position+angle to the DMS targets — W134-A6/D3,
-                 * the 43/43 drivers' form; the first tick's snap is the
-                 * same law, no special case). The DMS targets are already
-                 * in the ENGINE frame (Q12, y-down) — the vcam runs
-                 * natively there. */
-                int32_t camTgt[3], watchTgt[3];
-                dms_camera_targets_get(camTgt, watchTgt,
-                                       ovr->cut->timerQ12, &ovr->cut->dms);
+                 * own per-tick law (vcUserCamTarget/vcUserWatchTarget ->
+                 * vcExecCamera — W134-A6/D3, the 43/43 drivers' form on
+                 * the FEED ticks). The targets are already in the ENGINE
+                 * frame (Q12, y-down) — the vcam runs natively there.
+                 *
+                 * W155 (audit step 1) — THE DYNAMICS-PATH BYPASS: the old
+                 * form called the RAW dms_camera_targets_get UNCONDITION-
+                 * ALLY, skipping the camSet/camShift/DMS-off law entirely
+                 * (the audit W155-6 finding 1): (a) the off-window ticks
+                 * (`timerQ12 < 0`, e.g. GARAGE1's boot frame) hard-glued a
+                 * keyframe-0 sample where the engine's samplers FREEZE
+                 * behind the driver's own `g_Cutscene_Timer >= Q12(0.0f)`
+                 * gate (map0_s00_2.c:226 — the DMS-off sentinel, A1 §6
+                 * D-10); (b) the fnGroups WITHOUT the feed tail (HIDDEN1,
+                 * func_800DE1FC, map7_s02_2.c:1778-2085 — actor TRS only,
+                 * no Dms_CameraTargetsGet) got the DMS sample written for
+                 * the whole scene where the engine writes NOTHING (the
+                 * scripted camera or the hold owns); (c) the camShift rows
+                 * (the UFO3 -20 m X family, map5_s01.c:1048-1049) never
+                 * applied to the camera pair; (d) the camSet latch (the
+                 * scripted constants, semCamArmed) never served.
+                 * The fix is the one-line swap the audit pinned — route
+                 * through sh1_dms_camera_targets(), mirroring the W151-A1
+                 * feed-gate form at :561 above (the SAME accessor the
+                 * compose path sh1_dms_player_apply already routes
+                 * through, W135-A2):
+                 *   src 1 = the DMS-feed tick — the sample + camShift, the
+                 *           hard-glue (the drivers' 43/43 warp=true form);
+                 *   src 2 = the SCRIPTED camera (the camSet latch) — the
+                 *           constants, the warp flag PER SOURCE (audit
+                 *           step 2: semCamWarp — the row's own warp_cam_f;
+                 *           warp=false is the scripted-blend GLIDE family,
+                 *           vcRenewalCamData's non-warp branch vc_main.c:
+                 *           2575-2589 through the cam_mv_prm_user/
+                 *           deflt_watch_mv_prm spring — events_util.c:645/
+                 *           :712's own law; warp=true keeps the hard-glue);
+                 *   src 0 = the HOLD — neither source wrote this tick:
+                 *           no target write, only vcExecCamera on the
+                 *           standing vcWork state (the engine's §A5:4
+                 *           hold law — the user targets stay armed,
+                 *           nothing moves them). */
+                int32_t camTgt[3] = {0, 0, 0}, watchTgt[3] = {0, 0, 0};
+                int32_t projUnused;
+                int src = sh1_dms_camera_targets(ovr->cut, camTgt,
+                                                 watchTgt, &projUnused);
                 if (getenv("FOGPOC_POSEDUMP"))
-                    fprintf(stderr, "[tgt] tQ12=%d cam=(%d,%d,%d) watch=(%d,%d,%d)\n",
-                            ovr->cut->timerQ12, camTgt[0], camTgt[1], camTgt[2],
+                    fprintf(stderr, "[tgt] src=%d tQ12=%d cam=(%d,%d,%d) watch=(%d,%d,%d)\n",
+                            src, ovr->cut->timerQ12, camTgt[0], camTgt[1], camTgt[2],
                             watchTgt[0], watchTgt[1], watchTgt[2]);
                 if (!vcam_cutscene_booted())
+                    /* the boot at the first tick's OWN camera target when
+                     * a source owns it; on a HOLD tick (src 0 — e.g. the
+                     * off-window boot frame) the map-load pose (the origin
+                     * carrier vcSetFirstCamWork leaves, zeroed) — the
+                     * engine's pre-target state; the first target-writing
+                     * tick snaps everything anyway (VC_WARP_* on src 1/2
+                     * with warp=true, or the spring's first convergence
+                     * on the glide) */
                     vcam_cutscene_boot(camTgt);
+                int warp;
+                if (src == 1)
+                    warp = 1;   /* W134-A6/D3: the feed's 43/43 form */
+                else if (src == 2)
+                    /* W155 (audit step 2): the camSet row's own warp —
+                     * semCamWarp (sem_cam_fire's latch, sh1_dms.c:3342/
+                     * :3355 — written since W135, NEVER READ until now).
+                     * The corpus's DMS camSet rows are all warp=1 (the
+                     * compiled/embed tables); the 31 warp=false census
+                     * sites are the non-DMS room-event family — but a
+                     * warp=false row now GLIDES through the vcam spring
+                     * instead of teleporting, exactly the engine's law */
+                    warp = ovr->cut->semCamWarp;
+                else
+                    warp = -1;  /* the hold: exec-only (see the tick's
+                                 * own doc in sh1_vcam.c) */
                 CamPose cp;
                 memset(&cp, 0, sizeof(cp));
                 if (!vcam_cutscene_tick(camTgt, watchTgt,
                                         (!P->paused && dt > 0) ? dt : 0.0,
-                                        1 /* W134-A6/D3: warp EVERY tick —
-                                           * the drivers' 43/43 form */,
+                                        warp,
                                         &cp)) {
                     /* never reached (booted above); keep the pure fallback */
                     sh1_dms_player_apply(ovr->cut, ovr);
