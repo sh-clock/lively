@@ -85,12 +85,15 @@ API = "https://api.github.com"
 
 # the staged-set law (the W119 refresh vintage, kept exact):
 # the 61 rooms come from the committed camdat.json models[]; the chara set
-# is the 10-name W118 ILM-stem law — the speakers the corpus scan + the
-# audio-carry gate prove (MAR the Incubator-fold host, SIBYL the
-# EndingCybil fold host). The corpus's own chara set is 38 ILM-stem GLBs;
-# this wallpaper ships the 10 its cutscenes need.
-CHARA_STAGED = ["AR.glb", "BAR.glb", "BLISA.glb", "COC.glb", "HERO.glb",
-                "LISA.glb", "MAR.glb", "SIBYL.glb", "SRL.glb", "TAR.glb"]
+# is the W118 ILM-stem law's hosts + the W155 voice-freshness speakers
+# (DARIA/KAU/ICU join the 10: the fresh W110-payload corpus's speaker
+# set — DARIA the 39-row, KAU the 63-row, ICU the 22-row voices[] blocks
+# the missing-dialogue root needed). The corpus's own chara set is 38
+# ILM-stem GLBs; this wallpaper ships the 13 its cutscenes + voicelines
+# need (the W155 record: 617 rows register from the flat bundle staging).
+CHARA_STAGED = ["AR.glb", "BAR.glb", "BLISA.glb", "COC.glb", "DARIA.glb",
+                "HERO.glb", "ICU.glb", "KAU.glb", "LISA.glb", "MAR.glb",
+                "SIBYL.glb", "SRL.glb", "TAR.glb"]
 ROOMS_EXPECTED = 61
 
 # the factory corpus law (PoC's own CI asserts these exact counts):

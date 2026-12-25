@@ -10,12 +10,12 @@ speaker GLBs staged into the shipped bundle — the W118 ILM-stem naming
 law (the corpus's 38-GLB set; SIBYL.glb carries the folded EndingCybil
 rows, MAR.glb the Incubator fold) staged by the W120-E1b factory feed
 (tools/sh1_factory_feed.py — the newest glbc- corpus release, FULL SYNC:
-the 10 chara speakers + the 61 camdat rooms; no committed GLBs remain
+the 13 chara speakers + the 61 camdat rooms; no committed GLBs remain
 in git — the feed is the only source); the corpus's voiceline rows
-(W115-era 39, W130-era 488 — see the W133 re-baseline note below for
-the payload law: every row payloaded OR measured-short-marked, only
-the unmarked data-only row is a failure) across the 10 staged chara
-GLBs (the factory HERO — the GH001 build — included).
+(W115-era 39, W130-era 488, W155-era 617 — see the W133 re-baseline
+note below for the payload law: every row payloaded OR measured-short-
+marked, only the unmarked data-only row is a failure) across the 13
+staged chara GLBs (the factory HERO — the GH001 build — included).
 
 THE GATE (adapted from the PoC's tools/tests/chara_voices_test.py — the
 reference implementation — onto the twin's OWN shipped artifacts):
@@ -201,14 +201,18 @@ ok(rc, "the plain (non-LP) build compiles (the chatter form)",
 
 print("== 1. the registration (chara.voices from the GLB EXTRAs) ==")
 glbs = sorted(f for f in os.listdir(BUNDLE) if f.endswith(".glb"))
-# the W118 ILM-stem naming law (the corpus's 38-chara-GLB set): these 10
-# chara GLBs — the speakers the corpus scan proves, MAR.glb the Incubator
-# fold host, SIBYL.glb the EndingCybil fold host — beside the 61 rooms.
-# W120-E1b: NOTHING here is committed — tools/sh1_factory_feed.py stages
-# this exact set at CI from the newest glbc- corpus release (and locally
-# via the same one-command fetch); the feed is the only source.
-staged = ["AR.glb", "BAR.glb", "BLISA.glb", "COC.glb", "HERO.glb",
-          "LISA.glb", "MAR.glb", "SIBYL.glb", "SRL.glb", "TAR.glb"]
+# the W118 ILM-stem naming law (the corpus's 38-chara-GLB set) + the
+# W155 voice-freshness speakers: these 13 chara GLBs — the 10 speakers
+# the corpus scan proves (MAR.glb the Incubator fold host, SIBYL.glb
+# the EndingCybil fold host) + DARIA/KAU/ICU, the three speakers the
+# PoC's own chara_voice_table.json law demands for the full 617-row
+# complete-rip corpus — beside the 61 rooms. W120-E1b: NOTHING here is
+# committed — tools/sh1_factory_feed.py stages this exact set at CI
+# from the newest glbc- corpus release (and locally via the same
+# one-command fetch); the feed is the only source.
+staged = ["AR.glb", "BAR.glb", "BLISA.glb", "COC.glb", "DARIA.glb",
+          "HERO.glb", "ICU.glb", "KAU.glb", "LISA.glb", "MAR.glb",
+          "SIBYL.glb", "SRL.glb", "TAR.glb"]
 RETIRED = ["DummyDoctor.glb", "EndingCybil.glb", "EndingDahlia.glb",
            "EndingKaufmann.glb", "Incubator.glb"]
 for s in staged:
@@ -223,7 +227,7 @@ cam_rooms = {m["file"] for m in json.load(
     open(os.path.join(BUNDLE, "camdat.json")))["models"]}
 derived = set(glbs) - cam_rooms
 ok(derived == set(staged),
-   "the staged chara set IS the 10-name ILM-stem law exactly ("
+   "the staged chara set IS the 13-name W155 speaker law exactly ("
    "the feed-staged set)", f"derived: {sorted(derived)}")
 for r in RETIRED:
     ok(r not in derived,
@@ -250,21 +254,23 @@ for s in staged:
                                ps.get("missingBytes")))
         else:
             unexplained.append((s[:-4], v.get("sfxId"), v.get("xaFile")))
-# W124-B4 (#518) + W128 (#545) + W133 (the W130-A2 corpus law): the
-# staged corpus is the B4 FULL VOICE CORPUS — every XA voiceline demanded
-# by the 44 DMS drivers, carried by the speakers this twin stages (the
-# 10-name ILM-stem law): 488 rows (the 606-row corpus's twin subset — the
-# W115-era 39-row expectation moved with the B4 census), every row
-# payloaded OR carrying the PoC factory's own measured-short marker
-# (payloadShort 'cdn-xa-short', measuredSectors < trueSectors — the
-# tail-truncated CDN XA rips; the PoC's factory payload gate tolerates
-# the marker class loudly, and this twin's gate follows — a data-only row
-# WITHOUT the marker is the genuine decode-bug class and still fails).
-# HERO (the 156 MB GH001 single file) rides the feed, never a git blob —
-# the W120-E1b law.
+# W124-B4 (#518) + W128 (#545) + W133 (the W130-A2 corpus law) + W155
+# (the complete-rip corpus): the staged corpus is the B4 FULL VOICE
+# CORPUS — every XA voiceline demanded by the 44 DMS drivers, carried
+# by the speakers this twin stages (the 13-name W155 law: the W118 10 +
+# DARIA/KAU/ICU): 617 rows (the PoC's own tools/chara_voice_table.json
+# counts.lines law — the complete-rip emission, all payloaded; the W115-
+# era 39-row and W130-era 488-row expectations moved with the
+# censuses), every row payloaded OR carrying the PoC factory's own
+# measured-short marker (payloadShort 'cdn-xa-short',
+# measuredSectors < trueSectors — the tail-truncated CDN XA rips; the
+# PoC's factory payload gate tolerates the marker class loudly, and
+# this twin's gate follows — a data-only row WITHOUT the marker is the
+# genuine decode-bug class and still fails). HERO (the 156 MB GH001
+# single file) rides the feed, never a git blob — the W120-E1b law.
 hero_path = os.path.join(BUNDLE, "HERO.glb")
 hero_size = os.path.getsize(hero_path) if os.path.exists(hero_path) else 0
-expect = 488
+expect = 617
 ok(nrows == expect and nrows_payload + len(short_rows) == expect
    and not unexplained,
    "the staged chara corpus carries the B4 full voice rows, every row "

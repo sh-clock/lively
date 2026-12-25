@@ -77,10 +77,12 @@ if os.path.isfile(bundle):
     # and keeps this audit honest as the set grows (MAR.glb one day):
     # chara = staged *.glb minus the camdat models (rooms). Do that when
     # the repo checkout is present (the E-7 source dir below); pin the
-    # W118 vintage as the fallback for a repo-less publish-dir audit.
+    # W155 vintage (the 13-name voice-freshness speaker set) as the
+    # fallback for a repo-less publish-dir audit.
     EXPECTED_SCENES = 61
     CHARA_GLBS_FALLBACK = {"AR.glb", "BAR.glb", "BLISA.glb", "COC.glb",
-                           "HERO.glb", "LISA.glb", "SIBYL.glb", "SRL.glb",
+                           "DARIA.glb", "HERO.glb", "ICU.glb", "KAU.glb",
+                           "LISA.glb", "MAR.glb", "SIBYL.glb", "SRL.glb",
                            "TAR.glb"}
     # the repo's staged bundle dir — the E-7 source of truth AND the W118
     # chara-derivation root (hoisted: both checks read it)
