@@ -3110,6 +3110,13 @@ void vcam_set_far_chara(float x, float y, float z) {
  * every tick like the drivers do — the mode is the engine's exact
  * per-tick law (position = DMS target, angle = the lookAt direction,
  * roll 0), run through the real vcExecCamera fixed-point machinery.
+ * W155 (audit steps 1+2): the per-tick law is now routed through
+ * sh1_dms_camera_targets (the W151-A1 feed-gate form) so the warp flag
+ * itself is PER SOURCE — the DMS-feed tick's hard-glue (warp > 0), the
+ * camSet row's own warp_cam_f (the scripted-blend GLIDE, warp == 0 —
+ * semCamWarp, the 31 census sites' family, events_util.c:645/:712), or
+ * the hold (warp < 0, neither source wrote this tick — see the tick's
+ * own doc below).
  * ==================================================================== */
 
 /** vcUserCamTarget (vc_main.c:200-220, 0x80080CBC) — VERBATIM (the NULL
@@ -3154,8 +3161,8 @@ void vcam_cutscene_boot(const int32_t camPosQ12[3])
     g_cutDynBooted = 1;
 }
 
-/** One cutscene tick: set the DMS camera + watch targets (W134-A6/D3:
- *  warp=true EVERY tick — the drivers' own 43/43 form; VC_WARP_CAM_F|
+/** One cutscene tick: set the camera + watch targets (W134-A6/D3: on the
+ *  DMS-FEED ticks warp=true — the drivers' own 43/43 form; VC_WARP_CAM_F|
  *  VC_WARP_WATCH_F are one-shot per vcExecCamera (cleared at its END,
  *  vc_main.c:360) and the setters re-arm them each tick), run
  *  vcExecCamera, and return the view as a CamPose. The fovDeg stays the
@@ -3168,14 +3175,38 @@ void vcam_cutscene_boot(const int32_t camPosQ12[3])
  *  g_DeltaTime law (vcam_set_step_dt — MainLoop's Q12_MULT(vCount, 1063)
  *  with the 1052-hblank cap, game_main.c:287-293); the caller passes the
  *  SAME step it advanced the DMS timer on (the nominal 1/30 whole tick,
- *  the stall frame on the live path — both read the engine's value). */
+ *  the stall frame on the live path — both read the engine's value).
+ *  W155 (audit step 2) — THE WARP LAW, PER SOURCE (the caller now routes
+ *  through sh1_dms_camera_targets, so the flag mirrors the engine's own
+ *  writer per tick):
+ *    warp > 0 — the DMS-feed tick's hard-glue (the 43/43 drivers' form:
+ *      vcUserCamTarget/vcUserWatchTarget re-arm VC_WARP_CAM_F|
+ *      VC_WARP_WATCH_F every tick, so vcRenewalCamData's warp branch
+ *      (vc_main.c:2565-2573) teleports position+velocity to the target);
+ *    warp == 0 — THE GLIDE (the scripted-blend family: Event_Camera-
+ *      PositionSet/LookAtSet with warp=false, events_util.c:582-713 —
+ *      the ONE-SHOT write arms the user targets and VC_WARP_* stays
+ *      CLEAR, so vcRenewalCamData's non-warp branch (vc_main.c:2575-2589:
+ *      vwRenewalXZVelocityToTargetPos + vwRetNewVelocityToTargetVal,
+ *      accel/max-spd through cam_mv_prm_user {10,3,6,2} /
+ *      deflt_watch_mv_prm {1.2,2.2,0.22,0.7} — the NULL prm below
+ *      installs exactly those, events_util.c:605-642's zero-param
+ *      fallback) springs the camera to the latched target over the
+ *      following ticks);
+ *    warp < 0 — THE HOLD (neither source owns this tick — the off-window
+ *      before any row, or a no-feed fnGroup with no camSet row): NO
+ *      target write runs (the engine's §A5:4 hold law — the user targets
+ *      stay armed in vcWork, nothing moves them), only vcExecCamera,
+ *      which keeps the standing spring converging on the latched state. */
 int vcam_cutscene_tick(const int32_t camTgtQ12[3], const int32_t watchTgtQ12[3],
                        double dtSec, int warp, CamPose *outPose)
 {
     if (!g_cutDynBooted) return 0;
     vcam_set_step_dt(dtSec);
-    vcam_user_cam_target(camTgtQ12, NULL, warp);
-    vcam_user_watch_target(watchTgtQ12, NULL, warp);
+    if (warp >= 0) {
+        vcam_user_cam_target(camTgtQ12, NULL, warp);
+        vcam_user_watch_target(watchTgtQ12, NULL, warp);
+    }
     vc_exec_camera();
     *outPose = vcam_pose_from_matrix(NULL);
     return 1;
