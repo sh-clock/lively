@@ -817,6 +817,11 @@ extern void sh1_anm_player_set_status(int packedStatus);
  * hoists the prototype above the walk's first use) */
 extern void sh1_anm_npc_timer_c6(const char *charaName, int32_t c6Q12);
 extern void sh1_anm_timer_c6_clear(void);
+/* W155: the AnimFlag_Visible DRAW gate (sh1_anm.c — the engine skips
+ * WorldGfx_CharaDraw when the flag is clear, game_sys_states.c:173-179 /
+ * npc_main.c:362-365) */
+extern void sh1_anm_player_set_visible(int set);
+extern void sh1_anm_npc_set_visible(const char *charaName, int set);
 
 typedef struct { int step; int fnGroup; char target[12]; int state; } Sh1DmsSemState;
 typedef struct { int step; int fnGroup; char chara[24]; int kind; } Sh1DmsSemSpawn;
@@ -4228,6 +4233,66 @@ static void sem_setstate_apply(Sh1DmsPlayer *p, int step, const char *target,
     }
 }
 
+/* W155: THE ANIM-FLAG DRAW GATE — Model_AnimFlagsSet/Clear(&<target>.model,
+ * AnimFlag_Visible) (model.h:109-118: `model->anim.flags |= setFlags` /
+ * `&= ~clearFlags`). AnimFlag_Visible gates the chara DRAW: the player only
+ * `if (player->model.anim.flags & AnimFlag_Visible)`
+ * (game_sys_states.c:173-179 — WorldGfx_CharaDraw(Chara_Harry, ...) plus
+ * the combat/attack update) and the NPC only
+ * `if (curNpc->model.anim.flags & AnimFlag_Visible)`
+ * (npc_main.c:362-365). The cutscene drivers hide a chara for a shot:
+ * HALLWAY hides the player at step 1 (map7_s02_2.c:2145), SIP hides NPC1 at
+ * 26 (map6_s01_2.c:405) and the player at 42 (:490). 8 rows in the corpus
+ * (HALLWAY 3, SIP 5) — the walk fires them at their step, the step -1
+ * (default-clause) restore rides sem_end. */
+static void sem_animflag_fire(Sh1DmsPlayer *p, int step) {
+    const Sh1SemCDriver *cd = sem_cdrv(p);
+    if (!cd) return;
+    int fn = p->semFnIdx;
+    for (int i = 0; i < cd->nAnimFlags; i++) {
+        const Sh1SemCAnimFlag *r = &cd->animFlags[i];
+        if (r->fnGroup != fn || r->step != step) continue;
+        if (strncmp(r->target, "NPC", 3) == 0) {
+            int slot = atoi(r->target + 3);
+            const char *charaName = sem_slot_chara(p, slot);
+            /* the DMS-roster fallback, the same law sem_setstate_apply uses */
+            if (!charaName) {
+                char roster[17][5];
+                int n = sh1_dms_chara_roster(p, roster, 16);
+                int npcSeen = -1;
+                for (int q = 0; q < n && npcSeen < slot; q++) {
+                    const char *c = sh1_anm_dms_chara_name(roster[q]);
+                    if (!c || strcmp(c, "Harry") == 0)
+                        continue;         /* the player's own entry */
+                    npcSeen++;
+                    if (npcSeen == slot)
+                        charaName = c;
+                }
+            }
+            if (!charaName) {
+                fprintf(stderr, "[cutscene] step %d: %s Model_AnimFlags%s("
+                        "AnimFlag_Visible): the slot has no attributed "
+                        "chara — the write has no target\n", step,
+                        r->target, r->set ? "Set" : "Clear");
+                continue;
+            }
+            sh1_anm_npc_set_visible(charaName, r->set);
+            if (sh1_dms_step_trace())
+                printf("[cutscene] step %d: %s Model_AnimFlags%s(%s, "
+                       "AnimFlag_Visible) — the chara DRAW gate "
+                       "(npc_main.c:362)\n", step, r->target,
+                       r->set ? "Set" : "Clear", charaName);
+        } else {
+            sh1_anm_player_set_visible(r->set);
+            if (sh1_dms_step_trace())
+                printf("[cutscene] step %d: PLAYER Model_AnimFlags%s("
+                       "AnimFlag_Visible) — the chara DRAW gate "
+                       "(game_sys_states.c:173)\n", step,
+                       r->set ? "Set" : "Clear");
+        }
+    }
+}
+
 /* W137: THE STEP-EXIT CALLS (k_semCExits) — is this step row one of the
  * calls the case makes when it LEAVES the step? The compiled entry names
  * them on every boot route (the room-GLB embed carries the bare rows). */
@@ -4302,6 +4367,7 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
     int step = p->semStep;
     p->semAtStep = step;   /* W137: this case's body runs now */
     sem_player_calls(p, step, 1);
+    sem_animflag_fire(p, step);   /* W155: the AnimFlag_Visible draw gate */
     if (step < 0 || step >= SH1_DMS_SEM_STEPS) return;
     if (p->semEntered[step]) return;
     p->semEntered[step] = 1;
@@ -4727,6 +4793,7 @@ static void sem_end(Sh1DmsPlayer *p) {
     sh1_anm_timer_c6_clear();
     if (p->ended) return;
     p->ended = 1;
+    sem_animflag_fire(p, -1);   /* W155: the default-clause restore rows */
     if (!sem_player_calls(p, -1, 0) && p->semChain)
         sem_player_write(p, -1, 53, 1);   /* W137: the finale's wrapper, :5494 */
     /* --- the ordered restore chain (map7_s03_3.c:5493-5522) ---------- */
