@@ -3677,6 +3677,73 @@ void sh1_anm_player_set_status(int packedStatus) {
     }
 }
 
+/* W155: THE ANIM-FLAG DRAW GATE — Model_AnimFlagsSet/Clear(&<target>.model,
+ * AnimFlag_Visible) (model.h:109-118: `model->anim.flags |= setFlags` /
+ * `&= ~clearFlags`). AnimFlag_Visible is the chara DRAW gate: the player is
+ * drawn only `if (player->model.anim.flags & AnimFlag_Visible)`
+ * (game_sys_states.c:173-179 — WorldGfx_CharaDraw(Chara_Harry, ...) plus
+ * the combat/attack update) and the NPC only
+ * `if (curNpc->model.anim.flags & AnimFlag_Visible)`
+ * (npc_main.c:362-365). The cutscene drivers use it to hide a chara for a
+ * shot: HALLWAY hides the player at step 1 (map7_s02_2.c:2145) and restores
+ * at 4 (:2163) + the default exit (:2233); SIP hides NPC1 at step 26
+ * (map6_s01_2.c:405) and restores at 30 (:426), hides the player at 42
+ * (:490) and restores at 50 (:525) + the exit (:575).
+ * NOTE the anim state machine's own gates (anm_bones_update at 488/518/
+ * 548/584, anim.c:267/332/387/451) test `Unlocked || Visible`, so clearing
+ * Visible alone does NOT freeze the skeleton — Unlocked keeps the bones
+ * updating, exactly as in the engine. Visible gates the DRAW only. */
+void sh1_anm_player_set_visible(int set) {
+    for (int i = 0; i < g_anmInstCount; i++) {
+        AnmCharaInst *inst = &g_anmInsts[i];
+        if (!inst->c || !inst->c->isPlayer) continue;
+        if (set) {
+            inst->lower.flags |= AnmFlag_Visible;
+            inst->upper.flags |= AnmFlag_Visible;
+        } else {
+            inst->lower.flags &= ~(uint32_t)AnmFlag_Visible;
+            inst->upper.flags &= ~(uint32_t)AnmFlag_Visible;
+        }
+    }
+}
+
+void sh1_anm_npc_set_visible(const char *charaName, int set) {
+    if (!charaName || !charaName[0]) return;
+    int row = -1;
+    AnmChara *c = sh1_anm_chara_find(charaName, &row);
+    if (!c) {
+        printf("[anm-chara] driver AnimFlag_Visible %s -> '%s': no staged "
+               "instance (the write has no target)\n",
+               set ? "Set" : "Clear", charaName);
+        return;
+    }
+    for (int k = 0; k < g_anmInstCount; k++) {
+        if (g_anmInsts[k].c != c) continue;
+        if (set) {
+            g_anmInsts[k].lower.flags |= AnmFlag_Visible;
+            g_anmInsts[k].upper.flags |= AnmFlag_Visible;
+        } else {
+            g_anmInsts[k].lower.flags &= ~(uint32_t)AnmFlag_Visible;
+            g_anmInsts[k].upper.flags &= ~(uint32_t)AnmFlag_Visible;
+        }
+    }
+}
+
+/* the render gate — 1 = the item's owning instance has AnimFlag_Visible
+ * cleared, so WorldGfx_CharaDraw is NOT called (game_sys_states.c:173 /
+ * npc_main.c:362). Mirrors sh1_anm_item_timer_c6's vbase lookup. */
+int sh1_anm_item_hidden(int vbase) {
+    for (int k = 0; k < g_anmInstCount; k++) {
+        const AnmCharaInst *inst = &g_anmInsts[k];
+        if (!inst->c) continue;
+        int base = inst->sceneVertBase;
+        int span = inst->c->vertCount;
+        if (vbase >= base && vbase < base + span)
+            return !(inst->lower.flags & AnmFlag_Visible);
+    }
+    return 0;
+}
+
 /* W137: Player_ControlUnfreeze(true)'s idle pose (player.c:312-319) */
 void sh1_anm_player_idle_pose(void) {
     for (int i = 0; i < g_anmInstCount; i++) {

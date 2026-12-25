@@ -224,3 +224,52 @@ chara_voices, audio_fidelity) — the twin's own gate set above is the
 ported core; the corpus regeneration rides the PoC's CI factory (the
 feed stages the fresh release every run, verified by the audio-carry
 gate's 488-row census).
+
+## SESSION W155 RECORD (2026-12-25) — THE W155 TWIN CARRY WAVE (PoC #759/#774/#776 — the lazy voice load, the AnimFlag draw gate, the camera glide)
+
+Three independent engine twin branches off core-separation (the T2-B
+twin carries; byte-identity is this twin's own established check — the
+PoC md5 tables below; the C# side is untouched, the engine TUs are
+data-only to the bundle build):
+
+- **w155/twin-lazyvoice (PoC #759, merge 60cf198f):** the targeted
+  corpus scan — `cs_xa_corpus_scan(want, nWant)` opens only the NAMED
+  chara GLBs (sh1_audio.c:3887); the id→GLB mapping rides the
+  voice_index.json sidecar (the PoC's tools/ilm2gltf.py emission + the
+  new tools/gen_voice_index.py regenerator — NOT carried here: the
+  lively twin tracks no PoC tools/, the W111 xa_adpcm precedent; the
+  sidecar is staged by the feed beside the GLBs).
+  md5 == PoC main: sh1_audio.c `c4a146f29bd62def3a071fedc1d60531`,
+  sh1_audio_sfx.h `bd5eb0c5713267d5df5ed2da13155f87`, sh1_main.c
+  `ec4a8f68cc5e61d995e45de96c7cb6d4` (pre-states matched the PoC
+  pre-#759 exactly: e7e75988/dc19d181/c710e5a6).
+- **w155/twin-animflag-visible (PoC #774, merge 6994f141):** the
+  AnimFlag_Visible DRAW gate (model.h:109-118; game_sys_states.c:173-179
+  player / npc_main.c:362-365 NPC) — HALLWAY hides the player at step 1,
+  SIP hides NPC1 at 26 + the player at 42; `sem_animflag_fire` + the
+  8-row animFlags table (dr_tab.h regenerated).
+  md5 == PoC 6994f141 (post-#774): sh1_anm.c `5cae4522615f60af81176493971631f1`,
+  sh1_dms.c `74154ef8d6b74cdce26f3c679738ec31`, sh1_dms_dr_tab.h
+  `1b039f92ce29345b2677d3a69ac724a0`, sh1_water.c
+  `f7be983a1a519187ebdd81eb80bd566c` (pre-states matched the PoC
+  pre-#774 exactly: 38a009fa/c689a77c/8ce11a88/276a9155). NOTE: the
+  PoC-main FINAL dr_tab.h (76700e10) additionally carries the W157 sfx
+  regen — deliberately NOT carried here (the W157/W158 twins are their
+  own line; this branch stays the chronological #774 mirror).
+- **w155/twin-cam-glide (PoC #776, merge 05996278):** the dynamics path
+  routes through sh1_dms_camera_targets (the W151-A1 feed-gate form —
+  the raw dms_camera_targets_get bypass skipped the camSet/camShift/
+  DMS-off law) + vcam_cutscene_tick takes the warp flag PER SOURCE
+  (semCamWarp consumed — warp==0 the scripted-blend GLIDE family,
+  events_util.c:582-713 + vc_main.c:2575-2589).
+  md5 == PoC main: sh1_playback_selfview.c
+  `88eae6644c939c63067bdddb8fce4034`, sh1_vcam.c
+  `4a0ea744b215b00d4ea3d0588ca2d95a` (pre-states matched the PoC
+  pre-#776 exactly: ee9c0569/b19822d1).
+
+NOT carried on the lively side (the tools-only PoC PRs — the lively
+twin tracks no PoC tools/): #762 (gen_driver_semantics/json),
+#772 (the tools log law), #773 (the dms corpus gate harnesses — the
+twin's own tools/tests set is the ported core, per the W128 record's
+law). Full per-PR detail: the wallpaper twin's CUSTOM.md W155 twin
+addenda.

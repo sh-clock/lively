@@ -6,6 +6,11 @@
 /* map5_s00.c:20-231; map1_s02.c:1488-1526; particles/water.c:20-107.    */
 /* -------------------------------------------------------------------- */
 
+/* W155: the ANIM-FLAG draw gate (sh1_anm.c) — the engine skips
+ * WorldGfx_CharaDraw when AnimFlag_Visible is clear (game_sys_states.c:
+ * 173-179 / npc_main.c:362-365). */
+int sh1_anm_item_hidden(int vbase);
+
 /* func_8008E5B4 VERBATIM (lens_flare.c:530-608): the two 32x32 quads
  * (tpage FIELD 45 — TPX 13 (x 832), ABR bits 5-6 = 01 = ADDITIVE,
  * clut WATER_CLUT (224,0) = DR_WAVE row 0) re-drawn every frame into
@@ -2708,6 +2713,14 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
         gteViewP = &gteView;
     }
     for (int i = 0; i < nItems; i++) {
+        /* W155: THE ANIM-FLAG DRAW GATE — the engine does not call
+         * WorldGfx_CharaDraw at all when AnimFlag_Visible is clear
+         * (game_sys_states.c:173-179 for the player, npc_main.c:362-365
+         * for the NPCs). The cutscene drivers use it to hide a chara for
+         * a shot (HALLWAY map7_s02_2.c:2145, SIP map6_s01_2.c:405/490).
+         * The chara's verts live in the shared Scene array, so "not drawn"
+         * is the item's span being skipped here. */
+        if (sh1_anm_item_hidden(sc->item[i].vbase)) continue;
         transform_item2(R, &sc->item[i], &view, &viewProj,
                         xv + sc->item[i].vbase, NULL, geomScreenH, gteViewP);
         if (R->fpDump && i == 0) {
