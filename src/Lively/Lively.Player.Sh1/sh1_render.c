@@ -731,7 +731,16 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
          * computed at the QUAD's ring-position depth — the bottom vertex
          * (= curPtr->position, the RotTransPers input)                      */
         memset(bbVeil, 0, sizeof(bbVeil));
-        if (fogOn && fogColNZ) {
+        /* W154: the engine's billboard veil gate is isFogEnabled ALONE
+         * (billboard.c:303) — the fog-COLOR-nonzero test exists only in
+         * the mesh twin (Gfx_MeshDraw, bodyprog_80056D8C.c:698, the
+         * field_C = fog.color & 0xFFFFFF test, mirrored below at the mesh
+         * site). Output-neutral in this rasterizer's additive veil model
+         * (a zero fog color gives ocol = 0 -> orr = 0 either way), but
+         * the CONTROL FLOW is now engine-verbatim, and a future veil
+         * model change no longer inherits a gate the billboard path
+         * never had.                                                        */
+        if (fogOn) {
             int nq = it->vcount >> 2;
             if (nq > 16) nq = 16;
             for (int q = 0; q < nq; q++) {
@@ -1166,7 +1175,11 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
                 o->vcol[0] = bbColors[corner][0];
                 o->vcol[1] = bbColors[corner][1];
                 o->vcol[2] = bbColors[corner][2];
-                if (fogOn && fogColNZ) {
+                /* W154: the engine law again — the billboard veil rides
+                 * isFogEnabled alone (billboard.c:303); the fogColNZ test
+                 * is the MESH twin's own gate (bodyprog_80056D8C.c:698),
+                 * kept at the mesh site below.                              */
+                if (fogOn) {
                     int q = i >> 2; if (q > 15) q = 15;
                     o->ocol[0] = bbVeil[q][0];
                     o->ocol[1] = bbVeil[q][1];
@@ -2108,7 +2121,8 @@ static void fire_blit_quad(Frame *fb, const FireDraw *fd,
  *    addPrim(&tag[(OTZ >> otShift) >> 2]) — with WorldGfx_Draw(1)
  *    (game_sys_states.c:186, the ONLY call site) the mesh bucket =
  *    (Q8 >> 1) >> 2 = Q8 >> 3 (32 buckets per metre).
- *  - Gfx_BillboardDraw (billboard_draw.c:268-300): per-QUAD bucket from the
+ *  - Gfx_BillboardDraw (billboard.c:259-301, the bucket addPrim :329-338):
+ *    per-QUAD bucket from the
  *    projected CENTER depth (RotTransPers, Q6): addPrim(&ot->org[Q6 >>
  *    otShift]) = Q6 >> 1 = Q8 >> 3 — the SAME bucket space.
  *  - The OT (ORDERING_TABLE_SIZE 2048) is drawn FAR bucket -> NEAR bucket
