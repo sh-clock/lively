@@ -74,6 +74,18 @@ typedef struct {
                                * present); 0 = the v33..v44 legacy form
                                * (sheet-normalized u/128, v/64 — the render
                                * path still un-mangles those) */
+    /* W179 (chara-transparency audit): the ilm2gltf chara-GLB material
+     * extras — sh1xStp (the material group's own baked ILM prim STP bit:
+     * the file-shipped semi-transparency class — GhostChildAlessa's
+     * TAR.ILM ships 467/467 prims AB-flagged, the V2 census) and
+     * sh1xBlendMode (the CHARA_FILE_INFOS materialBlendMode % 4 of the
+     * conversion row, draw.c:1238: 0 Average / 1 Additive / 2
+     * Subtractive; -1 = the extra is absent — every room GLB). The
+     * renderer's chara pass-select consumes both. */
+    int charaStp;              /* 1 = the ILM prim STP bit (the material's
+                                * texture is the alpha-127 blend-class
+                                * decode) */
+    int charaAbr;              /* the chara's blend mode (0/1/2; -1 absent) */
 } MaterialInfo;
 
 typedef struct {
@@ -85,6 +97,17 @@ typedef struct {
                                 the node extras — v24, was the v16 table)  */
     int buffer;               /* v24: SH1X model-buffer index of this
                                 instance (-1 = not tagged: legacy GLB)      */
+    int objIdx;               /* W167b: SH1X.objIdx — the model instance
+                                (modelOrder/modelInfo index) this node's
+                                buffer instance carries (-1 = untagged)     */
+    float instAnchor[3];      /* W167b: the MODEL INSTANCE's Q8-grid GTE feed
+                                anchor (glTF axes, meters) — ONE per
+                                (buffer, objIdx): every material group /
+                                mesh buffer of an instance shares it, so the
+                                composed view translation truncates
+                                identically for all of them; hasInstAnchor
+                                = 0 keeps the legacy per-item centroid     */
+    int hasInstAnchor;
     int addSeq;               /* v24: engine add slot (WorldMap_Draw order)  */
     int isBillboard;          /* v24: node tagged as billboard anchor mesh    */
     int animIdx;              /* v26.3: index into Sh1x.anims driving this
@@ -793,6 +816,33 @@ static void sh1x_mapdata_parse(Sh1x *sx, const JValue *sh);
 static int   g_animsDemo = 1;          /* default ON since v33          */
 static int   g_animsForced = -1;       /* CLI: --anims-demo / --no-anims */
 static float g_sh1xLightFlicker = 1.0f;/* lightFlicker live multiplier   */
+
+/* W170 (lightIntensity audit): THE g_SysWork.lightIntensity CARRIER.
+ * `g_sh1xLightFlicker` IS the port's stand-in for the engine's global
+ * world-light multiplier — the ONE quantity WorldEnv_Update folds into
+ * the light every frame:
+ *   lightIntensity = Q12_MULT(func_8003F4DC(&lightBoneCoord, &rot,
+ *       currentInGameGfx->params.spotLightIntensity,
+ *       currentInGameGfx->params.lightMode, Vc_LensFlareTypeGet(),
+ *       &g_SysWork), g_SysWork.lightIntensity);   // effects.c:476-478
+ * and the sh1_billboard.c per-frame multiply runs (env->light.intensity
+ * *= this, the Q12_MULT >> 12 form). Until this wave the port carried it
+ * as a room-level EXTRAs constant (the map1_s05 boiler-room flicker
+ * driver, sh1_tvnoise.c) — the CUTSCENE drivers' own
+ * `g_SysWork.lightIntensity = Q12(x)` case-body writes (90 rows over 25
+ * corpus drivers, e.g. AMUSE1 case 21 = Q12(0.3594f),
+ * map6_s04_2.c:2621) were never applied, so every cutscene with a
+ * non-1.0 row rendered with the identity multiplier. The value is the
+ * q19_12 int the engine stores; the float form is exact (Q12(x) is a
+ * power-of-two scale, so v/4096.0f round-trips for every corpus value —
+ * 1472 -> 0.359375 -> 1472). */
+void sh1_scene_light_intensity_q12_set(int32_t q12) {
+    g_sh1xLightFlicker = (float)q12 / 4096.0f;
+}
+
+int32_t sh1_scene_light_intensity_q12_get(void) {
+    return (int32_t)(g_sh1xLightFlicker * 4096.0f);
+}
 static int g_sh1xBeltScroll;      /* v32: scrollBelt D_800F48A4 (raw Q12) */
 static unsigned char g_waterTileRGB[32][32][3]; /* v32: the live DR_WAVE tile */
 static unsigned short g_waterTile15[32][32];  /* v37: the same composite as RAW
@@ -2644,18 +2694,56 @@ static double acc_get(const AccView *a, int i, int comp) {
 static mat4 node_matrix(const JValue *node) {
     const JValue *mx = jarr(node, "matrix");
     if (mx && jcount(mx) >= 16) {
-        mat4 r;
-        for (int i = 0; i < 16; i++) r.m[i] = (float)jat(mx, i)->num;
-        return r;                                       /* glTF column-major */
+        /* W176: strict elements — the W72 cameras law extended here.
+         * The raw jat reads had NO element check at all (worse than the
+         * shared jvec3, which at least checks the count): a hand-edited
+         * ["x",..]/[null,..] matrix coerced to {0,...} and [1e999,..]
+         * put inf into the transforms. glTF nodes carry finite numbers;
+         * a malformed matrix is SKIPPED (the TRS form + the defaults
+         * take over), never coerced. */
+        int okm = 1;
+        for (int i = 0; i < 16 && okm; i++)
+            if (jat(mx, i)->type != JV_NUM || !isfinite(jat(mx, i)->num))
+                okm = 0;
+        if (okm) {
+            mat4 r;
+            for (int i = 0; i < 16; i++) r.m[i] = (float)jat(mx, i)->num;
+            return r;                                   /* glTF column-major */
+        }
     }
     /* TRS */
     float t[3] = {0, 0, 0}, s[3] = {1, 1, 1}, q[4] = {0, 0, 0, 1};
-    jvec3(node, "translation", t);
-    jvec3(node, "scale", s);
+    /* W176: the same strict element law for the TRS fields (the W72
+     * cameras precedent — the shared jvec3 only checks the count and
+     * coerces non-numeric elements to 0/1): non-JV_NUM / non-finite
+     * elements skip the field, the glTF defaults above stand. */
+    const JValue *tv = jarr(node, "translation");
+    if (tv && jcount(tv) >= 3) {
+        int ok = 1;
+        for (int i = 0; i < 3 && ok; i++)
+            if (jat(tv, i)->type != JV_NUM || !isfinite(jat(tv, i)->num)) ok = 0;
+        if (ok) { t[0] = (float)jat(tv, 0)->num;
+                  t[1] = (float)jat(tv, 1)->num;
+                  t[2] = (float)jat(tv, 2)->num; }
+    }
+    const JValue *sv = jarr(node, "scale");
+    if (sv && jcount(sv) >= 3) {
+        int ok = 1;
+        for (int i = 0; i < 3 && ok; i++)
+            if (jat(sv, i)->type != JV_NUM || !isfinite(jat(sv, i)->num)) ok = 0;
+        if (ok) { s[0] = (float)jat(sv, 0)->num;
+                  s[1] = (float)jat(sv, 1)->num;
+                  s[2] = (float)jat(sv, 2)->num; }
+    }
     const JValue *qr = jarr(node, "rotation");
-    if (jcount(qr) >= 4) {
-        q[0] = (float)jat(qr, 0)->num; q[1] = (float)jat(qr, 1)->num;
-        q[2] = (float)jat(qr, 2)->num; q[3] = (float)jat(qr, 3)->num;
+    if (qr && jcount(qr) >= 4) {
+        int ok = 1;
+        for (int i = 0; i < 4 && ok; i++)
+            if (jat(qr, i)->type != JV_NUM || !isfinite(jat(qr, i)->num)) ok = 0;
+        if (ok) { q[0] = (float)jat(qr, 0)->num;
+                  q[1] = (float)jat(qr, 1)->num;
+                  q[2] = (float)jat(qr, 2)->num;
+                  q[3] = (float)jat(qr, 3)->num; }
     }
     /* quat -> 3x3 */
     float x = q[0], y = q[1], z = q[2], w = q[3];

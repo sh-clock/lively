@@ -278,18 +278,35 @@ static char g_audioRoomGlb[600];
  * (the driver's terminal state below). No-ops when nothing is armed. */
 static void cutscene_audio_room_restore(void) {
     if (!sh1_audio_cutscene_active()) return;
+    /* W178: the UpdateTrack keep-song form — when the armed program
+     * carried no song of its own (the BgmCmd_UpdateTrack data-only
+     * class), the ROOM song kept sounding through the whole cutscene
+     * (the engine's unconditional Bgm_Update, game_sys_states.c:143)
+     * and must NOT be re-parsed/restarted here: the map track plays
+     * straight through the cutscene end with no restart. The verdict is
+     * read BEFORE the disarm clears the armed flag (the ownership flag
+     * itself survives until the next arm). */
+    int ownedBgm = sh1_audio_cutscene_owned_bgm();
     sh1_audio_cutscene_disarm();
     if (g_audioRoomGlb[0]) {
         Glb g;
         if (glb_open(&g, g_audioRoomGlb)) {
-            sh1_audio_parse(g.json);
+            if (ownedBgm)
+                sh1_audio_parse(g.json);
+            else
+                /* W178: the keep-song re-parse — the VAB identity + the
+                 * bed rows restore, the BGM teardown stays gated (the
+                 * song never stopped) */
+                sh1_audio_parse_keep_song(g.json);
             glb_close(&g);
             int bclass = (int)((g_bootWeatherBits >> 14) & 3u);
             sh1_audio_bed_start(bclass & 2 ? 1 : 0);
-            sh1_bgm_start();
+            if (ownedBgm) sh1_bgm_start();
         }
     }
-    LOG_DBG("[audio] the room's own program restored\n");
+    LOG_DBG("[audio] the room's own program restored%s\n",
+            ownedBgm ? "" : " (the keep-song form: the map track played "
+            "straight through — W178)");
 }
 
 /* W108: the cutscene END — the driver's own exit (the map event machine's
@@ -802,6 +819,18 @@ static int live_cutscene_arm(LiveApp *A, const char *path, const char *name) {
     double rate = g_cutPlayer.rateQ12 > 0
         ? (double)g_cutPlayer.rateQ12 / 4096.0 : 1.0;
     cutscene_arm_loaded(&A->ovr, rate, A->ovr.cutDynamics, path);
+    /* W179 (AQRM fire audit): the runtime re-arm's fire hold — the same
+     * MAP4_S01 law the boot arm applies (sh1_main.c's fire-init block):
+     * the room has no fire outside the driver's own lit, so the standing
+     * fire the live session booted is re-booted OFF (every slot FREE)
+     * for the armed session; the walk's fireStart/fireKill rows own it
+     * from here. A disarm leaves the family as the walk killed it (the
+     * engine's post-cutscene state: the active flag stands, nothing
+     * burns). */
+    if (A->sc && A->sc->sh1x.fireOverlay == 2) {
+        sh1_fire_cutscene_hold();
+        fire_reset(&A->fire);
+    }
     return 1;
 }
 
@@ -5775,6 +5804,17 @@ int main(int argc, char **argv) {
         }
         if (anmRestore)
             sh1_anm_chara_anim_file_restore();
+        /* W179 (chara-transparency audit): the 2 MAP7_S02 chara-Init
+         * sites — Dahlia_Init/Kaufmann_Init's `#ifdef MAP7_S02
+         * WorldGfx_CharaModelTransparentSet(Chara_Dahlia/Kaufmann,
+         * true)` (dahlia.c:458-460 / kaufmann.c:438-440), fired at the
+         * chara spawn (the engine's first post-spawn update tick —
+         * controlState None, dahlia.c:37-40 / kaufmann.c:25-35 +
+         * spawn.c:107). Applied AFTER the chara adds so every staged
+         * instance takes the flag; the driver-fn rows (LAST3/LAST4/
+         * ENDAB/ENDBA) fire from the walk's own semantics. */
+        if (cutPath)
+            sh1_dms_chara_init_transparents(&g_cutPlayer);
         /* W134-A3: the Chara_Load debug twins (spawn.c:13-20's
          * Fs_CharaAnimDataAlloc read through the row's CURRENT cell) —
          * applied AFTER the swaps so a load inside the 94C0 window
@@ -7053,7 +7093,21 @@ int main(int argc, char **argv) {
      * block) AND a known overlay binding (SH1X.env.overlay -> the verbatim
      * s_MapOverlayHdr_5C config); --fire forces it on for the overlay even
      * without the block (the test-render switch), --no-fire forces it off.
-     * The seed is set BEFORE the init (the emitter start draws from it). */
+     * The seed is set BEFORE the init (the emitter start draws from it).
+     * W179 (AQRM fire audit): the armed cutscene's fire HOLD. The engine's
+     * MAP4_S01 boiler room has NO fire outside the cutscene's own lit —
+     * the room never sets D_800C4414 bit 0 (the family's ACTIVE flag, set
+     * only by the emitter start, fire.c:75), and map4_s01's ONLY
+     * sharedFunc_800CAAD0_1_s05() call is the AQRM driver's case 0
+     * (map4_s01_2.c:847). While ANY cutscene is armed in this room
+     * (AQRM/AQSH1/SQSU all share the overlay — none of the other two
+     * drivers lights it either), the boot fire is held OFF: every slot
+     * stays FREE (the engine's all-zero buffer) until the walk's
+     * fireStart row fires the driver's own config + emitter start. The
+     * plain no-cutscene room render keeps the sustained stand-in (the
+     * documented approximation, sh1_fire.c's boot note). */
+    if (ovr.cut && sc.sh1x.fireOverlay == 2)
+        sh1_fire_cutscene_hold();
     g_fireSeed = fireSeed;
     fire_init(&A.fire, sc.sh1x.fireOverlay);
     A.fire.enabled = sc.sh1x.hasEnvEffects && sc.sh1x.envFlagIsFire &&

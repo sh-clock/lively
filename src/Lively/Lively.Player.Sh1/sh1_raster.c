@@ -401,8 +401,30 @@ static inline void fb_put(Frame *fb, int x, int y, int r, int g, int b,
  * words (fire smoke tpage 0x0D = ABR-0, fire.c:354; the flame tiers
  * and the drool sheets tpages 0x6B/0x6D = ABR-3, fire.c:179 /
  * drool.c:118/:494), served by fire_abr's four-mode switch in
- * sh1_render.c — never via raster_tri. */
-typedef enum { RP_OPAQUE, RP_BLEND_TEX, RP_ADD_TEX, RP_MASK_TEX, RP_SUB_TEX } PassMode;
+ * sh1_render.c — never via raster_tri.
+ * W179 (chara-transparency audit) AMENDS this: ABR-0 now ALSO lives
+ * here (RP_AVG_TEX/RP_AVG_TEX_STP) — the CHARACTER draw path's own
+ * blend classes (WorldGfx_CharaModelTransparentSet's CHARA_FILE_INFOS
+ * ABRs + the one MaterialSet(0) call), never a DR_MODE tpage word; the
+ * mesh-quad corpus law above is unchanged.
+ * W179 extends the set with the CHARA semi-transparency classes
+ * (draw.c:1034-1070's WorldGfx_CharaModelTransparentSet — the whole-
+ * model ABE flag — and :1072-1079's MaterialSet ABR): RP_ADD_TEX_STP =
+ * ABR-1 additive with EVERY non-hole texel the blend class (the
+ * TransparentSet(true) CLUT STP rewrite — the all-256-entry
+ * `data[i] |= 1 << 15` makes even the STP-clear-decoded alpha-255
+ * texels blend), RP_AVG_TEX = ABR-0 B/2+F/2 with the per-texel STP
+ * gate (the file-shipped stp=1 + BlendMode_Average class —
+ * MonsterIncubator's MAR.ILM, 369/369 prims AB-flagged +
+ * CHARA_FILE_INFOS :31 Average), RP_AVG_TEX_STP = the forced average
+ * (the one MaterialSet(0) call, LAST4 case 19, map7_s03_3.c:6762 —
+ * fired after :6761's TransparentSet(true) whose CLUT rewrite already
+ * made every entry STP-set). The ABR-0 average is the blargg
+ * per-5-bit-channel HalfBackgroundPlusHalfForeground form fire_abr
+ * implements verbatim ((F5+B5-((F5^B5)&1))>>1 — gpu_sw_backend.cpp:
+ * 163-167, numeric-verified over all 1024 pairs). */
+typedef enum { RP_OPAQUE, RP_BLEND_TEX, RP_ADD_TEX, RP_MASK_TEX, RP_SUB_TEX,
+               RP_ADD_TEX_STP, RP_AVG_TEX, RP_AVG_TEX_STP } PassMode;
 
 /* texture sample: nearest, wrap (glTF sampler wrapS/T = REPEAT; the PS1
  * GPU has no linear filtering — engine-identical sampling).                 */
@@ -1251,7 +1273,7 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
              * callers. */
             if (pass == RP_OPAQUE || pass == RP_MASK_TEX)
                 fb->z[pi] = zSlab >= 0.0f ? zSlab : z;
-            if (pass == RP_ADD_TEX && ta >= 128) {
+            if ((pass == RP_ADD_TEX || pass == RP_AVG_TEX) && ta >= 128) {
                 /* v37/W71: the STP-CLEAR texel of a semi-trans prim — the
                  * PS1 rule (swanstation gpu_sw_backend.cpp:154-157 `if
                  * (color.bits & 0x8000u || !texture_enable)' gates the ABR
@@ -1315,7 +1337,7 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
                 }
                 continue;
             }
-            if (pass == RP_ADD_TEX) {
+            if (pass == RP_ADD_TEX || pass == RP_ADD_TEX_STP) {
                 /* v34 WATER: the runtime DWAVE material rewrite (func_8008E4EC
                  * -> Lm_MaterialFsImageApply1(..., blendMode=1) ->
                  * Material_FsImageApply: field_E = (tPage[0]&3)<<7 |
@@ -1392,6 +1414,61 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
                     int r = (((tr >> 3) * vr) >> 4) + orr + (int)bg[0];
                     int g = (((tg >> 3) * vg) >> 4) + og + (int)bg[1];
                     int b = (((tb >> 3) * vb) >> 4) + ob + (int)bg[2];
+                    fb_put(fb, x, y, r, g, b, quantize, dither);
+                }
+                continue;
+            }
+            if (pass == RP_AVG_TEX || pass == RP_AVG_TEX_STP) {
+                /* W179 (chara-transparency audit): the CHARA ABR-0
+                 * AVERAGE pass — B/2 + F/2 on the 5-bit channels (the
+                 * e_BlendMode BlendMode_Average, gpu.h:24-29), the
+                 * blargg HalfBackgroundPlusHalfForeground packed form
+                 * per channel: (F5 + B5 - ((F5 ^ B5) & 1)) >> 1 — the
+                 * same law fire_abr's mode-0 branch implements verbatim
+                 * (sh1_render.c, gpu_sw_backend.cpp:163-167). The
+                 * two-step dither form: the foreground is quantized
+                 * through the dither LUT FIRST (the same
+                 * quantize8(...)>>3 chain the ABR-1/2 branches run),
+                 * the veil G4's own write (V5, the under-veil — the
+                 * engine's own OT order) composites at its OWN ABR-1
+                 * add BEFORE the textured GT4 averages the pair:
+                 * avg5 = avg(min(31, B5 + V5), F5).
+                 * Callers: the file-shipped stp=1 + Average class
+                 * (MonsterIncubator's MAR materials — RP_AVG_TEX, the
+                 * per-texel STP gate above; 369/369 prims AB-flagged +
+                 * CHARA_FILE_INFOS :31 Average) and the ONE
+                 * WorldGfx_CharaModelMaterialSet(BAR, 0) call (LAST4
+                 * case 19, map7_s03_3.c:6762 — RP_AVG_TEX_STP, the
+                 * forced class: :6761's TransparentSet(true) CLUT
+                 * rewrite made every entry STP-set first). ta == 0
+                 * stays the hole (the skip above); no depth write
+                 * (semi-trans prims never occlude — engine-true). */
+                const uint8_t *bg = fb->rgb + pi * 3;
+                if (quantize) {
+                    int f5r = quantize8(((tr >> 3) * vr) >> 4, dither, x, y) >> 3;
+                    int f5g = quantize8(((tg >> 3) * vg) >> 4, dither, x, y) >> 3;
+                    int f5b = quantize8(((tb >> 3) * vb) >> 4, dither, x, y) >> 3;
+                    int v5r = quantize8(orr, dither, x, y) >> 3;
+                    int v5g = quantize8(og, dither, x, y) >> 3;
+                    int v5b = quantize8(ob, dither, x, y) >> 3;
+                    int br = (bg[0] >> 3) + v5r; if (br > 31) br = 31;
+                    int bgc = (bg[1] >> 3) + v5g; if (bgc > 31) bgc = 31;
+                    int bb = (bg[2] >> 3) + v5b; if (bb > 31) bb = 31;
+                    int or5 = (f5r + br - ((f5r ^ br) & 1)) >> 1;
+                    int og5 = (f5g + bgc - ((f5g ^ bgc) & 1)) >> 1;
+                    int ob5 = (f5b + bb - ((f5b ^ bb) & 1)) >> 1;
+                    uint8_t *dp = fb->rgb + pi * 3;
+                    dp[0] = (uint8_t)((or5 << 3) | (or5 >> 2));
+                    dp[1] = (uint8_t)((og5 << 3) | (og5 >> 2));
+                    dp[2] = (uint8_t)((ob5 << 3) | (ob5 >> 2));
+                } else {
+                    /* modern (non-15-bit-framebuffer) mode: the 8-bit
+                     * approximate average — no GPU counterpart to be
+                     * faithful to (the same class as the ADD/SUB
+                     * modern branches) */
+                    int r = ((((tr >> 3) * vr) >> 4) + orr + (int)bg[0]) / 2;
+                    int g = ((((tg >> 3) * vg) >> 4) + og + (int)bg[1]) / 2;
+                    int b = ((((tb >> 3) * vb) >> 4) + ob + (int)bg[2]) / 2;
                     fb_put(fb, x, y, r, g, b, quantize, dither);
                 }
                 continue;

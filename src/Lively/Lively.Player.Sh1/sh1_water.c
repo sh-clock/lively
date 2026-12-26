@@ -10,6 +10,11 @@
  * WorldGfx_CharaDraw when AnimFlag_Visible is clear (game_sys_states.c:
  * 173-179 / npc_main.c:362-365). */
 int sh1_anm_item_hidden(int vbase);
+/* W179 (chara-transparency audit): the registered-model transparency
+ * state (sh1_anm.c — WorldGfx_CharaModelTransparentSet's port twin,
+ * draw.c:1034-1070) + the ONE MaterialSet ABR override (:1072-1079). */
+int sh1_anm_item_transparent(int vbase);
+int sh1_anm_item_abr_override(int vbase);
 
 /* func_8008E5B4 VERBATIM (lens_flare.c:530-608): the two 32x32 quads
  * (tpage FIELD 45 — TPX 13 (x 832), ABR bits 5-6 = 01 = ADDITIVE,
@@ -4407,6 +4412,21 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                 }
 
             }
+            /* W167b DIAG (env-gated, no logic change): dump every collected
+             * mesh quad's SNAPPED screen coords + the cull verdicts so an
+             * offline pass can measure two adjoining items' shared edge to
+             * the last float bit. FOGPOC_QDUMP=<n> dumps frame n only. */
+            static int s_qdOn = -1;
+            if (s_qdOn < 0) s_qdOn = getenv("FOGPOC_QDUMP") ? 1 : 0;
+            if (s_qdOn) {
+                fprintf(stderr, "QD i=%d mat=%d k=%d nv=%d bad=%d n1=%ld n2=%ld",
+                        i, it->matIdx, k, nv, bad, dbgN1, dbgN2);
+                for (int q = 0; q < nv; q++) {
+                    const RVert *V = xv + it->vbase + vi[q];
+                    fprintf(stderr, " [%u %.4f %.4f %.4f]", vi[q], V->sx, V->sy, V->z);
+                }
+                fprintf(stderr, "\n");
+            }
             int bucket = -1;
             int slabQ8 = 0;   /* W128-D (D3-F2): the quad's flat OTZ slab  */
             if (!bad) {
@@ -4777,11 +4797,52 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
          * V41 C-5: MASK (alphaMode 1) gets its OWN pass value so the
          * raster can write fb->z for its ta>0 texels (the engine's leaf
          * GT4s are opaque ST-clear punch-through — see raster_tri);
-         * BLEND (alphaMode 2) stays RP_BLEND_TEX (no depth write). */
-        const PassMode quadPass = m->waterLive ? RP_SUB_TEX
-            : m->waterAdd ? RP_ADD_TEX
-            : ((m->alphaMode == 0) ? RP_OPAQUE
-               : ((m->alphaMode == 1) ? RP_MASK_TEX : RP_BLEND_TEX));
+         * BLEND (alphaMode 2) stays RP_BLEND_TEX (no depth write).
+         * W179: THE CHARA SEMI-TRANSPARENCY — the engine's chara draw
+         * path is func_8005AC50's ST-bit code word (((prim->bits1.flags
+         * >> 15) * 2) | 0x34, bodyprog_80056D8C.c:1968/:2027 — the
+         * isTransparent prim bit becomes the GPU ABE bit), and the
+         * TransparentSet(true) CLUT rewrite makes every non-0x0000
+         * texel the blend class (draw.c:1054-1065). The pass select:
+         *   transparent item -> the ABR pass by the chara's blend mode
+         *     (the MaterialSet override first, else the CHARA_FILE_INFOS
+         *     sh1xBlendMode extra of the GLB — draw.c:1238's %4): 1 ->
+         *     RP_ADD_TEX_STP (additive, all texels blend), 0 ->
+         *     RP_AVG_TEX_STP (average), 2 -> RP_SUB_TEX;
+         *   a never-touched item whose MATERIAL carries the baked ILM
+         *     STP bit (sh1xStp — the file-shipped ghost class,
+         *     GhostChildAlessa's 467/467 AB-flagged prims) -> the
+         *     per-texel-gated ABR pass (the raster's ta>=128 STP rule —
+         *     the CLUT entries the file left STP-CLEAR still draw
+         *     opaque, exactly like the hardware);
+         *   TransparentSet(false) -> the standing chain (the prims' AB
+         *     bit AND the CLUT STP bits were cleared — the punch-
+         *     through opaque RP_BLEND_TEX form IS that draw).
+         * The water families keep precedence for the room materials
+         * (a chara GLB never carries waterLive/waterAdd extras). */
+        PassMode quadPass;
+        int charaT = sh1_anm_item_transparent(it->vbase);
+        if (charaT > 0) {
+            int abr = sh1_anm_item_abr_override(it->vbase);
+            if (abr < 0) abr = m->charaAbr;
+            quadPass = (abr == 0) ? RP_AVG_TEX_STP
+                     : (abr == 2) ? RP_SUB_TEX
+                     : RP_ADD_TEX_STP;   /* ABR-1: every TransparentSet
+                                          * target's CHARA_FILE_INFOS
+                                          * default is Additive */
+        } else if (charaT < 0 && m->charaStp && m->charaAbr >= 0) {
+            /* the file-shipped STP-baked ghost class (TAR/BAR/MAR/BOS's
+             * stp=1 materials — the converter's alpha-127 texture
+             * decode + the CHARA_FILE_INFOS blend mode) */
+            quadPass = (m->charaAbr == 0) ? RP_AVG_TEX
+                     : (m->charaAbr == 2) ? RP_SUB_TEX
+                     : RP_ADD_TEX;
+        } else {
+            quadPass = m->waterLive ? RP_SUB_TEX
+                : m->waterAdd ? RP_ADD_TEX
+                : ((m->alphaMode == 0) ? RP_OPAQUE
+                   : ((m->alphaMode == 1) ? RP_MASK_TEX : RP_BLEND_TEX));
+        }
         /* W128-D (D3-F2): the entry's flat per-quad OTZ slab (the clamped
          * MAX-vertex SZ the entry's OT bucket came from at creation —
          * Gfx_MeshDraw's own ONE depth per quad, bodyprog_80056D8C.c:706-

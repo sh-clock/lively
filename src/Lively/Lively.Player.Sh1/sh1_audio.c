@@ -2281,9 +2281,12 @@ static int sfx_pow2neg_clamped(int xQ12) {
 /* THE LISTENER BASIS: the port's fire sites carry the camera-relative     */
 /* offset, so the law needs only the view matrix's first column. The      */
 /* audio module holds it as a Q12 triple (4096 = 1.0); no camera staged   */
-/* => the mono default (balance 0 — the port's documented form until the  */
-/* camera module is wired to the fire sites; the engine's own mono form   */
-/* is the config gate at vc_util.c:371-374).                              */
+/* => the mono default (balance 0 — the engine's own mono form is the     */
+/* config gate at vc_util.c:371-374). Since W171 the camera side stages   */
+/* it every tick at the engine's own push point (vc_set_data_to_vw_       */
+/* system, sh1_vcam.c — vc_main.c:2904/:2926/:2930; the W80 cutscene       */
+/* compose twin in sh1_playback_selfview.c), so production fires pan;     */
+/* the FOGPOC_SFXVIEW knob below remains the test override.               */
 /* ==================================================================== */
 static int g_sfxViewCol[3] = {0, 0, 0};   /* the view-matrix first column,
                                            * Q12; {0,0,0} = not staged */
@@ -2732,6 +2735,14 @@ static char g_meName[48];
 static void mapevent_boot_arm(const JValue *json);
 static void mapevent_law_dump(void);
 
+/* W178: the keep-song re-parse mode — the room GLB re-parse at an
+ * UpdateTrack-class cutscene's END must restore the VAB identity + the
+ * bed rows but NOT destroy the still-sounding room song
+ * (sh1_audio_free's sh1_bgm_free and parse's sh1_bgm_parse both tear
+ * the song down — both are gated on this flag for the one restore call
+ * that needs them silent; set/cleared by sh1_audio_parse_keep_song). */
+static int g_keepRoomSong = 0;
+
 int sh1_audio_parse(const JValue *json) {
     sh1_audio_free();
     { const char *e = getenv("FOGPOC_AUDIO");
@@ -2770,8 +2781,11 @@ int sh1_audio_parse(const JValue *json) {
     const JValue *bed = jarr(aud, "bed");
     /* W99-G: the KDT BGM rides the SAME parse (the w99-bgm-1 block of
      * the same audio dict — the event stream + the VAG payload table);
-     * a room with no bed still carries its BGM song) */
-    sh1_bgm_parse(aud);
+     * a room with no bed still carries its BGM song. W178: the
+     * keep-song restore mode SKIPS this — the re-parse would tear down
+     * the still-sounding room song (the UpdateTrack class's cutscene
+     * never took it over) */
+    if (!g_keepRoomSong) sh1_bgm_parse(aud);
     bed_rows_parse(bed);
     adsr_selfcheck();   /* W111: FOGPOC_ADSRDUMP — the envelope proof   */
     /* W134-A9: the room-side eager speaker pass — the room's audio.
@@ -2830,7 +2844,12 @@ void sh1_audio_free(void) {
      * engine's own once-per-process SD_InitStruct law, sd_call.c:322) */
     spu24_reset();
     memset(g_csSup, 0, sizeof(g_csSup));
-    sh1_bgm_free();     /* W99-G: the BGM block frees with the bed */
+    /* W178: the BGM block frees with the bed — EXCEPT in the keep-song
+     * restore mode (the UpdateTrack class's room re-parse): the room
+     * song is still sounding (the cutscene never owned it), and
+     * sh1_bgm_free's bgm_all_off + g_bgmPlaying=0 (sh1_bgm.c:1762-1800)
+     * would kill it mid-note */
+    if (!g_keepRoomSong) sh1_bgm_free();   /* W99-G: the BGM block frees with the bed */
 }
 
 /* ------------------------------------------------------------------ */
@@ -3014,6 +3033,17 @@ static double g_csRepeat[SH1_AUDIO_MAX_BED];  /* re-fire period, s (0 = off) */
 static double g_csNext[SH1_AUDIO_MAX_BED];    /* the repeat cursor           */
 static int    g_csArmed = 0;
 static int    g_csBgm = 0;                    /* the cutscene carries a song */
+/* W178 (the UpdateTrack keep-song law): the armed program's OWN song
+ * verdict. The BgmCmd_UpdateTrack data-only class (the bgm block with
+ * no src payload — 8 programs: DRIVR x2, HALLWAY, HIDDEN1, KITCHEN1,
+ * POOL1, SIP, UFO4) issues NO Bgm command in the engine: the map's
+ * current track KEEPS PLAYING through the whole cutscene (Bgm_Update
+ * runs unconditionally every in-game frame, game_sys_states.c:143;
+ * the UpdateTrack header cmd only drives the layer updates,
+ * bgm_update.c). The room song is then neither stopped at the arm nor
+ * torn down at the room restore — the flag below is the ownership
+ * verdict the disarm/restore consult. */
+static int    g_csOwnsBgm = 0;               /* the cutscene owns the song */
 
 static void cs_pool_reset(void) {
     for (int i = 0; i < g_voiceCount; i++) {
@@ -4747,9 +4777,32 @@ int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
           if (vn[0]) snprintf(g_vabName, sizeof(g_vabName), "%s", vn);
           g_reverbDepth = jint(src, "reverbDepth", g_reverbDepth);
       } }
-    /* stop the ROOM program (bed + song) — the cutscene's own starts */
+    /* W178: does THIS program carry a song? The ripper emits the bgm
+     * block for every program; the UpdateTrack data-only class carries
+     * track=BgmCmd_UpdateTrack with NO src payload (the same arming
+     * conditions sh1_bgm_parse itself applies — schema w99-bgm-1 + a
+     * resolvable src.kdt). For that class the engine issues no Bgm
+     * command: the map's current track keeps playing (the W108
+     * arm-refusal "the ROOM program only" law, extended to the
+     * data-only programs). */
+    {
+        const JValue *cbgm = jget(node, "bgm");
+        int csSong = 0;
+        if (cbgm && cbgm->type == JV_OBJ) {
+            const char *csch = jstr(cbgm, "schema", "");
+            const JValue *csrc = jget(cbgm, "src");
+            if ((!csch[0] || strcmp(csch, "w99-bgm-1") == 0) &&
+                csrc && jstr(csrc, "kdt", "")[0] != 0)
+                csSong = 1;
+        }
+        g_csOwnsBgm = csSong;
+    }
+    /* stop the ROOM program (bed + song) — the cutscene's own starts;
+     * W178: the UpdateTrack class keeps the room SONG (never stopped,
+     * never re-parsed below — it keeps sounding on its own tick, the
+     * engine's unconditional Bgm_Update law) */
     sh1_audio_bed_stop();
-    sh1_bgm_stop();
+    if (g_csOwnsBgm) sh1_bgm_stop();
     cs_pool_reset();
     /* W110: the XA voiceline rows reset per arm (the events[] data-only
      * rows re-parse; the payload registry is session-scoped) */
@@ -4812,10 +4865,18 @@ int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
             g_csNext[i] = g_csAt[i];
         }
     }
-    /* the cutscene's song: the SAME w99-bgm-1 schema (node->bgm) */
-    sh1_bgm_parse(node);
-    sh1_bgm_start();
-    g_csBgm = sh1_bgm_playing() != 0;
+    /* the cutscene's song: the SAME w99-bgm-1 schema (node->bgm).
+     * W178: the UpdateTrack class parses NOTHING — sh1_bgm_parse's
+     * leading sh1_bgm_free would kill the still-sounding room song
+     * (sh1_bgm.c:1471-1476 + :1762-1800); the armed song stays the
+     * room's own, and the cutscene carries no song of its own. */
+    if (g_csOwnsBgm) {
+        sh1_bgm_parse(node);
+        sh1_bgm_start();
+        g_csBgm = sh1_bgm_playing() != 0;
+    } else {
+        g_csBgm = 0;
+    }
     /* W135-A6: the cutscene's CROSSFADE rows (the ending family's Bgm_*
      * driver calls, ipd2gltf's embed): each row whose target's payload
      * the ripper resolved (the crossfades[].bgm node — the KDT event
@@ -4909,9 +4970,32 @@ int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
 void sh1_audio_cutscene_disarm(void) {
     if (!g_csArmed) return;
     sh1_audio_bed_stop();     /* the engine's exit law: Sd_SfxStop of the */
-    sh1_bgm_stop();           /* cutscene loops + the song               */
+    /* cutscene loops; W178: the song stop ONLY when the cutscene owned
+     * it — the UpdateTrack class leaves the room song sounding (it was
+     * never the cutscene's to stop; the engine's track continues
+     * through the cutscene end, game_sys_states.c:143) */
+    if (g_csOwnsBgm) sh1_bgm_stop();
     g_csArmed = 0;
     g_csBgm = 0;
+    /* g_csOwnsBgm deliberately survives until the next arm — the room
+     * restore (sh1_main.c) consults it AFTER this disarm to decide the
+     * keep-song form */
+}
+
+int sh1_audio_cutscene_owned_bgm(void) { return g_csOwnsBgm; }
+
+/* W178: the keep-song room re-parse — the UpdateTrack class's cutscene
+ * END restores the room program's VAB identity + bed rows WITHOUT the
+ * BGM teardown (the song never stopped; re-parsing it would restart it
+ * from t=0, which the engine never does — the map track plays straight
+ * through the cutscene). Gates sh1_audio_free's sh1_bgm_free and
+ * sh1_audio_parse's sh1_bgm_parse for the duration of the one call. */
+int sh1_audio_parse_keep_song(const JValue *json) {
+    int r;
+    g_keepRoomSong = 1;
+    r = sh1_audio_parse(json);
+    g_keepRoomSong = 0;
+    return r;
 }
 
 int sh1_audio_cutscene_active(void) { return g_csArmed; }

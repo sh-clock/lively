@@ -70,6 +70,24 @@
  *              (0 sustain / 1 ramp up / 2 kill all / 3 ramp down +
  *              spawn) is ported whole, so a later cutscene port can
  *              drive the field_1 = 3 -> 1 sequence the game uses.
+ *   cutscene   W179 (AQRM fire audit): the engine's MAP4_S01 boiler room
+ *              has NO fire outside the cutscene's own lit — the room
+ *              NEVER sets D_800C4414 bit 0 (the family's ACTIVE flag);
+ *              the ONLY sharedFunc_800CAAD0_1_s05() call in the map is
+ *              the AQRM driver's case 0 (map4_s01_2.c:847, the emitter
+ *              start sets the bit at fire.c:75). The walk's fireStart/
+ *              fireKill rows (sh1_dms.c, the extractor's W179 row kinds)
+ *              drive it: a cutscene-armed session of the room holds the
+ *              boot fire OFF (sh1_fire_cutscene_hold — every slot stays
+ *              FREE, the engine's all-zero buffer); case 0 applies the
+ *              verbatim kFireCfgMap4S01 with the engine's OWN mode 3 +
+ *              the emitter start (sh1_fire_cutscene_start); case 9 and
+ *              the driver's default clause clear all 450 slots
+ *              (sh1_fire_kill, map4_s01_2.c:936-939/:1062-1065 — the
+ *              Sfx 1540 pair and the WorldEnv_PresetsSet(7,4) ride their
+ *              own sfxCalls/worldEnvPair rows). The plain no-cutscene
+ *              room render keeps the sustained stand-in above (the
+ *              documented approximation).
  *   NOTE (decomp behaviour, ported as-is): every spawn has a 1-in-4
  *              chance (flags & (1<<4), set by all three maps) to go
  *              dormant; only modes 0/3 re-activate dormant slots, so a
@@ -541,6 +559,37 @@ static void fire_tick(Fire *F, int32_t dt) {
 static unsigned g_fireSeed = FIRE_SEED_DEFAULT;
 static int      g_fireBootMode = 0;     /* cfg.field_1 at the emitter start */
 
+/* W179 (AQRM fire audit): THE CUTSCENE FIRE LAW's module state.
+ * g_fireCsHold: a cutscene is armed in the cutscene-lit fire room (the
+ *   overlay-2 MAP4_S01 binding) — fire_reset parks every slot FREE (the
+ *   engine's all-zero buffer under a clear D_800C4414 bit 0; the room
+ *   itself never lights the family, map4_s01_2.c has exactly ONE
+ *   sharedFunc_800CAAD0_1_s05 call — the driver's case 0 at :847).
+ * g_fireCsPendingMode/-1: the walk's fireStart row (the driver's own
+ *   config write + the emitter start, one-shot at its step entry).
+ * g_fireCsPendingKill: the walk's fireKill row (the all-slot clear).
+ * The requests are consumed at the head of the fire sync — AFTER the
+ * backward-jump reset, BEFORE the tick loop — the engine's own order
+ * (the driver case body runs, then the same tick's func_8005E89C
+ * advances the family, game_sys_states.c:110-130/:184-185). */
+static int g_fireCsHold = 0;           /* the armed-session hold */
+static int g_fireCsPendingCfg = -1;    /* the pending fireStart cfg */
+static int g_fireCsPendingMode = -1;   /* the pending fireStart mode */
+static int g_fireCsPendingKill = 0;    /* the pending fireKill */
+
+void sh1_fire_cutscene_hold(void) {
+    g_fireCsHold = 1;
+}
+
+void sh1_fire_cutscene_start(int cfgOverlay, int mode) {
+    g_fireCsPendingCfg = cfgOverlay;
+    g_fireCsPendingMode = mode;
+}
+
+void sh1_fire_kill(void) {
+    g_fireCsPendingKill = 1;
+}
+
 static void fire_reset(Fire *F) {
     memset(F->p, 0, sizeof(F->p));
     F->cfg = F->overlay == 1 ? kFireCfgMap3S05 :
@@ -549,7 +598,46 @@ static void fire_reset(Fire *F) {
     F->rngSeed   = g_fireSeed;
     F->ticksDone = 0;
     F->lastTickT = 0;
-    fire_emitter_start(F);
+    /* W179: the armed cutscene-lit room boots with NO fire (the engine's
+     * clear D_800C4414 bit 0 + the all-zero buffer — the emitter start
+     * is the driver's own case-0 lit). Every slot stays FREE: the mode
+     * state machine's respawn loops (env_effects.c:430-438/:460-473)
+     * only ever touch DORMANT (12) slots, so an all-free buffer is
+     * inert under every mode — the standing emitter start is the ONLY
+     * thing skipped. */
+    if (!(g_fireCsHold && F->overlay == 2))
+        fire_emitter_start(F);
+}
+
+/* W179: the walk's pending cutscene rows, consumed at the sync head —
+ * the engine's own driver-then-family order. The start applies the
+ * driver's OWN verbatim config (map4_s01_2.c:828-843 == kFireCfgMap4S01)
+ * with the engine's field_1 mode, then the emitter start
+ * (sharedFunc_800CAAD0_1_s05, fire.c:26-76: field_10 = Q12(1.0) for a
+ * non-zero mode, every free slot -> dormant 12 up to field_C = 250,
+ * and D_800C4414 |= 1 << 0 — the module's own enabled gate stands in).
+ * The kill is the case-9/default all-slot clear (every field_A -> 0:
+ * free slots never respawn under any mode, exactly the engine's
+ * post-kill inert family). */
+static void fire_cutscene_consume(Fire *F) {
+    if (g_fireCsPendingMode >= 0) {
+        /* the row's OWN cfg binding must match the booted family (the
+         * engine's driver writes ITS OWN room's sharedData table — a
+         * fire family bound to another room's config is never this
+         * driver's lit; the honest no-op otherwise) */
+        if (g_fireCsPendingCfg == F->overlay) {
+            F->cfg = F->overlay == 1 ? kFireCfgMap3S05 :
+                     F->overlay == 2 ? kFireCfgMap4S01 : kFireCfgMap1S05;
+            F->cfg.field_1 = (uint8_t)g_fireCsPendingMode;
+            fire_emitter_start(F);
+        }
+        g_fireCsPendingCfg = -1;
+        g_fireCsPendingMode = -1;
+    }
+    if (g_fireCsPendingKill) {
+        for (int i = 0; i < F->count; i++) F->p[i].state = 0;
+        g_fireCsPendingKill = 0;
+    }
 }
 
 static void fire_init(Fire *F, int overlay) {
@@ -566,6 +654,7 @@ static void fire_sync_live(Fire *F, double t) {
     if (target < F->ticksDone || t < F->lastTickT - 1e-9) {
         fire_reset(F);                   /* backward jump: re-simulate */
     }
+    fire_cutscene_consume(F);            /* W179: the walk's pending rows */
     while (F->ticksDone < target) {
         fire_tick(F, FIRE_TS30);
         F->ticksDone++;
@@ -575,6 +664,7 @@ static void fire_sync_live(Fire *F, double t) {
 
 /* the engine's V_BLANKS_MAX stall frame: ONE update with dt = 273 */
 static void fire_sync_live_stall(Fire *F, double t) {
+    fire_cutscene_consume(F);            /* W179: the walk's pending rows */
     fire_tick(F, FIRE_TS30_STALL);
     F->ticksDone += 2;
     F->lastTickT  = t;

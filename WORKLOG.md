@@ -401,3 +401,43 @@ Checks: the unity-TU syntax compile on the twin's own `fog_poc.c`
 src/Lively/Lively.Player.Sh1` rc=0, zero diagnostics — re-run under
 `-Wall -Wextra -Wno-unused-parameter`: rc=0, zero diagnostics. All
 11 carried files md5-identical to PoC main 7dad0192.
+
+## SESSION W181 RECORD (2026-12-26) — THE W181 ENGINE-TU TWIN CARRY (PoC main ae90979, v33.336 — the W178–W181 wave)
+
+The four-program sync law applied: the 11 shared engine TUs the wave
+changed on PoC main, carried to this twin. Pre-carry audit first (the
+W177/W109 convention): every twin file md5-matched against its PoC base
+— ALL 11 pre-carry states were the PoC-main `7dad0192` blobs (the
+W164-aggregate carry, unchanged since), so the twin's 11-TU set carried
+ZERO seams (this twin's platform/file-path grafts live in its own
+files — `fog_poc.c`'s LIVELY_PLAYER silencer, `sh1_platform.c` —
+outside the shared TU set). The carry is 11/11 verbatim.
+
+The 11 TUs (PoC `7dad0192` -> `ae90979`, changed-lines): `sh1_dms.c`
+56d68a68->068086eb (1339: the W180/W181 timer + attribution laws — the
+split-statement CHRC/HP1F03 frozen timelines, the ENDBA/ENDBB
+anim-attribution split, `sh1_dms_chara_init_transparents`, the decay-gate
+consumers), `sh1_dms_dr_tab.h` e38d4c82->0a324740 (2187: the union
+table regens — the 37 fire family-pairs + transparency/timer/decay-gate
+rows), `sh1_anm.c` 92bb8c15->1f72122e (161), `sh1_audio.c`
+de4baf68->c57b8d3d (110: the W178 keep-song law —
+`sh1_audio_parse_keep_song`/`sh1_audio_cutscene_owned_bgm`),
+`sh1_scene.c` b34ebf7d->3093e4e5 (104), `sh1_sh1x_ot.c`
+a07bd34f->cbcfd10f (103), `sh1_fire.c` 4c88104f->fe8dcdba (92: the
+AQRM fire lit-at-0/killed-at-9 — `sh1_fire_cutscene_hold`),
+`sh1_raster.c` e00f76ca->a652aa2f (85), `sh1_water.c`
+6c9073fe->826d59c6 (71), `sh1_main.c` c0b07e65->24869f92 (62: the W178
+keep-song restore + the W179 AQRM fire hold + the chara-transparency
+init), `sh1_anm.h` 98591d28->faf3105f (16).
+
+DIVERGED — NOT carried (reported): none in the 11-TU set (the twin's
+`sh1_inflate.c` branch-state divergence stands as the W164 record left
+it; `fog_poc.c` rides its LIVELY_PLAYER graft on an unchanged base).
+
+Checks: the unity-TU syntax compile on the twin's own `fog_poc.c`
+`cc -fsyntax-only -std=c99 -I src/Lively/Lively.Player.Sh1` rc=0, zero
+diagnostics. Per-TU standalone `-fsyntax-only` runs show only the
+unity-cut noise (unknown-type/implicit-decl of symbols defined in
+earlier chain TUs) — identical BY CONSTRUCTION to the PoC's own TUs
+compiled the same way (the twin's files are md5-identical to PoC main
+ae90979). All 11 carried files md5-identical to PoC main ae90979.
