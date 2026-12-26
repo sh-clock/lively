@@ -802,6 +802,100 @@ const unsigned char *sh1_audio_vab_bytes(int *sizeOut) {
 }
 int sh1_audio_vab_from_glb(void) { return g_vabFromGlb; }
 
+/* ==================================================================== */
+/* W183-AUD1: the per-room AMBIENT PROGRAM EMBED (audio.ambient, schema */
+/* w183-ambient-1) — the room's OWN ambienceIdx VAB as the structured   */
+/* near-PS1 form: the program table (ProgAtr + the VagAtr tone rows) +  */
+/* the per-VAG raw sample rows. The parse here is the RECOGNITION        */
+/* proof (the same discipline as the W118 vabBytes load): the counts    */
+/* ride the status tail, the CLOSURE law verifies the rows against the  */
+/* retained bank's own body (sum(vags.size) == fsize - vh,              */
+/* smf_snd.c:1428-33), and the FIRST VAG row byte-verifies against the */
+/* retained bank through the address law (vh + sum(size[0..vag))*8 —   */
+/* the engine's own, smf_io.c:1057-1062). Not gated on the block: a     */
+/* pre-W183 GLB parses unchanged (the graceful-no-op law; the counts   */
+/* just stay 0). The tone rows carry the SAME VagAtr fields the bed     */
+/* voices do, so the SFX dispatch below resolves any of the map's       */
+/* sfxIds against the embed without re-walking the bank.                */
+/* ==================================================================== */
+static int g_ambProgs;         /* the programs[] rows parsed           */
+static int g_ambVags;          /* the vags[] rows parsed               */
+static int g_ambClosure;       /* the closure law verified vs the bank */
+static int g_ambSpot;          /* the first-VAG byte-verification       */
+
+static void ambient_embed_reset(void) {
+    g_ambProgs = g_ambVags = 0;
+    g_ambClosure = 0;
+    g_ambSpot = 0;
+}
+
+static void ambient_embed_parse(const JValue *aud) {
+    ambient_embed_reset();
+    const JValue *amb = jget(aud, "ambient");
+    if (!amb || amb->type != JV_OBJ) return;   /* pre-W183: a no-op */
+    const JValue *progs = jarr(amb, "programs");
+    const JValue *vags = jarr(amb, "vags");
+    g_ambProgs = jcount(progs);
+    int n = jcount(vags);
+    if (n <= 0) {
+        LOG_WARN("[audio] ambient: the embed carries no sample rows "
+                 "(programs %d, vags 0 — a missing-bank emission; see "
+                 "the block's note)\n", g_ambProgs);
+        return;
+    }
+    g_ambVags = n;
+    /* the closure + the address-law spot check run only against the
+     * RETAINED bank (the W118 vabBytes load above — the GLB-alone law);
+     * a room whose bank came from the disk fallback skips both (the
+     * embed's rows are still the ripper's own, the counts still ride) */
+    if (!g_vabRaw) return;
+    long long sum = 0;
+    const JValue *v0 = NULL;
+    for (int i = 0; i < n; i++) {
+        const JValue *v = jat(vags, i);
+        if (!v) continue;
+        sum += (long long)jint(v, "size", 0);
+        if (!v0) v0 = v;
+    }
+    int vh = 0xA20 + g_vabPs * 0x200;
+    g_ambClosure = (sum == (long long)g_vabFsize - vh);
+    if (!g_ambClosure)
+        LOG_WARN("[audio] ambient: closure law FAILED (sum %lld != fsize "
+                 "%d - vh %d) — the embed disagrees with the retained "
+                 "bank\n", sum, g_vabFsize, vh);
+    /* the first row's BYTES vs the retained bank (the address law) */
+    if (v0) {
+        int vag = jint(v0, "vag", 0);
+        int size = jint(v0, "size", 0);
+        const char *b64 = jstr(v0, "bytes", "");
+        if (vag >= 1 && vag <= 255 && size > 0 && b64 && b64[0]) {
+            const unsigned char *sz = g_vabRaw + 0x820 + g_vabPs * 0x200;
+            long long addr = vh;
+            for (int k = 0; k < vag; k++)
+                addr += (long long)(sz[k * 2] | (sz[k * 2 + 1] << 8)) * 8;
+            int nNeed = (int)(strlen(b64) * 3 / 4) + 4;
+            unsigned char *raw = (unsigned char *)malloc((size_t)nNeed);
+            if (raw) {
+                int nb = sh_b64_decode(b64, raw, nNeed);
+                g_ambSpot = (nb == size && nb > 0 &&
+                             addr + size <= g_vabRawSize &&
+                             memcmp(raw, g_vabRaw + addr, (size_t)nb) == 0);
+                free(raw);
+                if (!g_ambSpot)
+                    LOG_WARN("[audio] ambient: the first VAG row (vag %d, "
+                             "%d B) does not byte-match the retained bank "
+                             "at vh+%lld — a hostile/stale embed\n",
+                             vag, size, addr - vh);
+            }
+        }
+    }
+    LOG_DBG("[audio] ambient: %d program(s), %d vags, closure %s, spot %s "
+             "(the w183-ambient-1 embed — programs/toneRows/vags; the SFX "
+             "dispatch resolves sfxIds against the retained bank)\n",
+             g_ambProgs, g_ambVags, g_ambClosure ? "OK" : "FAIL",
+             g_ambSpot ? "OK" : "n/a");
+}
+
 
 /* the dynamic SDL audio device (the run_window_sdl contract)          */
 static void *g_sdlso = NULL;
@@ -910,6 +1004,7 @@ int  sh1_bgm_playing(void);
  * song + the two Bgm_* laws) */
 int  sh1_bgm_pending_parse(const JValue *aud);
 int  sh1_bgm_pending_is(const char *track);
+void sh1_bgm_pending_select(const char *track);
 void sh1_bgm_crossfade_begin(void);
 void sh1_bgm_new_song_now(void);
 /* W135-A7: the SD_Call(23) fade-to-silence law (sh1_bgm.c) */
@@ -2713,6 +2808,10 @@ static void sfx_room_events_eager(const JValue *aud);
 static void cs_xa_corpus_scan(const char *const *want, int nWant);
 static void cs_xa_corpus_scan_ids(const int *ids, int nIds);
 static int cs_xa_id_registered(int sfxId);
+/* W181 (S3/BGM): the sticky song-change latch verdict (defined with the
+ * cutscene-program section below — the disarm's gate reads it first) */
+int sh1_audio_cutscene_sticky_active(void);
+void sh1_audio_cutscene_sticky_clear(void);
 
 /* ==================================================================== */
 /* W117: the armed map-event machine's rows — the state variables live    */
@@ -2742,6 +2841,20 @@ static void mapevent_law_dump(void);
  * the song down — both are gated on this flag for the one restore call
  * that needs them silent; set/cleared by sh1_audio_parse_keep_song). */
 static int g_keepRoomSong = 0;
+
+/* W181 (S3/BGM): the sticky-song-change restore form — while set, the
+ * room re-parse leaves the BGM armed and playing (the engine's next
+ * Sd_BgmControl pass for a sticky cmd != BgmCmd_UpdateTrack runs NO
+ * bgmEvent re-decision, Sd_BgmUpdate song_control.c:137-143, and the
+ * already-active target is the seamless no-op, :91-103 — re-parsing
+ * would restart the map track from t=0, which the engine never does).
+ * Gates sh1_audio_free's sh1_bgm_free and sh1_audio_parse's
+ * sh1_bgm_parse for the duration of the one call. NOTE (the W178
+ * composition): the #865 keep-song law gates the SAME two sites for
+ * its own UpdateTrack verdict — the merged form is the OR of the two
+ * flags (both laws true at once on the NURSE1 class: it carries its
+ * own crossfaded song AND latches the sticky write; sticky wins). */
+static int g_keepRoomBgm = 0;
 
 int sh1_audio_parse(const JValue *json) {
     sh1_audio_free();
@@ -2774,6 +2887,11 @@ int sh1_audio_parse(const JValue *json) {
      * as the fallback (never a requirement). */
     vab_payload_load(aud);
     vab_payload_dump();
+    /* W183-AUD1: the per-room ambient program embed (audio.ambient, the
+     * w183-ambient-1 sub-block) — parsed AFTER the bank load so the
+     * closure + the first-VAG byte-verification run against the RETAINED
+     * bank (the same order the ripper emitted them in) */
+    ambient_embed_parse(aud);
     /* W134-A9: the engine's boot slot-0 bank (BASE.VAB, task 160 —
      * game_main.c:36-41) — probed once per process, kept for the
      * session (the BaseAudio rows: the menu/door/footstep family) */
@@ -2781,11 +2899,11 @@ int sh1_audio_parse(const JValue *json) {
     const JValue *bed = jarr(aud, "bed");
     /* W99-G: the KDT BGM rides the SAME parse (the w99-bgm-1 block of
      * the same audio dict — the event stream + the VAG payload table);
-     * a room with no bed still carries its BGM song. W178: the
-     * keep-song restore mode SKIPS this — the re-parse would tear down
-     * the still-sounding room song (the UpdateTrack class's cutscene
-     * never took it over) */
-    if (!g_keepRoomSong) sh1_bgm_parse(aud);
+     * a room with no bed still carries its BGM song. W178/W181: the
+     * keep-song and sticky restore forms BOTH skip this — either flag
+     * set means the still-sounding song must not be re-parsed (the OR
+     * of the two keep verdicts) */
+    if (!g_keepRoomSong && !g_keepRoomBgm) sh1_bgm_parse(aud);
     bed_rows_parse(bed);
     adsr_selfcheck();   /* W111: FOGPOC_ADSRDUMP — the envelope proof   */
     /* W134-A9: the room-side eager speaker pass — the room's audio.
@@ -2832,6 +2950,7 @@ void sh1_audio_free(void) {
     g_vabName[0] = 0;
     g_reverbDepth = -1;
     g_audioFormat[0] = 0;   /* W16X-A: the embed marker dies with the bed */
+    ambient_embed_reset();  /* W183-AUD1: the ambient embed dies with the bed */
     vab_payload_free();   /* W118: the retained SFX bank dies with the bed */
     g_meArmed = 0;          /* W117: the machine dies with the pool */
     g_meXaCount = 0;
@@ -2848,8 +2967,26 @@ void sh1_audio_free(void) {
      * restore mode (the UpdateTrack class's room re-parse): the room
      * song is still sounding (the cutscene never owned it), and
      * sh1_bgm_free's bgm_all_off + g_bgmPlaying=0 (sh1_bgm.c:1762-1800)
-     * would kill it mid-note */
-    if (!g_keepRoomSong) sh1_bgm_free();   /* W99-G: the BGM block frees with the bed */
+     * would kill it mid-note. W181: the sticky restore form keeps the
+     * armed song too (the free is the parse's own first call — the same
+     * OR-of-flags gate covers both routes and both laws) */
+    if (!g_keepRoomSong && !g_keepRoomBgm)
+        sh1_bgm_free();   /* W99-G: the BGM block frees with the bed */
+}
+
+/* W181 (S3/BGM): the sticky-song-change room re-parse — the cutscene
+ * END restores the room program's VAB identity + bed rows WITHOUT the
+ * BGM teardown (the latched sticky cmd != BgmCmd_UpdateTrack: the
+ * engine's next Sd_BgmControl pass runs NO bgmEvent re-decision, so
+ * the map's per-room default must NOT start — the sticky target keeps
+ * sounding through the cutscene end, Sd_ActiveBgmCheck's already-
+ * active seamless no-op, song_control.c:46-103). */
+int sh1_audio_parse_keep_room_bgm(const JValue *json) {
+    int r;
+    g_keepRoomBgm = 1;
+    r = sh1_audio_parse(json);
+    g_keepRoomBgm = 0;
+    return r;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3044,6 +3181,20 @@ static int    g_csBgm = 0;                    /* the cutscene carries a song */
  * torn down at the room restore — the flag below is the ownership
  * verdict the disarm/restore consult. */
 static int    g_csOwnsBgm = 0;               /* the cutscene owns the song */
+
+/* W181 (S3/BGM): THE STICKY MAP-HEADER SONG CHANGE — the driver's own
+ * Bgm_SongChange(bgmIdx) write (bgm_update.c:361-367) latched at the
+ * fire; the cutscene END's room restore consults it (sh1_audio_
+ * cutscene_sticky_active) and CONSUMES it. The engine's model: the
+ * write changes NO playback itself; at the next load/boot BGM control
+ * pass (Sd_BgmControl, song_control.c:46-89) Sd_BgmUpdate (:137-143)
+ * re-runs the map bgmEvent decision ONLY for BgmCmd_UpdateTrack (any
+ * other sticky value OVERRIDES the map's per-room default), then
+ * Sd_ActiveBgmCheck (:91-103): the target already playing => the
+ * seamless no-op (the music continues straight through the cutscene
+ * end). Latch lifetime: set at the fire; consulted+cleared at the
+ * restore; cleared at each arm. */
+static char   g_csStickyBgm[48] = {0};
 
 static void cs_pool_reset(void) {
     for (int i = 0; i < g_voiceCount; i++) {
@@ -3714,18 +3865,23 @@ void sh1_audio_sd_call(int task) {
  *     SD_Call(23) fade, then Sd_BgmSet at the pool drain;
  *   Bgm_NewSongPlay (bgm_utils.c:14-22) — the same already-active
  *     reject, else the IMMEDIATE Sd_BgmSet.
+ * W181 (S3, sub-bug 3): law 2 = the CHAIN-MASTER class — the master's
+ * own Bgm_CrossfadeToTrack past the finale (func_800E3390 case 6,
+ * map7_s03_3.c:5365), fired at the walk END: the CROSSFADE form (not
+ * the new-song form), and Track40 is already active from LAST3's own
+ * case-21 Bgm_NewSongPlay (:6262) -> the engine's no-op branch below.
  * The port: the armed bed's identity (sh1_bgm_track) is the compare;
  * the target's payload is sh1_bgm's pending slot (staged at the arm);
  * a row without a payload fires as the trace-only event. */
 void sh1_audio_bgm_track_switch(const char *track, int law) {
     if (!track || !track[0]) return;
-    const char *fn = law ? "Bgm_NewSongPlay" : "Bgm_CrossfadeToTrack";
+    const char *fn = law == 1 ? "Bgm_NewSongPlay" : "Bgm_CrossfadeToTrack";
     const char *cur = sh1_bgm_track();
     if (cur && cur[0] && strcmp(cur, track) == 0) {
         LOG_DBG("[bgm] %s(%s) — the ALREADY-ACTIVE branch (Sd_ActiveBgm"
                "Check false, %s): the target IS this segment's armed "
                "song — no switch\n", fn, track,
-               law ? "bgm_utils.c:16-19" : "bgm_utils.c:34-38");
+               law == 1 ? "bgm_utils.c:16-19" : "bgm_utils.c:34-38");
         return;
     }
     if (!sh1_bgm_pending_is(track)) {
@@ -3734,7 +3890,10 @@ void sh1_audio_bgm_track_switch(const char *track, int law) {
                "— the trace-only fire\n", fn, track);
         return;
     }
-    if (law)
+    /* W181: the fire's own slot splice (the Sd_BgmSet argument is the
+     * FIRED target, bgm_utils.c:56 — the queue's front becomes it) */
+    sh1_bgm_pending_select(track);
+    if (law == 1)
         sh1_bgm_new_song_now();
     else
         sh1_bgm_crossfade_begin();
@@ -4153,7 +4312,18 @@ static void cs_xa_corpus_scan(const char *const *want, int nWant) {
          * (which GLBs opened, how many rows registered, what it cost). */
         double ms = (cs_xa_scan_now() - t0) / cs_xa_scan_now_s() * 1000.0;
         if (ms < 0.0) ms = 0.0;
-        char list[1200];
+        /* W181: list starts EMPTY — a sweep whose every GLB registers 0
+         * rows (a room-GLB-only corpus: no staged chara GLBs anywhere)
+         * writes NOTHING into list below (every row hits the rows[i]==0
+         * continue), and the old uninitialized buffer printed whatever
+         * stack bytes preceded this frame — garbage bytes (non-UTF8
+         * included, stable per binary/argv) hit the always-on summary
+         * line and crashed text-mode consumers of the log (bgm_layer_
+         * test's CAFE leg: subprocess text=True decode, UnicodeDecode
+         * Error — reproduced 6/6 on the room-only corpus). The empty-
+         * string summary ("— 6 GLB(s) opened, 0 rows") is the truthful
+         * line for that corpus. */
+        char list[1200] = "";
         int off = 0;
         for (int i = 0; i < opened && off < (int)sizeof(list) - 40; i++) {
             /* the sweep's voiceless GLBs carry no registration evidence —
@@ -4815,6 +4985,10 @@ int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
      * row's immediate fire; the events[] XA suppression reuses it) */
     int semCov[SH1_AUDIO_MAX_XA];   /* the walk's covered sfxIds      */
     int semCovN = cs_walk_covered_ids(rootJson, want, semCov);
+    /* W181 (S3/BGM): a fresh program starts from no sticky write (the
+     * engine's per-map header init — a Bgm_SongChange write from a
+     * PRIOR event does not leak into this one) */
+    sh1_audio_cutscene_sticky_clear();
     g_csArmed = 1;
     for (int i = 0; i < g_bedCount && i < SH1_AUDIO_MAX_BED; i++) {
         const JValue *row = jat(bed, i);
@@ -4970,11 +5144,20 @@ int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
 void sh1_audio_cutscene_disarm(void) {
     if (!g_csArmed) return;
     sh1_audio_bed_stop();     /* the engine's exit law: Sd_SfxStop of the */
-    /* cutscene loops; W178: the song stop ONLY when the cutscene owned
-     * it — the UpdateTrack class leaves the room song sounding (it was
-     * never the cutscene's to stop; the engine's track continues
-     * through the cutscene end, game_sys_states.c:143) */
-    if (g_csOwnsBgm) sh1_bgm_stop();
+    /* cutscene loops; W178/W181: the song stop stands down when EITHER
+     * keep law holds — the cutscene never owned the song (the
+     * UpdateTrack class leaves the room song sounding; the engine's
+     * track continues through the cutscene end, game_sys_states.c:143)
+     * OR the driver's own Bgm_SongChange write latched the sticky map
+     * cmd — the cutscene HANDED the song to the map (the write's own
+     * model, bgm_update.c:361-367), and the engine's cutscene end never
+     * stops a song the map now owns: at the next Sd_BgmControl pass
+     * the sticky target already playing IS the seamless no-op
+     * (Sd_ActiveBgmCheck false, song_control.c:91-103). The sticky
+     * verdict is read BEFORE the flags clear (the restore below
+     * consumes the latch). */
+    if (g_csOwnsBgm && !sh1_audio_cutscene_sticky_active())
+        sh1_bgm_stop();   /* the cutscene loops + the song */
     g_csArmed = 0;
     g_csBgm = 0;
     /* g_csOwnsBgm deliberately survives until the next arm — the room
@@ -5000,6 +5183,50 @@ int sh1_audio_parse_keep_song(const JValue *json) {
 
 int sh1_audio_cutscene_active(void) { return g_csArmed; }
 int sh1_audio_cutscene_song(void)   { return g_csBgm; }
+
+/* W181 (S3/BGM): THE STICKY SONG-CHANGE FIRE — the walk's sem_enter_step
+ * site routes here (Bgm_SongChange(bgmIdx), bgm_update.c:361-367).
+ * The engine's own guard: the BgmCmd_UpdateLayers target is the
+ * no-write form (`if (bgmIdx != BgmCmd_UpdateLayers)`); every other
+ * value overwrites the map header's sticky cmd. NO playback change at
+ * the call site — the latch alone. */
+void sh1_audio_cutscene_song_change(const char *track) {
+    if (!track || !track[0]) return;
+    if (strcmp(track, "BgmCmd_UpdateLayers") == 0) {
+        LOG_DBG("[bgm] Bgm_SongChange(BgmCmd_UpdateLayers) — the engine's "
+               "own no-write guard (bgm_update.c:363): nothing latched\n");
+        return;
+    }
+    snprintf(g_csStickyBgm, sizeof(g_csStickyBgm), "%s", track);
+    LOG_DBG("[bgm] Bgm_SongChange(%s) — the sticky map-header write "
+           "(bgm_update.c:361-367): no playback change now; the "
+           "post-cutscene room keeps %s (Sd_BgmControl, song_control.c:"
+           "46-89)\n", track, track);
+}
+
+/* the latch's identity ("" = none) — the restore's consult */
+const char *sh1_audio_cutscene_sticky_song(void) {
+    return g_csStickyBgm;
+}
+
+/* the restore's verdict: the engine's Sd_ActiveBgmCheck already-active
+ * form (song_control.c:91-103 — `g_GameWork.bgmIdx != bgmIdx` FALSE
+ * when the sticky target IS the armed song) => the seamless no-op.
+ * The not-active sticky form (no corpus case: both NURSE1 sites pair
+ * the write with the case-1 crossfade to the SAME target) would stop
+ * + Sd_BgmSet at the control pass — the port keeps the stop and the
+ * trace names the divergence. */
+int sh1_audio_cutscene_sticky_active(void) {
+    if (!g_csStickyBgm[0]) return 0;
+    const char *cur = sh1_bgm_track();
+    return cur && cur[0] && strcmp(cur, g_csStickyBgm) == 0;
+}
+
+/* the latch's consume (the restore after its consult) + the per-arm
+ * clear (a fresh program starts from no sticky write) */
+void sh1_audio_cutscene_sticky_clear(void) {
+    g_csStickyBgm[0] = 0;
+}
 
 /* ==================================================================== */
 /* W122: THE DIALOGUE XA FIRING — the driver walk's Event_DisplayMapMsg- */
@@ -6063,7 +6290,29 @@ void sh1_audio_dump_tick_set(void (*fn)(double, void *), void *ctx) {
 }
 
 int sh1_audio_dump(const char *path, float seconds) {
-    if (g_disabled) return 0;
+    /* W183-F5 (front 5 of the W182 sweep): THE AUDIO-LESS ROOM'S WALK.
+     * The old `if (g_disabled) return 0;` killed the dump BEFORE the
+     * loop — a --audio-none-staged room GLB (or FOGPOC_AUDIO=0) sets
+     * g_disabled at the parse (sh1_audio.c:2768/:2770), the dump
+     * returned 0 without ever invoking the REGISTERED dump tick, and
+     * the cutscene driver never walked ONE tick for the whole window
+     * (the measured form: AMUSE2B@APUFFFF, 0 FOGPOC_STEPTRACE rows,
+     * no END — the dump's "nothing to dump" line the whole surface).
+     * THE ENGINE LAW (the W103-A law's own form, extended to the
+     * disabled class): the game loop is UNCONDITIONAL — the driver
+     * dispatch (game_sys_states.c:805-813, g_MapOverlayHdr.
+     * mapEventFuncs[g_MapEventParam]()) never consults the audio
+     * presence, and every Sd_SfxPlay/SD_Call site inside the driver
+     * bodies degrades to its no-audio no-op (the PS1 SPU always
+     * answers; the port's g_disabled is the silent-session form of the
+     * same contract). A REGISTERED tick (only the --audio-dump cutscene
+     * path sets one — sh1_main.c's dump_cs_tick keys on g_cutPlayer.
+     * dms.buf, NOT the audio arm) must run the loop: the audio-less
+     * path = no sounds (the WAV renders silence — no bed, no BGM, no
+     * XA under the disabled parse), the WALK complete. The walk-less
+     * form (no tick registered, nothing armed) keeps the old return:
+     * there is genuinely nothing to dump. */
+    if (g_disabled && !g_dumpTick) return 0;
     sh1_audio_bed_start(g_rainNow);
     /* W105: the DEVICE mix renders the bed AND the KDT BGM — most of
      * the corpus (bed rows are event-triggered, not bootPlay) is a
@@ -6153,6 +6402,18 @@ void sh1_audio_status(char *out, int cap) {
         if (g_bed[i].bootPlay && (!g_bed[i].weatherDependent || g_rainNow))
             playable += g_bed[i].voiceCount;
     }
+    /* W183-AUD1: the per-room ambient program embed's own recognition
+     * tail — the counts the parse retained (programs/vags), built into
+     * its own buffer FIRST (a format piece cannot ride as a %s argument
+     * — the %d inside it would never substitute), then appended AFTER
+     * the W16X-A marker so every existing substring gate (", embed
+     * SH1X-AMBIENT" included) keeps matching the head it always matched */
+    char amb[40];
+    if (g_ambProgs || g_ambVags)
+        snprintf(amb, sizeof(amb), ", ambient progs=%d vags=%d",
+                 g_ambProgs, g_ambVags);
+    else
+        amb[0] = 0;
     if (g_disabled)
         snprintf(out, (size_t)cap, "audio: disabled");
     else
@@ -6165,7 +6426,7 @@ void sh1_audio_status(char *out, int cap) {
                   * ambient_roombed/camtrack "PLAYING bed rows" asserts)
                   * stays intact; the tail names the embed the player is
                   * playing */
-                 "%s%s)",
+                 "%s%s%s)",
                  g_active ? "PLAYING" : "idle",
                  bed, g_voiceCount, playable,
                  g_vabName[0] ? g_vabName : "-",
@@ -6175,5 +6436,6 @@ void sh1_audio_status(char *out, int cap) {
                  g_reverbDepth, g_backend,
                  sh1_audio_master_volume_get(),
                  g_audioFormat[0] ? ", embed " : "",
-                 g_audioFormat[0] ? g_audioFormat : "");
+                 g_audioFormat[0] ? g_audioFormat : "",
+                 amb);
 }

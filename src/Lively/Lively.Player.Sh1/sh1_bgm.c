@@ -98,12 +98,17 @@ int  sh1_bgm_playing(void);
  * Bgm_* driver rows, bgm_utils.c):
  *   sh1_bgm_pending_parse  — parse the TARGET track's payload (the
  *       room GLB's audio.cutscenes[NAME].crossfades[].bgm node) into
- *       the ONE pending slot, keeping the armed bed untouched (the
+ *       the pending QUEUE (W181: two slots — the corpus's max; the
+ *       EAGER arm-side parse stages EVERY crossfade target the armed
+ *       program carries), keeping the armed bed untouched (the
  *       parse-twice form: the armed song is stashed out, the payload
- *       parsed in, then swapped back — the EAGER arm-side parse, the
- *       W134-A9 never-mid-cutscene law);
- *   sh1_bgm_pending_is     — the pending slot's target identity (the
+ *       parsed in, then swapped back — the W134-A9 never-mid-cutscene
+ *       law);
+ *   sh1_bgm_pending_is     — any staged slot's target identity (the
  *       Sd_ActiveBgmCheck compare, song_control.c:0x800358A8);
+ *   sh1_bgm_pending_select — the fire's own slot splice (W181): the
+ *       FIRED target's slot moves to the queue's front (the engine's
+ *       case-2 Sd_BgmSet argument is the fired bgmIdx, bgm_utils.c:56);
  *   sh1_bgm_crossfade_begin — Bgm_CrossfadeToTrack's fade law: the
  *       mute request + SD_Call(23) (bgmFadeSpeed = 2 on the 0..40
  *       volumeBgm scale = 2/40 per task tick @30 Hz = 1.5/s on the
@@ -114,6 +119,7 @@ int  sh1_bgm_playing(void);
  *   sh1_bgm_track        — the armed song's bgmCmd identity. */
 int  sh1_bgm_pending_parse(const JValue *aud);
 int  sh1_bgm_pending_is(const char *track);
+void sh1_bgm_pending_select(const char *track);
 void sh1_bgm_crossfade_begin(void);
 void sh1_bgm_new_song_now(void);
 const char *sh1_bgm_track(void);
@@ -1115,6 +1121,14 @@ void sh1_bgm_setup_midi_channels(int task) {
  * target-track payload; the rows whose target IS the armed bed are the
  * engine's own already-active no-op branch, bgm_utils.c:34-38, and
  * need no payload). A second payload is the loud reject.            */
+/* W181 (the S3/BGM family remainder): the law above moved to TWO slots
+ * — the corpus's new max: UFO5's event-chain walk arms TWO crossfade
+ * targets back-to-back (func_800D0500 case 0's Track41, map6_s02_2.c:
+ * 620 + func_800D32D0 case 1's Track5, :1797 — the EAGER arm-side parse
+ * stages both before the first fire). The fires consume them in order
+ * (the splice below selects the FIRED target's own slot — the engine's
+ * Sd_BgmSet argument is the fired bgmIdx, bgm_utils.c:56). A THIRD
+ * payload is the loud reject (the corpus carries no such cutscene). */
 typedef struct {
     BgmPcm         cache[BGM_CACHE_MAX];
     int            cacheCount;
@@ -1146,10 +1160,10 @@ typedef struct {
     int             stopping;
     double          stopVol, stopRate;
 } BgmSongStash;
-static BgmSongStash g_bgmPending;
-static int g_bgmHavePendingSlot = 0;
+static BgmSongStash g_bgmPending[2];   /* W181: the two-slot queue */
+static int g_bgmPendingN = 0;
 
-static int g_bgmHavePending(void) { return g_bgmHavePendingSlot; }
+static int g_bgmHavePending(void) { return g_bgmPendingN > 0; }
 
 /* move the globals into a stash (the globals ZEROED, never freed — the
  * next parse starts from a clean slate without touching the stashed
@@ -1272,36 +1286,89 @@ static void bgm_stash_restore(const BgmSongStash *s) {
     g_bgmCrossPending = 0;
 }
 
+/* W181: the parse body alone (sh1_bgm_parse = the free + this) — the
+ * payload parse of the pending queue stages its slots through it, the
+ * free's queue teardown must not run between them. Defined below. */
+static int bgm_parse_body(const JValue *aud);
+
 int sh1_bgm_pending_parse(const JValue *aud) {
-    if (g_bgmHavePendingSlot) {
-        LOG_WARN("[bgm] a SECOND crossfade payload for one "
-                "cutscene — the loud reject (the one-pending-slot law, "
-                "W135-A6; the corpus carries at most one per cutscene)\n");
+    /* W181 (sub-bug 3): the DEDUPE by target — a row whose target is
+     * ALREADY staged is the engine's own already-active no-op class
+     * (Sd_ActiveBgmCheck false, bgm_utils.c:34-38): LAST3 carries TWO
+     * Track40 rows (the case-21 Bgm_NewSongPlay :6262 + the walk-END
+     * chain-master law-2 row) whose ripper embeds carry the SAME
+     * payload — the second parse is ONE song, not a second slot. */
+    {
+        const JValue *pay = aud ? jget(aud, "bgm") : NULL;
+        const JValue *src = pay ? jget(pay, "src") : NULL;
+        const char *cmd = src ? jstr(src, "bgmCmd", "") : NULL;
+        if (cmd && cmd[0]) {
+            for (int i = 0; i < g_bgmPendingN; i++) {
+                if (strcmp(g_bgmPending[i].cmd, cmd) == 0) {
+                    LOG_DBG("[bgm] the crossfade target %s is already "
+                           "staged (queue slot %d) — the already-active "
+                           "no-op class, bgm_utils.c:34-38\n", cmd, i);
+                    return 1;
+                }
+            }
+        }
+    }
+    if (g_bgmPendingN >= 2) {
+        LOG_WARN("[bgm] a THIRD crossfade payload for one "
+                "cutscene — the loud reject (the two-pending-slot law, "
+                "W181; the corpus's max is UFO5's 2 — Track41+Track5)\n");
         return 0;
     }
     BgmSongStash keep;
     bgm_stash_save(&keep);           /* the armed bed out */
-    int ok = sh1_bgm_parse(aud);     /* the payload in (the free is a
-                                      * no-op — the globals were zeroed) */
+    int ok = bgm_parse_body(aud);    /* the payload in (the bed globals
+                                      * were just ZEROED by the stash —
+                                      * no free needed, and the queue's
+                                      * staged slots SURVIVE the parse) */
     if (!ok) {
         bgm_stash_restore(&keep);    /* the parse failed — the bed back */
         return 0;
     }
-    /* the payload -> the pending slot; the armed bed back in place */
+    /* the payload -> the first free slot; the armed bed back in place */
     BgmSongStash payload;
     bgm_stash_save(&payload);
-    g_bgmPending = payload;
-    g_bgmHavePendingSlot = 1;
+    g_bgmPending[g_bgmPendingN++] = payload;
     bgm_stash_restore(&keep);
-    LOG_DBG("[bgm] the crossfade target staged: %s (the pending slot — "
-           "%d events, the EAGER arm-side parse)\n",
-           g_bgmPending.cmd, g_bgmPending.eventCount);
+    LOG_DBG("[bgm] the crossfade target staged: %s (the pending queue "
+           "slot %d — %d events, the EAGER arm-side parse)\n",
+           g_bgmPending[g_bgmPendingN - 1].cmd, g_bgmPendingN - 1,
+           g_bgmPending[g_bgmPendingN - 1].eventCount);
     return 1;
 }
 
 int sh1_bgm_pending_is(const char *track) {
-    if (!g_bgmHavePendingSlot || !track || !track[0]) return 0;
-    return strcmp(g_bgmPending.cmd, track) == 0;
+    if (!track || !track[0]) return 0;
+    for (int i = 0; i < g_bgmPendingN; i++)
+        if (strcmp(g_bgmPending[i].cmd, track) == 0) return 1;
+    return 0;
+}
+
+/* W181: the fire's own slot selection — the SPLICE. The engine's
+ * crossfade sub-machine (Bgm_CrossfadeToTrack, bgm_utils.c:24-65)
+ * carries the FIRED bgmIdx to its own case-2 Sd_BgmSet (:56); the
+ * port's swap therefore takes the slot the FIRE names (moved to the
+ * queue's front), never a blind front. A fire with no staged slot is
+ * the data-only trace (the caller's sh1_bgm_pending_is gate) — this
+ * splice is a no-op there. */
+void sh1_bgm_pending_select(const char *track) {
+    if (!track || !track[0] || g_bgmPendingN < 2) return;
+    int i = 0;
+    while (i < g_bgmPendingN && strcmp(g_bgmPending[i].cmd, track) != 0)
+        i++;
+    /* W183 (the fleet's latent-OOB find): i == g_bgmPendingN (not
+     * staged) must fall here too — the old `i <= 0` alone let it
+     * through to read/write g_bgmPending[N] (array size 2). */
+    if (i <= 0 || i >= g_bgmPendingN) return;
+    /* not staged or already the front */
+    BgmSongStash mv = g_bgmPending[i];
+    for (int j = i; j > 0; j--)
+        g_bgmPending[j] = g_bgmPending[j - 1];
+    g_bgmPending[0] = mv;
 }
 
 /* the SWAP: the pending moved in.  W136-F1 (the LAST3 crash root
@@ -1318,14 +1385,19 @@ int sh1_bgm_pending_is(const char *track) {
  * Kaufmann SetStates; glibc's tcache caught it, ASAN pinpointed it). */
 static void bgm_pending_swap(void) {
     snprintf(g_bgmPrevCmd, sizeof(g_bgmPrevCmd), "%s", g_bgmCmd);
-    bgm_stash_restore(&g_bgmPending);
-    g_bgmHavePendingSlot = 0;
+    bgm_stash_restore(&g_bgmPending[0]);
+    /* W181: the queue's FIFO shift — the next slot becomes the front
+     * (the splice already put the fired target at the front; a fire
+     * without a second payload just empties the queue) */
+    for (int i = 1; i < g_bgmPendingN; i++)
+        g_bgmPending[i - 1] = g_bgmPending[i];
+    g_bgmPendingN--;
 }
 
 const char *sh1_bgm_track(void) { return g_bgmCmd; }
 
 void sh1_bgm_crossfade_begin(void) {
-    if (!g_bgmHavePendingSlot) return;
+    if (g_bgmPendingN <= 0) return;
     if (!g_bgmPlaying) {           /* nothing sounding: the switch is the
                                       * end state — no fade to run */
         bgm_pending_swap();
@@ -1358,11 +1430,11 @@ void sh1_bgm_crossfade_begin(void) {
            "request + SD_Call(23), bgm_utils.c:44-49; the 1.5/s master "
            "ramp — the 0.67 s engine law; a master already at 0 "
            "completes on the next tick, sd_call.c:1743-1747)\n",
-           g_bgmPrevCmd, g_bgmPending.cmd);
+           g_bgmPrevCmd, g_bgmPending[0].cmd);
 }
 
 void sh1_bgm_new_song_now(void) {
-    if (!g_bgmHavePendingSlot) return;
+    if (g_bgmPendingN <= 0) return;
     /* Bgm_NewSongPlay (bgm_utils.c:14-22): the IMMEDIATE Sd_BgmSet —
      * no mute request, no fade; the port's W2-D law (the new song
      * flushes any in-flight stop fade; the fresh session opens). */
@@ -1470,6 +1542,19 @@ void sh1_bgm_mix(int *acc, int nOut) {
 /* ==================================================================== */
 int sh1_bgm_parse(const JValue *aud) {
     sh1_bgm_free();
+    return bgm_parse_body(aud);
+}
+
+/* W181: the parse BODY alone — the payload parse inside sh1_bgm_pending_
+ * parse. The parse-twice idiom stashes the armed bed out FIRST (the
+ * globals ZEROED by bgm_stash_save — the leading sh1_bgm_free is a
+ * no-op on the bed), so the ONLY thing the full sh1_bgm_parse's free
+ * would add is the PENDING QUEUE teardown — and each staged slot is
+ * exactly what the queue law must PRESERVE through the next payload's
+ * parse. (The 1-slot law never reached a second parse: its loud reject
+ * masked this. With the two-slot queue the second parse must not free
+ * slot 0.) */
+static int bgm_parse_body(const JValue *aud) {
     /* the layer law is per-song state — cleared with the parse (the
      * W109-F audit finding: a hostile/degraded block with events but no
      * src must not inherit the PREVIOUS song's row/flags) */
@@ -1776,15 +1861,15 @@ void sh1_bgm_free(void) {
      * the whole stash so no stale pointer survives. The crossfade-in-
      * flight latch dies with its slot. No decomp counterpart — a
      * PoC-internal lifecycle, defensively gated. */
-    if (g_bgmHavePendingSlot) {
-        for (int i = 0; i < g_bgmPending.cacheCount; i++)
-            free(g_bgmPending.cache[i].pcm);
-        free(g_bgmPending.events);
-        free(g_bgmPending.voices);
-        memset(&g_bgmPending, 0, sizeof g_bgmPending);
-        g_bgmHavePendingSlot = 0;
-        g_bgmCrossPending = 0;
+    for (int q = 0; q < g_bgmPendingN; q++) {
+        for (int i = 0; i < g_bgmPending[q].cacheCount; i++)
+            free(g_bgmPending[q].cache[i].pcm);
+        free(g_bgmPending[q].events);
+        free(g_bgmPending[q].voices);
+        memset(&g_bgmPending[q], 0, sizeof g_bgmPending[q]);
     }
+    g_bgmPendingN = 0;
+    g_bgmCrossPending = 0;
     g_bgmCacheCount = 0;
     free(g_bgmEvents);
     g_bgmEvents = NULL;

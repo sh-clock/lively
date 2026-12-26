@@ -1,4 +1,7 @@
 #include "sh1_log.h" /* W155: the canonical log law (LOG_ERR/WARN/INFO/DBG) */
+#include "sh1_audio_sfx.h" /* W181-S2: the Sd_AudioStreamingCheck twin
+                              * (the ended-edge play-out poll) + the
+                              * cutscene audio disarm surface */
 /* ==================================================================== */
 /* W78 — THE AUTHENTIC 4:3 PRESENTATION (--aspect43)                     */
 /* The PS1 shows the 320x224 NTSC progressive framebuffer on a 4:3 TV: the */
@@ -265,6 +268,15 @@ static int sh1_cut_cicmp(const char *a, const char *b) {
  * exactly like a fresh scene load). */
 static char g_audioRoomGlb[600];
 
+/* W181-S2: the deferred room restore — set by sh1_cutscene_audio_end
+ * when the cutscene ends while a dialogue XA line is still streaming
+ * (the play-out law block below); the selfview's ended-block poll
+ * (sh1_cutscene_audio_restore_poll) completes the restore once the
+ * stream twin reaches None; a scrub back hands it to the guard (the
+ * W182 repair: a failed re-arm delivers it, a successful one clears
+ * it — the rearm). */
+static int s_csRestorePending = 0;
+
 /* W108: the cutscene-audio ROOM RESTORE — the engine's SysState_Gameplay
  * return law (the map driver's cutscene-exit form: Sd_SfxStop of the
  * cutscene's own loops — map0_s00_2.c:1176 func_800DBE00 / :1249 the
@@ -276,8 +288,84 @@ static char g_audioRoomGlb[600];
  * through the new cutscene, the owner's "two related audio tracks
  * together / one is used in the NEXT cutscene"), and the cutscene END
  * (the driver's terminal state below). No-ops when nothing is armed. */
+static void cutscene_audio_room_restore_now(int ownedBgm, int sticky) {
+    /* W181-S2 split: the UNGUARDED second half — the room program's own
+     * re-parse. The disarm (the exit law's first half) may have ALREADY
+     * run (the play-out form below disarms at the ended edge and the
+     * deferred poll completes the re-parse LATER, when the XA stream
+     * twin reaches None — `sh1_audio_cutscene_active()` is 0 by then,
+     * so the guarded wrapper below would no-op the restore away).
+     * W182 rebase (the composition law, the #879 audit precedent): the
+     * W178 keep-song law AND the W181 sticky song-change law BOTH fold
+     * INTO the split — ownedBgm/sticky are the CALLER's verdicts (read
+     * BEFORE its disarm at every surface; the ownership flag and the
+     * sticky latch both survive the disarm until the next arm — the
+     * post-disarm consults in the deferred poll read the same values:
+     * the sticky-active verdict is stable across the disarm because the
+     * disarm's sh1_bgm_stop is gated OFF when sticky is active, and
+     * g_csOwnsBgm/g_csStickyBgm are only cleared at the next arm), so
+     * the UpdateTrack class's deferred restore keeps the room song
+     * alive and the NURSE1 sticky class keeps the handed-over track —
+     * exactly like the guarded one. */
+    if (g_audioRoomGlb[0]) {
+        Glb g;
+        if (glb_open(&g, g_audioRoomGlb)) {
+            /* W178/W181 composition: the keep-form fires when the
+             * sticky write latched (the song was HANDED to the map — the
+             * NURSE1 class carries its own crossfaded song AND latches
+             * the sticky write: both laws true at once, sticky wins) OR
+             * the cutscene never owned a song (the UpdateTrack data-only
+             * class — the room track played straight through); the
+             * complement (owned && !sticky) is the plain re-parse +
+             * restart of the map's own track. */
+            if (sticky)
+                /* W181: the keep-BGM re-parse — the VAB identity + the
+                 * bed rows restore, the BGM teardown gated (the song
+                 * never stopped; no re-decision, no restart) */
+                sh1_audio_parse_keep_room_bgm(g.json);
+            else if (!ownedBgm)
+                /* W178: the keep-song re-parse — the VAB identity + the
+                 * bed rows restore, the BGM teardown stays gated (the
+                 * song never stopped) */
+                sh1_audio_parse_keep_song(g.json);
+            else
+                sh1_audio_parse(g.json);
+            glb_close(&g);
+            int bclass = (int)((g_bootWeatherBits >> 14) & 3u);
+            sh1_audio_bed_start(bclass & 2 ? 1 : 0);
+            /* W178/W181: the restart only in the complement (owned &&
+             * !sticky) — the sticky target and the never-stopped room
+             * track both keep playing (the engine never restarts the
+             * map track at a cutscene end) */
+            if (ownedBgm && !sticky) sh1_bgm_start();
+        }
+    }
+    LOG_DBG("[audio] the room's own program restored%s\n",
+            sticky ? " (the sticky song-change form: Bgm_SongChange's "
+            "map-header write keeps the driver's track — W181)"
+            : !ownedBgm ? " (the keep-song form: the map track played "
+            "straight through — W178)" : "");
+    if (sticky) sh1_audio_cutscene_sticky_clear();
+}
+
 static void cutscene_audio_room_restore(void) {
-    if (!sh1_audio_cutscene_active()) return;
+    /* W182 repair (the auditor's issue 1): the OWED bit consults the
+     * guard. After the ended edge deferred the room re-parse (the W181-
+     * S2 play-out form: the disarm ALREADY ran there, the poll owns
+     * the delivery), `sh1_audio_cutscene_active()` is 0 — the guard's
+     * old "no-ops when nothing is armed" form would no-op the OWED
+     * restore away at every surface that runs while the cutscene
+     * stands ended (a scrub-back whose re-arm FAILS — the !dmsPath /
+     * no-block early paths, the Z-key disarm, the browse arm-refusal):
+     * the cancelled restore left the room program DOWN until the next
+     * successful arm. The owed bit (s_csRestorePending — the "room
+     * program down" state) passes the guard instead; the verdict is
+     * the ownership flag's own POST-disarm consult (g_csOwnsBgm
+     * deliberately survives the disarm until the next arm — the exact
+     * form sh1_audio.c's disarm comment designs for this restore), and
+     * the disarm itself no-ops when nothing is armed. */
+    int owed = s_csRestorePending;
+    if (!sh1_audio_cutscene_active() && !owed) return;
     /* W178: the UpdateTrack keep-song form — when the armed program
      * carried no song of its own (the BgmCmd_UpdateTrack data-only
      * class), the ROOM song kept sounding through the whole cutscene
@@ -286,27 +374,21 @@ static void cutscene_audio_room_restore(void) {
      * straight through the cutscene end with no restart. The verdict is
      * read BEFORE the disarm clears the armed flag (the ownership flag
      * itself survives until the next arm). */
+    /* W181 (S3/BGM): THE STICKY SONG-CHANGE CONSULT — read BEFORE the
+     * disarm (the latch survives it; consumed in the _now half). The
+     * engine's law at the next Sd_BgmControl pass (song_control.c:46-89)
+     * after a driver's Bgm_SongChange write (bgm_update.c:361-367):
+     * Sd_BgmUpdate (:137-143) re-runs the map bgmEvent decision ONLY for
+     * BgmCmd_UpdateTrack — the sticky value overrides the map's
+     * per-room default (the room program's own track must NOT start) —
+     * and Sd_ActiveBgmCheck (:91-103) sees the crossfaded target
+     * already playing: the seamless no-op, the song keeps sounding
+     * straight through the cutscene end. */
+    int sticky = sh1_audio_cutscene_sticky_active();
     int ownedBgm = sh1_audio_cutscene_owned_bgm();
+    if (owed) s_csRestorePending = 0;   /* the owed restore is delivered */
     sh1_audio_cutscene_disarm();
-    if (g_audioRoomGlb[0]) {
-        Glb g;
-        if (glb_open(&g, g_audioRoomGlb)) {
-            if (ownedBgm)
-                sh1_audio_parse(g.json);
-            else
-                /* W178: the keep-song re-parse — the VAB identity + the
-                 * bed rows restore, the BGM teardown stays gated (the
-                 * song never stopped) */
-                sh1_audio_parse_keep_song(g.json);
-            glb_close(&g);
-            int bclass = (int)((g_bootWeatherBits >> 14) & 3u);
-            sh1_audio_bed_start(bclass & 2 ? 1 : 0);
-            if (ownedBgm) sh1_bgm_start();
-        }
-    }
-    LOG_DBG("[audio] the room's own program restored%s\n",
-            ownedBgm ? "" : " (the keep-song form: the map track played "
-            "straight through — W178)");
+    cutscene_audio_room_restore_now(ownedBgm, sticky);
 }
 
 /* W108: the cutscene END — the driver's own exit (the map event machine's
@@ -315,9 +397,73 @@ static void cutscene_audio_room_restore(void) {
  * is the same law's Sd_SfxStop + SysState_Gameplay song return). Called
  * from sh1_playback_selfview.c on the ended EDGE (a scrub back re-arms
  * through sh1_cutscene_audio_rearm — the driver re-running its states
- * from the rewound timer). */
+ * from the rewound timer).
+ * W181-S2: THE PLAY-OUT. The engine ends a dialogue XA line by the
+ * VBLANK AUTO-STOP ALONE — xaAudioLength = gSDXATable[idx].audioLength +
+ * 32 (sd_call.c:935) against VSync(SyncMode_Count) - vSyncTimeSinceBoot
+ * (sd_call.c:1732-1736, the stop task added at :1785-1796) — WALL CLOCK,
+ * independent of sysState: a line fired near a cutscene's end keeps
+ * streaming PAST the end, into gameplay (NURSE2's 4662 = 9.23 s fired
+ * ~15 s into a ~20 s scene rides ~4 s past the END). The port's room
+ * restore re-parses the room GLB (sh1_audio_parse -> sh1_audio_free —
+ * the pool teardown), which CUT the in-flight line dead at this edge.
+ * The engine's own reset paths wait for the stream first — warm_boot.c:
+ * 102-123 spins `while (Sd_AudioStreamingCheck() != None)` before the
+ * CD reset — so the restore now defers the same way: the cutscene's own
+ * program (its loops + song — the disarm below, the W108 exit law's
+ * first half) stops NOW, and the room re-parse waits until the port's
+ * Sd_AudioStreamingCheck twin (sh1_audio_dialogue_xa_check — the W166
+ * task-pool timeline: the fire, the stop walk, the load walk, the line's
+ * own window, the auto-stop's walk) reports None. The per-frame poll
+ * (sh1_cutscene_audio_restore_poll, called from the selfview's ended
+ * block) completes it; a scrub back cancels (sh1_cutscene_audio_rearm).
+ * The twin rides the walk's dt (sh1_audio_dialogue_xa_clock at the
+ * sh1_dms_sem_walk top — it keeps ticking after `ended`), so a viewer
+ * PAUSE at the edge freezes the play-out with the room's return — the
+ * port's uniform pause semantics (documented). */
 void sh1_cutscene_audio_end(void) {
-    cutscene_audio_room_restore();
+    /* the W108 no-op form: nothing armed — the room's own program is
+     * already live (the arm-refusal contract). */
+    if (!sh1_audio_cutscene_active()) return;
+    /* the W178 verdict read BEFORE the disarm (the W181-S2 composition:
+     * the UpdateTrack class's song keeps sounding through the ended
+     * edge — the disarm's sh1_bgm_stop stays gated on the ownership) */
+    int ownedBgm = sh1_audio_cutscene_owned_bgm();
+    int sticky = sh1_audio_cutscene_sticky_active();
+    /* the exit law's first half runs NOW: the cutscene's own SFX loops +
+     * song stop (the engine's SysState_Gameplay Sd_SfxStop family —
+     * map0_s00_2.c:1176 func_800DBE00 / :1249); the XA dialogue line is
+     * NOT the loop family — its end is the vblank auto-stop's alone. */
+    sh1_audio_cutscene_disarm();
+    if (sh1_audio_dialogue_xa_check() != SH1_XA_CHK_NONE) {
+        s_csRestorePending = 1;
+        LOG_DBG("[audio] the cutscene ended mid-line — the room restore "
+               "defers until the XA stream expires (the play-out law, "
+               "sd_call.c:1732-1796; the engine's own wait form, "
+               "warm_boot.c:102-123)\n");
+        return;
+    }
+    s_csRestorePending = 0;
+    cutscene_audio_room_restore_now(ownedBgm, sticky);
+}
+
+/* W181-S2: the deferred restore's per-frame poll — called from the
+ * selfview's ended block (every frame while the cutscene stands ended,
+ * unpaused: the walk keeps ticking the XA clock there). Completes the
+ * room program's return once the stream twin reaches None (the line's
+ * whole window: load walk + own duration + the auto-stop walk). */
+void sh1_cutscene_audio_restore_poll(void) {
+    if (!s_csRestorePending) return;
+    if (sh1_audio_dialogue_xa_check() != SH1_XA_CHK_NONE) return;
+    s_csRestorePending = 0;
+    /* the UNguarded form — the disarm already ran at the ended edge;
+     * the verdict is the flag's own POST-disarm consult (g_csOwnsBgm
+     * deliberately survives the disarm until the next arm — the exact
+     * form sh1_audio.c's disarm comment designs for this restore) */
+    cutscene_audio_room_restore_now(sh1_audio_cutscene_owned_bgm(),
+                                     sh1_audio_cutscene_sticky_active());
+    LOG_DBG("[audio] the XA stream expired past the cutscene's end — the "
+           "room's own program restored (the play-out law complete)\n");
 }
 
 /* W108: the scrub-back re-arm — the rewound cutscene re-runs its driver
@@ -327,6 +473,17 @@ void sh1_cutscene_audio_end(void) {
  * named program; a refusal (no block / no GLB) restores the room program
  * (the arm-failure contract). */
 void sh1_cutscene_audio_rearm(const char *dmsPath) {
+    /* W181-S2: the cutscene RESUMES — the pending room restore dies with
+     * the ended state (the re-arm below re-arms the program; a leftover
+     * pending restore would re-parse the room MID-cutscene).
+     * W182 repair (the auditor's issue 1): the pending bit no longer
+     * dies at the ENTRY. A re-arm that FAILS (the !dmsPath early path,
+     * the no-block refusal) must DELIVER the owed restore — the ended-
+     * edge disarm already ran, so the room program is DOWN and the
+     * guard below passes on the owed bit and restores the room NOW
+     * (the arm-failure contract, not the "room program down until the
+     * next successful arm" corner). A re-arm that SUCCEEDS clears the
+     * bit HERE: the new program owns the audio, nothing is owed. */
     if (!dmsPath || !dmsPath[0] || !g_audioRoomGlb[0]) {
         cutscene_audio_room_restore();
         return;
@@ -339,10 +496,11 @@ void sh1_cutscene_audio_rearm(const char *dmsPath) {
     const JValue *aud = sh1_audio_node(g.json);
     int armed = sh1_audio_cutscene_arm(aud, g.json, dmsPath);
     glb_close(&g);
-    if (armed)
+    if (armed) {
+        s_csRestorePending = 0;   /* W182: the success owns the audio */
         LOG_DBG("[audio] cutscene program re-armed: %s (the replay's own "
                "EventState_Initialize law)\n", dmsPath);
-    else
+    } else
         cutscene_audio_room_restore();
 }
 
@@ -440,16 +598,22 @@ static void cutscene_xa_voices_register(const char *glbPath) {
  * engine's own cadence (the game-time stays wall-exact; the tick count
  * becomes the engine's own — the E2E clock gate's per-line DT
  * arithmetic rides it).
- * W155: THE DOMAIN CORRECTION — W128-C cited the 136-Q12 (2-vblank)
- * tick of the GAMEPLAY state; the cutscene dump path runs in the
- * GameState_MapEvent domain, whose step 0 sets g_IntervalVBlanks = 1
- * (game_sys_states.c:1029-1035, 0x8003AA4C): the nominal tick is ONE
- * vblank — 263 hblanks -> g_DeltaTime = Q12_MULT(263,1063)>>12 = 68
- * Q12 @ 60 nominal ticks/s (the engine's own truncation, 0.99609 s
- * per wall second). The dump now dispatches at the cutscene domain's
- * OWN 68-Q12 cadence and ticks the fade + border machines in the same
- * iteration (the engine's own frame order — see the body's W155
- * block). */
+ * W181: THE PER-STEP CADENCE WALK — the flat nominal (W155's 68-Q12
+ * 60.24 Hz walk) is retired on this path: the tick dt is the MEASURED
+ * per-driver, per-step grid fed through the engine's OWN ladder
+ * (sh1_dms_cutscene_step_dt — the W180 S1 census, tools/
+ * driver_cadence.json: per step, dt = ladder(round(mean vb/tick)),
+ * 1.21-4.00 vb across the 46-driver corpus). A tick fires per the
+ * CURRENT step's dt; the walk advances the step inside the tick
+ * (exactly the engine's in-body SysWork_StateStepIncrement), so the
+ * NEXT iteration consumes the NEW step's dt. The catch-up law is
+ * unchanged: the accumulator loop keeps firing whole ticks while the
+ * device time holds them (a hiccuped chunk fires N ticks, one per
+ * elapsed step — the engine runs the same N MainLoop iterations).
+ * (The W155 comment's GameState_MapEvent interval=1 cite was the
+ * dead-state premise — no Game_StateSetNext(GameState_MapEvent) site
+ * exists in the decomp; the real path is InGame +
+ * SysState_EventCallback, game_sys_states.c:805-813.) */
 static void dump_cs_tick(double dt, void *ctx) {
     (void)ctx;
     static double s_tickAcc = 0.0;     /* the engine-tick accumulator */
@@ -457,28 +621,38 @@ static void dump_cs_tick(double dt, void *ctx) {
         s_tickAcc = 0.0;
         return;
     }
-    /* W155: the cutscene domain's OWN tick law — GameState_MapEvent_Update
-     * sets g_IntervalVBlanks = 1 (game_sys_states.c:1029-1035, 0x8003AA4C
-     * step 0): the cutscene present waits ONE vblank per MainLoop iteration
-     * (game_main.c:269-273), the nominal tick = 263 hblanks ->
-     * g_DeltaTime = Q12_MULT(263, 1063) >> 12 = 68 Q12 @ 60 nominal
-     * ticks/s (the engine's own Q12 TRUNCATION — 60x68/4096 = 0.99609 s
-     * per wall second, the engine's own under-run; NEVER the float 1/60).
-     * The old 1/30 form ran the whole cutscene on the GAMEPLAY grid
-     * (interval=2 -> 136 Q12, game_sys_states.c:90) — every tick-COUNT-
-     * keyed law (the fade/border shade steps, the message page advances,
-     * the one-advance-per-tick gates, the SetState edge granularity) ran
-     * at HALF the engine's frequency: the length/speed family. The
-     * dt-integrated laws (the timer Q12 advance, the ANM keyframe rate)
-     * were already wall-exact — the mixed faster/slower signature.
-     * (W128-C's own 136-Q12 cite — game_main.c:127-136 — is the Gameplay
-     * domain's law; the dump path is the MapEvent domain's.) */
-    const double tickDt = sh1_dms_cutscene_tick_nominal();
     s_tickAcc += dt;
-    while (s_tickAcc >= tickDt) {
+    for (;;) {
+        /* W181: the tick dt = the step the tick STARTS in (the walk's
+         * own semStep at the walk-call top), measured per driver and
+         * per step on the ORIGINAL code, through the engine's own
+         * ladder — the #872 §4 mapping rule. The dt-integrated laws
+         * (the timer advance, the fades, the border) stay wall-exact
+         * by construction (the profile dt IS the engine's own dt
+         * series in the mean); the tick-COUNT-keyed laws (the message
+         * text rollout, the one-advance-per-tick gates, the XA task
+         * walk) move to each driver's true grid. */
+        const double tickDt = sh1_dms_cutscene_step_dt(&g_cutPlayer);
+        if (s_tickAcc < tickDt) break;   /* the held tick (no partial ticks) */
         sh1_perf_enter(SH1_PERF_DMS_STEP); /* W128-F: the dump-path walk */
         sh1_dms_player_step(&g_cutPlayer, tickDt);
         sh1_perf_exit();
+        /* W181 (S3/BGM): THE ENDED EDGE — the W108 audio-end law rides
+         * the SAME ended flag on EVERY surface that ticks the walk
+         * (sh1_playback_selfview.c:642-662 fires it on the live path;
+         * the dump path ticked the walk WITHOUT it, so a dump that ran
+         * past the cutscene's end carried the cutscene program sounding
+         * FOREVER instead of the engine's room return — the SysState_
+         * Gameplay restore. The once-per-edge latch mirrors the
+         * selfview's s_csAudioEnded; the dump never scrubs back, so no
+         * re-arm branch is needed here). */
+        if (g_cutPlayer.ended) {
+            static int s_dumpEnded = 0;
+            if (!s_dumpEnded) {
+                s_dumpEnded = 1;
+                sh1_cutscene_audio_end();
+            }
+        }
         /* W137 (the #614 merge interaction): the engine's frame order
          * runs the chara update (the Anim_Timestep playback, npc_main/
          * map0_s00_2.c:226-233) on the SAME tick as the driver walk —
@@ -509,9 +683,9 @@ static void dump_cs_tick(double dt, void *ctx) {
          * LAST5 god-birth tail never reached in the E2E dump mode; the
          * live window path walked it because ITS frame loop ticks the
          * pair, sh1_playback_selfview.c:578-579). ONE tick each, the
-         * engine's own per-iteration cadence, at the same 68-Q12 dt. */
+         * engine's own per-iteration cadence, at this tick's dt. */
         {
-            int32_t dtQ12 = (int32_t)(tickDt * 4096.0);   /* = 68, truncated like the engine's g_DeltaTime */
+            int32_t dtQ12 = (int32_t)(tickDt * 4096.0);   /* the ladder rung (68/136/204/273), truncated like the engine's g_DeltaTime */
             sh1_cutscene_border_tick(dtQ12);
             sh1_screen_fade_tick(dtQ12, 0);   /* Fs_QueueGetLength() = 0: nothing loads in the PoC */
         }
@@ -5342,30 +5516,36 @@ int main(int argc, char **argv) {
      * the overlay plane under the room; src/sh1_mapdata.c). */
     g_mapdataPlaneY = sc.bounds.bmin.y;
     {   /* v27 mapLink: merge the present neighbor GLBs (silent no-op when
-         * the files are absent; interior rooms never stream) */
+         * the files are absent; the per-frame chunk-stream gate decides
+         * which merged cells actually draw — W181-S5: interiors too) */
         int nb = sh1x_load_neighbors(&sc, glbPath);
         if (nb)
             LOG_INFO("mapLink: %d neighbor room(s) merged (cliff continuation)\n",
                    nb);
     }
-    /* FLEET-5 (W108-a): the boot line — the streaming law is ACTIVE. The
-     * merged neighbours are NOT drawn statically any more (exterior
-     * rooms): per frame, WorldMap_ChunkLoad's own admission
-     * (WorldMap_PaddedDistanceToChunkEdgeGet <= 0, world/map.c:780-781)
-     * with the live camera decides which merged neighbour cells draw —
-     * the authentic PS1 pop-in (the engine's own 4096-Q8 exterior pad,
-     * map.c:711; the authentic behavior the owner demanded: the real
-     * game's pop-in IS this late). --chunk-stream 0 restores the v27
-     * static always-drawn merge (the A/B). Interior rooms keep the boot
-     * Fs_QueueChunksLoad stand-in (the engine's interior ring never
-     * admits neighbour cells, map.c:774). */
+    /* FLEET-5 (W108-a) + W181-S5: the boot line — the streaming law is
+     * ACTIVE for BOTH classes. Per frame, WorldMap_ChunkLoad's own
+     * admission (WorldMap_PaddedDistanceToChunkEdgeGet <= 0, world/
+     * map.c:780-781) at the admission point (the HERO-keyed `pos` of
+     * WorldGfx_CloseRangeChunksInit while a player chara is staged —
+     * the cutscene HERO; the render camera otherwise) decides which
+     * merged neighbour cells draw — the authentic PS1 pop-in (the
+     * engine's own 4096-Q8 exterior pad, map.c:711; the authentic
+     * behavior the owner demanded: the real game's pop-in IS this
+     * late). INTERIORS (W181-S5): the engine's interior ring admits
+     * ONLY the position's own cell (map.c:774 — the boot path runs the
+     * same law, game_boot.c:152-165) and the draw match requires the
+     * projPos cell (map.c:1128-1145), so merged interior neighbours
+     * stay masked unless HERO stands in them. --chunk-stream 0 restores
+     * the v27 static always-drawn merge (the A/B). */
     if (g_chunkStream)
         LOG_INFO("chunk-stream: ACTIVE — WorldMap_ChunkLoad law (map.c:740-807):"
-               " %d merged neighbour cell(s)%s gated per-frame by camera"
-               " proximity (exterior pad 4096 Q8, keep %d closest);"
+               " %d merged neighbour cell(s)%s gated per-frame at the admission"
+               " point (exterior pad 4096 Q8, keep %d closest; interior:"
+               " own cell only + projPos draw match);"
                " --chunk-stream 0 = static merge\n",
                sc.nbChunkCount,
-               sc.sh1x.mapLink.isExterior ? "" : " [interior: boot set, no ring law]",
+               sc.sh1x.mapLink.isExterior ? "" : " [interior law: map.c:774/:1136-1145]",
                sc.sh1x.hasMapLink ? sc.sh1x.mapLink.activeChunks : 4);
     /* v41 (audit A-3): the map-load WorldObjectsInit stand-in — the
      * engine's Map_WorldObjectsInit (map5_s00.c:1247-1250) calls
@@ -7139,6 +7319,16 @@ int main(int argc, char **argv) {
     g_glassAtSet = glassAtSet;
     for (int c = 0; c < 3; c++) g_glassAt[c] = glassAt[c];
     glass_init(&A.glass, sc.sh1x.glassOverlay);
+    /* W181 (S6): the BLOOD family (env_effects.c's func_8005F6B0/func_800625F4
+     * + the drawers). The engine's particle buffer is GLOBAL — every map
+     * carries the family; nothing fires until a cutscene row (the walk's
+     * bloodSplash/bloodPool/bloodClear rows) or a combat hit (out of the
+     * corpus scope) spawns one. */
+    blood_init(&A.blood);
+    if (g_verbose)
+    LOG_INFO("[blood] %s (buffer=%d, splats=%d, seed=%u)\n",
+           A.blood.enabled ? "enabled" : "disabled",
+           BLOOD_COUNT_MAX, A.blood.splatCount, g_bloodSeed);
     /* W93-E: the two glass bindings. The CAFE bind (MAP0_S01) rides the
      * env_effects.c:125-127 Glass row (EffectTextureFlag_Glass while
      * EventFlag_47 is unset -> the SH1X.envEffects block). The NOWHERE
@@ -7418,6 +7608,7 @@ int main(int argc, char **argv) {
     A.R.glass = A.glass.enabled ? &A.glass : NULL;
     A.R.drool = A.drool.enabled ? &A.drool : NULL;   /* W102 A1-F2 */
     A.R.ufo = A.ufo.enabled ? &A.ufo : NULL;           /* W149 */
+    A.R.blood = A.blood.enabled ? &A.blood : NULL;   /* W181 (S6) */
     frame_alloc(&A.fb, w, h);
     A.argb = (uint32_t *)malloc((size_t)w * h * 4);
     A.play.t = tStart; A.play.speed = 1.0;
@@ -7475,6 +7666,12 @@ int main(int argc, char **argv) {
         Ufo Us = A.ufo;
         Us.ticksDone = 0; Us.lastTickT = 0;
         ufo_reset(&Us);
+        /* W181 (S6): the blood copy for the deterministic shot (the
+         * family's pending-request queue is module-global — the walk's
+         * rows still queue into the copy) */
+        Blood Bd = A.blood;
+        Bd.ticksDone = 0; Bd.lastTickT = 0;
+        blood_reset(&Bd);
         /* v41-ENGFX bug 2: the CLI seed goes INTO the reset (the old
          * pre-reset assignment was clobbered by the default re-seed) */
         snow_reset_seed(&Ss, snowSeed);
@@ -7493,15 +7690,11 @@ int main(int argc, char **argv) {
         R.smoke = Sm.enabled ? &Sm : NULL;    /* W83 */
         R.drool = Dd.enabled ? &Dd : NULL;    /* W102 A1-F2 */
         R.ufo = Us.enabled ? &Us : NULL;      /* W149 */
+        R.blood = Bd.enabled ? &Bd : NULL;   /* W181 (S6) */
         R.env = &Es;
         R.fog = &Es.fog;
         R2View Vr = A.r2;
         Vr.held = 1;                    /* the view button held from t=0  */
-        /* W155: the domain-aware tick — a cutscene session (ovr.cut) runs
-         * the MapEvent interval=1 grid (68 Q12 @ 60 ticks/s); the map
-         * session keeps the Gameplay 136-Q12 grid byte-identical. */
-        const double tickDt = sh1_dms_cutscene_domain(ovr.cut) ?
-                              sh1_dms_cutscene_tick_nominal() : (1.0 / 30.0);
         CamPose cp, cpBody;
         memset(&cpBody, 0, sizeof(cpBody));
         int haveCp = 0;
@@ -7509,6 +7702,14 @@ int main(int argc, char **argv) {
         int32_t tgtYawQ = (int32_t)llround(r2Shot.panYawDeg / 360.0 * 4096.0);
         int32_t tgtPitchQ = (int32_t)llround(r2Shot.panPitchDeg / 360.0 * 4096.0);
         while (tSim < r2Shot.t - 1e-12) {
+            /* W181: the domain-aware tick — a cutscene session (ovr.cut)
+             * runs the PER-STEP cadence walk (the measured per-driver
+             * grid through the engine's own ladder — the step the tick
+             * starts in; W155's flat 68-Q12 nominal retired here); the
+             * map session keeps the Gameplay 136-Q12 30 Hz grid
+             * byte-identical. */
+            const double tickDt = sh1_dms_cutscene_domain(ovr.cut) ?
+                                  sh1_dms_cutscene_step_dt(ovr.cut) : (1.0 / 30.0);
             if (tSim + tickDt > r2Shot.t + 1e-12) break;
             cp = playback_step(&P, track, tickDt, sc.bounds.diag,
                                ovr.useFixed ? &ovr : NULL);
@@ -7546,6 +7747,7 @@ int main(int argc, char **argv) {
             if (Sm.enabled) smoke_sync_live(&Sm, P.t);    /* W83 */
             if (Dd.enabled) drool_sync_live(&Dd, P.t);    /* W102 A1-F2 */
             if (Us.enabled) ufo_sync_live(&Us, P.t);      /* W149 */
+            if (Bd.enabled) blood_sync_live(&Bd, P.t);  /* W181 (S6) */
             sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
             sh_env_sync_live(&Es, P.t, cp.pos, cp.q, 0);
             fx_flare_walk_tick(&R, &cp); /* W60: the per-tick flare exec+ease */
@@ -7744,6 +7946,12 @@ int main(int argc, char **argv) {
         Ufo Us = A.ufo;
         Us.ticksDone = 0; Us.lastTickT = 0;
         ufo_reset(&Us);
+        /* W181 (S6): the blood copy for the deterministic shot (the
+         * family's pending-request queue is module-global — the walk's
+         * rows still queue into the copy) */
+        Blood Bd = A.blood;
+        Bd.ticksDone = 0; Bd.lastTickT = 0;
+        blood_reset(&Bd);
         /* v41-ENGFX bug 2: the CLI seed goes INTO the reset (the old
          * pre-reset assignment was clobbered by the default re-seed) */
         snow_reset_seed(&Ss, snowSeed);
@@ -7768,6 +7976,7 @@ int main(int argc, char **argv) {
         R.smoke = Sm.enabled ? &Sm : NULL;    /* W83 */
         R.drool = Dd.enabled ? &Dd : NULL;    /* W102 A1-F2 */
         R.ufo = Us.enabled ? &Us : NULL;      /* W149 */
+        R.blood = Bd.enabled ? &Bd : NULL;   /* W181 (S6) */
         R.env = &Es;
         /* v8 FIX (latent v7 shot-path bug): R.fog must follow the SIMULATED
          * env (Es), not the boot-state A.env.fog. For every v7-reachable
@@ -7778,29 +7987,34 @@ int main(int argc, char **argv) {
          * ramp/colors. The benchmark path (A.env ticked live + A.R.fog)
          * was already correct — this makes --shot match it exactly.       */
         R.fog = &Es.fog;
-        /* W155: the domain-aware tick — a cutscene session (ovr.cut) runs
-         * the GameState_MapEvent interval=1 grid (g_IntervalVBlanks=1,
-         * game_sys_states.c:1029-1035: the nominal tick 263 hblanks ->
-         * g_DeltaTime 68 Q12 @ 60 ticks/s, the engine's own truncation);
-         * the map session keeps the Gameplay 136-Q12 30 Hz grid — every
-         * map golden stays byte-identical. The cutscene shot = the tick
-         * state the engine displays at t — the frame drawn at tick k
-         * displays for ONE vblank ([k/60, (k+1)/60) here, 2 on the map
-         * grid), the same whole-tick hold law. */
-        const double tickDt = sh1_dms_cutscene_domain(ovr.cut) ?
-                              sh1_dms_cutscene_tick_nominal() : (1.0 / 30.0);
+        /* W181: the domain-aware tick — a cutscene session (ovr.cut) runs
+         * the PER-STEP CADENCE WALK: the measured per-driver, per-step
+         * grid (the W180 S1 census, tools/driver_cadence.json) through
+         * the engine's OWN dt ladder (68/136/204/273 Q12 at 1/2/3/4+
+         * vblanks — the vCount law game_main.c:127-136/:287-295) — the
+         * step the tick STARTS in (the walk advances the step inside
+         * playback_step, exactly the engine's in-body
+         * SysWork_StateStepIncrement; the next iteration consumes the
+         * new step's dt). The flat 68-Q12 nominal (W155's 60.24 Hz
+         * walk) is retired on this path; the map session keeps the
+         * Gameplay 136-Q12 30 Hz grid — every map golden stays
+         * byte-identical. The cutscene shot = the tick state the
+         * engine displays at t — the frame drawn at tick k displays
+         * for that step's vblanks ([k*dt, (k+1)*dt)), the same
+         * whole-tick hold law. */
         CamPose cp;
         int haveCp = 0;
         /* v20 — fast-forward the playback session to the shot time on the
          * ENGINE'S WHOLE-TICK GRID. The camera (turn filter included), the
-         * light pose and the snow advance together in 1/30 steps (the
-         * engine tick, g_IntervalVBlanks=2 in-game); a whole tick fires
+         * light pose and the snow advance together in whole ticks (the
+         * engine tick, this session's own dt); a whole tick fires
          * only while it fits entirely inside the shot time — the engine
          * never renders a partial tick. The rendered shot = the tick
          * state the engine would still be displaying at the shot time
-         * (the frame drawn at tick k displays for 2 VBlank periods, i.e.
-         * the whole [k/30, (k+1)/30) interval) — identical to the live
-         * window and the benchmark path under the v20 lockstep.
+         * (the frame drawn at tick k displays for its own vblank
+         * periods, i.e. the whole [k*dt, (k+1)*dt) interval) —
+         * identical to the live window and the benchmark path under
+         * the v20 lockstep.
          * v10 (retained): the terminator is the MONOTONIC session clock
          * (tSim), NOT the wrapping track phase — v9 keyed `tCur = P.t` on
          * the phase, so any shot time beyond one camtrack cycle (T =
@@ -7810,6 +8024,8 @@ int main(int argc, char **argv) {
          * own wrap guards.                                                */
         double tSim = 0;                /* monotonic session seconds */
         while (tSim < shots[i].t - 1e-12) {
+            const double tickDt = sh1_dms_cutscene_domain(ovr.cut) ?
+                                  sh1_dms_cutscene_step_dt(ovr.cut) : (1.0 / 30.0);
             if (tSim + tickDt > shots[i].t + 1e-12)
                 break;                  /* partial tick: engine never renders it */
             cp = playback_step(&P, track, tickDt, sc.bounds.diag,
@@ -7817,9 +8033,10 @@ int main(int argc, char **argv) {
             /* W82: --vcam — the per-tick game camera on the same whole-tick
              * grid (vcExecCamera once per game tick, exactly live_advance) */
             if (vcamOn) {
-                /* W103-C: tickDt is this tick's step (the nominal whole
-                 * 1/30 tick — the engine's g_DeltaTime law reads 136, the
-                 * pre-W103 constant; the deterministic paths identical) */
+                /* W103-C: tickDt is this tick's step (W181: the per-step
+                 * cadence rung on a cutscene session, the nominal whole
+                 * 1/30 tick on a map session — the deterministic paths
+                 * identical) */
                 cp = vcam_tick(vcam_global(), track, P.t, tickDt);
                 if (lensFlareFollowRoad) Es.lensFlareType = vcam_lens_flare(vcam_global());
             } else if (lensFlareFollowZone) {
@@ -7843,6 +8060,7 @@ int main(int argc, char **argv) {
             if (Sm.enabled) smoke_sync_live(&Sm, P.t);    /* W83 */
             if (Dd.enabled) drool_sync_live(&Dd, P.t);    /* W102 A1-F2 */
             if (Us.enabled) ufo_sync_live(&Us, P.t);      /* W149 */
+            if (Bd.enabled) blood_sync_live(&Bd, P.t);  /* W181 (S6) */
             sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
             sh_env_sync_live(&Es, P.t, cp.pos, cp.q, 0);
             fx_flare_walk_tick(&R, &cp); /* W60: the per-tick flare exec+ease */

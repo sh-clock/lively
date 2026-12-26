@@ -47,10 +47,19 @@ int  sh1_dms_camera_targets(const Sh1DmsPlayer *p, int32_t posQ12[3],
                             int32_t lookQ12[3], int32_t *projOut);
 int  sh1_dms_bone_camera_at(const Sh1DmsPlayer *p, int32_t posQ12[3]);
 int32_t sh1_dms_actor_shift_x(const Sh1DmsPlayer *p);
-/* W155: the cutscene tick law (sh1_dms.c) — the MapEvent interval=1
- * domain: nominal 68 Q12 @ 60 ticks/s, the V_BLANKS_MAX=4 stall ladder
- * (68/136/204/273 Q12, one update per MainLoop iteration) */
+/* W155/W181: the cutscene tick laws (sh1_dms.c) — the engine's OWN
+ * per-frame dt ladder (68/136/204/273 Q12 at 1/2/3/4+ vblanks — the
+ * vCount law game_main.c:127-136/:287-295, one MainLoop iteration per
+ * presented frame; the GameState_MapEvent interval=1 cite was the
+ * dead-state premise, retired: the real path is InGame +
+ * SysState_EventCallback, game_sys_states.c:805-813, the non-Gameplay
+ * present waiting ONE VSync per iteration, game_main.c:258-263), the
+ * 1-vblank NOMINAL tick (the live window's presentation grid), and the
+ * W181 per-step cadence walk (the measured per-driver grid — tools/
+ * driver_cadence.json — as the ladder's vcount source: the dump/shot
+ * walks' own dt) */
 double sh1_dms_cutscene_tick_dt(int vblanks);
+double sh1_dms_cutscene_step_dt(const Sh1DmsPlayer *p);
 double sh1_dms_cutscene_tick_nominal(void);
 int    sh1_dms_cutscene_domain(const void *cutPtr);
 
@@ -63,6 +72,8 @@ int    sh1_dms_cutscene_domain(const void *cutPtr);
  * same EventState_Initialize form the fresh boot runs. */
 void sh1_cutscene_audio_end(void);
 void sh1_cutscene_audio_rearm(const char *dmsPath);
+void sh1_cutscene_audio_restore_poll(void);  /* W181-S2: the ended-edge
+                                              * play-out poll */
 void sh1_gamestate_ingame_reveal(void);   /* W148: game_sys_states.c:79-81 */
 
 /* W96: the cutscene anim-script state (the SetState row evaluation above)
@@ -239,11 +250,17 @@ void sh1_cutscene_light_restore(void) {
  * timer window, and the LIGH-carrying DMS files whose drivers NEVER
  * sample the light must NOT arm at all (the old whole-window default
  * armed them for the whole playback). 26 rip DMS files carry a LIGH
- * entry; 18 of them have a driver that writes the light — the windows
- * below, verbatim rows; the other 8 (NURSE1, KITCHEN1, LOOKAR, ENDAA,
- * ENDBA, ENDBB, ENDAB, ENDC) never arm (their drivers set only
- * lightIntensity constants, never lightPosition from the DMS — e.g.
- * LOOKAR's func_800E558C, map6_s04_2.c:3254+, only lightIntensity). */
+ * entry; 23 of them have a driver that writes the light — the windows
+ * below, verbatim rows; the other 3 (NURSE1, KITCHEN1, LOOKAR) never
+ * arm (their drivers set only lightIntensity constants, never
+ * lightPosition from the DMS — e.g. LOOKAR's func_800E558C,
+ * map6_s04_2.c:3254+, only lightIntensity).  W176: the five END files
+ * were wrongly on the never-arm list — their drivers (func_800E787C
+ * ENDAA/ENDAB, func_800E86BC ENDBA/ENDBB, func_800E8D20 ENDC) run
+ * inside the four ending-state wrappers whose tails call the SAME
+ * shared updater Map_CutsceneObjectsUpdate (map7_s03_3.c:5561/:5591/
+ * :5640/:5663), so the LIGH/L_INT pair drives the whole timeline of
+ * every ending leg, exactly the LAST12-chain law. */
 typedef struct {
     int lo, hi;             /* ONE verbatim window (timer rows) */
 } Sh1CutLightRange;
@@ -265,8 +282,9 @@ static const Sh1CutLightWin s_cutLightWins[] = {
      * gated `if (g_SysWork.sysStateSteps[0] >= 21)`; case 21 sets
      * g_Cutscene_Timer3 = Q12(217.0f) (:1013) and steps 25/26 run rows
      * 217..259 (:1034/:1038).  Phase 1 (func_800D2F74, rows 0..93) and
-     * steps < 21 keep the driver's FIXED light (:1009-1010/:1074 the
-     * Math_Vector3Set/Math_SetSVectorFast forms), never the DMS LIGH. */
+     * steps < 21 keep the driver's FIXED light (:1009-1010/:850-852/:949-950
+     * the Math_Vector3Set/Math_SetSVectorFast forms — :1074 is the
+     * default case's lightIntensity Q12(1.0) restore), never the DMS LIGH. */
     { "AQRM", { { 217, 259 } }, 1 },
     /* PARK: three driver phases over the one DMS — phase 1
      * func_800E1D50 rows 0..19 (case 0 sets timer Q12(0.0f) :1947,
@@ -287,16 +305,19 @@ static const Sh1CutLightWin s_cutLightWins[] = {
      * `g_Cutscene_Timer >= Q12(0.0f)` (no upper bound; the write runs
      * every driver tick until the driver returns):
      *   HIDDEN1 map7_s02_2.c:2064-2080 (arm :1841-1846, 0.6)
-     *   HALLWAY map7_s02_2.c:2236-2253 (arm :2131-2135, 0.8)
-     *   DWSTWY  map3_s02_2.c:376-392 (its own D_800D1FEC timer; arm
+     *   HALLWAY map7_s02_2.c:2237-2253 (guard :2237, the LIGHT/L_INT
+     *          writes :2244-2245; arm :2131-2135, 0.8)
+     *   DWSTWY  map3_s02_2.c:376-388 (its own D_800D1FEC timer; arm
      *          :323-327, 0.7)
-     *   AQSH1   map4_s01_2.c:654-668 (the whole g_Cutscene_Timer0 span)
-     *   HSPTL5  map4_s04_2.c:654-670
-     *   POOL1   map5_s02_2.c:832-850 (MapEvent_KaufmannBarFightCutscene)
-     *   GARAGE1 map5_s03_2.c:590-606
-     *   SIP     map6_s01_2.c:588-602 (the LIGHT/L_INT writes are NOT
-     *          flag-gated — only the SIBYL/DARIA chara transforms are)
-     *   AMUSE2/AMUSE2B map6_s04_2.c:3204-3217 (func_800E3EF4, both
+     *   AQSH1   map4_s01_2.c:650-669 (guard :650, the LIGHT/L_INT
+     *          writes :663-664 — the whole g_Cutscene_Timer0 span)
+     *   HSPTL5  map4_s04_2.c:654-672
+     *   POOL1   map5_s02_2.c:832-851 (MapEvent_KaufmannBarFightCutscene)
+     *   GARAGE1 map5_s03_2.c:590-607
+     *   SIP     map6_s01_2.c:580-603 (the LIGHT/L_INT writes :597-598 are
+     *          NOT flag-gated — only the SIBYL/DARIA chara transforms
+     *          :584-591 are)
+     *   AMUSE2/AMUSE2B map6_s04_2.c:3204-3219 (func_800E3EF4, both
      *          files' own runs) */
     { "HIDDEN1", { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
     { "HALLWAY", { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
@@ -316,7 +337,7 @@ static const Sh1CutLightWin s_cutLightWins[] = {
     { "AMUSE1",  { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
     /* the FINALE chain: LAST12 -> LAST3 -> LAST4 -> LAST5 ride ONE
      * shared per-frame updater — Map_CutsceneObjectsUpdate
-     * (map7_s03_3.c:5187-5250, the single guard `g_Cutscene_Timer >=
+     * (map7_s03_3.c:5187-5254, the single guard `g_Cutscene_Timer >=
      * Q12(0.0f)`, the light sampled from the ACTIVE DMS via
      * D_800ED230[D_800F4806]) called at the driver tail (:5525 by
      * func_800E3390, the chain driver that boots LAST12 :5307 then
@@ -326,12 +347,42 @@ static const Sh1CutLightWin s_cutLightWins[] = {
     { "LAST3",   { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
     { "LAST4",   { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
     { "LAST5",   { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    /* W176: the five ENDING files ride the same shared updater — the
+     * four ending-state wrappers (func_800E3B6C :5561, func_800E3C48
+     * :5591, func_800E3D18 :5640, func_800E3E84 :5663) call
+     * Map_CutsceneObjectsUpdate at their tails EVERY tick, and their
+     * case bodies run the END drivers with the END file as the active
+     * DMS buffer while g_Cutscene_Timer advances:
+     *   ENDAA  func_800E787C :7283-7284 (D_800F4806=1, FS_BUFFER_18 =
+     *          ENDAA loaded by func_800E62CC :6899) — rows 0..154
+     *          (:7310/:7335/:7344/:7392)
+     *   ENDAB the same driver's case 17 (:7396-7399 D_800F4806=0,
+     *          FS_BUFFER_20 = ENDAB loaded :7289) — rows 0..121
+     *   ENDBA func_800E86BC :7692 (D_800F4806=1, FS_BUFFER_18 =
+     *          ENDBA loaded :6903) — rows 0..160 (:7708/:7714), then
+     *          back at :7760 for rows 161..291
+     *   ENDBB the same driver's case 4 (:7719-7721 D_800F4806=0,
+     *          FS_BUFFER_20 = ENDBB loaded :7690) — rows 0..60
+     *   ENDC  func_800E8D20 :7893 (D_800F4806=0, FS_BUFFER_20 = ENDC
+     *          loaded by func_800E7380 :7179) — rows 0..400
+     * The updater's LIGHT/L_INT writes (:5241/:5244) are NOT flag-
+     * gated — the single guard is `g_Cutscene_Timer >= Q12(0.0f)`
+     * (:5189), so the whole-timeline window is the verbatim law.  The
+     * engine-known driver-side lightIntensity constants (e.g. ENDC's
+     * Q12(0.7) at func_800E8D20 :7905) ride the W170 walk, which does
+     * not cover the ending drivers yet (the documented chain-REMAINS). */
+    { "ENDAA",  { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "ENDBA",  { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "ENDBB",  { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "ENDAB",  { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
+    { "ENDC",   { { 0, SH1_CUTLIGH_HI_INF } }, 1 },
 };
 
 /* the window table lookup: the DMS's upper-cased base name.  NULL = the
- * file's driver NEVER writes the DMS light (NURSE1, KITCHEN1, LOOKAR,
- * ENDAA, ENDBA, ENDBB, ENDAB, ENDC — the decomp sweep found no LIGHT
- * write in their drivers) — never arm. */
+ * file's driver NEVER writes the DMS light (NURSE1, KITCHEN1, LOOKAR —
+ * the decomp sweep found no LIGHT write in their drivers; W176 removed
+ * the five END files from this list: their ending wrappers call the
+ * shared updater every tick) — never arm. */
 static void cutlight_base_name(const char *path, char *out, size_t cap)
 {
     out[0] = 0;
@@ -468,12 +519,12 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
         P->sessionT += dt * P->speed;   /* v10: monotonic — never wraps */
         if (isfinite(T) && T > 0) {
             /* v40 audit (B-B1) + the v45 editor law (F-5): camtrack.html
-             * tickPlayback (:13209+) — `once` clamps state.t at T, the
+             * tickPlayback (:13680) — `once` clamps state.t at T, the
              * end pose HOLDS (NO setPlaying(false) since v45 F-5 — the
              * C's playback_step never pauses, only the user does);
              * loop/pingPong wrap; a static track (duration 0) takes
              * NEITHER branch (the isfinite(T) && T>0 gate; an unbounded
-             * once circle is T=INFINITY, sh1_camera.c:633). The old
+             * once circle is T=INFINITY, sh1_camera.c:806). The old
              * code wrapped `once` unconditionally, so every finite
              * once-track replayed in an endless loop in the engine/
              * wallpaper while the editor previewed a single pass —
@@ -560,7 +611,7 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
              * (vc_main.c:269, SCREEN_GEOM_DIST) IN THE SAME FRAME,
              * because sh1_dms_player_step runs before this block.
              * sh1_dms_camera_targets() returns 1 exactly on the block's
-             * ticks (sh1_dms.c:6015's feedTick, and its own contract:
+             * ticks (sh1_dms.c:7843's feedTick, and its own contract:
              * "*projOut = -1 — the feed did NOT run, the caller skips
              * the write"), so gating on it is the engine's own law. */
             {
@@ -580,11 +631,15 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
                 sh1_screen_fade_tick(dtQ12, 0);   /* Fs_QueueGetLength() = 0: nothing loads in the PoC */
             }
             /* the cutscene END: the drivers' default-step pattern — the
-             * letterbox fades out (CutsceneBorder_FadeOutStart, map3_s02_2.c:365
-             * / map0_s00_2.c:217's ScreenBorders form) once the timer clamps
-             * at the last segment end. The state-stabilized guard fires it
-             * ONCE (a re-trigger would re-arm FadeOutStart and pin the
-             * shade at full every tick).
+             * letterbox clears once the timer clamps at the last segment
+             * end.  TWO engine forms: the fade (CutsceneBorder_FadeOut-
+             * Start via Event_ScreenFadeCmd, events_util.c:269 — the
+             * map0_s00_2.c:217 ScreenBorders form the port fires here)
+             * and the INSTANT CutsceneBorder_Reset (map3_s02_2.c:365
+             * DWSTWY / map4_s01_2.c:646 AQRM; W176 remains: the per-driver
+             * form choice is not yet tabled). The state-stabilized guard
+             * fires it ONCE (a re-trigger would re-arm FadeOutStart and
+             * pin the shade at full every tick).
              * W108: the AUDIO side rides the SAME ended edge — the engine's
              * cutscene-exit law stops the driver's own SFX loops (the
              * 1361 loop "stopped past the cutscene", map0_s00_2.c:1176
@@ -606,6 +661,15 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
                      * real black standing otherwise). */
                     sh1_gamestate_ingame_reveal();
                 }
+                /* W181-S2: the ended-edge PLAY-OUT poll — a dialogue XA
+                 * line that outlives the cutscene keeps streaming (the
+                 * engine's vblank auto-stop is sysState-independent,
+                 * sd_call.c:1732-1796; the walk above still ticks the
+                 * XA clock after `ended`); the deferred room restore
+                 * (sh1_cutscene_audio_end) completes once the stream
+                 * twin reaches None — the engine's own wait form
+                 * (warm_boot.c:102-123). */
+                sh1_cutscene_audio_restore_poll();
                 int bs = sh1_cutscene_border_state();
                 if (bs == CutsceneBorderState_FadeInStart  ||
                     bs == CutsceneBorderState_FadingIn     ||
@@ -784,6 +848,10 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
          * here, which (a) hung the --shot fast-forward loop forever under
          * --cam and (b) froze the env/snow simulation at its boot state
          * (the flashlight never ramped up with a fixed camera).           */
+        /* W171: the bone-matrix tick's pan basis needs no staging here:
+         * sh1_vcam_bone_camera_pose runs vc_set_data_to_vw_system's
+         * updateLookAtMat push itself (vc_main.c:2901-2905), which stages
+         * the lookAtMat first column (sh1_vcam.c, W171). */
         if (haveBoneShot) return boneShot;   /* the full matrix, roll too */
         CamPose cp;
         memset(&cp, 0, sizeof(cp));
@@ -793,6 +861,19 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
         cp.fovDeg = ovr->fovDeg;
         v3 X, Y, Z;
         quat_axes(cp.q, &X, &Y, &Z);
+        /* W171: THE PAN BASIS (the W80 compose twin of vc_set_data_to_
+         * vw_system's vwSetViewInfoDirectMatrix push, vc_main.c:2904/
+         * :2926/:2930): stage THIS tick's view column so the NEXT
+         * tick's positional fires pan by it (the engine order — the
+         * driver walk's Sfx_WithFlagsPlay runs before
+         * vcMoveAndSetCamera, game_sys_states.c:151). cp.q's X axis is
+         * the GLB-frame right axis S*col0 (clk_engine_lookat_quat step
+         * 5, sh1_camera.c) — unreflect (x,-y,-z) back to the engine
+         * first column Vc_StereoBalanceGet dots against (vc_util.c:
+         * 384-386). The dynamics (--cutscene-dynamics) compose stages
+         * via vc_set_data_to_vw_system instead (vcExecCamera ran). */
+        sh1_audio_sfx_listener_view((double)X.x, (double)-X.y,
+                                    (double)-X.z);
         cp.forward = v3_scale(Z, -1.0f);
         return cp;
     }
@@ -869,7 +950,7 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
 /*      noised rows survive the Gram-Schmidt re-orthonormalization      */
 /*      and reach the pose via the Shepperd basis->quat conversion      */
 /*      (the pure-shear part is beneath the GTE snap at 320x224).       */
-/*  - extraViewCtrl Normal/Reverse (savegame.h:100): Normal = self view  */
+/*  - extraViewCtrl Normal/Reverse (savegame.h:128): Normal = self view  */
 /*      while the button is held; Reverse = self view unless held.       */
 /*  - Vc_IsInSelfViewRestrictedZone 0x8008150C: THR x[201.8,230.0]       */
 /*      z[-92,-68] disables the view (map-override hook structured per   */
@@ -1158,7 +1239,7 @@ static void r2view_tick(R2View *V, const CamPose *body, int32_t dtQ12) {
     int edge = want && !btnPrevEngaged;
     V->active = want;
     if (!want && V->returning) V->returning = 0;
-    /* RELEASE = vcReturnPreAutoCamWork(true) (vc_main.c:254): the engine's
+    /* RELEASE = vcReturnPreAutoCamWork(true) (vc_main.c:259): the engine's
      * exit-from-view WARP — VC_WARP_CAM_F|VC_WARP_WATCH_F|VC_WARP_CAM_TGT_F
      * snap back to the auto camera (used by the user-camera maps, e.g.
      * map6_s02_2.c:75). The plain-road alternative (chase glide) has no PoC

@@ -133,6 +133,14 @@ typedef struct {
      * (snow_reset_seed) the density. */
     int       sewerRain;
 
+    /* *data_190 (the overlay header's pointer, every room ->
+     * &sharedData_800DFB70_0_s00): the engine's weather flag written
+     * ONLY by Particle_EnvironmentSet's mode switch (modes 5/6 -> 1,
+     * else 0 — particle.c:3761-3802) and the transition completion's
+     * class switch (class 2 -> 1 — particle.c:606-616). The blood
+     * pool's growth/fade gate reads it live (env_effects.c:1926). */
+    int       data190;
+
     /* ---- ground probe (Collision_SurfaceGet equivalent) --------------
      * The engine queries the IPD collision mesh per flake (particle.c
      * L3248: Collision_SurfaceGet(&surface, vx + g_WeatherParticle_Position.vx,

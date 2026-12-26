@@ -41,6 +41,12 @@ typedef struct {
                                  * one-shot) and latches the beam flag
                                  * (field_B & 1, ufo.c:66) for the post-walk
                                  * beam paint. */
+    const Blood *blood;          /* W181 (S6): NULL = no blood family (the
+                                 * engine's buffer is GLOBAL - every map
+                                 * carries it; the splash/pool comes from the
+                                 * cutscene walk rows alone). Read-only: the
+                                 * advance's kill/free verdicts all happen
+                                 * in the tick. */
 } Renderer;
 
 /* debug helper for the flake dump: is the flake center occluded? */
@@ -898,7 +904,18 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
              * compose with IDENTITY (the rotation is float-folded into
              * the feed below) and tin = A + t */
             int anchorQ8[3];
-            if (n > 0) {
+            /* W167b — THE INSTANCE ANCHOR. The console feeds the GTE ONE
+             * composed matrix per MODEL INSTANCE (map.c:1408-1420 /
+             * vw_calc.c:277-280), so every mesh buffer / material group of
+             * an instance must decompose a shared vertex IDENTICALLY — the
+             * per-instance Q8 centroid anchor resolved at load
+             * (sh1_sh1x_ot.c, "ONE GTE FEED ANCHOR PER MODEL INSTANCE")
+             * does exactly that. The legacy per-item centroid below stays
+             * for untagged items (legacy GLBs, merged neighbours, posed
+             * nodes). */
+            if (it->hasInstAnchor) {
+                for (int c = 0; c < 3; c++) gteAnchorM[c] = it->instAnchor[c];
+            } else if (n > 0) {
                 float mn[3] = {1e30f, 1e30f, 1e30f};
                 float mx[3] = {-1e30f, -1e30f, -1e30f};
                 for (int i = 0; i < n; i++) {
@@ -1024,6 +1041,33 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
             o->sx = (GTE_SCREEN_CX + (float)sx2) * R->enginePixScale;
             o->sy = (GTE_SCREEN_CY + (float)sy2) * R->enginePixScaleY;
             o->z = (float)sz3 * (1.0f / 256.0f);
+            /* W167b DIAG (env-gated, no logic change): the exact GTE feed and
+             * SXY2/SZ3 for an item selected by name substring, so two items
+             * that share a world vertex can be compared bit for bit. */
+            {
+                static int s_vfOn = -1;
+                static const char *s_vfName;
+                if (s_vfOn < 0) {
+                    s_vfName = getenv("FOGPOC_VFEED");
+                    s_vfOn = s_vfName ? 1 : 0;
+                }
+                if (s_vfOn && strstr(it->name, s_vfName)) {
+                    fprintf(stderr,
+                            "[VF] item='%s' mat=%d v%d world=(%.8f,%.8f,%.8f) "
+                            "anchor=(%.8f,%.8f,%.8f) feed=(%d,%d,%d) "
+                            "tinW=(%d,%d,%d) sx2=%d sy2=%d sz3=%d "
+                            "tr=(%d,%d,%d) rt0=(%d,%d,%d)\n",
+                            it->name, it->matIdx, i, x, y, z,
+                            gteAnchorM[0], gteAnchorM[1], gteAnchorM[2],
+                            (int)(int16_t)llrintf(fx * 256.0f),
+                            (int)(int16_t)llrintf(-fy * 256.0f),
+                            (int)(int16_t)llrintf(-fz * 256.0f),
+                            tinW[0], tinW[1], tinW[2],
+                            (int)sx2, (int)sy2, (int)sz3,
+                            gm.tr[0], gm.tr[1], gm.tr[2],
+                            gm.rt[0][0], gm.rt[0][1], gm.rt[0][2]);
+                }
+            }
             /* W116-DIAG: per-vertex GTE-vs-float trace for one named item
              * (the W115-B BLISA zero-pixel diagnosis). Env-gated, OFF by
              * default; prints the raw world vert, the anchor, the composed
@@ -1888,7 +1932,15 @@ typedef struct {
                                              * disc sprite at VRAM (896,0) page 12
                                              * (page-local u 128), ONE clut row
                                              * (768,128)) — the tpage word 44's
-                                             * ABR-1 = B + F (ufo.c:146) */
+                                             * ABR-1 = B + F (ufo.c:146)
+                                             * W181 (S6): 7/8/9 = the BLOOD family's
+                                             * BLD.TIM regions (g_bloodSprayIdx u 64..191,
+                                             * g_bloodSplatIdx u 0..63, g_bloodPoolIdx u
+                                             * 224..255 of the page at VRAM (704,0) — the
+                                             * clut row = the func_8005F55C color remap
+                                             * 0..9, g_bloodBldClut[row]; the tpages
+                                             * 43/75's ABR-1/ABR-2 pairs, func_80060044/
+                                             * func_800611C0/func_80062708) */
 } FireDraw;
 
 /* the PS1 semi-transparency modes on one 5-bit channel (B = framebuffer,
@@ -1998,13 +2050,21 @@ static void fire_blit_tri(Frame *fb, const FireDraw *fd,
         x2 = sx; y2 = sy; u2 = su; v2 = sv;
         area = -area;
     }
-    int row = (fd->clutRow & 1);
     const int glassSheet = (fd->sheet == 1);
     const int acidSheet  = (fd->sheet == 2);       /* W83 */
     const int smokeSheet = (fd->sheet == 3);       /* W83 */
     const int droolBldSheet  = (fd->sheet == 4);   /* W102 A1-F2 */
     const int droolEfSheet   = (fd->sheet == 5);   /* W102 A1-F2 */
     const int ufoSheet   = (fd->sheet == 6);       /* W149 */
+    const int bloodSpraySheet  = (fd->sheet == 7);  /* W181 (S6) */
+    const int bloodSplatSheet  = (fd->sheet == 8);  /* W181 (S6) */
+    const int bloodPoolSheet   = (fd->sheet == 9);  /* W181 (S6) */
+    const int bloodSheet = bloodSpraySheet || bloodSplatSheet ||
+                           bloodPoolSheet;
+    /* W181 (S6): the blood sheets' clut row = the func_8005F55C color
+     * remap 0..9 (the FULL row index); the fire/acid sheets carry their
+     * own 0/1 row pair. */
+    int row = bloodSheet ? (fd->clutRow & 0xF) : (fd->clutRow & 1);
     int sheetW = FIRE_TEX_W, sheetH = FIRE_TEX_H;
     if (glassSheet) { sheetW = GLASS_TEX_W; sheetH = GLASS_TEX_H; }
     else if (acidSheet) { sheetW = ACID_TEX_W; sheetH = ACID_TEX_H; }
@@ -2012,6 +2072,9 @@ static void fire_blit_tri(Frame *fb, const FireDraw *fd,
     else if (droolBldSheet) { sheetW = DROOL_TIM_SPLAT_W; sheetH = DROOL_TIM_SPLAT_H; }
     else if (droolEfSheet) { sheetW = DROOL_TIM_EF_W; sheetH = DROOL_TIM_EF_H; }
     else if (ufoSheet) { sheetW = UFO_TEX_W; sheetH = UFO_TEX_H; }
+    else if (bloodSpraySheet) { sheetW = BLOOD_TIM_SPRAY_W; sheetH = BLOOD_TIM_SPRAY_H; }
+    else if (bloodSplatSheet) { sheetW = BLOOD_TIM_SPLAT_W; sheetH = BLOOD_TIM_SPLAT_H; }
+    else if (bloodPoolSheet)  { sheetW = BLOOD_TIM_POOL_W;  sheetH = BLOOD_TIM_POOL_H;  }
     for (int y = miny; y <= maxy; y++) {
         for (int x = minx; x <= maxx; x++) {
             long w0 = (long)(x1 - x) * (y2 - y) - (long)(x2 - x) * (y1 - y);
@@ -2054,6 +2117,16 @@ static void fire_blit_tri(Frame *fb, const FireDraw *fd,
                                                        * ONE (768,128) row */
                 idx = g_ufoTexIdx[v][u];
                 entry = g_ufoTexClut[idx & 0xF];
+            } else if (bloodSpraySheet) {              /* W181 (S6): clut
+                                                       * (304, color) 0..9 */
+                idx = g_bloodSprayIdx[v][u];
+                entry = g_bloodBldClut[row][idx & 0xF];
+            } else if (bloodSplatSheet) {              /* W181 (S6) */
+                idx = g_bloodSplatIdx[v][u];
+                entry = g_bloodBldClut[row][idx & 0xF];
+            } else if (bloodPoolSheet) {               /* W181 (S6) */
+                idx = g_bloodPoolIdx[v][u];
+                entry = g_bloodBldClut[row][idx & 0xF];
             } else {
                 idx = g_fireTexIdx[v][u];
                 entry = g_fireTexClut[row][idx & 0xF];

@@ -107,6 +107,18 @@
                           * family". AFTER sh1_drool.c (the family order),
                           * BEFORE sh1_render.c (the Renderer's `Ufo *ufo`)
                           * and sh1_water.c (the collect + the beam paint). */
+#include "sh1_blood.c"    /* W181 (S6, the blood family): env_effects.c's
+                          * func_8005F6B0 (the splash) + func_800625F4 (the
+                          * pool) + the func_80060044/func_800611C0/
+                          * func_80062708 drawers — the biggest missing VFX
+                          * family (the CS-P audit's §B.1 sites 4/6/7/8).
+                          * AFTER the family order (the fire/glass/acid/
+                          * smoke/drool/ufo queue), BEFORE sh1_render.c
+                          * (the Renderer's `const Blood *blood`) and
+                          * sh1_water.c (the collect). The walk's rows
+                          * queue pending requests (the #869 fire PR's
+                          * discipline — sh1_dms.c precedes this file, the
+                          * prototypes hoist above the walk's first use). */
 #include "sh1_raster.c"
 #include "sh1_lens_flare.c"
 #include "sh1_lightning.c" /* W134-A5 (lightning): the map7_s03 finale's OWN

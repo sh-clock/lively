@@ -10,6 +10,8 @@
 /* cross-fade. Everything below is transcribed 1:1 from the decomp.      */
 /* ==================================================================== */
 
+extern void sh1_blood_set_data190(int v);  /* sh1_blood.c (unity order: after rain) — *data_190's live writer */
+
 #define RAIN_XZ_RANGE        24576  /* FP_TO(6, Q12_SHIFT) — rain box      */
 #define RAIN_Y_START_SPEED   150    /* Q12(0.03675f) — rain fall speed     */
 #define RAIN_INTENSITY_MAX   135000 /* sharedData_800E32D0 clamp           */
@@ -146,6 +148,11 @@ static void particle_environment_set(Snow *S, int arg0, uint32_t arg1) {
         default:
             var_s0 = 0; var_s1 = 0; S->snowEnable = 0; S->rainEnable = 0; break;
     }
+    /* the engine's OWN flag write in this switch (particle.c:3761-3802):
+     * sharedData_800DFB70_0_s00 = 1 on the explicit 5/6 cases only, 0
+     * otherwise (3/4/7/8 fall to default -> 0). */
+    S->data190 = (arg0 == 5 || arg0 == 6) ? 1 : 0;
+    sh1_blood_set_data190(S->data190);
     if (var_s1 == 0) {
         S->weatherBits = (uint32_t)(var_s0 * 4096);
     } else {
@@ -364,10 +371,12 @@ static void sh_particle_weather_tick(Snow *S) {
             S->transitionLock = 1;     /* v12 (D6): g_SysWork.field_234A = true */
             S->weatherCurrent = S->weatherTarget;
             switch ((S->weatherSettings & 0xF) >> 2) {
-                case 0: S->snowEnable = 0; S->rainEnable = 0; break;
-                case 1: S->snowEnable = 1; S->rainEnable = 0; break;
-                case 2: S->snowEnable = 0; S->rainEnable = 1; break;
+                case 0: S->snowEnable = 0; S->rainEnable = 0; S->data190 = 0; break;
+                case 1: S->snowEnable = 1; S->rainEnable = 0; S->data190 = 0; break;
+                case 2: S->snowEnable = 0; S->rainEnable = 1; S->data190 = 1; break;
             }
+            /* the completion switch writes the flag too (particle.c:606-616) */
+            sh1_blood_set_data190(S->data190);
         }
     }
 }

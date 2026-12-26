@@ -586,12 +586,43 @@ static inline void rawtex_unpack(uint16_t entry, int stp,
 }
 
 
+/* W182 (#823): the quad-split diagonal coverage law — see the note at
+ * raster_tri's head.  DIAG_OFF = the pure GPU top-left rule (every
+ * non-quad caller); DIAG_A_INCL = the emission-contract tri1
+ * (v0,v2,v1) — the shared v1-v2 diagonal is the edge opposite the
+ * packet-A vertex, always drawn; DIAG_B_EXCL = tri2 (v2,v3,v1) — the
+ * diagonal is opposite the packet-B vertex, never drawn.            */
+enum { DIAG_OFF = 0, DIAG_A_INCL, DIAG_B_EXCL };
+
 static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert *vC,
                        const uint8_t *tex, int tw, int th,
                        const RawTexInfo *rt,   /* W103: NULL = the RGBA8 blob */
                        PassMode pass, const RenderOpts *opts, int quantize, int dither,
                        float engScaleX, float engScaleY,
-                       float zSlab) {
+                       float zSlab, int diagRule) {
+    /* W182 (#823) — THE QUAD-SPLIT DIAGONAL LAW.  The PS1 GPU draws a
+     * POLY_GT4 as ONE primitive: one span walk over the quad's outline,
+     * so the interior diagonal between the two halves is not subject to
+     * any edge rule and can never crack.  The PoC rasterizes each engine
+     * quad as the two GLB triangles of the v11 EMISSION CONTRACT —
+     * tri1 = (v0,v2,v1), tri2 = (v2,v3,v1) (ipd2gltf.py, the consumer
+     * reconstructs vi=(v0,v2,v1,v3) from idx[k+3]==idx[k+1] &&
+     * idx[k+5]==idx[k+2]) — and applies the top-left span rule to the
+     * SHARED diagonal like any other edge.  That rule is crack-free iff
+     * the two halves land on opposite sides of it; a non-planar or
+     * folded (grazing floor) quad can put BOTH halves on the same side
+     * and BOTH exclude the diagonal — a 1-px crack along the quad's
+     * diagonal, the background layer showing through (HP0202 --fixcam 1:
+     * 42 exact fogColour pixels in thin runs, 0 with --nofog).  The GPU-
+     * faithful reproduction: the diagonal is INCLUSIVE on exactly one
+     * half and EXCLUSIVE on the other, deterministically — tri1
+     * (DIAG_A_INCL: the diagonal v1-v2 is the edge opposite the packet-A
+     * vertex, w0 — unaffected by the V1/V2 canonicalization swap) draws
+     * it, tri2 (DIAG_B_EXCL: the diagonal is opposite the packet-B
+     * vertex — w1, w2 after the swap) never does.  Exactly one half
+     * covers every on-diagonal pixel: no crack, no double-draw (the
+     * additive-water classes stay single-covered).  DIAG_OFF at every
+     * non-quad caller keeps the pure top-left law.                    */
     /* W128-D (D3-F2) — THE FLAT PER-QUAD OTZ SLAB. The engine resolves
      * quad-vs-quad visibility ENTIRELY by the Ordering Table: Gfx_MeshDraw
      * computes ONE OTZ per quad — the MAX of the 4 vertex SZs (Q8),
@@ -941,9 +972,23 @@ static void raster_tri(Frame *fb, const RVert *vA, const RVert *vB, const RVert 
              * (10 centers on a 10x10 quad split engine-style) — additive
              * RP_ADD_TEX water double-brightened each one.                    */
             if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
-            if (w0 == 0.0f && (y2 > y1 || (y2 == y1 && x2 < x1))) continue;
-            if (w1 == 0.0f && (y0 > y2 || (y0 == y2 && x0 < x2))) continue;
-            if (w2 == 0.0f && (y1 > y0 || (y1 == y0 && x1 < x0))) continue;
+            /* W182 (#823): the shared v1-v2 diagonal of a reconstructed
+             * quad — INCLUSIVE on tri1 (the w_i rejection skipped for the
+             * diagonal's own weight), EXCLUSIVE on tri2 (the trailing
+             * catch below rejects it unconditionally).  The outer edges
+             * keep the pure top-left law on both halves.                */
+            const int diagInclW = (diagRule == DIAG_A_INCL) ? 0 : -1;
+            const int diagExclW = (diagRule == DIAG_B_EXCL)
+                ? (canonicalSwapped ? 2 : 1) : -1;
+            if (w0 == 0.0f && diagInclW != 0 &&
+                (y2 > y1 || (y2 == y1 && x2 < x1))) continue;
+            if (w1 == 0.0f && diagInclW != 1 &&
+                (y0 > y2 || (y0 == y2 && x0 < x2))) continue;
+            if (w2 == 0.0f && diagInclW != 2 &&
+                (y1 > y0 || (y1 == y0 && x1 < x0))) continue;
+            if (diagExclW >= 0 &&
+                (diagExclW == 0 ? w0 : diagExclW == 1 ? w1 : w2) == 0.0f)
+                continue;   /* the exclusive half: the diagonal never draws */
 
             float z = w0 * z0 + w1 * z1 + w2 * z2;
             size_t pi = (size_t)y * fb->w + x;

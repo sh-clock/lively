@@ -84,12 +84,16 @@
  *    Game_TimerUpdate() on the audioType-None rollout state
  *    (map_msg.c:170) — W141-V1b F6: neither touches the message law;
  *  - the NTSCJ width/JP glyph system (the corpus is VER_USA);
- *  - the XA voice-stream branch (BgmStatusFlag_VoiceDialog + Sd_Audio*
- *    streaming — map_msg.c:123-139): the cutscene drivers' ~J0 form is
- *    the no-voice path; the mapMsgTimer law is identical either way;
  *  - Gfx_MapMsg_WidthsCompute's multi-line layout table (the ~N walk
  *    here re-derives the line split from the same '\n'/'~N' boundaries
  *    the engine's parser consumes — same lines, same order).
+ *
+ * W181-S2: THE XA-LOAD HOLD — the voice-stream branch of map_msg.c:122-
+ * 139 IS PORTED NOW (the "not ported" note above is superseded): a voice
+ * page (the Event_DisplayMapMsgWithAudio form — the walk's message row,
+ * the engine's BgmStatusFlag_VoiceDialog, events_util.c:568) holds its
+ * rollout + its ~J countdown while the XA line loads. See the hold block
+ * at the head of sh1_mapmsg_tick for the full law.
  * ==================================================================== */
 
 #include "sh1_log.h" /* W155: the canonical log law */
@@ -99,6 +103,10 @@
 #include <math.h>
 
 #include "sh1_glyph.h"
+#include "sh1_audio_sfx.h"  /* W181-S2: the Sd_AudioStreamingCheck twin —
+                              * the unity order defines it in sh1_audio.c
+                              * BEFORE this TU section (fog_poc.c:27/:54);
+                              * the standalone mapmsg harnesses stub it */
 
 /* ---- the verbatim constants ---------------------------------------- */
 #define MAPMSG_NO_VALUE              (-1)      /* NO_VALUE (shared.h)      */
@@ -167,6 +175,23 @@ typedef struct Sh1MapMsg {
                                * the predecessor's anchor; the old per-
                                * walk reset-to-1 diverged)              */
     int         active;       /* isMsgStringSet                          */
+    int         voiceDialog;  /* W181-S2: g_SysWork.bgmStatusFlags &
+                               * BgmStatusFlag_VoiceDialog — set by the
+                               * WithAudio display caller (events_util.c:
+                               * 568; the engine clears it at the MainLoop
+                               * top, game_main.c:196, and the driver's
+                               * re-running case body re-arms it every
+                               * live-page tick — a per-message property
+                               * here: the walk's row carries the form,
+                               * sh1_dms.c's message INIT writes it)     */
+    int         loadAudio;    /* W181-S2: the engine's own static loadAudio
+                               * (map_msg.c:60/:118/:127/:138/:273/:282/
+                               * :314): TRUE from the page INIT (and the
+                               * chain/skip advance + the VoiceDialog
+                               * FINISH), cleared at the FIRST XaLoad-
+                               * Pending tick (:127) or any no-VoiceDialog
+                               * tick (:138) — the page's lead hold window
+                               * (see the hold block at the tick head)   */
     int         freshText;    /* W141-V1b F7: 1 = the text changed (start/
                                * chain/input-advance) and NO tick has
                                * walked it yet — the engine's init tick
@@ -478,6 +503,10 @@ void sh1_mapmsg_start(Sh1MapMsg *m, const char *text)
     m->displayLength = 0;
     m->rolloutDone = 0;
     m->active = 1;
+    m->loadAudio = 1;       /* W181-S2: map_msg.c:118 — the INIT's
+                             * unconditional loadAudio = true (the lead
+                             * hold arms here; the no-VoiceDialog form
+                             * clears it on the first tick, :138)      */
     m->finished = 0;
     m->endForm = 0;
     m->dGlyphs = -1;        /* W141-V1b F3: no ~D until a walk sees one  */
@@ -527,6 +556,66 @@ int sh1_mapmsg_tick(Sh1MapMsg *m, double dt)
 {
     if (!m->active) return 0;
     if (m->finished) return 1;               /* the latch (one-shot)      */
+
+    /* W181-S2: THE XA-LOAD HOLD (map_msg.c:122-139, verbatim structure).
+     * THE ENGINE: a voice page (VoiceDialog — the WithAudio display form)
+     * holds the WHOLE true-case tick while the XA stream loads:
+     *   if (Sd_AudioStreamingCheck() == AudioStreamingState_XaLoadPending)
+     *       { loadAudio = false; break; }        (:125-129 — the load walk)
+     *   if (loadAudio) break;                    (:131-134 — the lead window:
+     *       the INIT tick's loadAudio=true holds the page through the
+     *       queued STOP walk — the fire's own task-pool order runs the
+     *       implicit stop BEFORE the load (Sd_XaAudioPlayTaskAdd queues
+     *       task 2 THEN task 1, sd_call.c:838-842); xaAudioIdx is set
+     *       SYNCHRONOUSLY at the fire (:840), so the check reads
+     *       XaPlaying through the stop walk and XaLoadPending from its
+     *       Cleanup (:1127) until the load walk's StartRead clears the
+     *       pending flag (:962) — the page proceeds at the ONE
+     *       AudioTaskPending tick between StartRead and EnableAudio
+     *       (:171-179), i.e. the SAME tick the audible key-on runs)
+     *   else { loadAudio = false; }              (:137-139 — the plain
+     *       Event_DisplayMapMsg form never holds)
+     * The `break` returns MapMsgState_Idle BEFORE the rollout advance
+     * (:154), the ~J countdown (:159-163) and the draw walk (:295) —
+     * nothing arms, nothing rolls out, the page just waits for the
+     * stream. THE TIMELINE (stop walk S ticks from the standing serial
+     * volume — 84 -> 7, then the 8-state load walk, one state per
+     * Sd_TaskPoolExecute = one per MainLoop iteration, sd_call.c:1686-
+     * 1714): the countdown starts INIT + S + 7 ticks in — ~0.47 s at
+     * 30 Hz for a fresh S=7 — and every chained page re-arms the same
+     * window (the chain advance re-sets loadAudio=true, map_msg.c:282).
+     * THE PORT: the check is the W166 task-pool twin
+     * (sh1_audio_dialogue_xa_check — the exact Sd_AudioStreamingCheck
+     * ladder on the port's tick-driven walk; the port's xa_clock runs
+     * at the WALK TOP, the mapmsg tick mid-walk — the same one-exec-per-
+     * tick view the engine's state-update-then-execute order gives). The
+     * loadAudio lead holds through the whole twin != None window
+     * (XaPlaying during the stop walk — the engine's own class).
+     * DOCUMENTED DIVERGENCE (the port-only release): the engine's
+     * `if (loadAudio) break` can never see the check return None on
+     * this path — every shipped audioCmd id has a gSDXATable row, so the
+     * fire always arms xaAudioIdx (:840). The PORT's corpus payload gap
+     * (the W134 data-only ids — the fire returns early WITHOUT arming
+     * the twin, sh1_audio.c:5094-5098) reaches a state the engine never
+     * ships: an armed loadAudio with an idle stream, where the engine's
+     * own form would hold the page FOREVER. The port releases the hold
+     * instead (the reject-not-crash law — the page proceeds unheld, the
+     * line stays silent exactly as the data-only fire left it).       */
+    if (m->voiceDialog) {
+        int xaChk = sh1_audio_dialogue_xa_check();
+        if (xaChk == SH1_XA_CHK_LOAD_PENDING) {
+            m->loadAudio = 0;              /* :127 — the pending window  */
+            return 0;                      /* break — MapMsgState_Idle   */
+        }
+        if (m->loadAudio) {
+            if (xaChk != SH1_XA_CHK_NONE)
+                return 0;                  /* :131-134 — the lead window  */
+            m->loadAudio = 0;              /* the port-only release (the
+                                           * data-only fire — see above) */
+        }
+    } else {
+        m->loadAudio = 0;                  /* :137-139 — the plain form   */
+    }
 
     /* displayLength += displayLengthInc, clamped (map_msg.c:154-157) */
     m->displayLength += MAPMSG_ROLLOUT_ADVANCE;
@@ -617,6 +706,12 @@ int sh1_mapmsg_tick(Sh1MapMsg *m, double dt)
                                  * (map_msg.c:248), whose head resets
                                  * g_MapMsg_AudioType = None (text_draw.c:
                                  * 368) */
+            m->loadAudio = 1;   /* W181-S2: map_msg.c:282 — the chain
+                                 * body re-arms the lead hold (the
+                                 * successor's own XA line loads; the
+                                 * VoiceStream ~J2 form sets it FALSE
+                                 * instead, :273 — not modelled, no
+                                 * shipped row chains a ~J2 successor) */
             m->displayLength = 0;
             m->rolloutDone   = 0;  /* rolloutState = 0 (map_msg.c:269) —
                                     * the successor's head-latch reads it
@@ -629,6 +724,12 @@ int sh1_mapmsg_tick(Sh1MapMsg *m, double dt)
         m->finished = 1;                       /* FINISH_MAP_MSG          */
         m->active = 0;                         /* isMsgStringSet = false  */
         m->displayLength = 0;
+        if (m->voiceDialog)
+            m->loadAudio = 1;  /* W181-S2: map_msg.c:312-315 — the FINISH
+                                * epilogue re-arms the lead under
+                                * VoiceDialog (a fresh INIT re-arms it
+                                * anyway, map_msg.c:118 — mirrored for
+                                * exactness) */
         m->half = 0;    /* W103-C: the FINISH clears the half-height latch
                          * (map_msg.c:308-310: isMsgStringSet = false,
                          * enableHalfHeightGlyphs = false, displayLength =
@@ -670,6 +771,8 @@ int sh1_mapmsg_input_advance(Sh1MapMsg *m)
                                 * chain body (map_msg.c:239-283) —
                                 * WidthsCompute (:248) resets the
                                 * audioType (text_draw.c:368)          */
+        m->loadAudio    = 1;   /* W181-S2: the same shared body's
+                                * :282 re-arm (the lead hold)          */
         m->displayLength = 0;
         m->rolloutDone   = 0;
         m->freshText = 1;    /* W141-V1b F7: the skip-chain tick draws
@@ -679,6 +782,9 @@ int sh1_mapmsg_input_advance(Sh1MapMsg *m)
     m->finished = 1;                       /* FINISH_MAP_MSG            */
     m->active   = 0;                       /* isMsgStringSet = false     */
     m->displayLength = 0;
+    if (m->voiceDialog)
+        m->loadAudio = 1;  /* W181-S2: :312-315 (the skip FINISH shares
+                            * the epilogue's VoiceDialog re-arm)      */
     m->half     = 0;                       /* enableHalfHeightGlyphs = false (map_msg.c:308-310) */
     return 0;
 }

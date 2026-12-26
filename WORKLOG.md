@@ -441,3 +441,55 @@ unity-cut noise (unknown-type/implicit-decl of symbols defined in
 earlier chain TUs) — identical BY CONSTRUCTION to the PoC's own TUs
 compiled the same way (the twin's files are md5-identical to PoC main
 ae90979). All 11 carried files md5-identical to PoC main ae90979.
+
+## SESSION W183 RECORD (2026-12-26) — THE W183 ENGINE-TU TWIN CARRY (PoC main 6696c163, v33.345 — the W182/W183 wave)
+
+The four-program sync law applied: the shared engine TUs the PoC's
+W182+W183 wave changed (the #874-#893 aggregate: the corpus-scan init,
+the player-control freeze law, the interior chunk admission, the NURSE1
+SongChange family, the SD_Call hex extraction, the XA-load hold + the
+ended-edge play-out, the per-step cadence walk, the fog-seam quad
+diagonal, the D1 closure, the UFO-ending Track41/Track5 + vial-path
+Track40 crossfade, the clock pin, the blood R1 wave, the ambient embed,
+the audio-less walk + OPEN's W99 trace), carried to this twin.
+
+Pre-carry audit (the W177/W109 convention): every twin file md5-matched
+against its PoC base — the W181-carried 11-TU set + sh1_bgm.c matched
+`ae90979` verbatim (the twins' base); sh1_render.c/sh1_playback_selfview.c/
+sh1_preview.c/sh1_vcam.c were the 1f4a22f8 W166-aggregate base (no twin
+grafts); the W164-recorded stale set (sh1_env.c, sh1_gte.c, sh1_gte.h,
+sh1_json.c, sh1_lens_flare.c, sh1_billboard.c, sh1_mapdata.c,
+sh1_anm_npc_infos.h, sh1_audio_sfx.h, sh1_inflate.c,
+sh1_lightning.c — this twin's own W177-era lag) stands as the W164
+record left it — none changed by this wave.
+
+Carried VERBATIM (21/21 — this twin's shared-TU set carries ZERO seams,
+its platform grafts live outside the set in fog_poc.c's LIVELY_PLAYER
+silencer): sh1_dms.c (1048 wave lines), sh1_audio.c (300), sh1_water.c
+(792), sh1_anm.c (26), sh1_anm.h (4), sh1_bgm.c (153), sh1_mapmsg.c
+(112), sh1_raster.c (53), sh1_render.c (39), sh1_sh1x_ot.c (100),
+sh1_playback_selfview.c (26), sh1_preview.c (47), sh1_vcam.c (14),
+sh1_rain.c (15)/sh1_snow.c (8) (the data_190 plumbing),
+sh1_dms_dr_tab.h (254), sh1_platform.c (7 — the blood_bld_data.h
+include; this twin's copy matched the ae90979 blob byte-exactly, so the
+verbatim carry carries no graft), sh1_main.c VERBATIM (seam count 0 —
+the W181 law: this twin's platform/file-path grafts live in its own
+files); NEW: sh1_blood.c (1030 — the W181-S6 blood family),
+blood_bld_data.h (695), sh1_dms_cad_tab.h (320 — the per-step cadence
+walk's generated table, sh1_dms.c:719's include).
+sh1_fire.c/sh1_scene.c/sh1_perf.c verified ALREADY byte-identical to
+PoC main (the wave did not change them — no copy needed).
+fog_poc.c: the `#include "sh1_blood.c"` include-order line inserted at
+the PoC's fog_poc.c:83 slot (after the smoke/ufo family, before
+sh1_raster.c, the 12-line comment block verbatim) — the twin's own
+top-of-file LIVELY_PLAYER silencer graft untouched, the rest of the
+twin's fog_poc.c is now byte-PoC.
+
+Checks: the unity-TU syntax compile on the twin's own fog_poc.c
+`cc -fsyntax-only -std=c99 -I src/Lively/Lively.Player.Sh1` rc=0, zero
+diagnostics (both the player-dir and the repo-root invocation forms).
+Per-TU standalone `-fsyntax-only` runs show only the unity-cut noise
+(unknown-type/implicit-decl of symbols defined in earlier chain TUs) —
+identical BY CONSTRUCTION to the PoC's own TUs compiled the same way
+(the twin's files are md5-identical to PoC main 6696c163). All 21
+carried files md5-identical to PoC main 6696c163.

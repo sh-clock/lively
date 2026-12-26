@@ -52,6 +52,10 @@ const char *sh1_anm_chara_glb_stem(const char *charaName);
 int  sh1_chara_inst_list(int maxOut, int32_t posQ12[][3], int *charaIds);
 int  sh1_anm_player_bone_world(int boneIdx, int32_t outR[9], int32_t outT[3]);
 int  sh1_anm_player_anim_status(int *outLower);
+/* W181-S5: the PLAYER instance's current engine-frame TRS — the
+ * PLAYER_CHARA().position/.rotation reads of WorldGfx_CloseRangeChunksInit
+ * (draw.c:327-342/:386-391). 0 = no player instance staged (free-roam). */
+int  sh1_anm_player_pos(int32_t outPosQ12[3], int32_t outRotQ312[3]);
 void sh1_anm_vert_dump_open(const char *path);
 
 /* ---- W135-A3: the WEAPON ANM region (statuses 56..75, kf 568..675) ------

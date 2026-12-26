@@ -889,25 +889,31 @@ static int scene_merge(Scene *dst, Scene *src) {
  * the Q12 macro's NAME, not the Q8 grid the subtraction lands on; this
  * port follows the arithmetic (the decomp is the authority).
  *
- * INTERIOR: the engine's ring NEVER admits a neighbour cell for interior
- * maps (map.c:774 admits only the current chunk, dx=dz=0) — the interior
- * neighbours the PoC merges are the map's BOOT queue set (Fs_QueueChunks-
- * Load; the ER chain's activeChunks=2, W59's documented reading), which
- * has no per-tick proximity law to port. The gate is therefore EXTERIOR-
- * only (mapLink.isExterior): interior merged sets stay visible exactly as
- * the v27/W59 contract draws them (--chunk-stream 0 restores the same
- * behavior for exterior rooms).
+ * INTERIOR (W181-S5 — the W59 "boot queue set, no per-tick law" reading
+ * was REFUTED): the engine's ring NEVER admits a neighbour cell for
+ * interior maps (map.c:774 admits only the current chunk, dx=dz=0), and
+ * the BOOT path runs the SAME law — game_boot.c:152-165 boots through
+ * Fs_QueueChunksLoad -> WorldGfx_ChunksInitCheck -> WorldGfx_CloseRange-
+ * ChunksInit -> WorldMap_ChunkLoad, whose interior ring admits ONLY the
+ * position's own cell. The per-tick path (game_sys_states.c:185) is the
+ * same call. The interior neighbours the PoC merges are therefore NEVER
+ * admitted by the engine — not at boot, not per tick — and the ones that
+ * somehow loaded would still be draw-masked (map.c:1128-1129 + :1136-
+ * 1145: an interior chunk is drawn only when its cell == the projPos
+ * cell). The gate applies the interior law below (own-cell-only
+ * admission + the projPos draw match); --chunk-stream 0 restores the
+ * static always-drawn merge for both classes (the A/B lever).
  *
  * The PoC port: the neighbours are STILL merged at boot (the merge
  * machinery is unchanged — no alloc churn); each merged neighbour's items
  * get a per-frame 'active chunk' draw flag computed from this law with
- * the CAMERA's engine Q8 position (the render's own camera — the same
- * curPosX/curPosZ the WorldMap_Draw subcell window uses, sh1_water.c: the
- * GLB frame IS the engine world frame mapped (x,-y,-z), so engine meters
- * = (glTF x, -glTF z)). The POP-IN is the law itself: as the camera
- * moves, a neighbour's items appear exactly when its cell enters the
- * 16 m pad (and the 3x3 ring — a cell 2+ cells away is always >= 40 m
- * out, so the pad alone implies the ring, map.c:770-781).                    */
+ * the ADMISSION point's engine Q8 position (the player-keyed `pos` of
+ * WorldGfx_CloseRangeChunksInit when a player chara is staged — the
+ * cutscene HERO; the render's own camera otherwise, the pre-W181 form).
+ * The POP-IN is the law itself: as the point moves, a neighbour's items
+ * appear exactly when its cell enters the 16 m pad (and the 3x3 ring —
+ * a cell 2+ cells away is always >= 40 m out, so the pad alone implies
+ * the ring, map.c:770-781).                    */
 static int g_chunkStream = 1;   /* --chunk-stream 0 disables (regression A/B) */
 
 /* OUTSIDE_DIST, map.c:723-724 — verbatim */
@@ -944,16 +950,44 @@ static int sh_cs_padded_dist_edge_q8(int posQ8x, int posQ8z,
 }
 
 /* The per-frame gate: vis[i] = 1 iff merged neighbour i's cell passes the
- * engine's ring admission at the camera's ENGINE Q8 position AND survives
- * the active-chunk cap. The cap emulates the eviction law the brief
- * sanctions ("rank by padded distance, keep the closest") — the room's own
- * chunk is always active (map.c:971-974: a paddedDistance == 0 chunk is
- * never evicted) and is NOT counted against the neighbours; the engine's
- * own FreeChunkGet tie-break is materialCount-first (map.c:977) — the
- * ranking here is by the raw Q8 distance-to-edge (the monotone pre-clamp
- * form of the padded distance: every admitted chunk clamps to 0, so the
- * raw value is the only discriminator), ties by merge order.                */
-static void sh1x_chunkstream_gate(const Scene *sc, int curPosX, int curPosZ,
+ * engine's ring admission at the ADMISSION point's ENGINE Q8 position AND
+ * survives the active-chunk cap AND (interiors) the draw match. The cap
+ * emulates the eviction law the brief sanctions ("rank by padded distance,
+ * keep the closest") — the room's own chunk is always active (map.c:971-
+ * 974: a paddedDistance == 0 chunk is never evicted) and is NOT counted
+ * against the neighbours; the engine's own FreeChunkGet tie-break is
+ * materialCount-first (map.c:977) — the ranking here is by the raw Q8
+ * distance-to-edge (the monotone pre-clamp form of the padded distance:
+ * every admitted chunk clamps to 0, so the raw value is the only
+ * discriminator), ties by merge order.
+ *
+ * W181-S5 — THE INTERIOR LAW (the W59 "interior exempt" contract was
+ * REFUTED by the boot-path read: game_boot.c:152-165 boots interiors
+ * through the SAME Fs_QueueChunksLoad -> WorldGfx_ChunksInitCheck ->
+ * WorldGfx_CloseRangeChunksInit -> WorldMap_ChunkLoad chain, and the ring
+ * admits ONLY the position's own cell for interior maps — map.c:774
+ * `terrain->isExterior || (curChunkX == 0 && curChunkZ == 0)` — at boot
+ * too; the engine never loads, let alone draws, an interior neighbour
+ * during the endings):
+ *   admission — posQ8 is WorldGfx_CloseRangeChunksInit's `pos` (the
+ *     player-keyed load point; the caller passes the legacy camera when
+ *     no player chara is staged). The interior ring's own-cell-only
+ *     constraint is exactly the unpadded-distance admission
+ *     (map.c:780-781): `PaddedDistanceToChunkEdgeGet(pos, ...) <= 0` with
+ *     NO exterior pad means the point must be INSIDE the cell — i.e. the
+ *     pos cell itself. Every merged neighbour whose cell is not the pos
+ *     cell is never admitted.
+ *   draw match — map.c:1128-1129 + :1136-1145
+ *     (WorldMap_ChunksDraw's WorldMap_ChunkPositionMatchCheck): an
+ *     interior chunk is drawn only when its cell equals terrain->chunkX/Z,
+ *     which WorldMap_ChunkLoad set to the PROJPOS cell (:763-764) — so an
+ *     admitted neighbour is also masked unless its cell == the projPos
+ *     cell (projQ8 is that point; exterior maps short-circuit to always
+ *     eligible, `return terrain->isExterior != false;` :1144).
+ * The exterior path (admission pad + cap) is byte-identical to the
+ * pre-W181 form.                                                            */
+static void sh1x_chunkstream_gate(const Scene *sc, int posQ8x, int posQ8z,
+                                  int projQ8x, int projQ8z,
                                   unsigned char vis[8]) {
     const Sh1xMapLink *ml = &sc->sh1x.mapLink;
     const int isExt = ml->isExterior;
@@ -965,14 +999,26 @@ static void sh1x_chunkstream_gate(const Scene *sc, int curPosX, int curPosZ,
     keep -= 1;                    /* the room's own chunk always active  */
     int dist[8];
     for (int i = 0; i < 8; i++) vis[i] = 0;
+    /* map.c:758-761 — the projPos cell (FLOOR_TO_STEP(Q12_TO_Q8(projPos),
+     * Q8(CHUNK_SIZE)) on the Q8 grid; arithmetic.h:113-114's floor-step
+     * form — the same idiom the subcell window uses) */
+    int projChunkX = (projQ8x >= 0) ? (projQ8x / 10240)
+                                    : ((projQ8x - 10239) / 10240);
+    int projChunkZ = (projQ8z >= 0) ? (projQ8z / 10240)
+                                    : ((projQ8z - 10239) / 10240);
     for (int i = 0; i < n; i++) {
-        dist[i] = sh_cs_dist_edge_q8(curPosX, curPosZ,
+        dist[i] = sh_cs_dist_edge_q8(posQ8x, posQ8z,
                                       sc->nbChunk[i].chunkX, sc->nbChunk[i].chunkZ);
         /* admission (map.c:780-781): PaddedDistanceToChunkEdgeGet <= 0 */
-        vis[i] = (sh_cs_padded_dist_edge_q8(curPosX, curPosZ,
+        vis[i] = (sh_cs_padded_dist_edge_q8(posQ8x, posQ8z,
                                             sc->nbChunk[i].chunkX,
                                             sc->nbChunk[i].chunkZ,
                                             isExt) <= 0) ? 1 : 0;
+        /* the interior draw match (map.c:1136-1145) */
+        if (vis[i] && !isExt &&
+            (sc->nbChunk[i].chunkX != projChunkX ||
+             sc->nbChunk[i].chunkZ != projChunkZ))
+            vis[i] = 0;
     }
     /* the cap: drop the beyond-rank admitted cells (the eviction analog) */
     for (int i = 0; i < n; i++) {

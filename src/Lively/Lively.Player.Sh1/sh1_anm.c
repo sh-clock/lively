@@ -2807,6 +2807,32 @@ int sh1_anm_player_anim_status(int *outLower) {
     return 0;
 }
 
+/* W181-S5 (the interior chunk admission): the PLAYER instance's CURRENT
+ * TRS — the port's PLAYER_CHARA().position / .rotation reads of
+ * WorldGfx_CloseRangeChunksInit (world/draw.c:327-342 pos, :386-391 the
+ * fog-off projPos). The engine updates the chara world before the chunk
+ * init every tick (Game_NpcUpdate game_sys_states.c:183 ->
+ * WorldGfx_CloseRangeChunksInit :185), and this runtime's sh1_chara_tick
+ * writes the DMS sample into posQ12/rotQ312 on the same per-tick cadence
+ * (the dump path's dump_cs_tick pair; the live loop's playback_step pair)
+ * — the CURRENT tick's sample is the live engine value. outRotQ312[1] is
+ * the model yaw the fog-off law feeds Math_Sin/Math_Cos (a Q3.12 brad
+ * angle, wrap-safe inside the LUT accessors). Returns 1 + fills both when
+ * a player instance exists (the Harry chara GLB staged — the cutscene
+ * HERO), else 0 (free-roam: no player chara is staged at all, and the
+ * caller keeps its legacy camera point, byte-identical to the pre-W181
+ * render). */
+int sh1_anm_player_pos(int32_t outPosQ12[3], int32_t outRotQ312[3]) {
+    for (int i = 0; i < g_anmInstCount; i++) {
+        const AnmCharaInst *inst = &g_anmInsts[i];
+        if (!inst->c || !inst->c->isPlayer) continue;
+        if (outPosQ12) memcpy(outPosQ12, inst->posQ12, sizeof(inst->posQ12));
+        if (outRotQ312) memcpy(outRotQ312, inst->rotQ312, sizeof(inst->rotQ312));
+        return 1;
+    }
+    return 0;
+}
+
 /* ==================================================================== */
 /* the boot API (sh1_main.c)                                              */
 /* ==================================================================== */

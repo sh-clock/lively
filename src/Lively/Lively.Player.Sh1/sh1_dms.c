@@ -712,6 +712,11 @@ static int dms_character_transform_get(int32_t posQ12[3], int32_t rotQ12[3],
  * table row types Sh1DmsTabRow/Sh1DmsTabAnim); the table's own W101/W102
  * documentation block sits at its original site further below. */
 #include "sh1_dms_dr_tab.h"
+/* W181: the generated per-step CADENCE table (gen_cadence_tab.py <-
+ * tools/driver_cadence.json — the W180 S1 census): the measured
+ * per-driver, per-step mean vblanks/tick of the ORIGINAL code, the
+ * per-step vcount source the dump/shot walks' dt ladder consumes. */
+#include "sh1_dms_cad_tab.h"
 /* W123/E1: the generated NPC SetState->anim map (gen_npc_state_map.py) */
 #include "sh1_npc_state_map.h"
 #include "sh1_player_state_map.h"   /* W137: Harry's states */
@@ -842,6 +847,25 @@ extern void sh1_anm_player_set_visible(int set);
 extern void sh1_fire_cutscene_start(int cfgOverlay, int mode);
 extern void sh1_fire_kill(void);
 extern void sh1_anm_npc_set_visible(const char *charaName, int set);
+/* W181 (blood audit): the blood family's walk hands (sh1_blood.c —
+ * unity include order: sh1_dms.c precedes sh1_blood.c, the prototypes
+ * hoist above the walk's first use, the sh1_anm seam law). The
+ * splash/pool/clear requests queue as PENDING ROWS consumed at the
+ * family's sync head — the engine's own order (the driver case body
+ * runs, then the same tick's func_8005E89C advances the family,
+ * game_sys_states.c:110-130); sh1_blood_emitter_follow feeds the live
+ * emitter target (the engine re-reads the claimed NPC's position every
+ * tick, env_effects.c:526-534). */
+extern void sh1_blood_cutscene_splash(int32_t px, int32_t py, int32_t pz,
+                                       int size, int type, int charaId,
+                                       int charaNpcIdx,
+                                       int32_t cx, int32_t cy, int32_t cz);
+extern void sh1_blood_cutscene_pool(int32_t px, int32_t py, int32_t pz,
+                                     int32_t radius, int32_t colorArg,
+                                     int32_t growthArg);
+extern void sh1_blood_cutscene_clear(int filtered);
+extern void sh1_blood_emitter_follow(int npcIdx, int32_t x, int32_t y,
+                                      int32_t z);
 /* W155: the positional SFX (sh1_audio.c — Sfx_WithFlagsPlay, sfx.c:151-204:
  * the source-to-player attenuation + the source-to-camera balance) */
 extern int sh1_audio_sfx_play_at_world(int sfxId, int volQ8,
@@ -899,6 +923,25 @@ typedef struct { int step; int fnGroup; int falls; } Sh1DmsSemFall;
  * rows (step + fnGroup), sem_enter_step fires the law. */
 typedef struct { int step; int fnGroup; int law;
                  char track[16]; } Sh1DmsSemCross;
+/* W181 (S3/BGM): THE STICKY MAP-HEADER SONG-CHANGE ROW —
+ * Bgm_SongChange(bgmIdx) (bgm_update.c:361-367: `if (bgmIdx !=
+ * BgmCmd_UpdateLayers) g_MapOverlayHdr.bgmCmd = bgmIdx;` — NO
+ * playback change at the call site). The sticky cmd is consumed at
+ * the next load/boot BGM control pass (Sd_BgmControl, song_control.c:
+ * 46-89): Sd_BgmUpdate (:137-143) re-runs the map bgmEvent decision
+ * ONLY for BgmCmd_UpdateTrack — any OTHER sticky value overrides the
+ * map's per-room default — then Sd_ActiveBgmCheck (:91-103): the
+ * target already playing => the seamless no-op, else the stop +
+ * Sd_BgmSet. The corpus's two driver sites (NURSE1 case 0 x2,
+ * map7_s01_2.c:257 / map7_s02_2.c:393, both BgmCmd_Track4, both
+ * immediately before the case-1 Bgm_CrossfadeToTrack(BgmCmd_Track4))
+ * latch the post-cutscene map's track: the crossfade makes Track4
+ * current NOW and the sticky write makes the room KEEP it. The fire
+ * (sem_enter_step -> sh1_audio_cutscene_song_change) applies the
+ * engine's own UpdateLayers no-write guard. track[20]: the guard's
+ * own token ("BgmCmd_UpdateLayers") must fit whole. */
+typedef struct { int step; int fnGroup;
+                 char track[20]; } Sh1DmsSemSongChange;
 /* W135-A6: THE PAD-VIBRATION ROW — Vibration_Rumble() under its
  * pre-switch step-window guard (the four ending sites); the port has
  * no pad, the row fires ONCE as the traced presentation event. */
@@ -1105,6 +1148,41 @@ typedef struct { int step, fnGroup, mode, cfg; } Sh1DmsSemFireStart;
 #define SH1_DMS_SEM_FIRESTARTS 4
 typedef struct { int step, fnGroup; } Sh1DmsSemFireKill;
 #define SH1_DMS_SEM_FIREKILLS 8
+/* W181 (blood audit): THE CUTSCENE BLOOD FAMILY — the case bodies'
+ * func_8005F6B0 splash / func_800625F4 pool / func_8005E70C clear
+ * rows (env_effects.c:782-1089/:1861-1882/:311-344). The corpus sites:
+ * AMUSE1 case 2 (the red-liquid throw — the helper func_800E73B4
+ * re-fired EVERY tick while the timer is inside (Q12(6.0), Q12(8.0)),
+ * map6_s04_2.c:2493/:3878-3905, pos = Harry's right-hand bone +
+ * SVECTOR(10,-17,30) Q8, USA (…, 9, 15)) and LAST3 case 49 (the birth
+ * spurts on the engine's own accumulator re-fire: += g_DeltaTime,
+ * fire at > Q12(0.3), then -= Q12(0.2) and -= Rng(0, Q12(0.1)-1),
+ * map7_s03_3.c:6457-6468, pos = NPC0 + (0.2, -0.9, 0.2) Q12; cleared
+ * by the case-50 func_8005E70C :6487); the pools HP1F03 case 0 x3
+ * (map3_s00_2.c:163-165) + POOL1 case 21 (map5_s02_2.c:650) + the
+ * case-45 skip-tail twin (:781, D_800D94F4 == 1-guarded — the only
+ * route to case 43+ is the fn's pre-switch skip gate
+ * (Pad_ButtonClickedBind(skip) at step 3..40 → SysWork_StateStepSet(0,
+ * 43), :504-507 — jumped BEFORE case 21's = 2 write, so case 44's
+ * !D_800D94F4 sets 1 and the guard PASSES on every route that reaches
+ * it) — carried as a plain row; the linear no-skip walk ends at case
+ * 42's StateStepReset → the default END, the #869 part-2 precedent)
+ * + the case-46 FILTERED type-1 clear (:789-793 — the corpus's ONLY
+ * filtered form). posMode: 0 =
+ * npc0Offset / 1 = playerBone; repeat: 0 = once / 1 = window (the
+ * timer strictly inside (winLoQ12, winHiQ12)) / 2 = interval (the
+ * accumulator). The corpus max is 1 splash row / 5 pools / 2 clears
+ * on one driver; 4/8/4 are the loud-reject bounds. */
+typedef struct { int step, fnGroup, size, type, posMode, repeat;
+                 char dmsChara[8]; int32_t offXQ12, offYQ12, offZQ12;
+                 int32_t winLoQ12, winHiQ12, intervalQ12; }
+    Sh1DmsSemBloodSplash;
+#define SH1_DMS_SEM_BLOODSPLASHES 4
+typedef struct { int step, fnGroup, radius, colorArg, growthArg;
+                 int32_t xQ12, yQ12, zQ12; } Sh1DmsSemBloodPool;
+#define SH1_DMS_SEM_BLOODPOOLS 8
+typedef struct { int step, fnGroup, filtered; } Sh1DmsSemBloodClear;
+#define SH1_DMS_SEM_BLOODCLEARS 4
 typedef struct { int step, fnGroup, kind, slot;
                  char swapStem[24]; char chara[24]; } Sh1DmsSemSpawn2;
 /* the hostile-chunk count bound for the malloc'd A7 rows (the corpus
@@ -1230,6 +1308,22 @@ typedef struct Sh1DmsPlayer {
     int                semFireStartsN;
     Sh1DmsSemFireKill  semFireKills[SH1_DMS_SEM_FIREKILLS];
     int                semFireKillsN;
+    /* W181: the case bodies' blood rows (the splash/pool/clear of the
+     * func_8005F6B0/func_800625F4/func_8005E70C family) + the LAST3
+     * re-fire accumulator (the engine's sysStateStepData[0] twin,
+     * zeroed at the interval row's step entry — the engine's own value
+     * at entry is a map-global leftover the corpus cannot fix) and the
+     * walk's own rng stream for the interval jitter (the engine draws
+     * its one global Rng_Rand16, main/rng.c — the module's stream is
+     * the family's own twin, the fire family's documented discipline) */
+    Sh1DmsSemBloodSplash semBloodSplash[SH1_DMS_SEM_BLOODSPLASHES];
+    int                   semBloodSplashN;
+    Sh1DmsSemBloodPool    semBloodPools[SH1_DMS_SEM_BLOODPOOLS];
+    int                   semBloodPoolsN;
+    Sh1DmsSemBloodClear   semBloodClears[SH1_DMS_SEM_BLOODCLEARS];
+    int                   semBloodClearsN;
+    int32_t               semBloodAccQ12;
+    uint32_t              semBloodRng;
     /* W148: the timer_C6 ramp rows + the per-slot fade state (the
      * SubCharacter's own timer_C6 values — the draw consumes them) */
     Sh1DmsSemTimerC6  semTimerC6[SH1_DMS_SEM_TIMERS];
@@ -1247,12 +1341,14 @@ typedef struct Sh1DmsPlayer {
     Sh1DmsSemFall   semFalls[SH1_DMS_SEM_STEPS];
     int             semFallsN;
     Sh1DmsSemCross   semCross[SH1_DMS_SEM_STEPS];
+    Sh1DmsSemSongChange semSongChange[SH1_DMS_SEM_STEPS];
     Sh1DmsSemRumble  semRumble[SH1_DMS_SEM_STEPS];
     Sh1DmsSemVibPlay semVibPlays[SH1_DMS_SEM_STEPS];
     int             semMaxStep[SH1_DMS_SEM_FNS];
     int             semMsgsN, semStatesN, semSpawnsN, semWaitsN;
     int             semSfxN, semTimersN, semFadesN;
     int             semStepIncN, semStepResetN, semCrossN, semRumbleN;
+    int             semSongChangeN;   /* W181: the sticky song rows */
     int             semVibPlayN;
     int             semJumpsN, semAGatesN;
     int             semDmsReadsN, semClearsN, semAwaitsN, semTimerSetsN;
@@ -1960,6 +2056,7 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                 p->semWaitsN = p->semSfxN = p->semTimersN = 0;
                 p->semFadesN = p->semStepIncN = p->semStepResetN = 0;
                 p->semCrossN = 0;
+                p->semSongChangeN = 0;   /* W181: the sticky rows */
                 p->semRumbleN = 0;
                 p->semVibPlayN = 0;
                 p->semJumpsN = 0;
@@ -1974,6 +2071,12 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                                           * the rest — the prior arm's lit/
                                           * kill rows must not leak */
                 p->semFireKillsN = 0;
+                p->semBloodSplashN = 0;  /* W181: the blood rows re-arm
+                                          * with the rest */
+                p->semBloodPoolsN = 0;
+                p->semBloodClearsN = 0;
+                p->semBloodAccQ12 = 0;
+                p->semBloodRng = 1u;
                 /* W148: the timer_C6 ramp state */
                 p->semTimerC6N = 0;
                 memset(p->semNpcC6, 0, sizeof(p->semNpcC6));
@@ -2372,6 +2475,31 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                         p->semCrossN++;
                     }
                 }
+                /* W181 (S3/BGM): the STICKY SONG-CHANGE rows — the embed's
+                 * songChanges[] list (the same (fnGroup, step) key the
+                 * cross family rides; the twin overlays' content-equal
+                 * rows dedupe). A pre-W181 embed carries no key: absent
+                 * = no row, and the compiled patch pass below back-fills
+                 * from the generated tables (the skipGates precedent). */
+                const JValue *scJ = jarr(drv, "songChanges");
+                for (int i = 0; i < jcount(scJ); i++) {
+                    const JValue *ev = jat(scJ, i);
+                    if (!ev || ev->type != JV_OBJ) continue;
+                    int v = jint(ev, "step", 0);
+                    int fg = jint(ev, "fnGroup", 0);
+                    int dup = 0;
+                    for (int e = 0; e < p->semSongChangeN && !dup; e++)
+                        if (p->semSongChange[e].fnGroup == fg &&
+                            p->semSongChange[e].step == v) dup = 1;
+                    if (!dup && p->semSongChangeN < SH1_DMS_SEM_STEPS) {
+                        Sh1DmsSemSongChange *r =
+                            &p->semSongChange[p->semSongChangeN++];
+                        r->step = v;
+                        r->fnGroup = fg;
+                        snprintf(r->track, sizeof(r->track), "%s",
+                                 jstr(ev, "track", ""));
+                    }
+                }
                 /* W135-A6: the pad-vibration rows — the pre-switch
                  * Vibration_Rumble() step windows (the embed's rumbles
                  * list; fires once as the traced presentation event) */
@@ -2741,6 +2869,149 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                             &p->semFireKills[p->semFireKillsN++];
                         r->step = step;
                         r->fnGroup = fg;
+                    }
+                }
+                /* W181 (blood audit): THE CUTSCENE BLOOD FAMILY — the
+                 * splash/pool/clear rows (func_8005F6B0/func_800625F4/
+                 * func_8005E70C). Same embed-first law as every other
+                 * family: the GLB's own rows serve, the compiled
+                 * k_semCBlood* twins are the no-embed fallback. The
+                 * embed's posMode/repeat are the extractor's own
+                 * strings; the offsets/windows ride as Q12 ints. */
+                {
+                    const JValue *bsJ = jarr(drv, "bloodSplashes");
+                    for (int i = 0; i < jcount(bsJ); i++) {
+                        const JValue *rv = jat(bsJ, i);
+                        if (!rv || rv->type != JV_OBJ) continue;
+                        if (p->semBloodSplashN >= SH1_DMS_SEM_BLOODSPLASHES)
+                            break;
+                        int step = jint(rv, "step", 0);
+                        int fg = jint(rv, "fnGroup", 0);
+                        const char *pm = jstr(rv, "posMode", "npc0Offset");
+                        const char *rp = jstr(rv, "repeat", "once");
+                        Sh1DmsSemBloodSplash cand;
+                        memset(&cand, 0, sizeof(cand));
+                        cand.step = step;
+                        cand.fnGroup = fg;
+                        cand.size = jint(rv, "size", 0);
+                        cand.type = jint(rv, "type", 0);
+                        cand.posMode = strcmp(pm, "playerBone") ? 0 : 1;
+                        cand.repeat = strcmp(rp, "window") ?
+                                    (strcmp(rp, "interval") ? 0 : 2) : 1;
+                        snprintf(cand.dmsChara, sizeof(cand.dmsChara), "%s",
+                                 jstr(rv, "dmsChara", ""));
+                        const JValue *of = jarr(rv, "offQ12");
+                        cand.offXQ12 = (jcount(of) > 0 &&
+                                      jat(of, 0) &&
+                                      jat(of, 0)->type == JV_NUM) ?
+                                     (int32_t)jat(of, 0)->num : 0;
+                        cand.offYQ12 = (jcount(of) > 1 &&
+                                      jat(of, 1) &&
+                                      jat(of, 1)->type == JV_NUM) ?
+                                     (int32_t)jat(of, 1)->num : 0;
+                        cand.offZQ12 = (jcount(of) > 2 &&
+                                      jat(of, 2) &&
+                                      jat(of, 2)->type == JV_NUM) ?
+                                     (int32_t)jat(of, 2)->num : 0;
+                        cand.winLoQ12 = jint(rv, "winLoQ12", 0);
+                        cand.winHiQ12 = jint(rv, "winHiQ12", 0);
+                        cand.intervalQ12 = jint(rv, "intervalQ12", 0);
+                        /* the dup key = the GENERATOR's own row identity
+                         * (the same fnGroup/step/size/type/posMode/repeat
+                         * key tools/gen_cutscene_drivers.py dedupes on) —
+                         * NOT (fnGroup, step) alone: HP1F03's three
+                         * pools-class twin sites share step+fnGroup by
+                         * design (the case body's three calls in a row,
+                         * map3_s00_2.c:163-165), the splash sites differ
+                         * in size/type/posMode even at one step */
+                        int dup = 0;
+                        for (int e = 0; e < p->semBloodSplashN && !dup; e++) {
+                            const Sh1DmsSemBloodSplash *q =
+                                &p->semBloodSplash[e];
+                            if (q->step == cand.step &&
+                                q->fnGroup == cand.fnGroup &&
+                                q->size == cand.size &&
+                                q->type == cand.type &&
+                                q->posMode == cand.posMode &&
+                                q->repeat == cand.repeat &&
+                                !strcmp(q->dmsChara, cand.dmsChara) &&
+                                q->offXQ12 == cand.offXQ12 &&
+                                q->offYQ12 == cand.offYQ12 &&
+                                q->offZQ12 == cand.offZQ12 &&
+                                q->winLoQ12 == cand.winLoQ12 &&
+                                q->winHiQ12 == cand.winHiQ12 &&
+                                q->intervalQ12 == cand.intervalQ12)
+                                dup = 1;
+                        }
+                        if (dup) continue;
+                        p->semBloodSplash[p->semBloodSplashN++] = cand;
+                    }
+                    const JValue *bpJ = jarr(drv, "bloodPools");
+                    for (int i = 0; i < jcount(bpJ); i++) {
+                        const JValue *rv = jat(bpJ, i);
+                        if (!rv || rv->type != JV_OBJ) continue;
+                        if (p->semBloodPoolsN >= SH1_DMS_SEM_BLOODPOOLS)
+                            break;
+                        int step = jint(rv, "step", 0);
+                        int fg = jint(rv, "fnGroup", 0);
+                        Sh1DmsSemBloodPool cand;
+                        memset(&cand, 0, sizeof(cand));
+                        cand.step = step;
+                        cand.fnGroup = fg;
+                        double xd = jnum(rv, "x", 0.0);
+                        double yd = jnum(rv, "y", 0.0);
+                        double zd = jnum(rv, "z", 0.0);
+                        cand.xQ12 = (int32_t)(xd >= 0 ? xd * 4096.0 + 0.5
+                                                    : xd * 4096.0 - 0.5);
+                        cand.yQ12 = (int32_t)(yd >= 0 ? yd * 4096.0 + 0.5
+                                                    : yd * 4096.0 - 0.5);
+                        cand.zQ12 = (int32_t)(zd >= 0 ? zd * 4096.0 + 0.5
+                                                    : zd * 4096.0 - 0.5);
+                        cand.radius = jint(rv, "radius", 0);
+                        cand.colorArg = jint(rv, "colorArg", 0);
+                        cand.growthArg = jint(rv, "growthArg", 0);
+                        /* the dup key = the GENERATOR's own (fnGroup, step,
+                         * x, z, radius, colorArg, growthArg) identity —
+                         * HP1F03's THREE case-0 pools share step+fnGroup
+                         * by design (map3_s00_2.c:163-165), a (step,
+                         * fnGroup)-only key would drop two of them */
+                        int dup = 0;
+                        for (int e = 0; e < p->semBloodPoolsN && !dup; e++) {
+                            const Sh1DmsSemBloodPool *q =
+                                &p->semBloodPools[e];
+                            if (q->step == cand.step &&
+                                q->fnGroup == cand.fnGroup &&
+                                q->xQ12 == cand.xQ12 &&
+                                q->yQ12 == cand.yQ12 &&
+                                q->zQ12 == cand.zQ12 &&
+                                q->radius == cand.radius &&
+                                q->colorArg == cand.colorArg &&
+                                q->growthArg == cand.growthArg)
+                                dup = 1;
+                        }
+                        if (dup) continue;
+                        p->semBloodPools[p->semBloodPoolsN++] = cand;
+                    }
+                    const JValue *bcJ = jarr(drv, "bloodClears");
+                    for (int i = 0; i < jcount(bcJ); i++) {
+                        const JValue *rv = jat(bcJ, i);
+                        if (!rv || rv->type != JV_OBJ) continue;
+                        if (p->semBloodClearsN >= SH1_DMS_SEM_BLOODCLEARS)
+                            break;
+                        int step = jint(rv, "step", 0);
+                        int fg = jint(rv, "fnGroup", 0);
+                        int filt = jint(rv, "filtered", 0);
+                        int dup = 0;
+                        for (int e = 0; e < p->semBloodClearsN && !dup; e++)
+                            if (p->semBloodClears[e].fnGroup == fg &&
+                                p->semBloodClears[e].step == step)
+                                dup = 1;
+                        if (dup) continue;
+                        Sh1DmsSemBloodClear *r =
+                            &p->semBloodClears[p->semBloodClearsN++];
+                        r->step = step;
+                        r->fnGroup = fg;
+                        r->filtered = filt;
                     }
                 }
                 /* W136-T4: THE A7 ROW FAMILIES — the ten the W127-era
@@ -3333,6 +3604,9 @@ static const Sh1SemCDriver *sem_cdrv(const Sh1DmsPlayer *p) {
 static const Sh1SemCDriver *sh1_dms_semc_find(const char *base);
 static void sh1_dms_sem_load_compiled(Sh1DmsPlayer *p,
                                       const Sh1SemCDriver *d);
+/* W181-S7: the arm-time freeze fire (the driver's case-0
+ * Player_ControlFreeze rows) — defined at the sem_player_* seam */
+static void sem_player_freeze_arm_fire(Sh1DmsPlayer *p, const char *base);
 static const Sh1SemCDriver *sh1_dms_semc_find(const char *base) {
     if (!base || !base[0]) return NULL;
     for (int i = 0; k_semCDrivers[i].name; i++)
@@ -3535,6 +3809,7 @@ static void sh1_dms_sem_reset(Sh1DmsPlayer *p) {
     p->semMsgsN = p->semStatesN = p->semSpawnsN = 0;
     p->semWaitsN = p->semSfxN = p->semTimersN = p->semFadesN = 0;
     p->semStepIncN = p->semStepResetN = p->semCrossN = 0;
+    p->semSongChangeN = 0;   /* W181: the sticky song rows */
     p->semRumbleN = 0;
     p->semVibPlayN = 0;
     p->semJumpsN = p->semAGatesN = 0;
@@ -3573,6 +3848,12 @@ static void sh1_dms_sem_reset(Sh1DmsPlayer *p) {
     p->semFireStartsN = 0;   /* W179: same reset law — the fire rows
                               * re-arm from zero */
     p->semFireKillsN = 0;
+    p->semBloodSplashN = 0;   /* W181: same reset law — the blood rows
+                              * re-arm from zero */
+    p->semBloodPoolsN = 0;
+    p->semBloodClearsN = 0;
+    p->semBloodAccQ12 = 0;
+    p->semBloodRng = 1u;
     p->semLightIntBootQ12 = sh1_scene_light_intensity_q12_get();
     /* W136-T4: the embed's malloc'd A7 rows — the compiled loader's
      * reset frees them so the compiled route serves under the chain (a
@@ -3751,6 +4032,15 @@ static void sh1_dms_sem_load_compiled(Sh1DmsPlayer *p,
         r->law = d->cross[i].law;
         snprintf(r->track, sizeof(r->track), "%s", d->cross[i].track);
     }
+    /* W181 (S3/BGM): the sticky song-change rows (the compiled twin of
+     * the embed's songChanges[] — the same (fnGroup, step) key) */
+    for (int i = 0; i < d->nSongChange &&
+             p->semSongChangeN < SH1_DMS_SEM_STEPS; i++) {
+        Sh1DmsSemSongChange *r = &p->semSongChange[p->semSongChangeN++];
+        r->step = d->songChange[i].step;
+        r->fnGroup = d->songChange[i].fnGroup;
+        snprintf(r->track, sizeof(r->track), "%s", d->songChange[i].track);
+    }
     for (int i = 0; i < d->nRumble &&
              p->semRumbleN < SH1_DMS_SEM_STEPS; i++) {
         Sh1DmsSemRumble *r = &p->semRumble[p->semRumbleN++];
@@ -3871,6 +4161,49 @@ static void sh1_dms_sem_load_compiled(Sh1DmsPlayer *p,
         Sh1DmsSemFireKill *t = &p->semFireKills[p->semFireKillsN++];
         t->step = d->fireKills[i].step;
         t->fnGroup = d->fireKills[i].fnGroup;
+    }
+    /* W181 (blood audit): the cutscene blood rows (k_semCBloodSplashes/
+     * k_semCBloodPools/k_semCBloodClears — the compiled twins of the
+     * embed's bloodSplashes[]/bloodPools[]/bloodClears[]) */
+    for (int i = 0; i < d->nBloodSplashes &&
+         p->semBloodSplashN < SH1_DMS_SEM_BLOODSPLASHES; i++) {
+        Sh1DmsSemBloodSplash *t =
+            &p->semBloodSplash[p->semBloodSplashN++];
+        memset(t, 0, sizeof(*t));
+        t->step = d->bloodSplashes[i].step;
+        t->fnGroup = d->bloodSplashes[i].fnGroup;
+        t->size = d->bloodSplashes[i].size;
+        t->type = d->bloodSplashes[i].type;
+        t->posMode = d->bloodSplashes[i].posMode;
+        t->repeat = d->bloodSplashes[i].repeat;
+        snprintf(t->dmsChara, sizeof(t->dmsChara), "%s",
+                 d->bloodSplashes[i].dmsChara);
+        t->offXQ12 = d->bloodSplashes[i].offXQ12;
+        t->offYQ12 = d->bloodSplashes[i].offYQ12;
+        t->offZQ12 = d->bloodSplashes[i].offZQ12;
+        t->winLoQ12 = d->bloodSplashes[i].winLoQ12;
+        t->winHiQ12 = d->bloodSplashes[i].winHiQ12;
+        t->intervalQ12 = d->bloodSplashes[i].intervalQ12;
+    }
+    for (int i = 0; i < d->nBloodPools &&
+         p->semBloodPoolsN < SH1_DMS_SEM_BLOODPOOLS; i++) {
+        Sh1DmsSemBloodPool *t = &p->semBloodPools[p->semBloodPoolsN++];
+        t->step = d->bloodPools[i].step;
+        t->fnGroup = d->bloodPools[i].fnGroup;
+        t->radius = d->bloodPools[i].radius;
+        t->colorArg = d->bloodPools[i].colorArg;
+        t->growthArg = d->bloodPools[i].growthArg;
+        t->xQ12 = d->bloodPools[i].xQ12;
+        t->yQ12 = d->bloodPools[i].yQ12;
+        t->zQ12 = d->bloodPools[i].zQ12;
+    }
+    for (int i = 0; i < d->nBloodClears &&
+         p->semBloodClearsN < SH1_DMS_SEM_BLOODCLEARS; i++) {
+        Sh1DmsSemBloodClear *t =
+            &p->semBloodClears[p->semBloodClearsN++];
+        t->step = d->bloodClears[i].step;
+        t->fnGroup = d->bloodClears[i].fnGroup;
+        t->filtered = d->bloodClears[i].filtered;
     }
     /* W148: THE timer_C6 RAMP ROWS — the SubCharacter fade factor the
      * chara draw consumes (WorldGfx_CharaDraw's `timer` arg, draw.c:
@@ -4092,6 +4425,26 @@ static void sh1_dms_sem_load_timers(Sh1DmsPlayer *p,
                 }
             }
         }
+    }
+}
+
+/* W181 (S3/BGM): the same patch for the STICKY SONG-CHANGE rows — an
+ * embed made before W181 carries no songChanges[] (the family is new:
+ * NURSE1's two case-0 sites), and the compiled rows must back-fill it
+ * or the post-cutscene map's keep-track law never arms. The fire is
+ * behavioral (the cutscene END's room restore consults the latch),
+ * hence the patch here and not the rumble/vib data-only classes. */
+static void sh1_dms_sem_load_songchanges(Sh1DmsPlayer *p,
+                                          const Sh1SemCDriver *d) {
+    if (!d || p->semSongChangeN > 0)
+        return;   /* the embed's own rows own the latch — nothing to do */
+    for (int i = 0; i < d->nSongChange &&
+         p->semSongChangeN < SH1_DMS_SEM_STEPS; i++) {
+        Sh1DmsSemSongChange *r = &p->semSongChange[p->semSongChangeN++];
+        r->step = d->songChange[i].step;
+        r->fnGroup = d->songChange[i].fnGroup;
+        snprintf(r->track, sizeof(r->track), "%s",
+                 d->songChange[i].track);
     }
 }
 
@@ -4502,6 +4855,12 @@ void sh1_dms_driver_attach(Sh1DmsPlayer *p) {
     if (!p->dms.path[0]) return;
     char base[64];
     dms_base_name(p->dms.path, base, sizeof(base));
+    /* W181-S7: THE ARM-TIME FREEZE FIRE — the case-0 law for EVERY
+     * driver, armed or not (fired before the OPEN branch: OPEN is the
+     * port's one driver family with no compiled semantics entry, and
+     * it freezes in the engine like every one of the 30+ kind-0-row
+     * drivers — map0_s00_2.c:108). */
+    sem_player_freeze_arm_fire(p, base);
     if (!strcmp(base, "OPEN")) {
         p->driver = &s_openDriver;
         /* W137: MapEvent_CutsceneOpening carries the post-switch DMS feed
@@ -4571,6 +4930,10 @@ void sh1_dms_driver_attach(Sh1DmsPlayer *p) {
                  * load, the same data either way) */
                 if (p->semSkipGatesN == 0)
                     sh1_dms_sem_load_skipgates(p, semc);
+                /* W181 (S3/BGM): the same patch for the sticky song rows
+                 * (an embed made before W181 carries no songChanges[]) */
+                if (p->semSongChangeN == 0)
+                    sh1_dms_sem_load_songchanges(p, semc);
                 /* W137: the same patch for the camera rows — an embed made
                  * before W136-T4 has no cams[], and that is every published
                  * corpus up to glbc-b71eba4b022a */
@@ -4997,6 +5360,9 @@ extern void sh1_audio_dialogue_xa_clock(double dt);   /* W137 */
 /* W135-A6: the BGM crossfade / new-song row fire (sh1_audio.c — the
  * sh1_audio_sfx.h surface; the unity order resolves the extern) */
 extern void sh1_audio_bgm_track_switch(const char *track, int law);
+/* W181 (S3/BGM): the sticky map-header Bgm_SongChange fire (the
+ * sem_enter_step site routes here) */
+extern void sh1_audio_cutscene_song_change(const char *track);
 
 /* ==================================================================== */
 /* W122-A4: THE DRIVER-SEMANTICS WALK — the engine's switch replay.       */
@@ -5216,6 +5582,62 @@ static void sem_player_state(Sh1DmsPlayer *p, int step, int state) {
         }
 }
 
+/* W181-S7: THE ARM-TIME FREEZE FIRE. The engine's freeze law is the
+ * DRIVER's own case-0 row: every Player_ControlFreeze() call site in
+ * the corpus sits at the driver's case 0 (k_playerControlCalls' kind-0
+ * rows are ALL step 0 — e.g. HALLWAY map7_s02_2.c:2108, OPEN
+ * map0_s00_2.c:108), and its anim effect is
+ * Player_ExtraStateSet(PlayerState_Reset) (player.c:266) + the frozen
+ * updater's one-shot Idle write (sharedFunc_800CDAA8_0_s02's Reset
+ * case: Model_AnimStatusSet(&player->model, HarryAnim_Idle, false) =
+ * status 52, sharedFunc_800CDAA8_0_s02.h:292-315 — every map defines
+ * HAS_PlayerState_Reset, :74-77 "All maps have 52").
+ *
+ * The port armed the hero on the chara-add DEFAULT WALK
+ * (sh1_anm.c:2944-2946) and the freeze row fired ONLY under the armed
+ * semantics walk (sem_enter_step -> sem_player_calls, :5331-5334/:5480
+ * — the walk's step-0 one-shot). A boot with no walk (no compiled
+ * entry: the un-armed case, e.g. OPEN's dedicated s_openDriver path)
+ * walked the DMS track with the status stuck on the WalkForward loop
+ * (packed 4->5, sh1_anm.c:646-647) for the whole cutscene — the
+ * "HERO plays the default walking animation" bug. Firing the SAME
+ * row's write at the ARM (cutscene_arm_loaded / cutscene_rewind ->
+ * sh1_dms_driver_attach, the case-0 equivalent) makes the freeze law
+ * hold for EVERY driver — armed or not; the armed walk's own step-0
+ * fire still follows on the first tick (the same write, idempotent).
+ * Drivers WITHOUT a kind-0 row (NURSE2 func_800D7A60 — its case 0
+ * never calls Player_ControlFreeze, map7_s01_2.c:411-435; AQSH1
+ * func_800D2408, map4_s01_2.c:373-394; the END* per-file rows — the
+ * chain master froze before the segment, map7_s03_3.c:5272) keep the
+ * engine's own no-freeze law: NO write at the arm. */
+static void sem_player_freeze_arm_fire(Sh1DmsPlayer *p, const char *base) {
+    int hasFreeze = 0;
+    for (int i = 0; k_playerControlCalls[i].name; i++) {
+        const Sh1PlayerCallRow *r = &k_playerControlCalls[i];
+        if (r->kind != 0 || strcmp(r->name, base)) continue;
+        hasFreeze = 1;   /* every kind-0 row is step 0 — the case-0 law */
+        break;
+    }
+    if (!hasFreeze) return;
+    /* Player_ExtraStateSet(PlayerState_Reset) (player.h:508-517) + the
+     * driver's own k_playerStateMap state-52 row (the {name, 0, 52, 52}
+     * direct rows, one per driver) — the same resolution the walk's
+     * kind-0 fire takes (sem_player_calls -> sem_player_state(p, step,
+     * 52)), by name: the un-armed boot has no sem_cdrv entry to match
+     * sem_is_drv against. fnGroup 0 = the file's own fn (both AQRM
+     * fnGroups' freeze rows write the same 52). */
+    p->semPlState = 52;
+    p->semPlReset = p->semPlNext = 0;
+    for (int i = 0; k_playerStateMap[i].name; i++)
+        if (k_playerStateMap[i].state == 52 && k_playerStateMap[i].status >= 0 &&
+            k_playerStateMap[i].fnGroup == 0 &&
+            !strcmp(k_playerStateMap[i].name, base)) {
+            sem_player_write(p, 0, k_playerStateMap[i].status, 0);
+            return;
+        }
+    sem_player_write(p, 0, 52, 0);
+}
+
 /* the calls that change his state without a SetState (k_playerControlCalls):
  * once at the step's entry, or (AnimReset) on every tick of the step. 0 = none */
 static int sem_player_calls(Sh1DmsPlayer *p, int step, int everyTick) {
@@ -5258,10 +5680,27 @@ static int sem_player_unfreeze_kind(const Sh1DmsPlayer *p) {
 }
 
 /* the player's half of the tick, before the animation update: the status to
- * write (-1 = none). *steps = 0: no driver semantics, the timer rows stand. */
+ * write (-1 = none). *steps = 0: no driver semantics AND no pending freeze
+ * write — the timer rows stand (W181-S7: a pending write — the arm fire —
+ * is consumed on the step channel even un-armed; the freeze is the driver's
+ * case-0 row, not a DMS row). */
 int sh1_dms_player_step_status(Sh1DmsPlayer *p, int keyframeIdx, int *steps, int *pose) {
     *steps = sem_cdrv(p) && (p->semMsgsN > 0 || p->semTimersN > 0 || p->semStatesN > 0);
-    if (!*steps) return -1;
+    if (!*steps) {
+        /* W181-S7: the freeze/idle rows (k_playerControlCalls) fire for
+         * EVERY driver — armed or not (the engine's freeze is the
+         * driver's own case-0 row, player.c:245-266; the arm fire
+         * sem_player_freeze_arm_fire latches the same pending one-shot
+         * write the armed walk's step-0 fire produces). A pending write
+         * is consumed on the STEP channel even when the walk is not
+         * armed; the timer rows keep owning the ongoing timeline once
+         * the write lands (sh1_dms_driver_anim_state below). */
+        if (!p->semPlNew) return -1;
+        *steps = 1;
+        *pose = p->semPlNew == 2;
+        p->semPlNew = 0;
+        return p->semPlStatus;
+    }
     if (p->semPlNext && !p->semPlNew) sem_player_state(p, p->semAtStep, p->semPlNext);
     /* what the running case leaves for the next tick: Player_AnimStateReset
      * grants a reset (player.h:569), a state may pass itself on */
@@ -5761,6 +6200,262 @@ static void sem_fire_group(Sh1DmsPlayer *p, int step) {
     }
 }
 
+/* W181 (blood audit): THE CUTSCENE BLOOD FIRE — the row's spawn
+ * position + the emitter-chara stand-in. The engine's AMUSE1 form
+ * rotates SVECTOR(10,-17,30) Q8 through HarryBone_RightHand's world
+ * matrix (func_800E73B4, map6_s04_2.c:3883-3895) and the LAST3 form
+ * adds (0.2,-0.9,0.2) Q12 to NPC0's position (map7_s03_3.c:6462-6464);
+ * the walk has NO bone pipeline (the smoke family's own precedent,
+ * sh1_smoke.c:156), so the offset rides in WORLD space on the DMS
+ * track sample of the row's own chara (HERO / LITL) — the documented
+ * deviation. The emitter chara (the engine's arg1: NPC_CHARA(0)) is
+ * driven by the "MSB" DMS track (map6_s04_2.c:2703 — Cybil for
+ * AMUSE1, the "Cybil!" msg at :2595; ICU/Parasite is NPC1, :2704)
+ * and by NPC0 = LITL for LAST3. */
+/* the emitter chara's DMS position. W183 (the corrected comment): the
+ * engine's arg1 NPC_CHARA(0) is the roster's SLOT-0 entry — the
+ * npcAnim link's own slot law (MSB/Cybil for AMUSE1 per map6_s04_2.c:
+ * 2703, LITL for LAST3); the code below picks the roster's first
+ * non-player entry, which is NOT the same law when the roster order
+ * differs from the slot order (LAST3's roster starts BAR — the pick
+ * is inert there only because LAST3's size-8 row claims no emitter). */
+static void sem_blood_emitter_pos(Sh1DmsPlayer *p, int32_t cpos[3]) {
+    char roster[17][5];
+    int n = sh1_dms_chara_roster(p, roster, 16);
+    const char *em = NULL;
+    for (int q = 0; q < n && !em; q++) {
+        const char *cn = sh1_anm_dms_chara_name(roster[q]);
+        if (cn && !strcmp(cn, "Harry")) continue;   /* the player */
+        em = roster[q];      /* the first non-player entry = NPC0 */
+    }
+    int32_t pr[3];
+    if (!em || !dms_character_transform_get(cpos, pr, em, p->timerQ12,
+                                            &p->dms)) {
+        cpos[0] = cpos[1] = cpos[2] = 0;
+    }
+}
+static int sem_blood_pos(Sh1DmsPlayer *p, const Sh1DmsSemBloodSplash *r,
+                         int32_t pos[3], int32_t cpos[3]) {
+    int32_t pp[3], pr[3];
+    if (!dms_character_transform_get(pp, pr, r->dmsChara, p->timerQ12,
+                                     &p->dms)) {
+        /* no track: the world origin stands in (the row still fires) */
+        pp[0] = pp[1] = pp[2] = 0;
+    }
+    pos[0] = pp[0] + r->offXQ12;
+    pos[1] = pp[1] + r->offYQ12;
+    pos[2] = pp[2] + r->offZQ12;
+    if (cpos) sem_blood_emitter_pos(p, cpos);
+    return 1;
+}
+
+static void sem_blood_splash_apply(Sh1DmsPlayer *p, int step,
+                                   const Sh1DmsSemBloodSplash *r,
+                                   const char *src) {
+    int32_t pos[3], cpos[3];
+    sem_blood_pos(p, r, pos, cpos);
+    /* the module's charaId: the corpus's emitter charas (the parasite /
+     * the LittleIncubus) are neither SplitHead nor Floatstinger — 0 =
+     * the common case (the depth bias 32, overridden by the size-9 33);
+     * charaNpcIdx = Chara_NpcIdxGet(NPC0) = 0 (the emitter's own npc
+     * slot, func_8005F6B0's D_800C42E8[i].field_1 write) */
+    sh1_blood_cutscene_splash(pos[0], pos[1], pos[2], r->size, r->type,
+                              0, 0, cpos[0], cpos[1], cpos[2]);
+    if (sh1_dms_step_trace())
+        printf("[cutscene] step %d: func_8005F6B0(%s, Q12(%.3f, %.3f, "
+               "%.3f), %d, %d) — the blood splash (%s; the engine's own "
+               "%s form)\n", step, r->dmsChara,
+               pos[0] / 4096.0, pos[1] / 4096.0, pos[2] / 4096.0,
+               r->size, r->type, src,
+               r->repeat == 1 ? "window re-fire" :
+               r->repeat == 2 ? "accumulator re-fire" : "one-shot");
+}
+
+/* the ONE-SHOT blood rows — the once-mode splash, the pools, and the
+ * clears (fired at the step's entry, the engine's once-per-visit case
+ * law — HP1F03 case 0's three pools, map3_s00_2.c:163-165, run in a
+ * case that advances the same tick). Also re-arms the interval
+ * accumulator at the interval row's own step entry. */
+static void sem_blood_group(Sh1DmsPlayer *p, int step) {
+    const int fn = p->semFnIdx;
+    if (p->semBloodSplashN > 0) {
+        for (int i = 0; i < p->semBloodSplashN; i++) {
+            const Sh1DmsSemBloodSplash *r = &p->semBloodSplash[i];
+            if (r->fnGroup != fn) continue;
+            if (r->step == step && r->repeat == 0)
+                sem_blood_splash_apply(p, step, r, "the embed's row");
+            if (r->step == step && r->repeat == 2)
+                p->semBloodAccQ12 = 0;   /* sysStateStepData[0] at entry */
+        }
+    } else {
+        const Sh1SemCDriver *cd = sem_cdrv(p);
+        for (int i = 0; cd && i < cd->nBloodSplashes; i++) {
+            const Sh1SemCBloodSplash *r = &cd->bloodSplashes[i];
+            if (r->fnGroup != fn || r->step != step) continue;
+            if (r->repeat == 0) {
+                Sh1DmsSemBloodSplash tmp;
+                memset(&tmp, 0, sizeof(tmp));
+                tmp.step = r->step; tmp.fnGroup = r->fnGroup;
+                tmp.size = r->size; tmp.type = r->type;
+                tmp.posMode = r->posMode; tmp.repeat = r->repeat;
+                snprintf(tmp.dmsChara, sizeof(tmp.dmsChara), "%s",
+                         r->dmsChara);
+                tmp.offXQ12 = r->offXQ12; tmp.offYQ12 = r->offYQ12;
+                tmp.offZQ12 = r->offZQ12;
+                tmp.winLoQ12 = r->winLoQ12; tmp.winHiQ12 = r->winHiQ12;
+                tmp.intervalQ12 = r->intervalQ12;
+                sem_blood_splash_apply(p, step, &tmp, "the compiled row");
+            }
+            if (r->repeat == 2)
+                p->semBloodAccQ12 = 0;
+        }
+    }
+    if (p->semBloodPoolsN > 0) {
+        for (int i = 0; i < p->semBloodPoolsN; i++) {
+            const Sh1DmsSemBloodPool *r = &p->semBloodPools[i];
+            if (r->fnGroup != fn || r->step != step) continue;
+            sh1_blood_cutscene_pool(r->xQ12, r->yQ12, r->zQ12,
+                                    r->radius, r->colorArg, r->growthArg);
+            if (sh1_dms_step_trace())
+                printf("[cutscene] step %d: func_800625F4(Q12(%.2f, %.2f, "
+                       "%.2f), %d, %d, %d) — the blood pool (the embed's "
+                       "row)\n", step, r->xQ12 / 4096.0, r->yQ12 / 4096.0,
+                       r->zQ12 / 4096.0, r->radius, r->colorArg,
+                       r->growthArg);
+        }
+    } else {
+        const Sh1SemCDriver *cd = sem_cdrv(p);
+        for (int i = 0; cd && i < cd->nBloodPools; i++) {
+            const Sh1SemCBloodPool *r = &cd->bloodPools[i];
+            if (r->fnGroup != fn || r->step != step) continue;
+            sh1_blood_cutscene_pool(r->xQ12, r->yQ12, r->zQ12,
+                                    r->radius, r->colorArg, r->growthArg);
+            if (sh1_dms_step_trace())
+                printf("[cutscene] step %d: func_800625F4(Q12(%.2f, %.2f, "
+                       "%.2f), %d, %d, %d) — the blood pool (the compiled "
+                       "row)\n", step, r->xQ12 / 4096.0, r->yQ12 / 4096.0,
+                       r->zQ12 / 4096.0, r->radius, r->colorArg,
+                       r->growthArg);
+        }
+    }
+    if (p->semBloodClearsN > 0) {
+        for (int i = 0; i < p->semBloodClearsN; i++) {
+            const Sh1DmsSemBloodClear *r = &p->semBloodClears[i];
+            if (r->fnGroup != fn || r->step != step) continue;
+            sh1_blood_cutscene_clear(r->filtered);
+            if (sh1_dms_step_trace())
+                printf("[cutscene] step %d: func_8005E70C() — the %s blood "
+                       "clear (the embed's row)\n", step,
+                       r->filtered ? "FILTERED type-1" : "full");
+        }
+    } else {
+        const Sh1SemCDriver *cd = sem_cdrv(p);
+        for (int i = 0; cd && i < cd->nBloodClears; i++) {
+            const Sh1SemCBloodClear *r = &cd->bloodClears[i];
+            if (r->fnGroup != fn || r->step != step) continue;
+            sh1_blood_cutscene_clear(r->filtered);
+            if (sh1_dms_step_trace())
+                printf("[cutscene] step %d: func_8005E70C() — the %s blood "
+                       "clear (the compiled row)\n", step,
+                       r->filtered ? "FILTERED type-1" : "full");
+        }
+    }
+}
+
+/* the PER-TICK blood re-fires — the engine's case body runs EVERY tick
+ * the step holds: the AMUSE1 window (func_800E73B4(g_Cutscene_Timer)
+ * called every tick of case 2 AFTER Event_CutsceneTimerAdvance,
+ * map6_s04_2.c:2491-2494; the splash re-fires while the ADVANCED timer
+ * is strictly inside (Q12(6.0), Q12(8.0)) — func_800E73B4's own `if`,
+ * map6_s04_2.c:3888) and the LAST3 accumulator (sysStateStepData[0]
+ * += g_DeltaTime; if (> Q12(0.3)) { fire; -= Q12(0.2); -= Rng(0,
+ * Q12(0.1)-1); }, map7_s03_3.c:6457-6468 — one Rng_Rand16 draw before
+ * the fire, map7_s03_3.c:6461). The emitter-follow target rides the
+ * same per-tick pass (the engine re-reads the claimed NPC's position
+ * every tick, env_effects.c:526-534) — only rows whose size claims a
+ * slot (arg2 != 8, func_8005F6B0 :877-904; LAST3's size 8 claims none). */
+static void sem_blood_tick(Sh1DmsPlayer *p, int step, double dt) {
+    const int fn = p->semFnIdx;
+    if (p->semBloodSplashN > 0) {
+        for (int i = 0; i < p->semBloodSplashN; i++) {
+            const Sh1DmsSemBloodSplash *r = &p->semBloodSplash[i];
+            if (r->fnGroup != fn) continue;
+            if (r->repeat == 1 && r->step == step &&
+                p->timerQ12 > r->winLoQ12 && p->timerQ12 < r->winHiQ12)
+                sem_blood_splash_apply(p, step, r, "the embed's row");
+            if (r->repeat == 2 && r->step == step) {
+                p->semBloodAccQ12 += DMS_DT_Q12(dt);
+                if (p->semBloodAccQ12 > r->intervalQ12) {
+                    sem_blood_splash_apply(p, step, r, "the embed's row");
+                    /* W183: Q12(0.2f) = (s32)(0.2f*4096) = 819 — the
+                     * TO_FIXED C-truncation law (fixed_point.h:30-31),
+                     * NOT 2048 (the old value halved the re-fire rate);
+                     * the RNG span is Rng_GenerateIntFromInput(rand, 0,
+                     * Q12(0.1f)-1) = rand % 409 (inclusive bounds,
+                     * rng.h:62-63; Q12(0.1f) truncates to 409), NOT 410
+                     * (map7_s03_3.c:6467-6468 verbatim). */
+                    p->semBloodAccQ12 -= 819;       /* Q12(0.2f) */
+                    p->semBloodRng = p->semBloodRng * 1664525u + 1013904223u;
+                    p->semBloodAccQ12 -= (int32_t)(
+                        (uint32_t)(p->semBloodRng >> 17) % 409u);
+                }
+            }
+            if (r->size != 8) {   /* the emitter-claiming rows only */
+                int32_t cpos[3];
+                sem_blood_emitter_pos(p, cpos);
+                sh1_blood_emitter_follow(0, cpos[0], cpos[1], cpos[2]);
+            }
+        }
+    } else {
+        const Sh1SemCDriver *cd = sem_cdrv(p);
+        for (int i = 0; cd && i < cd->nBloodSplashes; i++) {
+            const Sh1SemCBloodSplash *r = &cd->bloodSplashes[i];
+            if (r->fnGroup != fn) continue;
+            if (r->repeat == 1 && r->step == step &&
+                p->timerQ12 > r->winLoQ12 && p->timerQ12 < r->winHiQ12) {
+                Sh1DmsSemBloodSplash tmp;
+                memset(&tmp, 0, sizeof(tmp));
+                tmp.step = r->step; tmp.fnGroup = r->fnGroup;
+                tmp.size = r->size; tmp.type = r->type;
+                tmp.posMode = r->posMode; tmp.repeat = r->repeat;
+                snprintf(tmp.dmsChara, sizeof(tmp.dmsChara), "%s",
+                         r->dmsChara);
+                tmp.offXQ12 = r->offXQ12; tmp.offYQ12 = r->offYQ12;
+                tmp.offZQ12 = r->offZQ12;
+                tmp.winLoQ12 = r->winLoQ12; tmp.winHiQ12 = r->winHiQ12;
+                tmp.intervalQ12 = r->intervalQ12;
+                sem_blood_splash_apply(p, step, &tmp, "the compiled row");
+            }
+            if (r->repeat == 2 && r->step == step) {
+                p->semBloodAccQ12 += DMS_DT_Q12(dt);
+                if (p->semBloodAccQ12 > r->intervalQ12) {
+                    Sh1DmsSemBloodSplash tmp;
+                    memset(&tmp, 0, sizeof(tmp));
+                    tmp.step = r->step; tmp.fnGroup = r->fnGroup;
+                    tmp.size = r->size; tmp.type = r->type;
+                    tmp.posMode = r->posMode; tmp.repeat = r->repeat;
+                    snprintf(tmp.dmsChara, sizeof(tmp.dmsChara), "%s",
+                             r->dmsChara);
+                    tmp.offXQ12 = r->offXQ12; tmp.offYQ12 = r->offYQ12;
+                    tmp.offZQ12 = r->offZQ12;
+                    sem_blood_splash_apply(p, step, &tmp, "the compiled row");
+                    /* W183: the same truncation-law fix — 819 / %409
+                     * (see the embed site's note above). */
+                    p->semBloodAccQ12 -= 819;       /* Q12(0.2f) */
+                    p->semBloodRng = p->semBloodRng * 1664525u + 1013904223u;
+                    p->semBloodAccQ12 -= (int32_t)(
+                        (uint32_t)(p->semBloodRng >> 17) % 409u);
+                }
+            }
+            if (r->size != 8) {   /* the emitter-claiming rows only */
+                int32_t cpos[3];
+                sem_blood_emitter_pos(p, cpos);
+                sh1_blood_emitter_follow(0, cpos[0], cpos[1], cpos[2]);
+            }
+        }
+    }
+}
+
 /* the step's one-shot rows — fired ONCE per step visit (the entered
  * latch); the scrub-back re-arms (a replay re-fires, the PoC's viewer
  * semantics — the engine is linear) */
@@ -5808,6 +6503,13 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
     if (p->semEntered[step]) return;
     p->semEntered[step] = 1;
     const int fn = p->semFnIdx;
+    /* W181 (blood audit): the case body's ONE-SHOT blood rows (the
+     * pools, the clears, a once-mode splash) + the interval
+     * accumulator's step-entry re-arm (the engine's case law: the body
+     * runs once per step visit, the switch advances; the per-tick
+     * window/interval re-fires ride the walk's own (b1.55) block after
+     * the timer advance) */
+    sem_blood_group(p, step);
     /* W170: the case body's g_SysWork.lightIntensity = Q12(x) write */
     sem_lightint_fire_group(p, step);
     /* W179: the case body's own fire lit (the config write + the emitter
@@ -6142,12 +6844,35 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
             continue;
         }
         if (sh1_dms_step_trace()) printf("[cutscene] step %d: %s(%s) — the BGM row fires\n", step,
-               c->law ? "Bgm_NewSongPlay" : "Bgm_CrossfadeToTrack",
+               c->law == 1 ? "Bgm_NewSongPlay" : "Bgm_CrossfadeToTrack",
                c->track);
         if (getenv("FOGPOC_CUTTRACE"))
             fprintf(stderr, "[cuttrace] step %d: the BGM row fires "
                     "(track %s, law %d)\n", step, c->track, c->law);
         sh1_audio_bgm_track_switch(c->track, c->law);
+    }
+    /* W181 (S3/BGM): THE STICKY SONG-CHANGE rows — the engine's own
+     * case-body Bgm_SongChange(bgmIdx) writes (NURSE1 case 0 x2,
+     * map7_s01_2.c:257 / map7_s02_2.c:393, both BgmCmd_Track4) fire at
+     * the step ENTRY like the cross family. NO playback change happens
+     * here (bgm_update.c:361-367 is a map-header write only) — the
+     * target routes to sh1_audio_cutscene_song_change, which latches
+     * the sticky cmd the cutscene END's room restore consults (the
+     * Sd_BgmControl pass the next load/boot runs: Sd_BgmUpdate's
+     * no-re-decision for a sticky cmd != BgmCmd_UpdateTrack +
+     * Sd_ActiveBgmCheck's already-active seamless no-op — song_control.c
+     * :46-89/:137-143). */
+    for (int i = 0; i < p->semSongChangeN; i++) {
+        const Sh1DmsSemSongChange *c = &p->semSongChange[i];
+        if (c->fnGroup != fn || c->step != step) continue;
+        if (!c->track[0]) continue;
+        if (sh1_dms_step_trace()) printf("[cutscene] step %d: Bgm_SongChange(%s) — the sticky "
+               "map-header write (bgm_update.c:361-367; the post-cutscene "
+               "room keeps it)\n", step, c->track);
+        if (getenv("FOGPOC_CUTTRACE"))
+            fprintf(stderr, "[cuttrace] step %d: the sticky song-change "
+                    "row fires (track %s)\n", step, c->track);
+        sh1_audio_cutscene_song_change(c->track);
     }
     /* W135-A6: THE PAD-VIBRATION row — Vibration_Rumble() under its
      * pre-switch step-window guard (the four ending sites: func_800E62CC
@@ -6325,6 +7050,42 @@ static void sem_default_sfx_rows(Sh1DmsPlayer *p) {
     }
 }
 
+/* W181 (S3, sub-bug 3): THE DEFAULT-CLAUSE BGM CROSSFADE ROWS — the
+ * semCross rows with step == -1 (law 2, the CHAIN-MASTER class): the
+ * master's own crossfade PAST the finale, compiled onto the vial-branch
+ * driver (the branch true-leg fn's own fn group — the fnGroup filter is
+ * the ending fn's OWN clause, the sem_default_sfx_rows law). The
+ * engine's plain walk NEVER reaches the master's case 6 (func_800E3390's
+ * Bgm_CrossfadeToTrack(BgmCmd_Track40), map7_s03_3.c:5365): case 3's
+ * vial leg runs func_800E514C (LAST3), whose own default bumps
+ * D_800F4805 3 -> 4 (:6570-6572) and state 4 matches NO case label ->
+ * the master's default (:5518-5522) ENDS the chain; the row is the
+ * SKIP path's own form (the pre-switch gate :5261-5267 jumps 0 < state
+ * < 4 -> = 5, and case 5's vial leg ++ -> 6 :5356 FALLS THROUGH into
+ * the crossfade) — where Track40 is ALREADY ACTIVE from LAST3's own
+ * case-21 Bgm_NewSongPlay (:6262), so the engine's fire is the
+ * Sd_ActiveBgmCheck-false NO-OP (bgm_utils.c:34-38). The port fires the
+ * row at the walk END (the same collapse the -1 sfx rows ride); the
+ * track_switch already-active branch carries the engine's no-op. The
+ * no-vial default (case 3 else -> func_800E70F0) never reaches 6, and
+ * the row rides LAST3 only — the LAST12 no-vial chain walk never fires
+ * it. Corpus row: LAST3 {step -1, fnGroup 0, law 2, Track40}. */
+static void sem_default_crossfade_rows(Sh1DmsPlayer *p) {
+    for (int i = 0; i < p->semCrossN; i++) {
+        const Sh1DmsSemCross *c = &p->semCross[i];
+        if (c->fnGroup != p->semFnIdx || c->step != -1) continue;
+        if (!c->track[0]) continue;
+        LOG_INFO("[cutscene] the DEFAULT clause: Bgm_CrossfadeToTrack"
+               "(%s) — the chain-master row (the walk-END fire, law %d)"
+               "\n", c->track, c->law);
+        if (getenv("FOGPOC_CUTTRACE"))
+            fprintf(stderr, "[cuttrace] the walk END: the BGM "
+                    "default-clause row fires (track %s, law %d)\n",
+                    c->track, c->law);
+        sh1_audio_bgm_track_switch(c->track, c->law);
+    }
+}
+
 static void sem_end(Sh1DmsPlayer *p) {
     /* W134-W2b: the cutscene's end clears the fx family (the engine's
      * map-exit reset family — func_800E16FC's own reset law) */
@@ -6341,6 +7102,10 @@ static void sem_end(Sh1DmsPlayer *p) {
     p->ended = 1;
     sem_animflag_fire(p, -1);   /* W155: the default-clause restore rows */
     sem_sfxpos_fire(p, -1);     /* W155: the default-clause SFX rows */
+    /* W181 (S3, sub-bug 3): the default-clause BGM crossfade rows (the
+     * chain-master class, law 2 — the master's own crossfade past the
+     * finale, fired at the walk END) */
+    sem_default_crossfade_rows(p);
     /* W175 (the W163-B re-audit): THE DRIVER'S OWN -1 ROWS carry the
      * whole player-write law of the END — nothing else writes. The old
      * `!sem_player_calls(...) && p->semChain -> sem_player_write
@@ -7152,6 +7917,16 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                  * (map_msg.c:96-120) -> the FIRST audioCmd fires         */
                 p->semMsgIdx = m->msgIdx;
                 sh1_mapmsg_start(&p->msg, m->pages[0]);
+                /* W181-S2: the WithAudio form's flag — the engine arms
+                 * BgmStatusFlag_VoiceDialog at EVERY Event_DisplayMapMsg-
+                 * WithAudio call (events_util.c:568; cleared per MainLoop
+                 * top, game_main.c:196, re-armed by the re-running case
+                 * body) — the page's XA-load hold (map_msg.c:122-139) and
+                 * the FINISH/chain SD_Call(19) gates (:183-186/:277-280)
+                 * both key on it. The walk's row carries the form: the
+                 * extractor's `plain` marks the Event_DisplayMapMsg rows
+                 * (no VoiceDialog, no hold, no page stops). */
+                p->msg.voiceDialog = !m->plain;
                 if (m->nPages > 1) {
                     /* the V54 chain — the successor pages as a POINTER
                      * list (the pages are 2-D storage, NOT a pointer
@@ -7189,14 +7964,20 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                 int fin = sh1_mapmsg_tick(&p->msg, dt);
                 if (p->msg.chainIdx > prevChain) {
                     /* a PAGE advanced (map_msg.c:229-283): SD_Call(19) stops
-                     * the line + the Finish return fires the NEXT audioCmd   */
-                    sh1_audio_dialogue_xa_stop();
+                     * the line + the Finish return fires the NEXT audioCmd
+                     * — W181-S2: the engine gates the stop on VoiceDialog
+                     * (map_msg.c:277-280 — the WithAudio form only; a
+                     * plain row's advance never stops a line) */
+                    if (!m->plain) sh1_audio_dialogue_xa_stop();
                     sem_fire_next(p, m);
                 }
                 if (fin) {
                     /* SelectEntry0 — the message ENDS; the step advances    */
-                    sh1_audio_dialogue_xa_stop();   /* map_msg.c:183-186: the FINISH branch's
-                                                    * SD_Call(19) (VoiceDialog) — the line stop */
+                    if (!m->plain)
+                        sh1_audio_dialogue_xa_stop();  /* map_msg.c:183-186: the FINISH branch's
+                                                    * SD_Call(19) — the engine's own
+                                                    * VoiceDialog gate (a plain row never
+                                                    * stops the line) — the line stop */
                     p->semMsgIdx = -1;
                     p->semStep = step + 1;         /* SysWork_StateStepIncrement(0) —
                                                     * events_util.c:571-573 */
@@ -7246,12 +8027,16 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                         if (sh1_mapmsg_input_advance(&p->msg)) {
                             /* the chained form — the Finish return: stop the
                              * line + fire the NEXT audioCmd (the plain rows
-                             * carry none — nAudio 0 — the guards hold)      */
-                            sh1_audio_dialogue_xa_stop();
+                             * carry none — nAudio 0 — the guards hold);
+                             * W181-S2: the stop is VoiceDialog-gated
+                             * (map_msg.c:277-280) */
+                            if (!m->plain) sh1_audio_dialogue_xa_stop();
                             sem_fire_next(p, m);
                         } else {
                             /* SelectEntry0 — the message ENDS             */
-                            sh1_audio_dialogue_xa_stop();
+                            if (!m->plain)
+                                sh1_audio_dialogue_xa_stop();  /* map_msg.c:183-186 (the
+                                                    * VoiceDialog gate) */
                             p->semMsgIdx = -1;
                             p->semStep = step + 1;
                             p->semWaitAcc = p->semFadeAcc = p->semHoldAcc = 0.0;
@@ -7346,6 +8131,19 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                 }
             }
         }
+        /* (b1.45) W181 (blood audit): THE PER-TICK BLOOD RE-FIRES — the
+         * engine's case body runs EVERY tick the step holds, in its own
+         * statement order AFTER Event_CutsceneTimerAdvance: the AMUSE1
+         * case-2 helper func_800E73B4(g_Cutscene_Timer)
+         * (map6_s04_2.c:2491-2494) re-fires the splash while the
+         * ADVANCED timer is strictly inside (Q12(6.0), Q12(8.0))
+         * (:3888), and the LAST3 case-49 accumulator (+= g_DeltaTime,
+         * fire at > Q12(0.3), -= Q12(0.2), -= Rng(0, Q12(0.1)-1),
+         * map7_s03_3.c:6457-6468) re-fires on its own clock. The live
+         * emitter-follow target rides the same pass (the engine
+         * re-reads the claimed NPC's position every tick,
+         * env_effects.c:526-534). */
+        sem_blood_tick(p, step, dt);
         /* (b1.5) W148: THE timer_C6 RAMP — the engine's own case-body
          * order (Event_CutsceneTimerAdvance THEN the ramp, map7_s03_3.c:
          * 7145-7151): the per-tick SubCharacter fade factor. The chara
@@ -8173,6 +8971,39 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
      * own rows (the no-semantics fallback keeps this compiled form). */
     if (!semWalk && p->driver && p->driver->msgState7) {
         const Sh1DmsDriver *dr = p->driver;
+        /* W183-F5 (front 5 of the W182 sweep): THE TRACE SURFACE. The
+         * W99 sub-machine IS a driver-semantics-class walk — it replays
+         * the engine's own EventStates machine (map0_s00_2.c:104-235,
+         * the switch over sysStateSteps[0]) — but the FOGPOC_STEPTRACE
+         * emission lived ONLY inside sh1_dms_sem_walk (sh1_dms.c's loop
+         * top), so the one driver the generator skips (OPEN — the
+         * hand-written s_openDriver sub-machine here) had ZERO steptrace
+         * rows: the sweep measured an empty surface for a walk that
+         * completes. The row below is the same per-tick surface the
+         * semantics walk emits, on this walk's own axes:
+         *   step  — the engine's sysStateSteps[0] as the tick dispatches
+         *           it (the est mapping: phase 0 -> the standing timer
+         *           row 4/6/7, phases 7..13 -> themselves; -1 on the SKIP
+         *           tick, the SysWork_StateStepReset NO_VALUE sentinel
+         *           that dispatches the DEFAULT clause the same tick);
+         *   fn    — 0 (the single fn; the no-semantics walk has no
+         *           fn-group axis);
+         *   msgIdx — the ACTIVE message's row (semMsgIdx, the same
+         *           field's documented meaning; the sub-machine's
+         *           DisplayMapMsg rows are MAP0_S00 map_msgs.inc 15/16/
+         *           19 — set at the phase entries below, cleared at the
+         *           message-finish advance, the statics-clear law
+         *           map_msg.c:308);
+         *   audioIdx — -1 (the plain Event_DisplayMapMsg(false, ...)
+         *           form carries no audioCmds cursor, map0_s00_2.c:163/
+         *           :173/:189; the W157 census: OPEN's lone Sd_SfxPlay
+         *           site :116 is the unported direct row class).
+         * The post-END silence mirrors the semantics walk (the ended
+         * return at its top): wasEnded latches the tick-top liveness so
+         * the release tick prints its final row and the ticks after the
+         * latched end print nothing (the walk is over — the [cuttrace]
+         * surface below keeps its per-tick form for the deep audits). */
+        const int wasEnded = p->ended;
         /* W135-A1: OPEN's SKIP GATE — map0_s00_2.c:95-102: `if (Pad_
          * ButtonClickedBind(skip) && steps[0] >= EventState_3 &&
          * steps[0] < EventState_13) { skip = true; SysWork_State-
@@ -8187,8 +9018,9 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
          * latches the skip bool the DEFAULT clause's unfreeze variant
          * reads (map0_s00_2.c:199-215 — the sem_end print + the test
          * seam). */
+        int est;
         {
-            int est = (p->drvPhase >= 7 && p->drvPhase <= 13) ?
+            est = (p->drvPhase >= 7 && p->drvPhase <= 13) ?
                       p->drvPhase :
                       (p->drvPhase == 99 ? 13 :
                        (p->timerQ12 < DMS_Q12(22.0) ? 4 :
@@ -8213,6 +9045,20 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
                                            * consumers) */
             }
         }
+        /* W183-F5: the per-tick steptrace row (the comment block above).
+         * A drvPhase of 99 HERE is freshly set by the SKIP gate this
+         * tick (a pre-existing 99 has wasEnded latched) — the engine's
+         * steps[0] = NO_VALUE = -1 for exactly that tick. */
+        {
+            static int s_stepTraceOn = -1;
+            if (s_stepTraceOn < 0)
+                s_stepTraceOn = getenv("FOGPOC_STEPTRACE") ? 1 : 0;
+            if (s_stepTraceOn && !wasEnded)
+                fprintf(stderr, "[steptrace] step=%d fn=0 timer=%0.2f "
+                        "msgIdx=%d audioIdx=-1\n",
+                        (p->drvPhase == 99) ? -1 : est,
+                        (double)p->timerQ12 / 4096.0, p->semMsgIdx);
+        }
         if (getenv("FOGPOC_CUTTRACE"))
             fprintf(stderr, "[cuttrace] t=%0.3f timer=%0.2f phase=%d wait=%0.2f "
                     "msg(active=%d len=%d timerQ=%d roll=%d fin=%d) ended=%d\n",
@@ -8236,6 +9082,11 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
             if (p->drvPhase == 0) {
                 p->drvPhase = 7;
                 sh1_mapmsg_start(&p->msg, dr->msgState7);
+                p->semMsgIdx = 15;   /* W183-F5: MAP0_S00 map_msgs.inc
+                                      * row 15 — the state's own
+                                      * DisplayMapMsg row (the trace
+                                      * surface's msgIdx, map0_s00_2.c:
+                                      * 163) */
                 /* A2-F5: the engine's Gfx_MapMsg_Draw init tick does not
                  * advance the display (map_msg.c:81-120) — the phases
                  * 8->9 / 11->12 entries only start, ticking from the
@@ -8248,6 +9099,9 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
             if (sh1_mapmsg_tick(&p->msg, dt)) {
                 p->drvPhase = 8;      /* state 8: WaitTimer(0.8) */
                 p->phaseWait = 0.0;
+                p->semMsgIdx = -1;  /* W183-F5: the finish cleared the
+                                    * display (map_msg.c:308's statics
+                                    * — the trace surface's -1) */
             }
             break;
         }
@@ -8258,6 +9112,14 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
             if (p->phaseWait > dr->waitState8) {
                 p->drvPhase = 9;      /* state 9: DisplayMapMsg(16) */
                 sh1_mapmsg_start(&p->msg, dr->msgState9);
+                p->semMsgIdx = 16;   /* W183-F5: msg 16 — the state's
+                                      * own row (map0_s00_2.c:173; the
+                                      * V54 chain to 17/18 stays the
+                                      * mapmsg module's own statics,
+                                      * map_msg.c:229-283 — the driver's
+                                      * state stays 9 until 18's ~E
+                                      * finishes; the trace names the
+                                      * driver's own DisplayMapMsg row) */
                 /* V54: msg 16's '\0'-chain — the engine's Gfx_MapMsg_Draw
                  * advances to msgs 17/18 itself (map_msg.c:229-283); the
                  * driver state stays in 9 until 18's ~E finishes */
@@ -8269,6 +9131,8 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
         case 9:
             if (sh1_mapmsg_tick(&p->msg, dt)) {
                 p->drvPhase = 10;     /* state 10: the timer runs to 72 */
+                p->semMsgIdx = -1;  /* W183-F5: 18's ~E finished — the
+                                    * display cleared (map_msg.c:308) */
             }
             break;
         case 10:
@@ -8285,12 +9149,16 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
             if (p->phaseWait > dr->waitState11) {
                 p->drvPhase = 12;     /* state 12: DisplayMapMsg(19) */
                 sh1_mapmsg_start(&p->msg, dr->msgState12);
+                p->semMsgIdx = 19;   /* W183-F5: msg 19 — the terminal
+                                      * message's row (map0_s00_2.c:189) */
             }
             break;
         case 12:
             if (sh1_mapmsg_tick(&p->msg, dt)) {
                 p->drvPhase = 13;     /* state 13: WaitTimer(1.0) */
                 p->phaseWait = 0.0;
+                p->semMsgIdx = -1;  /* W183-F5: msg 19 finished — the
+                                    * display cleared (map_msg.c:308) */
             }
             break;
         case 13:
@@ -8301,6 +9169,26 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
                                        * fade + the light restore (the
                                        * engine's default: — the PoC's
                                        * ended consumers) */
+                /* W183-F5: THE NATURAL END'S OWN MARKER — the release
+                 * used to latch silently (the skip variant above had
+                 * prints, the walk-over surface had nothing: the sweep
+                 * saw rows-less walks with no END either). The engine's
+                 * default clause (map0_s00_2.c:196-222): steps[0] walked
+                 * 13 -> 14 (Event_WaitTimer's expiry increment, the
+                 * first unlabeled step = the DEFAULT) ->
+                 *   g_Cutscene_Timer = NO_VALUE (:197); Player_Control
+                 *   Unfreeze(false) (:213); SysWork_StateSetNext(Game-
+                 *   play) (:214); Event_ScreenFadeCmd(Start, false, 2,
+                 *   Q12(0)) (:217); vcReturnPreAutoCamWork(true) (:218);
+                 *   Chara_ProcessLoads (:221) + Chara_Spawn(Chara_Cheryl,
+                 *   ...) (:222) — the port's
+                 * ended consumers carry the timer/border/light sides;
+                 * the print is the E2E's END evidence. */
+                LOG_INFO("[cutscene] the END: the OPEN sub-machine's default clause — Player_"
+                       "ControlUnfreeze(false) + SysWork_StateSetNext(SysState_Gameplay) + "
+                       "Event_ScreenFadeCmd(Start, false, 2, Q12(0)) + vcReturnPreAutoCamWork(true) "
+                       "(the natural branch, map0_s00_2.c:213-214 + the shared tail :217-222; steps[0] walked 13 -> 14 = the default; "
+                       "the ended consumers carry the timer/border/light sides)\n");
             }
             break;
         default: /* 99 — the released end: the latch holds */
@@ -8426,23 +9314,33 @@ double sh1_dms_player_wall_total(const Sh1DmsPlayer *p) {
  *  0 = neither (no latched camera, no feed tick — e.g. the off-window
  *      before any camSet row fired): the caller holds its last compose. */
 /* ==================================================================== */
-/* W155: THE CUTSCENE TICK LAW — the engine's OWN interval=1 domain.     */
-/* GameState_MapEvent_Update (game_sys_states.c:1029-1035, 0x8003AA4C   */
-/* step 0) sets g_IntervalVBlanks = 1 BEFORE the map event func runs —  */
-/* the cutscene state's present waits ONE vblank per MainLoop iteration */
-/* (game_main.c:274's `while (g_VBlanks < g_IntervalVBlanks)`), so */
-/* the cutscene domain's NOMINAL tick is 263 hblanks: vCount = 263 ->   */
-/* g_DeltaTime = Q12_MULT(263, 1063) >> 12 = 68 (TRUNCATED — the        */
-/* engine's own Q12 truncation, NOT the float 1/60; 60 nominal ticks/s   */
-/* of 68 Q12 = 0.99609 s per wall second, the engine's own under-run).  */
-/* Gameplay (SysState_Gameplay, game_sys_states.c:90) keeps interval=2  */
-/* -> 526 hblanks -> 136 Q12 @ 30 Hz — the PoC's map paths stay on the  */
-/* 136 grid untouched. The variable-timestep stall ladder (game_main.  */
-/* c:288 `g_VBlanks = MIN(..., V_BLANKS_MAX=4)` + vCount = MIN(GsGet-  */
-/* Vcount(), 1052), game_main.c:131-133/292): k elapsed vblanks -> ONE */
-/* update of Q12_MULT(MIN(k,4)*263, 1063) >> 12: k=1->68, 2->136,      */
-/* 3->204, >=4->273 (the V_BLANKS_MAX cap) — one MainLoop iteration    */
-/* per frame, the tick-count-keyed laws advancing ONCE per update.      */
+/* W155/W181: THE CUTSCENE TICK LAW — the engine's OWN per-frame dt      */
+/* ladder.                                                               */
+/*                                                                       */
+/* THE DEAD STATE (the W155 premise, retired): GameState_MapEvent is    */
+/* NEVER ENTERED on the retail disc — NO Game_StateSetNext(GameState_    */
+/* MapEvent) call site exists anywhere in the decomp src/ (only the     */
+/* state table game_main.c:56 and the demo classifier demo.c:238        */
+/* reference it); its Update's g_IntervalVBlanks = 1 write               */
+/* (game_sys_states.c:1028-1035) is therefore unreachable. The REAL    */
+/* cutscene path is InGame + SysState_EventCallback:                    */
+/* SysState_EventCallback_Update restores g_DeltaTime = g_DeltaTimeCpy */
+/* (the last Gameplay dt) and dispatches g_MapOverlayHdr.mapEventFuncs[] */
+/* (game_sys_states.c:805-813) — a NON-Gameplay sysState, so the       */
+/* MainLoop present waits ONE VSync per iteration (game_main.c:258-263: */
+/* the non-Gameplay branch's single VSync(SyncMode_Wait)) and           */
+/* g_IntervalVBlanks is NOT consulted there (the interval wait at       */
+/* :274-279 is the Gameplay branch's own; Gameplay keeps interval=2,    */
+/* game_sys_states.c:90). The cutscene tick's MINIMUM is therefore ONE  */
+/* vblank, and its ACTUAL value is the engine's load-following law:     */
+/* vCount = MIN(GsGetVcount(), H_BLANKS_PER_FRAME_MIN=1052) ->          */
+/* g_DeltaTime = Q12_MULT(vCount, H_BLANKS_Q12_TO_SEC_SCALE=1063) >> 12  */
+/* (game_main.c:127-136/:287-295) — the hblanks the frame ACTUALLY took */
+/* (263/vblank), capped at 4 vblanks: k=1->68, 2->136, 3->204, >=4->273 */
+/* Q12 (the V_BLANKS_MAX cap, game_main.c:136/:284) — one MainLoop      */
+/* iteration per presented frame, the tick-count-keyed laws advancing   */
+/* ONCE per update. Gameplay's interval=2 grid (136 Q12) owns the map   */
+/* paths untouched.                                                     */
 /* ==================================================================== */
 double sh1_dms_cutscene_tick_dt(int vblanks)
 {
@@ -8451,16 +9349,100 @@ double sh1_dms_cutscene_tick_dt(int vblanks)
     return (double)((vblanks * 263 * 1063) >> 12) / 4096.0;
 }
 
-/* the cutscene grid's NOMINAL tick (interval=1: 68 Q12) — the map     */
-/* sessions' 1/30 = 136 Q12 form stays the Gameplay domain's own.      */
+/* the cutscene grid's NOMINAL tick (the 1-vblank minimum frame — the
+ * LIVE-presentation window's own grid; the dump/shot walks ride the
+ * per-step cadence walk below instead). The map sessions' 1/30 = 136
+ * Q12 form stays the Gameplay domain's own.                          */
 double sh1_dms_cutscene_tick_nominal(void)
 {
     return (68.0 / 4096.0);
 }
 
-/* the cutscene-domain test: a session is the MapEvent domain when the */
-/* DMS player is attached (the --cutscene arm) — the same domain split */
-/* the engine itself makes (MapEvent vs Gameplay state).              */
+/* ==================================================================== */
+/* W181: THE PER-STEP CADENCE WALK — the measured per-driver grid as the */
+/* ladder's vcount source. The PS1's cutscene cadence is NOT a flat 30   */
+/* Hz: it is load-following (a frame whose CPU+GPU work exceeds the      */
+/* vblank period takes 2+ vblanks), and the W180 S1 census MEASURED it   */
+/* per driver and per step on the ORIGINAL code (the harness's E_VB=0   */
+/* mode; tools/driver_cadence.json via src/sh1_dms_cad_tab.h): 1.21 to  */
+/* 4.00 vblanks/tick across the 46-driver corpus. The #872 §4 mapping   */
+/* rule: per tick, dt = sh1_dms_cutscene_tick_dt(round(measured mean vb  */
+/* of the step the tick STARTS in)) — GsGetVcount is an integer hblank  */
+/* count, a frame takes whole vblanks, and the ladder IS the engine's   */
+/* own law (the V_BLANKS_MAX cap included — a 6-vblank frame is 273 Q12 */
+/* in the engine itself).                                               */
+/*                                                                       */
+/* The step axis: the profile's step = the trace T-line's "step before" */
+/* = the port's semStep at the walk-call TOP (the walk advances semStep */
+/* inside the tick, exactly like the engine's in-body                   */
+/* SysWork_StateStepIncrement). The fnGroup axis: semFnIdx (the same    */
+/* fnGroups the battery's all.py enumerates).                           */
+/*                                                                       */
+/* The fallback chain: (1) the (driver, fnGroup, step) measured mean;    */
+/* (2) the driver's pooled meanVB (steps the engine skipped / the boot  */
+/* step 0 the traces never ticked); (3) the MAP7_S03 finale class       */
+/* (LAST12/LAST3/LAST4/LAST5/ENDAA/ENDAB/ENDBA/ENDBB/ENDC — the 9        */
+/* sub-drivers the battery's all.py skips: no direct per-driver log,   */
+/* the 7 FIN_* runs trace the MASTER chain func_800E3390 on the master's */
+/* own step axis) walks the family's tick-weighted pooled figure        */
+/* (2014 mvb -> rung 2 -> 136 Q12); (4) vb=1 (the 68 Q12 rung) —         */
+/* unmeasured content: no measurement, no change (the pre-W181 law      */
+/* stands; zero blast radius outside the corpus).                       */
+/*                                                                       */
+/* The no-semantics walk (OPEN — the compiled W95 driver; any file the  */
+/* embed/compiled tables did not arm) has NO semStep axis: its lookup   */
+/* uses the driver-mean row directly (rule 2).                          */
+double sh1_dms_cutscene_step_dt(const Sh1DmsPlayer *p)
+{
+    if (!p || !p->dms.buf)
+        return sh1_dms_cutscene_tick_nominal();
+    /* the armed name: the ACTIVE segment's DMS base (the chain/swap
+     * hand-offs re-point it), the file's own base name for the
+     * no-semantics walks (the attach never arms semSegDms there) */
+    char base[64];
+    const char *name = p->semSegDms[0] ? p->semSegDms : base;
+    if (!p->semSegDms[0])
+        dms_base_name(p->dms.path, base, sizeof(base));
+    /* the semantics-walk test mirrors sh1_dms_player_step's own arm
+     * (the walk owns the step machine only when the rows loaded) */
+    const int semWalk = (p->semMsgsN > 0 || p->semTimersN > 0 ||
+                         p->semStatesN > 0);
+    const Sh1DmsCadDriver *e = NULL;
+    for (int i = 0; i < (int)(sizeof(k_dmsCadDrivers) /
+                              sizeof(k_dmsCadDrivers[0])); i++)
+        if (k_dmsCadDrivers[i].fnGroup == p->semFnIdx &&
+            !strcmp(k_dmsCadDrivers[i].name, name)) {
+            e = &k_dmsCadDrivers[i];
+            break;
+        }
+    int mvb;
+    if (e && semWalk) {
+        mvb = e->meanMvb;               /* rule 2 (a missing step) */
+        for (int i = 0; i < e->stepCount; i++) {
+            const Sh1DmsCadStep *s =
+                &k_dmsCadSteps[e->stepFirst + i];
+            if (s->step == p->semStep) { mvb = s->mvb; break; }  /* 1 */
+        }
+    } else if (e) {
+        mvb = e->meanMvb;               /* the no-semantics walk: no step axis */
+    } else {
+        mvb = -1;
+        for (int i = 0; k_dmsCadFinale[i]; i++)
+            if (!strcmp(k_dmsCadFinale[i], name)) {
+                mvb = SH1_DMS_CAD_FINALE_MVB;   /* rule 3 */
+                break;
+            }
+        if (mvb < 0) mvb = 1000;        /* rule 4: unmeasured = vb 1 */
+    }
+    const int vb = (mvb + 500) / 1000;  /* round to the nearest whole vblank */
+    return sh1_dms_cutscene_tick_dt(vb);
+}
+
+/* the cutscene-domain test: a session is the cutscene domain (the
+ * engine's own EventCallback class — the InGame + non-Gameplay
+ * sysState split, game_sys_states.c:111-119) when the DMS player is
+ * attached (the --cutscene arm); the map session keeps the Gameplay
+ * interval=2 grid (game_sys_states.c:90). */
 int sh1_dms_cutscene_domain(const void *cutPtr)
 {
     return cutPtr != NULL;
