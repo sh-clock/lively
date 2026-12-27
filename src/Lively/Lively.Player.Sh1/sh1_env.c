@@ -2,10 +2,10 @@
 /* SH1 ENV SYSTEM — NIGHT SEQUENCE + FLASHLIGHT (v4)                     */
 /*                                                                      */
 /* Verbatim from the decompilation (side-by-side references inline):    */
-/*   src/bodyprog/sys/map_info.c          MAP_EFFECTS_INFOS presets     */
-/*   src/bodyprog/world/world_effects.c   Gfx_MapEnvSet/StepUpdate,     */
-/*                                         Gfx_FogParametersSet,        */
-/*                                         Gfx_EffectsUpdate,           */
+/*   src/bodyprog/sys/map_info.c          WORLD_ENV_PRESETS presets     */
+/*   src/bodyprog/world/effects.c   WorldEnv_PresetsSet/TransitionStart/Update,     */
+/*                                         WorldEnvRender_FogParamsSet (the :913 apply),        */
+/*                                         WorldEnv_Update,           */
 /*                                         func_8003F838/F838 blends,   */
 /*                                         Game_TurnFlashlightOn/Off,   */
 /*                                         Game_FlashlightToggle,       */
@@ -18,7 +18,7 @@
 /*   src/bodyprog/gfx/bodyprog_80056D8C.c func_80057658 (per-vertex     */
 /*                                         MESH flashlight light),      */
 /*                                         Gfx_MeshDraw DPCL/DPCS paths */
-/*   src/maps/map0_s01/map0_s01_events.c:920  Gfx_MapEnvSet(6,3) — the  */
+/*   src/maps/map0_s01/map0_s01_events.c:979  WorldEnv_PresetsSet(6,3) — the  */
 /*                                         authentic NIGHT street pair  */
 /*   GTE opcode semantics: DPCS/DPCL/RTPS/UNRDivide verified against    */
 /*   DuckStation's cycle-accurate implementation (see AUDIT.md).        */
@@ -29,7 +29,7 @@
 /* offset mapped once from Harry's bone frame to the live camera frame: */
 /* per the task spec, HERO (Harry) corresponds to the virtual camera    */
 /* in this viewer, so the light rides the CAMERA like it rides Harry's  */
-/* torso in the engine (Game_FlashlightAttributesFix):                  */
+/* torso in the engine (Game_FlashlightAttribsSet):                  */
 /*   engine-local (x,y,z) -> camera-local (x,-y,-z)                     */
 /*     (+Z engine forward  -> -Z camera forward (three.js),             */
 /*      +Y engine down    -> -Y camera up)                             */
@@ -41,22 +41,22 @@
 /* at the boundary; quantized to s8 with 127 = 1.0, then <<5).          */
 /* ==================================================================== */
 
-/* e_SpecialEnvEventFlags — include/game.h */
+/* e_WorldEnvFlags — include/bodyprog/world/effects.h:16-24 */
 #define SHENV_FLAG_DARKENV       (1 << 0)
 #define SHENV_FLAG_FLASHLIGHT    (1 << 1)
 #define SHENV_FLAG_BRIGHTNESS    (1 << 2)
 #define SHENV_FLAG_USELIGHTER    (1 << 3)
 #define SHENV_FLAG_LENSFLARE     (1 << 4)
-/* e_UnkGfxEnum — include/game.h */
+/* e_WorldEnvLightMode — include/bodyprog/world/effects.h:26-34 */
 #define SHENUM_0 0   /* no per-vertex light                      */
 #define SHENUM_1 1   /* per-vertex flashlight (func_80057658)    */
 #define SHENUM_2 2   /* directional N.L    (func_80057A3C)       */
 
-#define CHUNK_SIZE_Q12 163840  /* Q12(40.0f) — terrain.h:7 CHUNK_SIZE = 40.0f
+#define CHUNK_SIZE_Q12 163840  /* Q12(40.0f) — include/bodyprog/formats/ipd.h:19 CHUNK_SIZE = 40.0f
                                * (v9 correction: v8 had 32768 = Q12(8.0), a
                                * mis-reading of the decomp CHUNK_SIZE macro) */
 
-/* s_MapEffectsInfo — include/game.h + map_info.c (verbatim fields) */
+/* s_WorldEnvPreset — include/game.h + map_info.c (verbatim fields) */
 typedef struct {
     uint8_t  flags[4];        /* [0]=SpecialEnvEventFlags [1]=maxBrightness
                                * [2]=UnkGfxEnum [3]=0                     */
@@ -73,11 +73,11 @@ typedef struct {
     uint8_t  field_25[3];     /* particle secondary color                */
 } ShEffectsInfo;
 
-/* MAP_EFFECTS_INFOS — map_info.c: the COMPLETE 21-preset table, VERBATIM
+/* WORLD_ENV_PRESETS — map_info.c: the COMPLETE 21-preset table, VERBATIM
  * (v8: ALL presets embedded; values 1:1 incl. the Q12 truncation semantics
  * Q12(x) = (s32)(x*4096) — TO_FIXED truncates toward zero, so e.g. Q12(1.1f)
  * = 4505, Q12(9.29987f) = 38092). The array index IS the decomp
- * MAP_EFFECTS_INFOS index (0..20) everywhere in this PoC (v8: the former
+ * WORLD_ENV_PRESETS index (0..20) everywhere in this PoC (v8: the former
  * local-index indirection was removed — the five v7 presets keep their exact
  * values and indices 1/6/3/7/4, so all existing pair behavior is unchanged).
  *
@@ -95,6 +95,9 @@ typedef struct {
  *   [20] map4_s03 flashlight (0.8)
  *   (v9 correction: [16..20] re-ordered to the decomp source order — see
  *   the LOUD comment at the table tail + MODES_GUIDE.md)                 */
+/* the engine table: WORLD_ENV_PRESETS (map_info.c:8, s_WorldEnvPreset game.h:292);
+ * this port symbol predates the rename audit — kept (consumers in
+ * sh1_billboard.c/sh1_hud.c/sh1_main.c) */
 static const ShEffectsInfo SH_MAP_EFFECTS_INFOS[21] = {
     { { 0,                                            0xFF, SHENUM_0, 0 },
           0,  4710, {  4096,  4096,  4096 }, 0, 409600,
@@ -166,11 +169,11 @@ static const ShEffectsInfo SH_MAP_EFFECTS_INFOS[21] = {
      * (map_info.c raw lines 262..341) is [16]=dim(1.4) [17]=THICK(6.5m)
      * [18]=spotlight(2.5) [19]=blue-night(15m) [20]=map4_s03(0.8) — proven by
      * the entry order AND the call-site literals: {16,16} at
-     * map3_s02_2.c:267 / map6_s01_2.c:190, {18,18} at map7_s03_3.c:953,
-     * {17,17} blends at map7_s03_3.c:3083/3185/3395, {19,4} at
+     * map3_s02_2.c:330 / map6_s01_2.c:268, {18,18} at map7_s03_3.c:5274,
+     * {17,17} blends at map7_s03_3.c:7452/7557/7788 (+:7779), {19,4} at
      * map1_s06.c:68, {6,20} at map4_s03.c:1830. Additionally every
      * flashlight preset with fogDistance = Q12(CHUNK_SIZE) is 40 m
-     * (terrain.h:7 CHUNK_SIZE = 40.0f -> 163840), NOT 8 m/32768. All
+     * (include/bodyprog/formats/ipd.h:19 CHUNK_SIZE = 40.0f -> 163840), NOT 8 m/32768. All
      * other fields byte-identical; engine math/state machines untouched. */
     { { SHENV_FLAG_FLASHLIGHT | SHENV_FLAG_BRIGHTNESS, 0xFF, SHENUM_1, 0 },
        5734,   204, {  3481,  2457,  2457 }, 0, 163840,
@@ -196,25 +199,25 @@ static const ShEffectsInfo SH_MAP_EFFECTS_INFOS[21] = {
 
 /* preset indices are now the DECOMP indices directly (v8) */
 #define SH_PRESET_COUNT  21
-#define SH_PRESET_DAY_IDX 1    /* decomp MAP_EFFECTS_INFOS[1] */
+#define SH_PRESET_DAY_IDX 1    /* decomp WORLD_ENV_PRESETS[1] */
 #define SH_PRESET_6_IDX   6
 #define SH_PRESET_3_IDX   3
 #define SH_PRESET_7_IDX   7
 #define SH_PRESET_4_IDX   4
 
-/* decomp MAP_EFFECTS_INFOS index -> table index (identity; bounds-checked) */
+/* decomp WORLD_ENV_PRESETS index -> table index (identity; bounds-checked) */
 static int sh_preset_local_from_decomp(int decompIdx) {
     return (decompIdx >= 0 && decompIdx < SH_PRESET_COUNT) ? decompIdx : -1;
 }
 /* table index -> decomp index (identity since v8) */
 #define SH_PRESET_DECOMP_IDX(localIdx) (localIdx)
 
-/* The engine's authentic env-pair modes (world_effects.c):
+/* The engine's authentic env-pair modes (world/effects.c):
  *   - WorldEnv_MapPresetSet map-default table D_800A9F80..A4:
  *       {1,1} default exterior day      {2,2} interior w/ active chunk (enum-2)
  *       {6,3} night street              {7,4} nightmare street
  *       {6,10} {6,5} {9,9} {6,6} {3,3} {5,5}
- *   - plus every Gfx_MapEnvSet call across the maps:
+ *   - plus every WorldEnv_PresetsSet call across the maps:
  *       {18,18} {9,9} {4,4} {16,16} {7,4} {2,2} {13,13} {1,1} {6,3}
  *       {6,12} {15,15} {19,4} {6,20} {14,14}
  * --envpair A,B accepts any pair of the 21; --worldstage N applies the
@@ -222,7 +225,7 @@ static int sh_preset_local_from_decomp(int decompIdx) {
  * exterior so hasActiveChunk=false: {1,1} / {6,3} / {9,9}).                     */
 
 
-/* s_StructUnk3 — world_effects.c (the env slot state) */
+/* s_StructUnk3 — world/effects.c (the env slot state) */
 typedef struct {
     ShEffectsInfo effectsInfo;
     int32_t brightnessIntensity;          /* Q12 0/1  */
@@ -247,7 +250,7 @@ typedef struct {
 /* sh_light_build_table fwd (used by sh_env_update_pose below) */
 static void sh_light_build_table(ShLight *L, int intensity);
 
-/* s_SysWork_2388 rendering subset — world_effects.c */
+/* s_SysWork_2388 rendering subset — world/effects.c */
 typedef struct {
     ShEnvEntry env84[2];     /* field_84: preset pair targets      */
     ShEnvEntry env1C[2];     /* field_1C: current slot states      */
@@ -279,7 +282,7 @@ typedef struct {
     int        ticksDone;
     double     lastTickT;
     /* v8: func_8003EDA8 one-shot lightning trigger (flashEffect) — the env
-     * side of the lightning strike (Gfx_EffectsUpdate lines 434-447)      */
+     * side of the lightning strike (WorldEnv_Update lines 459-472)      */
     int        flashEffect;
     /* v8: Vc_LensFlareTypeGet() equivalent for the enum-2 directional light
      * (func_8003F4DC's lensFlare argument when flags[2] == UnkGfxEnum_2).
@@ -361,7 +364,7 @@ static int gte_dpcs_fc0(int c, int k) {
     int IR = clamp16((int)(((int64_t)0 - inMac) >> 12));   /* FC = 0 */
     int64_t mac = ((int64_t)IR * k + inMac) >> 12;
     /* V42 C-1 (the v12 D8 comment misquoted DuckStation): swanstation
-     * gte.cpp:145-160 TruncateRGB takes the value SIGNED —
+     * saturate_color (swanstation src/core/gte.c:302-310 — the C port the tree ships; the old cite was upstream gte.cpp:145-160) takes the value SIGNED —
      *   if (value < 0 || value > 0xFF) return (value < 0) ? 0 : 0xFF;
      * (the uint32_t cast at the call site :404 is reinterpreted by the
      * int32_t parameter — two's complement, negative stays negative).
@@ -383,7 +386,7 @@ static int gte_dpcl_fc0(int tint, int lightIR, int fogIR0) {
     int IR = clamp16((int)(((int64_t)0 - inMac) >> 12));   /* FC = 0 */
     int64_t mac = ((int64_t)IR * fogIR0 + inMac) >> 12;
     /* V42 C-1: the SIGNED saturation (negative -> 0) — swanstation
-     * gte.cpp:145-160 TruncateRGB(int32_t) / psx-spx +00h..+FFh; the
+     * saturate_color (swanstation src/core/gte.c:302-310, the C port) / psx-spx +00h..+FFh; the
      * old unsigned form returned 255 on the negative-MAC path.
      * REACHABLE (finder C): during the authentic night fade wLI
      * sweeps low while fog is still ON (flips off only at w=4096)
@@ -404,7 +407,7 @@ static int load_average_col(int c0, int c1, int aFrom, int aTo) {
     return (int)(mac2 & 0xFF);
 }
 
-/* Math_WeightedAverageGet(a, b, w) — world_effects.c 0x8003F7E4:
+/* Math_WeightedAverageGet(a, b, w) — world/effects.c 0x8003F7E4:
  * Math_MulFixed(a, Q12(1.0f) - w, 12) + Math_MulFixed(b, w, 12) —
  * EACH product is shifted to Q12 on its own (the full-precision 64-bit
  * mult/mfhi/mflo reassembly of player_control.c:9378 = (a*b)>>12), then
@@ -449,7 +452,7 @@ static int sh_vw_oresen_hokan(const int32_t *yAry, int ySuu, int inX, int minX, 
 
 /* ---- env slot setup ------------------------------------------------- */
 
-/* Gfx_FogParametersSet — world_effects.c 0x8003F08C (verbatim) */
+/* WorldEnv_StateFromPreset — world/effects.c:364 0x8003F08C (verbatim) */
 static void sh_env_entry_from_preset(ShEnvEntry *e, const ShEffectsInfo *p) {
     e->effectsInfo = *p;
     e->brightnessIntensity = (p->flags[0] & SHENV_FLAG_BRIGHTNESS) ? 4096 : 0;
@@ -464,16 +467,125 @@ static void sh_env_entry_from_preset(ShEnvEntry *e, const ShEffectsInfo *p) {
     }
 }
 
-/* Gfx_MapEnvSet / Gfx_MapEnvStepUpdate — world_effects.c (verbatim;
+/* WorldEnv_PresetsSet / Gfx_MapEnvStepUpdate — world/effects.c (verbatim;
  * the smooth-transition driver (primitiveType S32 + func_8003F6F0
  * progress blend) is the LOAD-SCREEN path — the night transition is
- * the INSTANT map-init Gfx_MapEnvSet, so slots swap directly).       */
+ * the INSTANT map-init WorldEnv_PresetsSet, so slots swap directly).       */
 static void sh_env_set_pair(ShEnv *env, int presetIdx0, int presetIdx1) {
     env->isFlashlightUnavailable = (presetIdx0 == presetIdx1);
     sh_env_entry_from_preset(&env->env84[0], &SH_MAP_EFFECTS_INFOS[presetIdx0]);
     sh_env_entry_from_preset(&env->env84[1], &SH_MAP_EFFECTS_INFOS[presetIdx1]);
     env->env1C[0] = env->env84[0];     /* field_1C = field_84 (PrimitiveType_None) */
     env->env1C[1] = env->env84[1];
+}
+
+/* W172 (world-env audit): THE CUTSCENE INSTANT-PRESET REQUEST.
+ *
+ * world/effects.c:301-305 —
+ *     void WorldEnv_PresetsSet(s32 idx0, s32 idx1) {
+ *         WorldEnv_TransitionStart(idx0, idx1, PrimitiveType_None, NULL, 0, 0);
+ *         WorldEnv_Update();
+ *     }
+ * i.e. an IMMEDIATE swap of the whole world-env state to WORLD_ENV_PRESETS
+ * [idx0]/[idx1] (WorldEnv_StateFromPreset, effects.c:364-401: the fog
+ * mode/distance/colour, world light intensity, tints, brightness and the
+ * lens-flare/brightness enables all come from the preset).
+ *
+ * The engine's callers are the cutscene case bodies (9 sites over 7 corpus
+ * drivers, 0 guarded) and the map-default table; the port's UI/browser
+ * already routes through sh_env_set_pair() above (the verbatim port), but
+ * the DRIVER rows had no carrier at all, so a cutscene that switches the
+ * env mid-scene kept the room's boot pair for its whole length.
+ *
+ * Carrier: the walk (src/sh1_dms.c) queues the request; the per-frame env
+ * sync (sh_env_sync_live, src/sh1_billboard.c) drains it into the ShEnv it
+ * is about to simulate — the same one-frame ordering the engine has (the
+ * driver's case body runs, WorldEnv_Update then reads the new state in the
+ * same tick). One pending request: the engine's write is a state change,
+ * not a queue. */
+static int s_cutEnvPair[2];
+static int s_cutEnvPairArmed;
+
+void sh1_env_cutscene_pair_request(int idx0, int idx1) {
+    if (idx0 < 0 || idx0 >= SH_PRESET_COUNT ||
+        idx1 < 0 || idx1 >= SH_PRESET_COUNT) {
+        /* the engine indexes WORLD_ENV_PRESETS unchecked; a corpus row is
+         * always in range (the max is 20 = the table's last index), so an
+         * out-of-range row is a malformed embed — refuse it loudly. */
+        LOG_WARN("[env] WorldEnv_PresetsSet(%d,%d): index outside the "
+                 "%d-entry WORLD_ENV_PRESETS — REFUSED\n",
+                 idx0, idx1, SH_PRESET_COUNT);
+        return;
+    }
+    s_cutEnvPair[0] = idx0;
+    s_cutEnvPair[1] = idx1;
+    s_cutEnvPairArmed = 1;
+}
+
+/* drain (returns 1 and reports the pair when a request is pending) */
+int sh1_env_cutscene_pair_take(int *idx0, int *idx1) {
+    if (!s_cutEnvPairArmed) return 0;
+    s_cutEnvPairArmed = 0;
+    *idx0 = s_cutEnvPair[0];
+    *idx1 = s_cutEnvPair[1];
+    return 1;
+}
+
+/* apply the pair to a live env — the verbatim WorldEnv_PresetsSet body */
+void sh1_env_cutscene_pair_apply(ShEnv *env, int idx0, int idx1) {
+    sh_env_set_pair(env, idx0, idx1);
+    LOG_INFO("[env] WorldEnv_PresetsSet(%d, %d) — the instant preset swap "
+             "(world/effects.c:301-305: TransitionStart(PrimitiveType_None) "
+             "+ Update); spot %d wLI %d fog %s %d (%d,%d,%d)\n",
+             idx0, idx1,
+             SH_MAP_EFFECTS_INFOS[idx0].spotLightIntensity,
+             SH_MAP_EFFECTS_INFOS[idx0].worldLightIntensity,
+             SH_MAP_EFFECTS_INFOS[idx0].field_E
+                 ? (SH_MAP_EFFECTS_INFOS[idx0].field_E == 3 ? "DYN" : "ON ")
+                 : "OFF",
+             SH_MAP_EFFECTS_INFOS[idx0].fogDistance,
+             SH_MAP_EFFECTS_INFOS[idx0].fogColor[0],
+             SH_MAP_EFFECTS_INFOS[idx0].fogColor[1],
+             SH_MAP_EFFECTS_INFOS[idx0].fogColor[2]);
+}
+
+/* ---- W187-CULL2: the LIVE-env flashlight-allowed query -------------------
+ * The engine's own gate the enemy-NPC distance culls branch on
+ * (npc_main.c:335-336):
+ *     WorldEnv_IsFlashlightAllowed()
+ *         == (g_SysWork.worldEnv.current.params.flags &
+ *             WorldEnvFlag_FlashlightAllowed)      (world/effects.h:65-66)
+ * — a bit of the CURRENT (live, blended) preset state, i.e. this port's
+ * ShEnv.cur.effectsInfo.flags[0] & SHENV_FLAG_FLASHLIGHT (SpecialEnvEvent
+ * Flags bit 1, the verbatim preset-table column MAP_EFFECTS_INFOS[].flags[0]
+ * carries above — e.g. the endings room ER03FD's boot pair {9,9} (room_env_
+ * table.json; WorldEnv_MapPresetSet, effects.c:220-267) has the bit SET in
+ * both presets). NOTE this is NOT sh1_billboard.c's sh_env_flashlight_allowed
+ * (that one is the INVENTORY toggle rule !isFlashlightUnavailable,
+ * item_screens_2.c:1270 — a different law that never gates the cull).
+ * The live instance is bound by sh_env_sync_live (the per-frame WorldEnv_
+ * Update port) — every surface that simulates an env re-binds it, so the
+ * last-synced env is the live one. -1 = never synced (the caller falls back
+ * to the room GLB's boot pair below). */
+static ShEnv *s_envLive = NULL;
+
+void sh1_env_live_bind(ShEnv *env) {
+    s_envLive = env;
+}
+
+/* the preset column read — a DECOMP MAP_EFFECTS_INFOS index (0..20);
+ * -1 = out of range */
+int sh1_env_preset_flashlight_allowed(int decompIdx) {
+    if (decompIdx < 0 || decompIdx >= SH_PRESET_COUNT) return -1;
+    return (SH_MAP_EFFECTS_INFOS[decompIdx].flags[0] &
+            SHENV_FLAG_FLASHLIGHT) ? 1 : 0;
+}
+
+/* the live WorldEnv_IsFlashlightAllowed read; -1 = no env ever synced */
+int sh1_env_live_flashlight_allowed(void) {
+    if (!s_envLive) return -1;
+    return (s_envLive->cur.effectsInfo.flags[0] &
+            SHENV_FLAG_FLASHLIGHT) ? 1 : 0;
 }
 
 /* func_8003FD38 — fog-value adjustment inside the blend (verbatim) */
@@ -635,7 +747,7 @@ static void sh_env_blend(ShEnvEntry *target, const ShEnvEntry *es0,
         sh_blend_overlap(&target->effectsInfo, &es0->effectsInfo, &es1->effectsInfo, weight);
 }
 
-/* Game_TurnFlashlightOn/Off/Toggle — world_effects.c (state only;
+/* Game_TurnFlashlightOn/Off/Toggle — world/effects.c (state only;
  * the savegame flag is out of scope)                                    */
 static void sh_flashlight_set(ShEnv *env, int on) { env->isFlashlightOn = on; }
 static void sh_flashlight_toggle(ShEnv *env) { env->isFlashlightOn ^= 1; }
@@ -655,16 +767,16 @@ static void sh_flashlight_toggle(ShEnv *env) { env->isFlashlightOn ^= 1; }
 #define SH_SIN_M15 (-1056)
 #define SH_COS_M15   3958
 
-/* Game_FlashlightAttributesFix light offset (engine local, y-down, Q12):
+/* Game_FlashlightAttribsSet light offset (engine local, y-down, Q12):
  * (-0.08, -0.28, 0.12) -> camera-local glTF (x, -y, -z) = (-0.08, +0.28, -0.12)
  *
  * ENGINE ANCHOR REFERENCE (superseded by user directive in v6 — see
- * sh_env_update_pose): Game_FlashlightAttributesFix (world_effects.c:187)
+ * sh_env_update_pose): Game_FlashlightAttribsSet (world/effects.c:211)
  * binds the light to Harry's TORSO bone with this offset; Gfx_Flashlight-
- * PositionUpdate (bodyprog_80055028.c:217) computes light.pos = torsoBone-
- * WorldMatrix * offset; player_control.c:6938 roots the skeleton at
- * player->position which is CLAMPED TO THE GROUND (surface.groundHeight,
- * line 6900) — i.e. the engine light hangs ~1.2-1.5m above the street the
+ * PositionUpdate (bodyprog_80055028.c:231) computes light.pos = torsoBone-
+ * WorldMatrix * offset; player_control.c:6832 roots the skeleton at
+ * player->position which is CLAMPED TO THE GROUND (g_Player_CollisionResult.
+ * surface.floorHeight, :6832) — i.e. the engine light hangs ~1.2-1.5m above the street the
  * actor walks on, NOT on the (typically higher) cinematic camera.
  *
  * v6 USER DIRECTIVE (controlled non-verbatim exception): the flashlight
@@ -707,7 +819,7 @@ static float g_userLightWorld[3];    /* mode 1: free world pos (glTF m) */
  *     per-vertex MESH light dispatches on lightMode != None (the day
  *     presets are None), the FX pass gates on lightMode == Spot + flare
  *     intensity, and the env blend does nothing for identical pairs
- *     (isFlashlightUnavailable, effects.c:346-352). A user light in a day
+ *     (isFlashlightUnavailable, effects.c:343-350). A user light in a day
  *     scene stays INERT exactly like Harry's flashlight in daylight.
  * Precedence: --userlight/--userlightrot CLI > camdat light > Sh1x
  * userLight EXTRAs (the unbiased verbatim attribs) > the constants.     */
@@ -829,7 +941,7 @@ static double g_userLightLineT = 0.0;   /* travel clock (30Hz tick dt) */
 static float g_poseLookAt[3] = { 0, 0, 0 };
 static int   g_poseLookAtValid = 0;
 /* V53 companion: the scene's water plane height (the first ENABLED
- * water zone's illumination height, Q4->Q12->m — lens_flare.c:88
+ * water zone's illumination height, Q4->Q12->m — lens_flare.c:93
  * posY = Q4_TO_Q12(zone->illumination)); -1e9 = no water zone. Set at
  * scene load + per fx anchor (the static per-scene constant). The
  * mode-0 fixed-cam fallback parks the light where the view ray meets
@@ -1055,7 +1167,7 @@ static void sh_light_build_table(ShLight *L, int intensity) {
     static const int tmpl[3] = { 0, 204, -311 };
     for (int i = 0; i < 3; i++) {
         int dir = L->dir[i];
-        int t1 = (int)(((int64_t)(dir + 5324) << 12) / 9420);  /* Q12((dir+Q12(1.3))/Q12(2.3)) */
+        int t1 = (int)(((int64_t)(dir + 5324) << 12) / 9420);  /* Q12(dir + Q12(1.3)) / Q12(2.3) — the int64 forms of 5324/9420 */
         int v1 = (int)(((int64_t)(5324 - dir) << 12) / 9420);
         int t0 = (int)(4194304 / (uint32_t)t1);
         int lo = (int)(4194304 / (uint32_t)v1);
@@ -1137,7 +1249,7 @@ typedef struct {
 /* v8 VERBATIM — the engine's gte_ll (func_80057A3C's N.L), which the SH1
  * code encodes as 0x4A4A6412 = MVMVA{sf=1, m=LLM(1), v=V0, tx=NONE(3),
  * lm=1} (gte_macros.inc "ll": mvmva 1,1,0,3,1). cv=3 is NOT FC — swanstation
- * gte.cpp:571-585 routes translation selector 3 to the default plain
+ * swanstation src/core/gte.c:471-500 command_mvmva (the C port; old cite gte.cpp:571-585) routes translation selector 3 to the default plain
  * MulMatVec with a ZERO translation (only cv=2 takes MulMatVecBuggy), so
  * the row-0 result is the FULL 3-term dot with no translation:
  *   IR1 = clamp((l0*vx + l1*vy + l2*vz) >> 12, 0, 0x7FFF)
@@ -1179,7 +1291,7 @@ static int sh_mesh_light_vertex(const ShMeshLight *ml,
     syC = (int16_t)(syC + 1024);
 
     int dp = (int)(((int64_t)(int32_t)unr * ml->dqa) >> 12);
-    /* v8 CORRECTION (DuckStation gte.cpp:41-42 + TruncateAndSetIR<0>(...,lm=true)):
+    /* v8 CORRECTION (DuckStation + swanstation src/core/gte.c:250-260 set_ir (the C port; old cite gte.cpp:41-42) — lm=true floors at 0):
      * IR0 — the depth-cue interpolator (stdp) — saturates to [0, 0x1000],
      * NOT [0, 0x7FFF] as v4-v7 had. No visible change for any real preset
      * (max dp = 0x1FFFF * DQA(40) >> 12 = 1280 < 4096), but byte-exact. */
