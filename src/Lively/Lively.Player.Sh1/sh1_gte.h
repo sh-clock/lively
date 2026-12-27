@@ -3,7 +3,9 @@
 /*                                                                            */
 /* One function: sh1_gte_rtps() — the console's own per-vertex perspective   */
 /* transform (the RTPS instruction), verbatim from swanstation's GTE core     */
-/* (src/core/gte.cpp, GPL-3, same port source as the sh1_env.c color opcodes) */
+/* (GPL-3; W185: the current tree's file is src/core/gte.c — the C port of    */
+/* the upstream gte.cpp; the gte.cpp:NNN cites below carry the UPSTREAM      */
+/* line numbers, re-verified against gte.c by the W185 differential).        */
 /* driven on the register values the SHIPPED GAME feeds it.                    */
 /*                                                                            */
 /* The body lives in src/sh1_gte.c (the unity-build component fog_poc.c        */
@@ -27,7 +29,7 @@
 /*   H         the projection-plane distance — u16, GTE pixels (the           */
 /*             SetGeomScreen value; 224 on the NTSC world path)                */
 /*   ofx,ofy   OFX/OFY — s32 Q16.16 screen offsets (0 on the world path)     */
-/*   lm,sf     the instruction bits (gte_types.h:126-133): lm gates the IR    */
+/*   lm,sf     the instruction bits (gte_types.h:171/:176): lm gates the IR    */
 /*             saturation floor (0 => signed window [-0x8000,0x7FFF], 1 =>     */
 /*             unsigned [0,0x7FFF]); sf picks the MAC shift (12 or 0).        */
 /*             The shipped game encodes gte_rtps=0x4A180001 /                 */
@@ -55,7 +57,7 @@ void sh1_gte_rtps(int16_t vx, int16_t vy, int16_t vz,
 /* ========================================================================== */
 /*                                                                            */
 /* RT — s16 Q12 (1.3.12), saturated at every compose step.                    */
-/*   The GTE register itself is int16_t[3][3] (swanstation gte_types.h:96) and */
+/*   The GTE register itself is int16_t[3][3] (swanstation gte_types.h:121) and */
 /*   the Psy-Q MATRIX is { short m[3][3]; long t[3]; } (include/psyq/          */
 /*   libgte.h:138-141). The world path's matrix is the VIEW matrix built by   */
 /*   Vw_CoordToWorldAndViewMatrices (vw_calc.c:412-423) via                    */
@@ -71,7 +73,7 @@ void sh1_gte_rtps(int16_t vx, int16_t vy, int16_t vz,
 /*   SetRotMatrix(mat)/SetTransMatrix(mat) — the RT the GTE runs RTPT with.   */
 /*                                                                            */
 /* TR — s32 Q8 world units (256 = 1 m).                                       */
-/*   GTE register int32_t[3] (gte_types.h:98). The camera translation is      */
+/*   GTE register int32_t[3] (gte_types.h:123). The camera translation is      */
 /*   stored Q12_TO_Q8 (= >>4, fixed_point.h:399-400) in Vw_SetLookAtMatrix      */
 /*   (vw_main.c:59-61); the object translation sits on the same Q8 world grid */
 /*   (s_WorldObject position bitfields, world_object.h:27-38; the grid cell   */
@@ -100,14 +102,14 @@ void sh1_gte_rtps(int16_t vx, int16_t vy, int16_t vz,
 /*   wiring-side concern, not a format one).                                  */
 /*                                                                            */
 /* H — u16 GTE pixels, 224 on the NTSC world path.                            */
-/*   GTE register uint16_t (gte_types.h:107). The world path feeds it         */
+/*   GTE register uint16_t (gte_types.h:132). The world path feeds it         */
 /*   SetGeomScreen(SCREEN_GEOM_DIST) (vcInitCamera vc_util.c:22; per frame    */
 /*   vcExecCamera vc_main.c:314) where SCREEN_GEOM_DIST = g_GameWork.         */
 /*   gsScreenHeight (screen/data.h:43-50) = FRAMEBUFFER_HEIGHT_PROGRESSIVE    */
 /*   = 224 (data.h:14-18, set at draw.c:35) on the 320x224 progressive grid.  */
 /*                                                                            */
 /* OFX/OFY — s32 Q16.16, ZERO on the world path.                              */
-/*   GTE registers int32_t (gte_types.h:105-106); the hardware folds them in  */
+/*   GTE registers int32_t (gte_types.h:130-131); the hardware folds them in  */
 /*   before the >>16 (Sx = UNR*IR1 + OFX, swanstation gte.cpp:691/:695). The   */
 /*   world path NEVER calls SetGeomOffset — the only decomp callers are the   */
 /*   item-inspection screen (camera.c:210) and the light/fog overlay passes   */
@@ -139,8 +141,9 @@ void sh1_gte_rtps(int16_t vx, int16_t vy, int16_t vz,
 /*   fogRamp[(neg<<7)>>shift] read (deterministic garbage off the adjacent     */
 /*   struct — NOT this engine's 255), and the OTZ MAX IGNORES the wrapped      */
 /*   far vertex (a >=128 m mixed quad is DRAWN on console, culled here).       */
-/*   The PoC consumers take the u16 view (sh1_render.c:1161-1163,              */
-/*   sh1_fog.c:93-96, sh1_water.c:4247-4268) — a documented >=128 m            */
+/*   The PoC consumers take the u16 view (sh1_render.c:338 + the MAX-vertex    */
+/*   slab :2190-2193, sh1_fog.c:109-113 engine_fog_vertex, sh1_water.c:       */
+/*   :693-695/:1421-1427/:1736-1750 gte_rtps_world) — a documented >=128 m     */
 /*   boundary divergence; the shipped chunks are 40 m-local so the class       */
 /*   is unreachable on the corpus (the W126-B hostile audit's verdict:         */
 /*   law-level divergence REAL, shipped-data exposure ~nil).                   */
@@ -154,7 +157,7 @@ void sh1_gte_rtps(int16_t vx, int16_t vy, int16_t vz,
 /*   (2) the s16 matrix-element law — the IR123 window [-0x8000,0x7FFF]     */
 /*       (gte.cpp:23-24) through TruncateAndSetIR (:93-126) at every        */
 /*       MVMVA/rtir compose store (:462-511); the RT register itself is      */
-/*       int16_t[3][3] (gte_types.h:96) and register writes store the        */
+/*       int16_t[3][3] (gte_types.h:121) and register writes store the        */
 /*       16-bit halves as-is (WriteRegister :328-333) — the saturation is     */
 /*       the compose's IR window, which is what the PoC's compose runs       */
 /*       (clamp16)                                                            */

@@ -7,7 +7,7 @@ static v3 v3_add(v3 a, v3 b) { v3 r = {a.x + b.x, a.y + b.y, a.z + b.z}; return 
 static v3 v3_scale(v3 a, float s) { v3 r = {a.x * s, a.y * s, a.z * s}; return r; }
 static float v3_dot(v3 a, v3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 /* W139: cam_normal_from_tangent now runs its cross chain in double (the
- * JS's cross3, camtrack.html:7457), so this float32 twin has no caller
+ * JS's cross3, camtrack.html:7467), so this float32 twin has no caller
  * in the unity build — kept for the v3 API's completeness (the same
  * __attribute__((unused)) pattern as sh1_drool.c:664-665). */
 __attribute__((unused))
@@ -22,6 +22,12 @@ static v3 v3_norm(v3 a) {
     v3 d = {0.0f, 0.0f, -1.0f}; /* normSafe default (camtrack convention) */
     return d;
 }
+/* W184: the TurnFilter jump test now runs its distance in double (the
+ * JS's dist3, camtrack.html:7463, Math.hypot — sh1_camera.c's W139 law),
+ * so this float32 twin has no caller in the unity build — kept for the
+ * v3 API's completeness (the same __attribute__((unused)) pattern as
+ * v3_cross above). */
+__attribute__((unused))
 static float v3_dist(v3 a, v3 b) { return v3_len(v3_sub(a, b)); }
 
 /* column-major 4x4 like glTF/three.js: m[c*4+r] */
@@ -47,14 +53,20 @@ static mat4 mat4_mul(const mat4 *a, const mat4 *b) { /* a*b, column-major */
 typedef struct { float x, y, z, w; } Quat;
 static Quat quat_id(void) { Quat q = {0, 0, 0, 1}; return q; }
 /* W142: the dot in double — the JS law computes it in float64 on both
- * sides: three.js r170 Quaternion.js (the port target, camtrack.html:8997)
+ * sides: three.js r170 Quaternion.js (the port target — the r170 blob
+ * is embedded as the base64 `three` data:-URL importmap entry,
+ * camtrack.html:15; not line-addressable inside the encoded blob)
  *   dot():    return this._x * v._x + this._y * v._y + this._z * v._z
  *             + this._w * v._w;                 (float64 numbers)
  *   slerp:    let cosHalfTheta = w * qb._w + x * qb._x + y * qb._y
- *             + z * qb._z;                      (float64)
- * and camtrack.html's quatNorm (:9310) Math.sqrt's the float64
- * accumulate. The float32 accumulate rounds to exactly 1.0f for pairs
- * closer than ~6.9e-4 rad (2*acos(1 - 2^-24) — nextDown(1.0f)), zeroing
+ *             + z * qb._z;                      (float64 — W191: this
+ *             W-FIRST accumulate is inlined at quat_slerp's own call
+ *             site below; quat_dot64 models dot()/the norm laws only)
+ * and camtrack.html's quat-norm law (:9328-9329, inlined in the
+ * basis->quat tail of engineLookAtQuat — the file has no quatNorm
+ * function) Math.sqrt's the float64 accumulate. The float32 accumulate
+ * rounds to exactly 1.0f for pairs closer than ~6.9e-4 rad
+ * (2*acos(1 - 2^-24) — nextDown(1.0f)), zeroing
  * quat_angle_to and early-returning quat_slerp where the JS interpolates
  * (the W139 float32-vs-float64 class, in the quaternion helpers). */
 static double quat_dot64(Quat a, Quat b) {
@@ -65,12 +77,14 @@ static Quat quat_neg(Quat q) {
     return r;
 }
 static Quat quat_norm(Quat q) {
-    /* W142: the JS quatNorm verbatim (camtrack.html:9310-9311):
+    /* W142: the JS quat-norm law verbatim (camtrack.html:9328-9329 —
+     * inlined in the basis->quat tail of engineLookAtQuat, not a
+     * named function):
      *   const l = Math.sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
      *   if (l > 1e-12) { q[0] /= l; q[1] /= l; q[2] /= l; q[3] /= l; }
      * the length and the divide in double, the 1e-12 guard as-is (NOT
-     * three.js normalize()'s l === 0 — the camtrack quatNorm is the
-     * operative reference); the float store is the C struct's own. */
+     * three.js normalize()'s l === 0 — the camtrack quat-norm law is
+     * the operative reference); the float store is the C struct's own. */
     double l = sqrt(quat_dot64(q, q));
     if (l > 1e-12) {
         q.x = (float)(q.x / l);
@@ -101,7 +115,19 @@ static double quat_angle_to(Quat a, Quat b) {
 static Quat quat_slerp(Quat a, Quat b, float t) {
     if (t <= 0.0f) return a;
     if (t >= 1.0f) return b;
-    double cosHalf = quat_dot64(a, b);
+    /* W191: three.js r170's slerp does NOT call dot() — it INLINES the
+     * W-FIRST accumulation (Quaternion.js slerp: let a = s*t._w + n*t._x
+     * + i*t._y + r*t._z, with s = this._w, n = this._x, i = this._y,
+     * r = this._z — left-assoc), a DIFFERENT float64 sum from dot()'s
+     * xyzw order (quat_dot64 above models dot()/the camtrack norm law
+     * and stays xyzw). The straddle class: a = b = (4.177032768660449e-05,
+     * 2.1477068531608739e-04, -1.0653512150927406e-04, 0.9999999703895297)
+     * gives xyzw -> exactly 1.0 (the early-return), w-first -> the next
+     * double below (the lerp branch). Unobservable in the caller domain
+     * (sh1_camera.c's ang > 1e-7 guard keeps both orders strictly < 1 —
+     * the W139 law); the verbatim form restored for fidelity. */
+    double cosHalf = (double)a.w * b.w + (double)a.x * b.x
+                   + (double)a.y * b.y + (double)a.z * b.z;
     Quat target = b;
     if (cosHalf < 0) {
         target = quat_neg(b);

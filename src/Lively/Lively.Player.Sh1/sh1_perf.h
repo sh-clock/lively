@@ -14,10 +14,23 @@
 /* simulated timeline (no clock gates, no skipping — only clock_gettime    */
 /* reads around the existing calls).                                       */
 /*                                                                          */
+/* W-PERF2 (FOGPOC_PERFTRACE=1): the LIVE form of the same table — one      */
+/* compact line per ~1 s of wall time (that second's zone deltas + the      */
+/* worst frame of the second) so a freeze's WHERE comes with its WHEN; the  */
+/* first line also prints the arm -> first-frame boot wall (the            */
+/* time-to-first-frame measurement).  Same env convention as               */
+/* FOGPOC_STALLTAB (the FOGPOC_STEPTRACE pattern).                          */
+/*                                                                          */
 /* Zones are INCLUSIVE (a parent zone's total contains its child zones'     */
 /* time — FRAME ⊃ ADVANCE ⊃ PB_STEP/DMS_STEP...), so the deepest rows are   */
 /* the exclusive costs; read the table top-down for the composition and    */
 /* bottom-up for the leaf costs.                                           */
+/*                                                                          */
+/* The nesting law holds only where the frame hooks live: run_benchmark +   */
+/* the SDL/X11 window loops. The native Win32 GDI loop carries no frame     */
+/* hooks — its table has sub-zone rows but no FRAME/ADVANCE/RENDER          */
+/* parents and an empty histogram (a Windows --benchmark run IS fully       */
+/* instrumented).                                                           */
 #ifndef SH1_PERF_H
 #define SH1_PERF_H
 

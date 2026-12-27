@@ -1,4 +1,8 @@
 #include "sh1_log.h" /* W155: the canonical log law */
+#include "sh1_vcam.h" /* W194 (P2-1): VcRoadData/VcWork + the r2 road-resolve
+                       * accessor — the LIM_UP far-view clamp's road gate.
+                       * (The header is guarded; sh1_scene.c's earlier
+                       * include made it a no-op there.) */
 /* ==================================================================== */
 /* PLAYBACK — the camdat.html preview loop, verbatim                      */
 /*                                                                        */
@@ -274,7 +278,7 @@ static const Sh1CutLightWin s_cutLightWins[] = {
     /* NURSE2 (the Lisa death cutscene, BOTH overlays):
      * case 5 rows 60..76 (map7_s01_2.c:449 Event_CutsceneTimerAdvance
      * (Q12(10), Q12(60), Q12(76)) + the LIGHT/L_INT writes :450-454);
-     * the twin map7_s02_2.c:585-601 (case 5 the same window).  Case 6
+     * the twin map7_s02_2.c:582-590 (case 5 the same window).  Case 6
      * (row 77) restores: LensFlare_LensFlareEnable + Game_Flashlight-
      * AttribsSet + lightIntensity Q12(0.8) (map7_s01_2.c:457-463). */
     { "NURSE2", { { 60, 76 } }, 1 },
@@ -299,7 +303,9 @@ static const Sh1CutLightWin s_cutLightWins[] = {
      * 131..195 :2371; the guard is the STRICT `g_Cutscene_Timer >
      * Q12(96.0f)` :2402-2424 — the writes run from row 96.0x, so the
      * integer-floor window is 96, one frame past the case-0 boot).  Each
-     * phase's default case restores the intensity (1.0, :2287/:2396). */
+     * phase's default case restores the intensity (1.0, :2107/:2396 — phase 2
+     * func_800E219C's own default at :2107; :2287 is the INTERSTITIAL
+     * func_800E2724's default, not a phase driver's). */
     { "PARK", { { 0, 19 }, { 21, 95 }, { 96, 195 } }, 3 },
     /* the whole-timeline drivers — the engine's own guard is
      * `g_Cutscene_Timer >= Q12(0.0f)` (no upper bound; the write runs
@@ -509,6 +515,8 @@ static void sh1_cutscene_light_tick(Sh1DmsPlayer *p)
  * W80: the ovr is now MUTABLE — a --cutscene boot refreshes the override's
  * eye/target/fovDeg from the DMS player every tick (the DMS camera rides
  * the same override path; no other consumer changes). */
+extern void sh1_worldobj_frame_tick_bound(void);  /* sh1_worldobj.c — the gameplay-tick machine */
+
 static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
                              float modelDiag, CamOverrideFixed *ovr) {
     if (dt > 0.1) dt = 0.1;                 /* Math.min(clock.getDelta(), 0.1) */
@@ -519,7 +527,7 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
         P->sessionT += dt * P->speed;   /* v10: monotonic — never wraps */
         if (isfinite(T) && T > 0) {
             /* v40 audit (B-B1) + the v45 editor law (F-5): camtrack.html
-             * tickPlayback (:13680) — `once` clamps state.t at T, the
+             * tickPlayback (:13784) — `once` clamps state.t at T, the
              * end pose HOLDS (NO setPlaying(false) since v45 F-5 — the
              * C's playback_step never pauses, only the user does);
              * loop/pingPong wrap; a static track (duration 0) takes
@@ -531,7 +539,13 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
              * the format doc: "loopMode: loop wraps, pingPong mirrors
              * at ends, once stops at end". Held at T, cam_phase01
              * (once, u>=1) = 1 — the end pose, exactly the editor's
-             * hold. */
+             * hold. (The twin's own comments still cite the pre-split
+             * monolith for this law — camtrack.html:13790's and
+             * :13805-13824's stale fog_poc.c:14173/14176/14184/14187
+             * anchors — that code now lives in this playback_step's
+             * clamp/wrap block, sh1_playback_selfview.c:518-545; W194:
+             * re-pointed after the editor's tickPlayback moved to
+             * :13784.) */
             if (tr && tr->loopMode == LOOP_ONCE) {
                 if (P->t >= T) P->t = T;      /* once: stop at the end */
             } else if (P->t >= T) {
@@ -566,6 +580,14 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
                 sh1_perf_enter(SH1_PERF_DMS_STEP);   /* W128-F: the DMS walk */
                 sh1_dms_player_step(ovr->cut, dt);
                 sh1_perf_exit();
+                /* W183-E1c: THE GAMEPLAY-TICK EVENT MACHINE (Event_Update,
+                 * events_main.c:14-213 via game_sys_states.c:197) — the
+                 * playback advance is the port's gameplay tick; the dump/
+                 * shot modes render only at the window's end, so the render-
+                 * loop call alone armed the E-SPLIT follow-up only at the
+                 * LAST frame. The arm's own ended-gate is the engine's
+                 * state law (the scan runs BETWEEN cutscene fns). */
+                sh1_worldobj_frame_tick_bound();
             }
             /* W106: the cutscene-audio program rides the SAME timeline
              * (the driver SFX rows' `at`/`stopAt` seconds = the
@@ -931,9 +953,12 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
 /*  - HEAD PAN BOUNDS from the ripped HB_BASE.ANM (DATA, not invented):  */
 /*      HarryAnim_LookAround kf 248..320, head-bone LOCAL matrices       */
 /*      (int8<<5 Q12) -> vwMatrixToAngleYXZ (vw_calc.c:239-262): yaw     */
-/*      [-81.81deg, +18.86deg] (magnitude bound 82deg), pitch [-7.7deg,  */
-/*      +7.7deg]; q3_12 yaw [-930, +214], pitch [-87, +87]               */
-/*      (tools/anm_head_bounds.py). Input beyond the bound CLAMPS.       */
+/*      [-81.81deg, +18.86deg] (an ASYMMETRIC sweep — the far-left look  */
+/*      and the slight-right one; W194 P3-5), pitch [-7.7deg,           */
+/*      +7.7deg]; engine q3_12 yaw [-930, +214], mirrored into this      */
+/*      y-up input frame as [-214, +930], pitch [-87, +87] -> the        */
+/*      round-up 88 (tools/anm_head_bounds.py). Input beyond the bound   */
+/*      CLAMPS.                                                          */
 /*  - Input pan rate: g_VBlanks * V_BLANKS_MULT(11) = 22 q3_12/tick      */
 /*      (~58deg/s) — the engine's own held-button camera-angle pan       */
 /*      (vcSetRefPosAndSysRef2CamParam, vc_util.c:216).                  */
@@ -1007,10 +1032,26 @@ static CamPose playback_step(Playback *P, const CamTrack *tr, double dt,
 #define R2_CAM_DEC_XZ     16384   /* accel_xz*0.4 (Q12)                       */
 #define R2_CAM_DEC_Y      12288   /* accel_y*1.0 (Q12)                        */
 #define R2_CAM_DEC_SIDE   49152   /* Q12(12.0f) deceleration side accel       */
-/* head-pan bounds from HB_BASE.ANM (HarryAnim_LookAround kf 248..320) */
-#define R2_HEAD_YAW_MAX   932     /* 82deg magnitude bound -> trunc(q3_12)
-                                     * = 932; the measured max |yaw| 81.81deg
-                                     * is 930 q3_12 (the raw data extreme)  */
+/* head-pan bounds from HB_BASE.ANM (HarryAnim_LookAround kf 248..320) —
+ * W194 (P3-5): the measured range is ASYMMETRIC, not a +/- magnitude
+ * bound. The ripped data (tools/anm_head_bounds.py, re-derived this
+ * wave): the head-bone local yaw sweeps [-930, +214] q3_12 in the
+ * ENGINE's y-down frame ([-81.81deg, +18.86deg] — Harry's LookAround
+ * turns the head far LEFT and only slightly RIGHT; the anim IS the
+ * bound — the engine's pan keys scrub within the keyframe range, they
+ * never drive a free yaw). The PoC's input headYaw is the MIRRORED
+ * engine yaw (the y-up view basis, V45 K1-F1: inL -> +dy), so the
+ * reachable range here is [-214, +930]: +930 = the far-left sweep
+ * (inL), -214 = the slight-right one (inR). The old symmetric +/-932
+ * let the RIGHT pan sweep 932 q3_12 (82deg) where the engine's data
+ * reaches 214 (18.86deg) — 4.4x the engine's right-pan range.       */
+#define R2_HEAD_YAW_MAX   930     /* the MEASURED engine extreme (the raw
+                                     * data grid value; the old 932 was the
+                                     * 82deg round-up — 2 q3_12 past the
+                                     * data) — the + bound (the far-left
+                                     * sweep, mirrored)                     */
+#define R2_HEAD_YAW_MIN   (-214)  /* the measured engine +214 extreme
+                                     * (the slight-right sweep), mirrored */
 #define R2_HEAD_PITCH_MAX 88      /* the measured +/-7.7deg = 87.59 q3_12,
                                      * round-up 88 (the trunc value is 87,
                                      * the raw data grid extreme)           */
@@ -1101,6 +1142,20 @@ typedef struct {
     int32_t farDist;                 /* active far-watch distance (HUD)    */
     int restricted;                  /* in the THR self-view restricted zone */
     char viewKey;                    /* the view-button key (default V)    */
+    /* W194 (P2-1): the LIM_UP far-view clamp's road context — the engine
+     * resolves the near road from the character position EVERY vcExecCamera
+     * tick (vc_main.c:320/:833) and gates the SELF_VIEW watch clamp on its
+     * VC_RD_LIM_UP_FAR_VIEW_F flag (vc_main.c:348-352). roads = the booted
+     * GLB's SH1X.cameras.zones table (NULL: no table — the clamp stays
+     * disarmed, the pre-W194 behavior); roadWork carries the resolve's
+     * hysteresis (cur_near_road) across ticks exactly like the game's one
+     * vcWork, and travels with R2View copies (Vr = A.r2); mvAngY is the
+     * movement heading in ENGINE q3_12 — the >1 cm motion gate below keeps
+     * the last heading while the anchor stands still (the player-state law,
+     * the same rule vcam_zone_flare_follow mirrors).                       */
+    const VcRoadData *roads;         /* SH1X.cameras.zones (may be NULL)   */
+    VcWork   roadWork;               /* the resolve's persistent state     */
+    int32_t  mvAngY;                 /* last movement heading (engine q3_12) */
 } R2View;
 
 static void r2view_reset(R2View *V) {
@@ -1183,6 +1238,80 @@ static int r2_in_restricted_zone(const v3 *eye) {
            z >= R2_Q12(-92.0) && z <= R2_Q12(-68.0);
 }
 
+/* ---- W194 (P2-1): the LIM_UP far-view clamp's exact helpers ------------
+ * vcAdjustWatchYLimitHighWhenFarView (vc_main.c:1817-1833, 0x800835E0) reads
+ * the watch target's XZ distance through vwRet3DLength (vc_main.c:2944-2955
+ * — Math_MagnitudeShiftGet + SquareRoot0, the overflow-safe floor-sqrt
+ * magnitude). The vcam twin ports the pair as statics in sh1_vcam.c (LATER
+ * in the unity TU — unreachable from here), so this is the same law mirrored
+ * locally, exactly like r2_ratan2 mirrors vc_ratan2.                            */
+static uint32_t r2_sqrt0(uint32_t a) {
+    /* SquareRoot0 (libgte): the exact integer floor(sqrt(a)) */
+    uint32_t r = (uint32_t)sqrt((double)a);
+    while (r > 0 && r * r > a) r--;
+    while ((uint64_t)(r + 1) * (r + 1) <= a) r++;
+    return r;
+}
+/* Math_MagnitudeShiftGet (player_control.c:9390) */
+static int32_t r2_magnitude_shift_get(int32_t mag) {
+    if (mag < R2_Q12(4.0)) return 0;
+    if (mag > (R2_Q12(64.0) - 1)) {
+        if (mag > (R2_Q12(1024.0) - 1)) return 12;
+        return 8;
+    }
+    return 4;
+}
+/* vwRet3DLength (vc_main.c:2944-2955) — the overflow-safe q19.12 magnitude */
+static int32_t r2_ret_3d_length(int32_t x, int32_t y, int32_t z) {
+    int32_t ax = x < 0 ? -x : x, ay = y < 0 ? -y : y, az = z < 0 ? -z : z;
+    int32_t mag = ax > ay ? (ax > az ? ax : az) : (ay > az ? ay : az);
+    int32_t shift = r2_magnitude_shift_get(mag);
+    x >>= shift; y >>= shift; z >>= shift;
+    return (int32_t)r2_sqrt0((uint32_t)x * (uint32_t)x + (uint32_t)y * (uint32_t)y +
+                             (uint32_t)z * (uint32_t)z) << shift;
+}
+/* vcAdjustWatchYLimitHighWhenFarView (vc_main.c:1817-1833, 0x800835E0) —
+ * VERBATIM, mapped from the engine's y-down frame to this file's y-up world
+ * (engine vy = -PoC y; the x axes are shared and the z negation of the frame
+ * map cancels — the law reads only the y components and the XZ LENGTH, which
+ * is negation-invariant):
+ *   engine max_cam_ang_x = ratan2(cam_vy + Q12(5), Q12(13))
+ *                        - ratan2(gsScreenHeight/2, sy)
+ *                        = ratan2(Q12(5) - camPos[1], Q12(13)) - ratan2(112, sy)
+ *   engine cam_ang_x     = ratan2(-watch_vy + cam_vy, dist)
+ *                        = ratan2(watchTgt[1] - camPos[1], dist)   [the PoC delta]
+ *   engine watch_vy      = cam_vy - ofs_y
+ *                        => watchTgt[1] = camPos[1] + ofs_y
+ * The write caps the view's UP-ness at max_cam_ang_x (a negative cap on the
+ * flagged roads — the self-view watch target is pushed DOWN to it; with the
+ * r2 camera ~1.5 m up and sy 224 the cap is about -11.5 deg, so the up-pan
+ * is fully clamped on the 52/99 flagged town roads, camera_paths_table.json
+ * MAP0_S00/MAP2_S00 overlays).
+ * The ofs_y form is the engine's own Q4((FP_FROM(dist,Q4_SHIFT)*sin)/cos)
+ * with the s32-mul WRAP replicated via int64 (the engine's mul/div/<<4 wrap
+ * at 2^31 on hostile magnitudes; C signed overflow would be UB). The
+ * cos==0 case (max_cam_ang_x exactly +/-1024 on the q3_12 grid — reachable
+ * only from a hostile elevated anchor over a flagged road) is UNPREDICTABLE
+ * hardware divide garbage in the engine; the port no-ops it, loudly.       */
+static void r2_adjust_watch_y_limit_high_when_far_view(int32_t watch_tgt[3],
+                                                       const int32_t cam_pos[3],
+                                                       int32_t sy) {
+    int32_t max_cam_ang_x = r2_ratan2(R2_Q12(5.0) - cam_pos[1], R2_Q12(13.0)) -
+                            r2_ratan2(112, sy);   /* gsScreenHeight/2, NTSC 224 */
+    int32_t dist = r2_ret_3d_length(watch_tgt[0] - cam_pos[0], 0,
+                                    watch_tgt[2] - cam_pos[2]);
+    int32_t cam_ang_x = r2_ratan2(watch_tgt[1] - cam_pos[1], dist);
+    if (cam_ang_x > max_cam_ang_x) {
+        int32_t c = sh_math_cos(max_cam_ang_x);
+        if (c != 0) {
+            int32_t t = (int32_t)((int64_t)(dist >> 4) *
+                                  (int64_t)sh_math_sin(max_cam_ang_x));
+            int32_t ofs_y = (int32_t)((uint32_t)(t / c) << 4);  /* Q4(...) */
+            watch_tgt[1] = cam_pos[1] + ofs_y;
+        }
+    }
+}
+
 /* one engine tick of the self-view system. body = the track pose this
  * tick (the "Harry" anchor: pos = head, forward = body facing).         */
 static void r2view_tick(R2View *V, const CamPose *body, int32_t dtQ12) {
@@ -1219,6 +1348,17 @@ static void r2view_tick(R2View *V, const CamPose *body, int32_t dtQ12) {
              * speed rather than divide by zero.                       */
             if (dtQ12 > 0)
                 V->mvSpd = (int32_t)((int64_t)dist * 4096 / dtQ12);
+            /* W194 (P2-1): the movement heading for the road resolve — the
+             * engine receives the player's headingAngle every tick and KEEPS
+             * the last one while standing (vcSetSubjChara's input,
+             * vc_util.c:144-147); the >1 cm XZ motion gate is the same
+             * player-state rule vcam_zone_flare_follow mirrors. The heading
+             * is the ENGINE yaw of the motion: ratan2(dx, -dz) on the glTF
+             * deltas (engine z = -glTF z, the ipd2gltf map — the same form
+             * vcam_boot resolves Harry's facing in).                      */
+            if ((int64_t)dx * dx + (int64_t)dz * dz >
+                (int64_t)R2_Q12(0.01) * (int64_t)R2_Q12(0.01))
+                V->mvAngY = r2_ratan2((int32_t)dx, -(int32_t)dz);
         }
         V->prevHead[0] = hx; V->prevHead[1] = hy; V->prevHead[2] = hz;
         V->hasPrevHead = 1;
@@ -1291,8 +1431,10 @@ static void r2view_tick(R2View *V, const CamPose *body, int32_t dtQ12) {
         if (V->inD) dp -= R2_PAN_RATE;
         V->headYaw += dy;
         V->headPitch += dp;
+        /* W194 (P3-5): the ASYMMETRIC measured range — the mirrored
+         * engine [-930, +214] (the header note at R2_HEAD_YAW_MAX)      */
         if (V->headYaw > R2_HEAD_YAW_MAX)   V->headYaw = R2_HEAD_YAW_MAX;
-        if (V->headYaw < -R2_HEAD_YAW_MAX)  V->headYaw = -R2_HEAD_YAW_MAX;
+        if (V->headYaw < R2_HEAD_YAW_MIN)   V->headYaw = R2_HEAD_YAW_MIN;
         if (V->headPitch > R2_HEAD_PITCH_MAX)  V->headPitch = R2_HEAD_PITCH_MAX;
         if (V->headPitch < -R2_HEAD_PITCH_MAX) V->headPitch = -R2_HEAD_PITCH_MAX;
     }
@@ -1419,6 +1561,40 @@ static void r2view_tick(R2View *V, const CamPose *body, int32_t dtQ12) {
         V->watchTgt[0] = farWatch[0] + R2_MUL(nnew[0] - farWatch[0], V->effRate);
         V->watchTgt[1] = farWatch[1] + R2_MUL(nnew[1] - farWatch[1], V->effRate);
         V->watchTgt[2] = farWatch[2] + R2_MUL(nnew[2] - farWatch[2], V->effRate);
+
+        /* W194 (P2-1): the LIM_UP far-view clamp — the engine applies
+         * vcAdjustWatchYLimitHighWhenFarView to the watch target AFTER the
+         * effect-rate mix and BEFORE the view-angle extraction (vcExecCamera:
+         * vcAutoRenewalWatchTgtPosAndAngZ at vc_main.c:339, the clamp at
+         * :348-352 inside the !VC_USER_WATCH_F block, then vcRenewalCamMatAng
+         * at :355 — the WARP_WATCH entry snap reads the CLAMPED target too).
+         * The gate's second disjunct (cur_cam_mv_type == VC_MV_SELF_VIEW,
+         * vc_main.c:350) holds by construction here — this pipeline only
+         * runs in self view — so the clamp rides on the resolved road's
+         * VC_RD_LIM_UP_FAR_VIEW_F flag alone (52/99 roads in the town
+         * overlays carry it; the r2 restricted zone sits inside the flagged
+         * main street). sy is the live projection carrier — the same
+         * vcWork.geom_screen_dist the engine's SetGeomScreen renders with
+         * (vc_main.c:314; 224 standing, the cutscene feed/zoom when a
+         * cutscene session drives it).                                       */
+        if (V->roads) {
+            sh1_vcam_r2_road_resolve(&V->roadWork, V->roads, &body->pos,
+                                     V->mvAngY);
+            if (V->roadWork.cur_near_road.road_p->flags & VC_RD_LIM_UP_FAR_VIEW_F) {
+                /* sy = the live projection carrier. The ENGINE's carrier
+                 * is ALWAYS >= 224 (vcInitVCSystem sets SCREEN_GEOM_DIST
+                 * at game boot, vc_main.c:67-88 — every mode); the PoC's
+                 * vc_work.geom_screen_dist is zero until vcam_boot or a
+                 * cutscene feed writes it, so a non-positive carrier is
+                 * the PoC's own uninitialized state — fold it to the
+                 * engine's standing 224, the same guard the _fov consumer
+                 * applies (sh1_vcam_cutscene_projection_fov).            */
+                int32_t sy = sh1_vcam_cutscene_projection();
+                if (sy <= 0) sy = 224;
+                r2_adjust_watch_y_limit_high_when_far_view(V->watchTgt,
+                                                           V->camPos, sy);
+            }
+        }
 
         /* --- view-angle target = direction to the watch target         */
         int32_t tgtYaw = r2_ratan2(V->watchTgt[0] - V->camPos[0],

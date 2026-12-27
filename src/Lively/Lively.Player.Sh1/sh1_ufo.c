@@ -47,7 +47,7 @@
 /*                MAP6_S02 map6_s02_2.c:471-474, 487-490 — the 15-saucer  */
 /*                  loop i<15 (&D_800D3B78[i], Q12(0.5f), Q12(0.05f), 0); */
 /*                  step 9 the far variant (Q12(0.5f), Q12(0.15f), 0)     */
-/*                  :495-498; the tail steps 11/12/13 :578-592 (skipped   */
+/*                  :495-498; the tail steps 10/12/13 :578-592 (skipped   */
 /*                  per saucer while !Get(469) && D_800D3C8C >=           */
 /*                  D_800D3C2C[i], :580)                                  */
 /*              The emitter positions: MAP4_S05's is CODE (the cutscene   */
@@ -143,7 +143,7 @@
 /*             sh1_assets/TIM/ENBAN.TIM); a GLB SH1X.ufoTex EXTRAs block  */
 /*             (the W149 ripper, _room_ufo_tex) OVERRIDES it at load —    */
 /*             the fireTex contract.                                       */
-/*   per frame func_8005E89C (env_effects.c:382-600) sets the scratch     */
+/*   per frame func_8005E89C (env_effects.c:382-676) sets the scratch     */
 /*             (field_0 = the player Q8, worldToScreenMat, field_2C =      */
 /*             gte_ReadGeomScreen) and dispatches every live slot at the  */
 /*             30 Hz logic rate.                                           */
@@ -309,7 +309,7 @@ static void ufo_spawn(Ufo *U, int32_t posQ12X, int32_t posQ12Y, int32_t posQ12Z,
 /* Q12(28.0f)=114688, Q12(-23.0f)=-94208, Q12(-1.0f)=-4096,               */
 /* Q12(18.0f)=73728) ------------------------------------------------------ */
 /* MAP1_S03: steps 6/7/8/9 (Q12(0.5), Q12(0.05), 0); the emitter           */
-/* D_800E200C is BINARY-ONLY .data (map1_s03.h:38 extern; no init in the  */
+/* D_800E200C is BINARY-ONLY .data (map1_s03.h:42 extern; no init in the  */
 /* repo) — the documented (0,0,0) stand-in, --ufo-at overrides.            */
 static const UfoEmitter kUfoEmitMap1S03[1] = {
     { 0, 0, 0, 2048, 204, 0, 1 },

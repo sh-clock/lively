@@ -94,9 +94,12 @@ int sh1_audio_sfx_play_at_world(int sfxId, int volQ8,
  * vc_util.c:384-385). The audio module's fire sites carry the
  * camera-relative offset, so the pan needs only this column; staging
  * it arms the pan law (an un-staged basis keeps the mono default —
- * the engine's own form at vc_util.c:371-374). This is the future
- * wiring point for the vcam/render side (the game's vwGetViewCoord
- * twin). */
+ * the engine's own form at vc_util.c:371-374). Since W171 the camera
+ * side stages it per tick at the engine's vwSetViewInfoDirectMatrix
+ * push point (vc_set_data_to_vw_system, sh1_vcam.c — vc_main.c:2904/
+ * :2926/:2930; the W80 cutscene compose twin in
+ * sh1_playback_selfview.c); this setter remains the staging surface
+ * (and the FOGPOC_SFXVIEW test override). */
 void sh1_audio_sfx_listener_view(double colX, double colY, double colZ);
 
 /* ---- THE STOP FAMILY ------------------------------------------------ */

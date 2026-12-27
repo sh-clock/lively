@@ -652,6 +652,25 @@ static void dump_cs_tick(double dt, void *ctx) {
                 s_dumpEnded = 1;
                 sh1_cutscene_audio_end();
             }
+            /* W183 (the songchange-restore regression, #875's ended-edge
+             * composition): the W181-S2 PLAY-OUT POLL — the selfview's
+             * ended block runs it EVERY frame while the cutscene stands
+             * ended (sh1_playback_selfview.c:672 — "the walk keeps
+             * ticking the XA clock there"; the deferred room restore
+             * completes once the dialogue stream twin reaches None, the
+             * engine's own wait form — the vblank auto-stop is
+             * sysState-independent, sd_call.c:1732-1796; warm_boot.c:
+             * 102-123). The dump path ended-mid-line set
+             * s_csRestorePending at the edge but NEVER POLLED: the
+             * restore never delivered for the rest of the dump — the
+             * room program stayed down (the sticky song-change class
+             * never re-parsed; bgm_songchange_test's "the restore's
+             * sticky form (the ended edge)" FAILed on every tree since
+             * 41819dc3, bisected green at 0c441579). The dump loop
+             * advances the audio clock every chunk (the same device
+             * cadence the XA stream expires on), so the per-tick poll
+             * here is the selfview's law verbatim. */
+            sh1_cutscene_audio_restore_poll();
         }
         /* W137 (the #614 merge interaction): the engine's frame order
          * runs the chara update (the Anim_Timestep playback, npc_main/
@@ -882,13 +901,43 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
      * projection (the border's zoom lands at the first real tick,
      * exactly like the engine's first Screen_CutsceneCameraStateUpdate
      * pass) and the render path's live read (sh1_preview.c) has a valid
-     * carrier instead of a stale/zero one. */
+     * carrier instead of a stale/zero one.
+     * W194-B: the sample rides the driver's OWN entry timer state (the
+     * engine's first post-tick carrier is the DMS sample ONLY when the
+     * driver's case 0 turns the timer on — the feed gate
+     * `g_Cutscene_Timer >= Q12(0.0f)` (map0_s00_2.c:225) is closed
+     * through every NO_VALUE entry: GARAGE1 map5_s03_2.c:332, KITCHEN1
+     * map7_s02_2.c:1458, LOOKAR map6_s04_2.c:3298, UFO1-5, and the
+     * no-row drivers' load wait — the global's own init is NO_VALUE,
+     * map2_s01_2.c:176; the old unconditional row-0 plant rendered the
+     * whole DMS-off window at the DMS row-0 fov where the engine holds
+     * the standing SCREEN_GEOM_DIST 224). CAFE2's entry turns the timer
+     * on at Q12(26.0) (map0_s01_events.c:599) — the boot frame samples
+     * THERE, exactly the engine's first feed tick. */
     {
-        int32_t bootPos[3], bootLook[3];
-        int32_t bootProj = dms_camera_targets_get(bootPos, bootLook,
-                                                  g_cutPlayer.timerQ12,
-                                                  &g_cutPlayer.dms);
-        sh1_vcam_change_projection_value(bootProj);
+        int32_t bootTimerQ12 = 0;
+        int entryOn = sh1_dms_entry_timer_probe(&g_cutPlayer, &bootTimerQ12);
+        if (entryOn) {
+            int32_t bootPos[3], bootLook[3];
+            int32_t bootProj = dms_camera_targets_get(bootPos, bootLook,
+                                                      bootTimerQ12,
+                                                      &g_cutPlayer.dms);
+            sh1_vcam_change_projection_value(bootProj);
+            LOG_DBG("[cutscene] boot projection: the entry timer is ON (the "
+                    "step-0 value %.3f) — the carrier starts at the DMS "
+                    "sample %d (fov %.4f deg)\n",
+                    (double)bootTimerQ12 / 4096.0, bootProj,
+                    sh1_vcam_cutscene_projection_fov());
+        } else {
+            /* the DMS-off entry: the carrier holds the engine's standing
+             * SCREEN_GEOM_DIST (the pre-cutscene value the engine renders
+             * the whole off window with; gsScreenHeight, data.h:49) */
+            sh1_vcam_change_projection_value(224);
+            LOG_DBG("[cutscene] boot projection: the entry timer is NO_VALUE "
+                    "(the DMS-off window) — the carrier starts at the "
+                    "standing 224 (fov 53.1301 deg), the engine's own "
+                    "pre-cutscene hold\n");
+        }
         ovr->fovDeg = sh1_vcam_cutscene_projection_fov();
     }
     /* W106: the cutscene's OWN audio program (extras.SH1X.audio.
@@ -1329,7 +1378,20 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
          * menu-dismiss); with the browser closed ESC quits as before.   */
         if (A->menuOpen) { A->menuOpen = 0; break; }
         return 1;
-    case K_SPACE: A->play.paused ^= 1; break;
+    case K_SPACE:
+        /* W183-CS2R: the engine's own page-skip input (map_msg.c:62-69 —
+         * the clicked enter/cancel or the held skip finishes the page):
+         * while a letterbox dialogue page is ACTIVE the key skips the
+         * page through the engine's own sh1_mapmsg_input_advance (the
+         * same law the dump walk's auto-take rides — the live viewer's
+         * missing input law, the owner's 'freeze' report was the pages'
+         * real-second holds with no skip); otherwise the pause. */
+        if (g_cutPlayer.dms.buf && g_cutPlayer.msg.active) {
+            sh1_mapmsg_input_advance(&g_cutPlayer.msg);
+            break;
+        }
+        A->play.paused ^= 1;
+        break;
     case K_R:
         A->play.t = 0;
         A->play.sessionT = 0;         /* v10: restart the session clock too */
@@ -1642,11 +1704,11 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         /* NIGHT SEQUENCE — INSTANT slot swap (engine behavior; the smooth
          * blend driver is the load-screen path only). N cycles through the
          * engine's authentic night street pairs:
-         *   {6,3} — the early night street (map0_s01_events.c:920 — the
+         *   {6,3} — the early night street (map0_s01_events.c:979 — the
          *           street where the flashlight is picked up; 14 m black
          *           fog, spot 1.3)
-         *   {7,4} — the later/nightmare street (map0_s02_events.c:102,
-         *           map6_s01_2.c:479 Game_TurnFlashlightOn + {7,4} +
+         *   {7,4} — the later/nightmare street (map0_s02_events.c:118,
+         *           map6_s01_2.c:557 Game_TurnFlashlightOn + {7,4} +
          *           Game_FlashlightAttributesFix; 9.3 m THICK black fog,
          *           spot 0.7)
          * --nightpair selects which of the two N lands on first.          */
@@ -1846,6 +1908,14 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         }
         break;
     case K_ENTER:
+        /* W183-CS2R: the START button's page-skip — the engine's skip
+         * law (map_msg.c:62-69) takes the clicked enter/cancel: while a
+         * dialogue page is active (and the browser is closed) the START
+         * finishes the page; the browser's own Enter path follows. */
+        if (!A->menuOpen && g_cutPlayer.dms.buf && g_cutPlayer.msg.active) {
+            sh1_mapmsg_input_advance(&g_cutPlayer.msg);
+            break;
+        }
         /* apply the selected browser row: rows 1..21 = single presets,
          * rows 23.. = authentic pairs (row 0 / 22 are section headers),
          * the CUTSCENES rows (after the third header) arm the .DMS on
@@ -3139,7 +3209,8 @@ int main(int argc, char **argv) {
     RenderOpts opts; memset(&opts, 0, sizeof(opts));
     opts.ps1 = 1; opts.linear = 0;     /* PSX wobble ON by default (v7)    */
     /* v15: DITHER DEFAULT ON — the PSX hardware behavior. DuckStation
-     * (gpu.cpp:2988-2994): polygon dithering follows the draw-mode DTE bit
+     * (gpu_sw_backend.cpp:31 + :69-70 — W186-J re-pointed from the rotted
+     * gpu.cpp:2988-2994; swanstation's gpu.cpp is 1499 lines): polygon dithering follows the draw-mode DTE bit
      * for every shaded or texture-modulated polygon (the SH1 engine's mesh
      * quads — the fog composite writes modulated GT4s), and the 4x4 matrix
      * (gpu_types.h:207-210 DITHER_MATRIX) is byte-identical to this PoC's
@@ -3151,7 +3222,8 @@ int main(int argc, char **argv) {
      * blitters onto the same rule: a textured non-raw polygon dithers
      * whenever DTE is on (swanstation gpu_types.h:88-102
      * IsDitheringEnabled; the engine keeps dtd=1 via SetDrawMode —
-     * bodyprog_80055028.c:130-131/164, billboard.c:117), so the snow/
+     * bodyprog_80055028.c:130-131/:164 — W186-J: billboard.c has NO
+     * SetDrawMode at all, the cite was wrong), so the snow/
      * rain/fire blitters take the flag too (sh1_render.c, W79).
      * --no-dither remains the opt-out; the camdat env dither field and the
      * CLI flag override the default exactly as before.                           */
@@ -3166,8 +3238,8 @@ int main(int argc, char **argv) {
     int smokeForced = -1;              /* W83: -1 CLI-silent (--smoke / --no-smoke) */
     /* W87-k (F2): the two families' documented debug surfaces (the
      * sh1_acid.c / sh1_smoke.c headers) — the flags were documented but
-     * never parsed; the globals they feed already existed (sh1_acid.c:428-
-     * 434 / sh1_smoke.c:377-379). --acid-throw/--acid-every are seconds on
+     * never parsed; the globals they feed already existed (sh1_acid.c:443-
+     * 449 / sh1_smoke.c:442-444). --acid-throw/--acid-every are seconds on
      * the 30 Hz tick grid (the --glass-break form); --acid-at/--acid-to/
      * --smoke-at are glTF metres (the --glass-at form). */
     unsigned acidSeed = ACID_SEED_DEFAULT;   /* --acid-seed                */
@@ -3206,7 +3278,7 @@ int main(int argc, char **argv) {
     int nightForced = -1;              /* v4: -1 camdat nighton, 0 day, 1 night */
     int flashlightForced = -1;         /* v4: -1 camdat flashlighton            */
     int nightPair0 = SH_PRESET_6_IDX;  /* v5: night pair — {6,3} (decomp idxs)   */
-    int nightPair1 = SH_PRESET_3_IDX;  /*   (spot 1.3 beam; map0_s01_events.c:920) */
+    int nightPair1 = SH_PRESET_3_IDX;  /*   (spot 1.3 beam; map0_s01_events.c:979) */
     int envPair0 = -1, envPair1 = -1;  /* v8: --envpair A,B (Gfx_MapEnvSet)      */
     int worldStage = -1;               /* v8: --worldstage N (WorldEnv_MapPresetSet) */
     int lensFlareType = -1;             /* v8: --lensflare N (enum-2 light source).
@@ -3471,9 +3543,9 @@ int main(int argc, char **argv) {
              * MAP_EFFECTS_INFOS index. The N key then cycles
              * day -> this pair -> the other authentic pair -> day.
              * 6,3 = the early night street (fog 14 m black + spot 1.3;
-             *       map0_s01_events.c:920 — DEFAULT)
+             *       map0_s01_events.c:979 — DEFAULT)
              * 7,4 = the later/nightmare street (fog 9.3 m THICK black +
-             *       spot 0.7; map0_s02_events.c:102, map6_s01_2.c:479)   */
+             *       spot 0.7; map0_s02_events.c:118, map6_s01_2.c:557)   */
             int p0 = -1, p1 = -1, nc = 0;   /* V46-F12 (V41 E-8 / V46-R1a A-4):
                                               * no trailing text — "6,3abc" was accepted */
             if (sscanf(argv[++i], "%d,%d%n", &p0, &p1, &nc) == 2 && argv[i][nc] == '\0') {
@@ -3692,7 +3764,7 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(a, "--weather-target") && i + 1 < argc) {
             /* v12: sharedFunc_800D0B18(N) at boot — the RUNTIME weather
-             * transition recipe (the map0_s00_2.c:1679 snow->rain event
+             * transition recipe (the map0_s00_2.c:1541 snow->rain event
              * path), full engine argument range 0..8:
              *   0 none            5 rain wind0
              *   1 snow wind0      6 rain wind1 (the game's own event arg)
@@ -3825,7 +3897,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--audio-seconds") && i + 1 < argc) {
             if (!cli_dbl(argv[++i], &audioDumpSec) || audioDumpSec <= 0 ||
                 audioDumpSec > 600) {
-                LOG_ERR("bad --audio-seconds\n"); return 2;
+                /* W186-F: exit 1 — the CLI's own error convention (the
+                 * lone 'return 2' among ~100 arg errors; scripts that
+                 * branch on rc saw an undocumented third code). */
+                LOG_ERR("bad --audio-seconds\n"); return 1;
             }
         }
         else if (!strcmp(a, "--audio-status")) audioStatus = 1;
@@ -3852,8 +3927,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--no-smoke")) { smokeForced = 0; }
         else if (!strcmp(a, "--smoke")) { smokeForced = 1; }
         /* W87-k (F2): the acid/smoke debug surfaces — VERBATIM the flags
-         * the family headers document (sh1_acid.c:101-130 event/RNG
-         * sections, sh1_smoke.c:100-123). The seconds flags take the
+         * the family headers document (sh1_acid.c:101-133 event/RNG
+         * sections, sh1_smoke.c:100-129). The seconds flags take the
          * --glass-break validation form; the triples take the --glass-at
          * form (cli_xyz). */
         else if (!strcmp(a, "--acid-seed") && i + 1 < argc) {
@@ -4943,13 +5018,13 @@ int main(int argc, char **argv) {
                    "  --night          start in the NIGHT sequence env (default\n"
                    "                   pair {6,3}: Gfx_MapEnvSet(6,3) — the night\n"
                    "                   street where the flashlight is picked up,\n"
-                   "                   map0_s01_events.c:920; 14m black fog,\n"
+                   "                   map0_s01_events.c:979; 14m black fog,\n"
                    "                   spot 1.3 flashlight)\n"
                    "  --nightpair A,B  the pair the N key cycles to first, by\n"
                    "                   decomp index: 6,3 (default — 14m fog,\n"
                    "                   spot 1.3) or 7,4 (the later/nightmare\n"
                    "                   street: 9.3m THICK black fog, spot 0.7 —\n"
-                   "                   map0_s02_events.c:102, map6_s01_2.c:479).\n"
+                   "                   map0_s02_events.c:118, map6_s01_2.c:557).\n"
                    "                   v8: ANY of the 21 presets is accepted.\n"
                    "                   N cycles day -> night -> nightmare -> day\n"
                    "  --envpair A,B    v8: Gfx_MapEnvSet(A,B) with ANY presets\n"
@@ -5515,6 +5590,7 @@ int main(int argc, char **argv) {
      * extends sc.bounds (a merged neighbor at another level would sink
      * the overlay plane under the room; src/sh1_mapdata.c). */
     g_mapdataPlaneY = sc.bounds.bmin.y;
+    sh1x_floor_probe_scene_set(&sc);   /* W188: the spawn-floor probe */
     {   /* v27 mapLink: merge the present neighbor GLBs (silent no-op when
          * the files are absent; the per-frame chunk-stream gate decides
          * which merged cells actually draw — W181-S5: interiors too) */
@@ -5753,8 +5829,9 @@ int main(int argc, char **argv) {
      * overlay port, the PoC loads the DMS's OWN named actors from the
      * staged chara corpus: glbs_chara/<NAME>.glb by the DIRECT name (the
      * DMS name IS the ILM stem for HERO), then through the ANM_DMS_NAMES
-     * map (ALES -> Alessa -> glbs_chara/AR.glb; the corpus rosters spell
-     * Alessa ARSI/ARIS/ALES and never use the AR stem itself).
+     * map (ALES -> GhostChildAlessa -> glbs_chara/TAR.glb, the HALLWAY
+     * ghost child's own trio, W189; the corpus rosters spell Alessa
+     * ARSI/ARIS and never use the AR stem itself).
      * DOCUMENTED LIMITATION: the opening's own Cheryl — hard-coded in the
      * driver, named by no corpus roster (CHRY/SRL appear in none of the
      * 44 staged files) — is not covered by this DMS-name heuristic; her
@@ -5788,9 +5865,9 @@ int main(int argc, char **argv) {
             int found = 0;
             /* V46-V (A1 F4): the DIRECT name first, then the
              * ANM_DMS_NAMES-mapped stem — the direct probe alone
-             * silently skipped HALLWAY.DMS's "ALES" (Alessa's staged
-             * GLB is AR.glb, and the corpus rosters never use the
-             * AR/SRL/COC stems themselves) */
+             * silently skipped HALLWAY.DMS's "ALES" (the ghost child's
+             * staged GLB is TAR.glb, W189 — and the corpus rosters
+             * never use the TAR/AR/SRL/COC stems themselves) */
             const char *stem = sh1_anm_dms_glb_stem(roster[a]);
             const char *probe[3] = { roster[a], NULL, NULL };
             const char *via = roster[a];
@@ -5921,7 +5998,9 @@ int main(int argc, char **argv) {
      * record sc.verts AFTER this (a later scene_merge would realloc it).
      * The actor TRS precedence, the engine's own: the DMS cutscene record
      * (name-paired, the drivers' Dms_CharacterTransformGet), else the
-     * room's exec'd charaSpawns (npc_main.c:145-152), else --chara-pos;
+     * room's exec'd charaSpawns (npc_main.c:145-152), else --chara-pos
+     * (an explicit --chara-pos/--chara-rot overrides both — the port's
+     * standalone TRS clears dmsIdx/hasSpawn first);
      * the instance count defaults to the room's spawn census when the
      * cutscene has no record for the chara (the multi-Creeper proof). */
     if (anmCharaCount > 0) {
@@ -6732,9 +6811,9 @@ int main(int argc, char **argv) {
      * Defaults: camdat.json model flags (fogon/nighton/flashlighton), CLI
      * flags override. The engine boots with the map-default pair {1,1}
      * (WorldEnv_MapPresetSet case 1, exterior -> D_800A9F80) and switches
-     * to {6,3} for the night street (map0_s01_events.c:920 — where the
+     * to {6,3} for the night street (map0_s01_events.c:979 — where the
      * flashlight is picked up) or {7,4} for the later/nightmare street
-     * (map0_s02_events.c:102, map6_s01_2.c:479). The N key cycles
+     * (map0_s02_events.c:118, map6_s01_2.c:557). The N key cycles
      * day -> night --nightpair -> the other pair -> day.                */
     LiveApp A; memset(&A, 0, sizeof(A));
     /* v26: lens flare work state — the engine's LensFlareInit-equivalent
@@ -7587,8 +7666,8 @@ int main(int argc, char **argv) {
      * FRAMEBUFFER_HEIGHT_PROGRESSIVE=224; game_main.c:82 boots via
      * Screen_Init(SCREEN_WIDTH, false) -> gsScreenHeight=224, and BOTH
      * GsDISPENV.screen.h and GsDRAWENV.clip.h are set to 224
-     * (screen_draw.c:45-46) — the drawing clip AND the display window
-     * are 320x224. SetGeomScreen(gsScreenHeight)=224 (vc_util.c:20).
+     * (screen_draw.c:42-43) — the drawing clip AND the display window
+     * are 320x224. SetGeomScreen(gsScreenHeight)=224 (vc_util.c:22).
      * The v19 "h/240" reading assumed the reference capture stretched
      * the full 240-line field; a fresh alignment measurement shows the
      * reference 3D content fills the whole 640x360 frame with NO border
@@ -7625,6 +7704,15 @@ int main(int argc, char **argv) {
         int rc = run_benchmark(&A, benchFrames);
         if (fpDump) fclose(fpDump);
         if (snowDump) fclose(snowDump);
+        if (g_lightDump) { fclose(g_lightDump); g_lightDump = NULL; }
+        /* W186-G: the v27.2 ASAN exit-teardown parity — the deterministic-
+         * shot exit (:8166-8177) frees the app-session buffers; this exit
+         * (and --r2shot below) allocated the SAME A.fb/A.argb (:7632-7633)
+         * and skipped them — LeakSanitizer reported all four (837490 bytes)
+         * on every benchmark run. */
+        free(A.argb);
+        free(A.fb.rgb); free(A.fb.z);
+        free(A.snow.gh); A.snow.gh = NULL;
         scene_free(&sc);
         camdat_free(&cd);
         return rc;
@@ -7695,13 +7783,17 @@ int main(int argc, char **argv) {
         R.fog = &Es.fog;
         R2View Vr = A.r2;
         Vr.held = 1;                    /* the view button held from t=0  */
+        Vr.roads = sc.sh1x.camZones;    /* W194 (P2-1): the LIM_UP clamp's
+         * road table — the booted GLB's SH1X.cameras.zones (NULL when the
+         * GLB carries none: the clamp stays disarmed, the pre-W194 law) */
         CamPose cp, cpBody;
         memset(&cpBody, 0, sizeof(cpBody));
         int haveCp = 0;
         double tSim = 0;
         int32_t tgtYawQ = (int32_t)llround(r2Shot.panYawDeg / 360.0 * 4096.0);
         int32_t tgtPitchQ = (int32_t)llround(r2Shot.panPitchDeg / 360.0 * 4096.0);
-        while (tSim < r2Shot.t - 1e-12) {
+sh1_worldobj_scene_bind(&sc);   /* W183-E1c: the gameplay-tick event machine's scene */
+                while (tSim < r2Shot.t - 1e-12) {
             /* W181: the domain-aware tick — a cutscene session (ovr.cut)
              * runs the PER-STEP cadence walk (the measured per-driver
              * grid through the engine's own ladder — the step the tick
@@ -7784,9 +7876,11 @@ int main(int argc, char **argv) {
             int32_t corr = r2_idle_yaw_correct(hy);
             LOG_DBG("[r2shot] requested pan (%.2f, %.2f) deg\n",
                    r2Shot.panYawDeg, r2Shot.panPitchDeg);
-            LOG_DBG("[r2shot] achieved head offsets: yaw %+.2f deg (bound +-%.2f), "
+            LOG_DBG("[r2shot] achieved head offsets: yaw %+.2f deg (bounds %+.2f/%+.2f), "
                    "pitch %+.2f deg (bound +-%.2f)\n",
-                   (double)hy * 360.0 / 4096.0, 82.0,
+                   (double)hy * 360.0 / 4096.0,
+                   (double)R2_HEAD_YAW_MAX * 360.0 / 4096.0,
+                   (double)R2_HEAD_YAW_MIN * 360.0 / 4096.0,
                    (double)hp * 360.0 / 4096.0, 7.7);
             LOG_DBG("[r2shot] Idle-branch corrected view pan: %+.2f deg "
                    "(dead zone 4 deg, 1/8 slope)\n",
@@ -7817,6 +7911,12 @@ int main(int argc, char **argv) {
         if (fpDump) fclose(fpDump);
         if (snowDump) fclose(snowDump);
         if (g_lightDump) { fclose(g_lightDump); g_lightDump = NULL; }
+        /* W186-G: the v27.2 ASAN exit-teardown parity (the same law the
+         * benchmark exit and the stills exit :8166-8177 now share) —
+         * fb2 was freed above; A.argb/A.fb/A.snow.gh were leaked. */
+        free(A.argb);
+        free(A.fb.rgb); free(A.fb.z);
+        free(A.snow.gh); A.snow.gh = NULL;
         scene_free(&sc);
         camdat_free(&cd);
         return 0;
@@ -8023,7 +8123,8 @@ int main(int argc, char **argv) {
          * authentic across the wrap, and the env/snow systems carry their
          * own wrap guards.                                                */
         double tSim = 0;                /* monotonic session seconds */
-        while (tSim < shots[i].t - 1e-12) {
+sh1_worldobj_scene_bind(&sc);   /* W183-E1c: the gameplay-tick event machine's scene */
+                while (tSim < shots[i].t - 1e-12) {
             const double tickDt = sh1_dms_cutscene_domain(ovr.cut) ?
                                   sh1_dms_cutscene_step_dt(ovr.cut) : (1.0 / 30.0);
             if (tSim + tickDt > shots[i].t + 1e-12)

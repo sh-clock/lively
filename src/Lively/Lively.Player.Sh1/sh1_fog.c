@@ -6,9 +6,12 @@ typedef struct {
                                    * map_info.c:37 .fogDistance = Q12(13.5f) =
                                    * (s32)(13.5f * 4096) = 55296 (TO_FIXED trunc,
                                    * fixed_point.h:30-31); the apply path passes
-                                   * it through UNCHANGED (effects.c:390/:915
-                                   * fogDistCpy = state->params.fogDistance ->
-                                   * :917 WorldEnvRender_FogDistanceSet) — no float
+                                   * it through UNCHANGED (effects.c:366
+                                   * arg0->params = *preset — the params copy; :390
+                                   * arg0->fogDistance = preset->fogDistance —
+                                   * the STATE field; :915 fogDistCpy =
+                                   * state->params.fogDistance -> :917
+                                   * WorldEnvRender_FogDistanceSet) — no float
                                    * re-derivation (a round form diverges +1 for any
                                    * literal whose Q12 product has fraction >= 0.5) */
     uint8_t fogColor[3];          /* WORLD_ENV_PRESETS[21] row [1] */
@@ -57,7 +60,13 @@ static void engine_fog_set_distances(EngineFog *f, int nearQ12, int farQ12) {
     f->farQ8 = farQ12 >> 4;
     f->depthShift = 0x20 - lzc32((uint32_t)(nearDist - 1));
 
-    int temp = (int)((0x10u << (f->depthShift + 1)) / (uint32_t)nearDist);
+    /* W191: the engine's own form is SIGNED (bodyprog_80055028.c:364 —
+     * temp = (0x10 << (depthShift + 1)) / nearDist); the pre-W191
+     * unsigned form was identical on every reachable input (nearDist
+     * > 0 — all PoC presets/feeds) but diverged in the FollowLight
+     * corner (a negative fogDistance's OOB walk — the engine's own
+     * signed-division quirk, preserved by the verbatim form) */
+    int temp = (0x10 << (f->depthShift + 1)) / nearDist;
     int var_t0 = 0, i = 0;
     for (; var_t0 < 4096 && i < 0x80; var_t0 += temp, i++) {
         int var_v1, var_a0, var_a1, var_a2;

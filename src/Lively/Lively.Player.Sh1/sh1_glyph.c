@@ -698,11 +698,14 @@ static void glyph_put_u32be(FILE *f, uint32_t v)
     fputc((int)((v >> 24) & 255), f); fputc((int)((v >> 16) & 255), f);
     fputc((int)((v >> 8) & 255), f);  fputc((int)(v & 255), f);
 }
-static uint32_t glyph_crc32b(const uint8_t *p, size_t n)
+/* W186-D: the running-CRC split (the sh1_platform.c form) — the old
+ * glyph_png_chunk malloc'd a len+4 scratch and memcpy'd into it
+ * UNCHECKED (an OOM NULL-deref); the two-span feed is the same
+ * polynomial, allocation-free, byte-identical CRCs. */
+static uint32_t glyph_crc32b_run(uint32_t c, const uint8_t *p, size_t n)
 {
     static uint32_t tab[256];
     static int init;
-    uint32_t c;
     size_t i;
     if (!init) {
         for (uint32_t i = 0; i < 256; i++) {
@@ -713,21 +716,20 @@ static uint32_t glyph_crc32b(const uint8_t *p, size_t n)
         }
         init = 1;
     }
-    c = 0xFFFFFFFFu;
     for (i = 0; i < n; i++) c = tab[(c ^ p[i]) & 255] ^ (c >> 8);
-    return c ^ 0xFFFFFFFFu;
+    return c;
 }
 static void glyph_png_chunk(FILE *f, const char *type, const uint8_t *data, size_t len)
 {
-    uint8_t *buf;
     glyph_put_u32be(f, (uint32_t)len);
     fwrite(type, 1, 4, f);
     if (len) fwrite(data, 1, len, f);
-    buf = (uint8_t *)malloc(len + 4);
-    memcpy(buf, type, 4);
-    if (len) memcpy(buf + 4, data, len);
-    glyph_put_u32be(f, glyph_crc32b(buf, len + 4));
-    free(buf);
+    /* W186-D: CRC over type||data via the two-span feed — allocation-free */
+    {
+        uint32_t c = glyph_crc32b_run(0xFFFFFFFFu, (const uint8_t *)type, 4);
+        if (len) c = glyph_crc32b_run(c, data, len);
+        glyph_put_u32be(f, c ^ 0xFFFFFFFFu);
+    }
 }
 static int glyph_png_write_rgb(const char *path, const uint8_t *rgb, int w, int h)
 {
@@ -749,6 +751,7 @@ static int glyph_png_write_rgb(const char *path, const uint8_t *rgb, int w, int 
     }
     rawlen = (size_t)h * (1 + (size_t)w * 3);
     raw = (uint8_t *)malloc(rawlen);
+    if (!raw) { fclose(f); return 0; }   /* W186-D: OOM — the platform writer's law */
     for (int y = 0; y < h; y++) {
         raw[(size_t)y * (1 + (size_t)w * 3)] = 0; /* filter type 0 */
         memcpy(raw + (size_t)y * (1 + (size_t)w * 3) + 1,
@@ -758,6 +761,7 @@ static int glyph_png_write_rgb(const char *path, const uint8_t *rgb, int w, int 
     {
         size_t nblocks = (rawlen + 65534) / 65535;
         zbuf = (uint8_t *)malloc(rawlen + nblocks * 5 + 6);
+        if (!zbuf) { free(raw); fclose(f); return 0; }   /* W186-D: OOM */
         o = 0;
         zbuf[o++] = 0x78; zbuf[o++] = 0x01;
         off = 0;

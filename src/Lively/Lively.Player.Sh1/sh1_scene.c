@@ -1077,6 +1077,34 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
     if (!hdr) return;
     sx->chunkX = jint(hdr, "chunkX", 0);         /* s8 (converter v14.1+) */
     sx->chunkZ = jint(hdr, "chunkZ", 0);
+    /* modelOrder parses FIRST (W189-K): the subcellTable's domain gate
+     * below clamps every pair element into [0, modelOrderSize] — the
+     * engine's own draw-window invariant — so the order list's size must
+     * be known before the pairs are stored. The two blocks are otherwise
+     * independent (this order: verbatim, only hoisted above the table). */
+    const JValue *order = jarr(sh, "modelOrder");
+    sx->modelOrderSize = jcount(order);
+    if (sx->modelOrderSize > 0) {
+        sx->modelOrder = (uint8_t *)calloc((size_t)sx->modelOrderSize, 1);
+        /* W189-M (PR #985, the W176 OOM law): an unchecked calloc -> the
+         * write loop below dereferenced NULL. The refuse: drop the size so
+         * the loop skips AND the modelBuffers block below (its own
+         * `modelOrderSize > 0` gate) stays out — hasExtras stays 0, the
+         * WorldMap window stays dark (the hasExtras gate at
+         * sh1_water.c:4632), never deref NULL. In-consumer draw-nothing
+         * semantics = the W149 zero-model chunk. */
+        if (!sx->modelOrder) sx->modelOrderSize = 0;
+        for (int i = 0; i < sx->modelOrderSize; i++) {
+            const JValue *v = jat(order, i);
+            if (!v || v->type != JV_NUM) { sx->modelOrderSize = 0; break; }
+            /* W189-L (the #984 union): jd2i gates the (int) — the JV_NUM
+             * type check above does NOT range-check the double (a hostile
+             * 1e999 parses as JV_NUM inf, then (uint8_t)(int)inf is C11
+             * 6.3.1.4 UB); jd2i(x) == (int)x in-range, inf/out-of-range ->
+             * INT_MIN -> (uint8_t)0 — the practical x86-64 result, defined. */
+            sx->modelOrder[i] = (uint8_t)jd2i(v->num);
+        }
+    }
     const JValue *tbl = jarr(hdr, "subcellTable");
     /* subcellTable entries are [start, count] pairs of NUMBERS, not objects.
      * V45 audit (B-1 + B-6): this loop REPLACED an older first pass that
@@ -1093,31 +1121,63 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
      * for anything else it stored a broken pair ([0]=-1 sentinel + [1]=
      * element 1) that no shipped file exercises. Deleted — non-array /
      * absent entries now keep the memset-0 {start=0, count=0} defaults
-     * (the consumer's "draw nothing" empty cell) instead.                  */
+     * (the consumer's "draw nothing" empty cell) instead.
+     * W189-K (F1 hostile-GLB memory safety): the pair is now TYPE+DOMAIN
+     * gated. THE ENGINE LAW: the IPD's subcell_table is 5x5 entries of
+     * (u8 start, u8 count) at file 28..77 (s_IpdHeader.textureCount + z*10
+     * + x*2), each indexing the u8 modelOrderList — WorldMap_Draw iterates
+     * [start, start+count) (world_map.c:1349-1352, verbatim in
+     * ipd2gltf.py:7030-7034) and the converter validates exactly this
+     * invariant: "range [start, start+count) exceeds the model order list"
+     * (ipd2gltf.py:7060-7063) — so every element's domain is [0,
+     * modelOrderSize] and start+count <= modelOrderSize. The old parse
+     * stored ANY two elements raw: a hostile GLB pair [2000000000,
+     * 2000000000] (both finite, in int range — no cast UB; json_number_valid
+     * accepts the literal, sh1_json.c:180-201) reached the consumer, whose
+     * `start + count > modelOrderSize` clamp SUMMED BEFORE COMPARING —
+     * 4e9 wraps negative (signed overflow, UB), the > test went false, the
+     * clamp was skipped, and the window loop read modelOrder[2000000000]
+     * ~2 GB past the heap array (ASAN SEGV at sh1_water.c:4725, UBSAN at
+     * :4715 — reproduced on main with a one-entry hostile GLB through the
+     * main load AND the silent mapLink neighbor probe).
+     * THE POLICY (this file's own conventions): a TYPE-violating row (any
+     * element not JV_NUM — the V45 non-array/absent law above, and the W72
+     * cameras precedent: malformed table rows are SKIPPED, sh1_scene.c
+     * :1718-1733) keeps the {0,0} "draw nothing" cell; a type-correct
+     * value runs through jd2i (the W63 defined-cast law: inf/NaN/out-of-
+     * int-range -> INT_MIN, the practical cvttsd2si result) and is folded
+     * into the engine domain [0, modelOrderSize] (the lensFlareIdx
+     * out-of-range->fold precedent, :1753-1755). Every ripped GLB is
+     * in-domain by construction (u8 pairs, start+count <= orderCount), so
+     * well-formed files pass through byte-identically; the consumer's
+     * overflow-safe window clamp (sh1_water.c:4715, the same W189-K fix)
+     * remains the belt to this braces for any future parse path.        */
     for (int z = 0; z < 5; z++) {
         const JValue *row = jat(tbl, z);
         for (int x = 0; x < 5; x++) {
             const JValue *ent = jat(row, x);
-            if (ent && ent->type == JV_ARR && ent->count == 2) {
-                sx->subcell[z][x][0] = (int)jat(ent, 0)->num;
-                sx->subcell[z][x][1] = (int)jat(ent, 1)->num;
-            }
-        }
-    }
-    const JValue *order = jarr(sh, "modelOrder");
-    sx->modelOrderSize = jcount(order);
-    if (sx->modelOrderSize > 0) {
-        sx->modelOrder = (uint8_t *)calloc((size_t)sx->modelOrderSize, 1);
-        for (int i = 0; i < sx->modelOrderSize; i++) {
-            const JValue *v = jat(order, i);
-            if (!v || v->type != JV_NUM) { sx->modelOrderSize = 0; break; }
-            sx->modelOrder[i] = (uint8_t)(int)v->num;
+            if (!(ent && ent->type == JV_ARR && ent->count == 2)) continue;
+            const JValue *e0 = jat(ent, 0), *e1 = jat(ent, 1);
+            if (!e0 || !e1 || e0->type != JV_NUM || e1->type != JV_NUM)
+                continue;   /* malformed row -> keep the {0,0} cell      */
+            int s = jd2i(e0->num), c = jd2i(e1->num);
+            if (s < 0) s = 0;
+            else if (s > sx->modelOrderSize) s = sx->modelOrderSize;
+            if (c < 0) c = 0;
+            else if (c > sx->modelOrderSize) c = sx->modelOrderSize;
+            sx->subcell[z][x][0] = s;
+            sx->subcell[z][x][1] = c;
         }
     }
     const JValue *bufs = jarr(sh, "modelBuffers");
     sx->nBuffers = jcount(bufs);
     if (sx->nBuffers > 0 && sx->modelOrderSize > 0) {
         sx->bufs = (Sh1xBuffer *)calloc((size_t)sx->nBuffers, sizeof(Sh1xBuffer));
+        /* W189-M (the W176 OOM law): same refuse as modelOrder above —
+         * nBuffers -> 0 skips the write loop below (and the visible-
+         * buffers bounds check `b >= sx->nBuffers` at sh1_water.c:4725
+         * can never index the NULL array); hasExtras stays 0. */
+        if (!sx->bufs) sx->nBuffers = 0;
         for (int b = 0; b < sx->nBuffers; b++) {
             const JValue *mb = jat(bufs, b);
             if (!mb) continue;
@@ -1133,13 +1193,24 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             if (nb > 0) {
                 sx->bufs[b].billboards =
                     (Sh1xBillboard *)calloc((size_t)nb, sizeof(Sh1xBillboard));
+                /* W189-M (the W176 OOM law): the k-loop's writes would
+                 * deref NULL — refuse the block (nb -> 0 skips it); the
+                 * array is record/audit-only (no runtime consumer), so
+                 * an absent table IS the pre-v24 default. */
+                if (!sx->bufs[b].billboards) nb = 0;
                 for (int k = 0; k < nb; k++) {
                     const JValue *e = jat(bb, k);
                     const JValue *off = e ? jarr(e, "offset") : NULL;
                     if (off && off->count == 3) {
-                        sx->bufs[b].billboards[k].off[0] = (int)jat(off, 0)->num;
-                        sx->bufs[b].billboards[k].off[1] = (int)jat(off, 1)->num;
-                        sx->bufs[b].billboards[k].off[2] = (int)jat(off, 2)->num;
+                        /* W189-L: the defined double->int casts — a
+                         * hostile GLB JV_NUM 1e999 -> strtod inf reaches
+                         * the raw (int) as float-cast-overflow UB (C11
+                         * 6.3.1.4); jd2i keeps every in-range value
+                         * bit-identical and sends inf/NaN/out-of-range
+                         * to INT_MIN (the x86-64 cvttsd2si result). */
+                        sx->bufs[b].billboards[k].off[0] = jd2i(jat(off, 0)->num);
+                        sx->bufs[b].billboards[k].off[1] = jd2i(jat(off, 1)->num);
+                        sx->bufs[b].billboards[k].off[2] = jd2i(jat(off, 2)->num);
                         sx->bufs[b].billboards[k].idx = jint(e, "idx", -1);
                     }
                 }
@@ -1149,6 +1220,12 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             if (ns > 0) {
                 sx->bufs[b].subchunkRanges =
                     (Sh1xSubchunkRange *)calloc((size_t)ns, sizeof(Sh1xSubchunkRange));
+                /* W189-M (the W176 OOM law): refuse the block (ns -> 0
+                 * skips the k-loop AND folds subchunkCount to 0 through
+                 * the clamp below — the sh1_water.c:4731 range loop then
+                 * iterates zero times, exactly the zero-model refuse,
+                 * never deref NULL). */
+                if (!sx->bufs[b].subchunkRanges) ns = 0;
                 for (int k = 0; k < ns; k++) {
                     const JValue *e = jat(sr, k);
                     if (!e) continue;
@@ -1164,7 +1241,10 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             if (sx->bufs[b].subchunkCount > ns)
                 sx->bufs[b].subchunkCount = ns;
         }
-        sx->hasExtras = 1;
+        /* W189-M: a refused bufs calloc keeps hasExtras 0 — the window
+         * stays dark and every item rides the legacy always-drawn path
+         * (the refuse, not a live window over a NULL table). */
+        if (sx->bufs) sx->hasExtras = 1;
     }
 
     /* ---- v3 FX blocks (SH1X version 3; all optional; absent = off) ---- */
@@ -1340,7 +1420,12 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                  * waterFloor extras are RECORD-ONLY now (the renderer's
                  * direct-color path never reads them) — the full-width
                  * parse stays for contract/audit tooling. */
-                if (cv) sx->waterFloorClut[k] = (unsigned short)((int)cv->num & 0xFFFF);
+                /* W189-L: the defined clut cast — a hostile JV_NUM 1e999
+                 * -> strtod inf made the raw (int) C11 6.3.1.4 UB;
+                 * jd2i sends it to INT_MIN whose & 0xFFFF is 0x0000 —
+                 * the SAME practical x86-64 result (cvttsd2si integer
+                 * indefinite), now defined; in-range identical. */
+                if (cv) sx->waterFloorClut[k] = (unsigned short)(jd2i(cv->num) & 0xFFFF);
             }
         }
     }
@@ -1369,9 +1454,12 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                 const JValue *cr = jat(cl, r);
                 for (int k = 0; k < 16 && cr; k++) {
                     const JValue *cv = jat(cr, k);
+                    /* W189-L: jd2i gates the clut cast (C11 6.3.1.4 —
+                     * hostile inf -> INT_MIN -> & 0xFFFF = 0, the same
+                     * practical x86-64 result; in-range identical) */
                     if (cv)
                         g_waterTexClut[r][k] =
-                            (unsigned short)((int)cv->num & 0xFFFF);
+                            (unsigned short)(jd2i(cv->num) & 0xFFFF);
                 }
             }
             g_waterTexInit = 2;
@@ -1412,9 +1500,12 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                 const JValue *cr = jat(cl, r);
                 for (int k = 0; k < 16 && cr; k++) {
                     const JValue *cv = jat(cr, k);
+                    /* W189-L: jd2i gates the clut cast (C11 6.3.1.4 —
+                     * hostile inf -> INT_MIN -> & 0xFFFF = 0, the same
+                     * practical x86-64 result; in-range identical) */
                     if (cv)
                         g_fireTexClut[r][k] =
-                            (unsigned short)((int)cv->num & 0xFFFF);
+                            (unsigned short)(jd2i(cv->num) & 0xFFFF);
                 }
             }
             g_fireTexInit = 2;
@@ -1455,8 +1546,11 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             const JValue *cr = jat(cl, 0);
             for (int k = 0; k < 16 && cr; k++) {
                 const JValue *cv = jat(cr, k);
+                /* W189-L: jd2i gates the clut cast (C11 6.3.1.4 —
+                 * hostile inf -> INT_MIN -> & 0xFFFF = 0, the same
+                 * practical x86-64 result; in-range identical) */
                 if (cv)
-                    g_glassTexClut[k] = (unsigned short)((int)cv->num & 0xFFFF);
+                    g_glassTexClut[k] = (unsigned short)(jd2i(cv->num) & 0xFFFF);
             }
             g_glassTexInit = 2;
             g_glassTexSrc = 1;
@@ -1498,7 +1592,11 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                 for (int k = 0; k < 16 && cr; k++) {
                     const JValue *cv = jat(cr, k);
                     if (cv)
-                        g_acidTexClut[r][k] = (unsigned short)((int)cv->num & 0xFFFF);
+                        /* W189-L: jd2i gates the clut cast (C11 6.3.1.4 —
+                         * hostile inf -> INT_MIN -> & 0xFFFF = 0, the
+                         * same practical x86-64 result; identical in
+                         * range) */
+                        g_acidTexClut[r][k] = (unsigned short)(jd2i(cv->num) & 0xFFFF);
                 }
             }
             g_acidTexInit = 2;
@@ -1540,8 +1638,11 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             const JValue *cr = jat(cl, 0);
             for (int k = 0; k < 16 && cr; k++) {
                 const JValue *cv = jat(cr, k);
+                /* W189-L: jd2i gates the clut cast (C11 6.3.1.4 —
+                 * hostile inf -> INT_MIN -> & 0xFFFF = 0, the same
+                 * practical x86-64 result; in-range identical) */
                 if (cv)
-                    g_smokeTexClut[k] = (unsigned short)((int)cv->num & 0xFFFF);
+                    g_smokeTexClut[k] = (unsigned short)(jd2i(cv->num) & 0xFFFF);
             }
             g_smokeTexInit = 2;
             g_smokeTexSrc = 1;
@@ -1582,8 +1683,11 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             const JValue *cr = jat(cl, 0);
             for (int k = 0; k < 16 && cr; k++) {
                 const JValue *cv = jat(cr, k);
+                /* W189-L: jd2i gates the clut cast (C11 6.3.1.4 —
+                 * hostile inf -> INT_MIN -> & 0xFFFF = 0, the same
+                 * practical x86-64 result; in-range identical) */
                 if (cv)
-                    g_ufoTexClut[k] = (unsigned short)((int)cv->num & 0xFFFF);
+                    g_ufoTexClut[k] = (unsigned short)(jd2i(cv->num) & 0xFFFF);
             }
             g_ufoTexInit = 2;
             g_ufoTexSrc = 1;
@@ -1629,9 +1733,13 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                     const JValue *cr = jat(cl, r);
                     for (int k = 0; k < 16 && cr; k++) {
                         const JValue *cv = jat(cr, k);
+                        /* W189-L: jd2i gates the clut cast (C11 6.3.1.4 —
+                         * hostile inf -> INT_MIN -> & 0xFFFF = 0, the
+                         * same practical x86-64 result; identical in
+                         * range) */
                         if (cv)
                             g_drWaveClut[r][k] =
-                                (unsigned short)((int)cv->num & 0xFFFF);
+                                (unsigned short)(jd2i(cv->num) & 0xFFFF);
                     }
                 }
                 sx->hasDrWave = 1;
@@ -1840,15 +1948,20 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                 if (!s) continue;
                 sx->tvp.big[k] = jintb(s, "big", 0);
                 const JValue *ca = jarr(s, "cA"), *cb = jarr(s, "cB");
+                /* W189-L: the defined cast (C11 6.3.1.4) — the count
+                 * gate checks arity, not the double's range; a hostile
+                 * 1e999 element is inf at the raw (int). jd2i == (int)x
+                 * in-range, inf/NaN/out-of-range -> INT_MIN (the x86-64
+                 * cvttsd2si result). */
                 if (jcount(ca) >= 3) {
-                    sx->tvp.cA[k][0] = (int)jat(ca, 0)->num;
-                    sx->tvp.cA[k][1] = (int)jat(ca, 1)->num;
-                    sx->tvp.cA[k][2] = (int)jat(ca, 2)->num;
+                    sx->tvp.cA[k][0] = jd2i(jat(ca, 0)->num);
+                    sx->tvp.cA[k][1] = jd2i(jat(ca, 1)->num);
+                    sx->tvp.cA[k][2] = jd2i(jat(ca, 2)->num);
                 }
                 if (jcount(cb) >= 3) {
-                    sx->tvp.cB[k][0] = (int)jat(cb, 0)->num;
-                    sx->tvp.cB[k][1] = (int)jat(cb, 1)->num;
-                    sx->tvp.cB[k][2] = (int)jat(cb, 2)->num;
+                    sx->tvp.cB[k][0] = jd2i(jat(cb, 0)->num);
+                    sx->tvp.cB[k][1] = jd2i(jat(cb, 1)->num);
+                    sx->tvp.cB[k][2] = jd2i(jat(cb, 2)->num);
                 }
             }
             const JValue *sty = jarr(tvp, "styles");
@@ -1876,7 +1989,10 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                 int nc = jcount(row);
                 for (int c = 0; c < nc && c < 256; c++) {
                     const JValue *v = jat(row, c);
-                    sx->tvp.strip[r][c] = v ? (unsigned short)(int)v->num : 0;
+                    /* W189-L: jd2i gates the (unsigned short)(int) —
+                     * (int)inf is C11 6.3.1.4 UB; INT_MIN -> (unsigned
+                     * short)0 (mod 2^16) is the same practical result. */
+                    sx->tvp.strip[r][c] = v ? (unsigned short)jd2i(v->num) : 0;
                 }
             }
         }
@@ -1991,10 +2107,16 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                     const JValue *s = jat(segs, sg);
                     if (!s) continue;
                     Sh1xWaterSeg *w = &a->wfSeg[sg];
-                    w->x = (int)(jnum(s, "x", w->x / 4096.0) * 4096.0);
-                    w->y = (int)(jnum(s, "y", w->y / 4096.0) * 4096.0);
-                    w->z = (int)(jnum(s, "z", w->z / 4096.0) * 4096.0);
-                    w->len = (int)(jnum(s, "len", w->len / 4096.0) * 4096.0);
+                    /* W189-L: the Q12 quantizations route through jd2i —
+                     * jnum is type-gated but NOT range-gated: a hostile
+                     * 1e999 field -> inf -> x*4096.0 = inf and the raw
+                     * (int) is C11 6.3.1.4 UB. jd2i(x) == (int)x in-range
+                     * (bit-for-bit), inf/NaN/out-of-range -> INT_MIN —
+                     * the same practical x86-64 cvttsd2si result. */
+                    w->x = jd2i(jnum(s, "x", w->x / 4096.0) * 4096.0);
+                    w->y = jd2i(jnum(s, "y", w->y / 4096.0) * 4096.0);
+                    w->z = jd2i(jnum(s, "z", w->z / 4096.0) * 4096.0);
+                    w->len = jd2i(jnum(s, "len", w->len / 4096.0) * 4096.0);
                     /* W119 (the A5/B-B9 class): an authored 0 len reaches
                      * sh_rng_next() % wfSeg[i].len at sh1_tvnoise.c:338
                      * (the water.c:31 'Rng_Rand16() % field_28[i]' port —
@@ -2003,28 +2125,28 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                      * as tileLen below and wfSegCount at the count. */
                     if (w->len < 1) w->len = 1;
                     w->horiz = jintb(s, "horizontal", w->horiz);
-                    w->heading = (int)(jnum(s, "heading",
+                    w->heading = jd2i(jnum(s, "heading",
                                             w->heading * 360.0 / 4096.0)
-                                       * 4096.0 / 360.0);
-                    w->width = (int)(jnum(s, "width",
-                                           w->width / 4096.0) * 4096.0);
-                    w->tileLen = (int)(jnum(s, "tileLen",
-                                             w->tileLen / 4096.0) * 4096.0);
+                                       * 4096.0 / 360.0);   /* W189-L */
+                    w->width = jd2i(jnum(s, "width",
+                                           w->width / 4096.0) * 4096.0);  /* W189-L */
+                    w->tileLen = jd2i(jnum(s, "tileLen",
+                                             w->tileLen / 4096.0) * 4096.0); /* W189-L */
                     /* v40 audit (B-B9): an authored 0 hangs the surface
                      * scroll `while (wfScroll >= tileLen) -=` loop (the
                      * v39-A5 segmentCount clamp's adjacent zero — the
                      * engine's own field_44 is never 0 in real data,
                      * water.c:704-707). Clamp at parse, the A5 pattern. */
                     if (w->tileLen < 1) w->tileLen = 1;
-                    w->scrollSpd = (int)(jnum(s, "scrollSpeed",
+                    w->scrollSpd = jd2i(jnum(s, "scrollSpeed",
                                               w->scrollSpd / 4096.0)
-                                         * 4096.0);
-                    w->spread = (int)(jnum(s, "spread",
-                                           w->spread / 4096.0) * 4096.0);
-                    w->rampHalf = (int)(jnum(s, "rampHalf",
-                                              w->rampHalf / 4096.0) * 4096.0);
-                    w->flowBase = (int)(jnum(s, "flowBase",
-                                              w->flowBase / 4096.0) * 4096.0);
+                                         * 4096.0);   /* W189-L */
+                    w->spread = jd2i(jnum(s, "spread",
+                                           w->spread / 4096.0) * 4096.0);   /* W189-L */
+                    w->rampHalf = jd2i(jnum(s, "rampHalf",
+                                              w->rampHalf / 4096.0) * 4096.0);   /* W189-L */
+                    w->flowBase = jd2i(jnum(s, "flowBase",
+                                              w->flowBase / 4096.0) * 4096.0);   /* W189-L */
                 }
                 a->wfSegCount = jint(st, "segmentCount", a->wfSegCount);
                 a->wfDrops = jint(st, "droplets", a->wfDrops);
@@ -2135,7 +2257,9 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
          * and the binary value of Q12(19.7f) is 80691. The catalog's
          * "vzBase" 19.7 is the decomp literal itself: *4096 = 80691.  */
         a->rwRotBase = jint(e, "rotBase", 0x800);
-        a->rwVzBaseQ12 = (int)(jnum(e, "vzBase", 19.7) * 4096.0);
+        /* W189-L: jd2i gates the Q12 quantize (C11 6.3.1.4 — a hostile
+         * vzBase 1e999 -> inf at the raw (int); in-range identical) */
+        a->rwVzBaseQ12 = jd2i(jnum(e, "vzBase", 19.7) * 4096.0);
         a->rwMask = jint(e, "dirMask", 0x1F);
         a->rwBias = jint(e, "dirBias", 0x20);
         /* v31 tvNoise TIM slot list (TV1/2/3.TIM — func_800D7450 loads
@@ -2165,7 +2289,10 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
         a->rot0PerInstN = 0; a->instBase = 0;   /* v36: sineBob instRange[0] */
         { const JValue *ir = jarr(e, "instRange");
             if (jcount(ir) >= 1)
-                a->instBase = (int)jat(ir, 0)->num;
+                /* W189-L: the defined cast — the count gate checks arity,
+                 * not range; hostile 1e999 -> inf -> (int) is C11 6.3.1.4
+                 * UB; jd2i is (int)x in-range, INT_MIN otherwise. */
+                a->instBase = jd2i(jat(ir, 0)->num);
         }
         { const JValue *rpi = jarr(e, "rot0PerInst");
             int nr = jcount(rpi);
@@ -2259,13 +2386,25 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             const char *px = strstr(dg, "PLAYER_NEAR_POS(vx,");
             const char *pz = strstr(dg, "PLAYER_NEAR_POS(vz,");
             float bx = 0.0f, tx = 0.0f, bz = 0.0f, tz = 0.0f;
+            /* W189-L: the isfinite gate — a hand-edited driveGate string
+             * like PLAYER_NEAR_POS(vx,1e999,20.0) feeds sscanf %f inf
+             * (glibc's overflow value) and the (int)(inf*4096.0f)
+             * quantizations below were C11 6.3.1.4 UB. A non-finite gate
+             * coordinate is NOT a gate the engine ever emits — treat the
+             * driveGate as unparsed (dgNear stays 0, the !dgNear engine
+             * literals below apply for the ride drivers), and the jd2i
+             * routing inside catches the finite-out-of-int32 class too
+             * (INT_MIN, the practical cvttsd2si result; in-range
+             * bit-for-bit identical — jd2i(x) == (int)x). */
             if (px && pz &&
                 sscanf(px, "PLAYER_NEAR_POS(vx,%f,%f", &bx, &tx) == 2 &&
-                sscanf(pz, "PLAYER_NEAR_POS(vz,%f,%f", &bz, &tz) == 2) {
-                a->dgBaseXQ12 = (int)(bx * 4096.0f);
-                a->dgTolXQ12  = (int)(tx * 4096.0f);
-                a->dgBaseZQ12 = (int)(bz * 4096.0f);
-                a->dgTolZQ12  = (int)(tz * 4096.0f);
+                sscanf(pz, "PLAYER_NEAR_POS(vz,%f,%f", &bz, &tz) == 2 &&
+                isfinite(bx) && isfinite(tx) &&
+                isfinite(bz) && isfinite(tz)) {
+                a->dgBaseXQ12 = jd2i(bx * 4096.0f);
+                a->dgTolXQ12  = jd2i(tx * 4096.0f);
+                a->dgBaseZQ12 = jd2i(bz * 4096.0f);
+                a->dgTolZQ12  = jd2i(tz * 4096.0f);
                 a->dgNear = 1;
             }
         }
@@ -2312,7 +2451,12 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                         a->hasChunkGate = 1;
                     }
                 } else {
-                    a->chunkGate[q] = (int)v->num;
+                    /* W189-L: the defined cast — the JV_STR branch above
+                     * gates the string class; a hostile JV_NUM 1e999
+                     * still reaches this raw (int) (C11 6.3.1.4 UB).
+                     * jd2i(x) == (int)x in-range; inf/out-of-range ->
+                     * INT_MIN — the practical x86-64 result, defined. */
+                    a->chunkGate[q] = jd2i(v->num);
                     a->hasChunkGate = 1;
                 }
             }
@@ -2333,8 +2477,14 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
          * Q12_ANGLE(deg) = (int)(deg/360*4096) trunc — fx_q12_angle's
          * body, inlined here (the helper is declared further down). */
         if (a->driver == 0)
+            /* W189-L: jd2i gates the inner (int) — rot0 comes from raw
+             * (float)jat(...)->num (:1949-1951), so a hostile 1e999 rot0
+             * element is float inf here and (int)(inf/360*4096) was C11
+             * 6.3.1.4 UB. jd2i == (int)x in-range (the float arg widens
+             * to double exactly); inf/NaN/out-of-range -> INT_MIN — the
+             * practical x86-64 result, defined. */
             a->cur[a->axis] =
-                (float)(int)(a->rot0[a->axis] / 360.0f * 4096.0f);
+                (float)jd2i(a->rot0[a->axis] / 360.0f * 4096.0f);
         /* v27.2 (B-4): translate/MOVACHES cur[2] starts at the authored
          * PLACEMENT z (60.0667) — the shelf sits static at engine-fresh. */
         if (a->driver == 3) a->cur[2] = a->pos[2];
@@ -2351,7 +2501,11 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
                                a->cur[2] = a->pos[2]; }
         if (a->driver == 19) a->cur[0] = a->rot0[0];
         if (a->driver == 20) a->cur[2] = a->pos[2];
-        a->rawVy = (int)(a->rot0[1] * 4096.0f / 360.0f);
+        /* W189-L: same class as the driver-0 accumulator above — the
+         * rawVy quantize feeds (float)rot0[1] into a raw (int); jd2i
+         * keeps every in-range value bit-for-bit and defines the
+         * inf/NaN/out-of-range path as INT_MIN. */
+        a->rawVy = jd2i(a->rot0[1] * 4096.0f / 360.0f);
         a->rawVel = 0;
         /* v27: the dampedSwing demo start = the post-event pose (the
          * engine's vy=91 raw is set when EventFlag_168 fires; fresh
@@ -2537,7 +2691,54 @@ typedef struct {
     size_t binLen;
 } Glb;
 
+/* ==================================================================== */
+/* W-PERF2 (the freeze root cause #1): THE PARSE-ONCE GLB CACHE.         */
+/*                                                                        */
+/* MEASURED (FOGPOC_PERFTRACE + FOGPOC_GLBTRACE, NURSE1@ERFBFC boot):     */
+/* the SAME GLB is opened and its WHOLE JSON chunk re-parsed 4-6 times   */
+/* per boot — LISA (59 MB) x5, HERO (167 MB) x4, BLISA (8 MB) x6, the    */
+/* room x4 — 19 opens of 4 unique files, 1.47 s of pure RE-parsing on   */
+/* one cutscene arm (the actor load, the ANM registration, the DMS      */
+/* embed probe, the audio corpus scan and the audio-room parse each     */
+/* own an independent glb_open).  THE ENGINE'S OWN LAW is one read per  */
+/* file: Fs_QueueStartRead(fileIdx, dest) enqueues ONE async read into   */
+/* the file's own buffer (fs_queue.c:78-81, Fs_QueueEnqueue) and every   */
+/* consumer — the ANM registration (Fs_QueueStartReadAnm :102), the    */
+/* DMS boot (map7_s01_2.c:236 Fs_QueueStartRead(FILE_ANIM_NURSE1_DMS,   */
+/* FS_BUFFER_11)) — reads the SAME resident bytes; nothing re-reads a  */
+/* file its buffer already holds.  THE PORT'S TWIN: the first glb_open  */
+/* of a path reads + parses ONCE and the parse stays resident for the    */
+/* process (the disc stays in the drive); every later glb_open of the    */
+/* same path is a struct copy off the cache — the 19-open boot above     */
+/* becomes 4 parses.  glb_close therefore frees NOTHING (the cache      */
+/* owns the bytes; the close keeps its caller contract: the struct is   */
+/* zeroed).  The parsed tree is IMMUTABLE after json_parse (sh1_json.c  */
+/* has no public mutators), so sharing is safe; every consumer already */
+/* copies what it keeps before glb_close (the W96 contract the scene    */
+/* load's own "before glb_close frees the JSON" comment documents).     */
+/* Failures are never cached (a re-open re-reads the file, exactly the  */
+/* pre-cache behavior for absent/invalid paths — the DMS candidate      */
+/* probe relies on the miss).                                            */
+/* ==================================================================== */
+typedef struct GlbCacheEnt {
+    struct GlbCacheEnt *next;
+    char *path;                 /* owned key — the caller's exact string */
+    Glb g;                      /* the resident parse (owned by the cache) */
+} GlbCacheEnt;
+static GlbCacheEnt *s_glbCache = NULL;
+
 static int glb_open(Glb *g, const char *path) {
+    /* W-PERF2: the cache hit — the resident parse of an already-opened
+     * path (the engine's own file-buffer law: the bytes are already in
+     * the buffer; nobody re-reads). */
+    for (GlbCacheEnt *e = s_glbCache; e; e = e->next) {
+        if (!strcmp(e->path, path)) {
+            sh1_perf_enter(SH1_PERF_GLB_OPEN);
+            *g = e->g;
+            sh1_perf_exit();   /* the hit still counts (it is not free) */
+            return 1;
+        }
+    }
     sh1_perf_enter(SH1_PERF_GLB_OPEN);   /* W128-F: the JSON container parse */
     memset(g, 0, sizeof(*g));
     long len = 0;
@@ -2568,6 +2769,23 @@ static int glb_open(Glb *g, const char *path) {
         }
     }
     sh1_perf_exit();   /* W128-F: GLB_OPEN */
+    /* W-PERF2: the resident entry — the process's own copy of the disc */
+    {
+        GlbCacheEnt *e = (GlbCacheEnt *)malloc(sizeof(*e));
+        if (e) {
+            e->path = strdup(path);
+            if (e->path) {
+                e->g = *g;               /* the cache owns fileData + json */
+                e->next = s_glbCache;
+                s_glbCache = e;
+            } else {
+                free(e);
+            }
+        }
+        /* an allocation failure degrades to the pre-cache law: the parse
+         * stays this caller's own (its glb_close frees it) — correctness
+         * never depends on the cache */
+    }
     return 1;
 fail:
     /* v27.2 (C-D3): self-clean — early failures free what they allocated
@@ -2580,8 +2798,24 @@ fail:
     return 0;
 }
 static void glb_close(Glb *g) {
-    jfree(g->json);
-    free(g->fileData);
+    /* W-PERF2 (the parse-once cache): the resident parse is the CACHE's
+     * own — a close detaches the caller's view, it never frees (the
+     * engine's own buffer law: the file's buffer stays loaded; the next
+     * read of the same file is the buffer, not the disc).  An uncached
+     * parse (the allocation-failure degradation, or a caller holding a
+     * pre-cache-era Glb) is impossible by construction: every success
+     * path either entered the cache or was never cached only when the
+     * ENTRY allocation failed — and that failure left the parse owned by
+     * the FIRST caller, whose glb_close frees it exactly as before.  The
+     * distinction is carried by the fileData pointer: a cached parse is
+     * reachable from s_glbCache. */
+    int cached = 0;
+    for (GlbCacheEnt *e = s_glbCache; e; e = e->next)
+        if (e->g.fileData == g->fileData && g->fileData) { cached = 1; break; }
+    if (!cached) {
+        jfree(g->json);
+        free(g->fileData);
+    }
     memset(g, 0, sizeof(*g));
 }
 
@@ -2767,21 +3001,45 @@ typedef struct {
     float *v;    size_t n, cap;        /* verts, 8 floats each: xyz uv nxyz */
     uint32_t *i; size_t in, icap;      /* indices */
     DrawItem *it; size_t itn, itcap;
+    int failed;   /* W189-M (the W176 OOM law): set by the first push whose
+                   * grow realloc refused; every later push no-ops and
+                   * scene_load_glb_q refuses the load cleanly — the old
+                   * unchecked form wrote through the NULL realloc result
+                   * (and LOST the old block: the assignment overwrote the
+                   * only live pointer before the NULL-deref). */
 } SceneBuild;
 
 static void sb_push_vert(SceneBuild *b, float x, float y, float z,
                          float u, float v, float nx, float ny, float nz) {
-    if (b->n + 8 > b->cap) { b->cap = b->cap ? b->cap * 2 : 4096 * 8; b->v = (float *)realloc(b->v, b->cap * sizeof(float)); }
+    if (b->failed) return;
+    if (b->n + 8 > b->cap) {
+        size_t ncap = b->cap ? b->cap * 2 : 4096 * 8;
+        float *nv = (float *)realloc(b->v, ncap * sizeof(float));
+        if (!nv) { b->failed = 1; return; }   /* W189-M: the W176 OOM law */
+        b->v = nv; b->cap = ncap;
+    }
     b->v[b->n++] = x; b->v[b->n++] = y; b->v[b->n++] = z;
     b->v[b->n++] = u; b->v[b->n++] = v;
     b->v[b->n++] = nx; b->v[b->n++] = ny; b->v[b->n++] = nz;
 }
 static void sb_push_idx(SceneBuild *b, uint32_t idx) {
-    if (b->in >= b->icap) { b->icap = b->icap ? b->icap * 2 : 8192; b->i = (uint32_t *)realloc(b->i, b->icap * sizeof(uint32_t)); }
+    if (b->failed) return;
+    if (b->in >= b->icap) {
+        size_t ncap = b->icap ? b->icap * 2 : 8192;
+        uint32_t *ni = (uint32_t *)realloc(b->i, ncap * sizeof(uint32_t));
+        if (!ni) { b->failed = 1; return; }   /* W189-M: the W176 OOM law */
+        b->i = ni; b->icap = ncap;
+    }
     b->i[b->in++] = idx;
 }
 static void sb_push_item(SceneBuild *b, DrawItem it) {
-    if (b->itn >= b->itcap) { b->itcap = b->itcap ? b->itcap * 2 : 128; b->it = (DrawItem *)realloc(b->it, b->itcap * sizeof(DrawItem)); }
+    if (b->failed) return;
+    if (b->itn >= b->itcap) {
+        size_t ncap = b->itcap ? b->itcap * 2 : 128;
+        DrawItem *nit = (DrawItem *)realloc(b->it, ncap * sizeof(DrawItem));
+        if (!nit) { b->failed = 1; return; }  /* W189-M: the W176 OOM law */
+        b->it = nit; b->itcap = ncap;
+    }
     b->it[b->itn++] = it;
 }
 

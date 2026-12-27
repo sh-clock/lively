@@ -4433,6 +4433,19 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                  * (the old code read the post-advance age, decaying the
                  * drawn pool one tick early). */
                 int age = (int)p->agePre;
+                /* W187: the ramp branch's OWN per-frame RNG draw — the
+                 * engine's fused drawer consumes ONE Rng_GenerateUInt
+                 * (0, 1) every frame a DRAWN pool's pre-advance age is
+                 * below Q12(5), BEFORE the 4-surface regrow probe
+                 * (env_effects.c:1950-1967: the >= Q12(5) branch takes
+                 * the full radius with NO draw; the ramp branch draws,
+                 * then probes the cross or the corner surfaces per the
+                 * drawn value — both pass on the flat-floor stand-in).
+                 * Consumed HERE — after the Q12(20) cull's own return —
+                 * the cullKill mutation's precedent (W183): the engine
+                 * culls at :1942-1948 BEFORE the radius branch. */
+                if (age < 4096 * 5)
+                    sh1_blood_pool_regrow_draw(Bd);
                 int radius = age >= 4096 * 5 ? (int)p->poolRadius :
                              (int)(((int64_t)age * p->poolRadius) /
                                     (4096 * 5));
@@ -4712,7 +4725,25 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                     curPosX, curPosZ, sx->chunkX, sx->chunkZ, chunkEdgeX, chunkEdgeZ,
                     subX, subZ, start, count);
         if (start < 0 || count < 0) { start = 0; count = sx->modelOrderSize; }
-        if (start + count > sx->modelOrderSize)
+        /* W189-K (F1 hostile-GLB memory safety): the window clamp is
+         * OVERFLOW-SAFE — the old `start + count > modelOrderSize` SUMMED
+         * BEFORE COMPARING, so a hostile subcellTable pair
+         * [2000000000, 2000000000] (both finite, in int range — the parse
+         * cast was defined; the pair now also domain-clamps at the parse,
+         * sh1_scene.c's W189-K gate, but this clamp must stand alone)
+         * made start+count = 4e9 wrap negative (signed overflow, UB; x86
+         * wraps to -294967296), the `>` test went false, the clamp was
+         * SKIPPED, and the loop below read modelOrder[2000000000] ~2 GB
+         * past the calloc'd order array (ASAN SEGV HERE on main, UBSAN
+         * flags the wrap at this line). The split compare cannot overflow:
+         * start,count >= 0 here (the negative reset above); when
+         * start > size the clamp makes count negative and the loop draws
+         * nothing; otherwise size - start >= 0 so the count test is
+         * exact. Identical verdicts for every well-formed pair:
+         * start+count <= size  <=>  start <= size && count <= size-start
+         * (the engine's own law: WorldMap_Draw iterates [start, start+
+         * count) of the u8 order list, world_map.c:1349-1352).           */
+        if (start > sx->modelOrderSize || count > sx->modelOrderSize - start)
             count = sx->modelOrderSize - start;
         sh1xItemMask = (int *)calloc((size_t)(nItems > 0 ? nItems : 1), sizeof(int));
         /* the visible buffers set (engine WorldMap_SubchunkVisibleCheck):

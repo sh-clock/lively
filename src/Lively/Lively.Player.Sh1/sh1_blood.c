@@ -794,8 +794,25 @@ static int blood_pool_advance(Blood *B, int idx) {
 
     /* the radius: the full field_C.s_0.field_2 past Q12(5) of age, else
      * the linear ramp + the 4-surface regrow check — the flat-floor
-     * stand-in passes every probe (the radius never snaps back) */
+     * stand-in passes every probe (the radius never snaps back). W187:
+     * the ramp branch's own per-frame Rng_GenerateUInt(0, 1) draw
+     * (env_effects.c:1961 — consumed BEFORE the surface probe, every
+     * frame a DRAWN pool's pre-advance age is below Q12(5)) lives in the
+     * COLLECT (sh1_water.c's pool branch), at the engine's own point:
+     * the fused drawer runs it AFTER the Q12(20) Manhattan cull — the
+     * cullKill mutation's own precedent (W183). */
     return 1;
+}
+
+/* W187: the pool's REGROW RNG draw — env_effects.c:1961 verbatim:
+ * `if (Rng_GenerateUInt(0, 1) != 0)` selects WHICH four surfaces the
+ * regrow check probes (the cross :1963-1966 vs the corners :1970-1973);
+ * both probe sets pass on the flat-floor stand-in, so the DRAW is the
+ * branch's whole observable law at module level. One draw per frame per
+ * drawn ramping pool — the engine's global-stream discipline (the fire
+ * family's own per-frame draws, fire.c:237/:241, are the precedent). */
+void sh1_blood_pool_regrow_draw(Blood *B) {
+    blood_gen(B, 0, 1);
 }
 
 static int      g_bloodFollowNpc = -1;    /* -1 = no pending target */
