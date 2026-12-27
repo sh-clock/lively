@@ -180,11 +180,21 @@ def payload_mono_peak(glbs, sfx):
 
 
 def boot(binpath, glb, out_wav, log_all=False):
+    # W143 law (the PoC's own reference form, tools/tests/
+    # chara_voices_test.py:330-336): the per-row registration asserts
+    # parse the VERBOSE tier prints — the engine gates every
+    # "[audio] chara voices (corpus scan)" / "dialogue XA fires" /
+    # "cutscene XA row ... suppressed" line behind FOGPOC_VERBOSE=1
+    # (sh1_audio.c:4299/:5352/:5737, LOG_DBG). This twin's gate must
+    # boot with the same env or every row/fire assert reads the silent
+    # tier (0 registered / gain None) — the CI leg's red since #134.
+    env = dict(os.environ)
+    env["FOGPOC_VERBOSE"] = "1"
     p = subprocess.run(
         [binpath, "--glb", glb, "--camdat", os.path.join(BUNDLE, "camdat.json"),
          "--input", BUNDLE, "--cutscene", CUT,
          "--audio-dump", out_wav, "--audio-seconds", str(DUMP_SEC)],
-        cwd=REPO, capture_output=True, text=True, timeout=900)
+        cwd=REPO, capture_output=True, text=True, env=env, timeout=900)
     return p.returncode, (p.stdout or "") + (p.stderr or "")
 
 
@@ -250,12 +260,13 @@ for s in staged:
                                ps.get("missingBytes")))
         else:
             unexplained.append((s[:-4], v.get("sfxId"), v.get("xaFile")))
-# W124-B4 (#518) + W128 (#545) + W133 (the W130-A2 corpus law): the
-# staged corpus is the B4 FULL VOICE CORPUS — every XA voiceline demanded
-# by the 44 DMS drivers, carried by the speakers this twin stages (the
-# 10-name ILM-stem law): 488 rows (the 606-row corpus's twin subset — the
-# W115-era 39-row expectation moved with the B4 census), every row
-# payloaded OR carrying the PoC factory's own measured-short marker
+# W124-B4 (#518) + W128 (#545) + W133 (the W130-A2 corpus law) +
+# the W197 re-baseline: the staged corpus is the B4 FULL VOICE
+# CORPUS — every XA voiceline demanded by the 44 DMS drivers, carried
+# by the speakers this twin stages (the 10-name ILM-stem law): 493 rows
+# (the 606-row corpus's twin subset, re-baselined from the W130-era 488
+# by the feed's current glbc-18717ad70901 vintage — every row payloaded
+# OR carrying the PoC factory's own measured-short marker
 # (payloadShort 'cdn-xa-short', measuredSectors < trueSectors — the
 # tail-truncated CDN XA rips; the PoC's factory payload gate tolerates
 # the marker class loudly, and this twin's gate follows — a data-only row
@@ -264,7 +275,7 @@ for s in staged:
 # the W120-E1b law.
 hero_path = os.path.join(BUNDLE, "HERO.glb")
 hero_size = os.path.getsize(hero_path) if os.path.exists(hero_path) else 0
-expect = 488
+expect = 493
 ok(nrows == expect and nrows_payload + len(short_rows) == expect
    and not unexplained,
    "the staged chara corpus carries the B4 full voice rows, every row "
