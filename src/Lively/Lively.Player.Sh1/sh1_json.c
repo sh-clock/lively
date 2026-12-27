@@ -25,6 +25,10 @@ typedef struct {
 
 static JValue *jnew(JType t) {
     JValue *v = (JValue *)calloc(1, sizeof(JValue));
+    /* W176 (the W137-B remain): the OOM law the number path already
+     * carries (:252-258) extended to every allocator — refuse with
+     * failed=1, never deref NULL. The callers below all check. */
+    if (!v) return NULL;
     v->type = t;
     return v;
 }
@@ -36,14 +40,24 @@ static void jfree(JValue *v) {
     free(v->key);
     free(v);
 }
-static void jpush(JValue *arr, char *key, JValue *child) {
+/* W176: returns 0 on allocation failure (the caller frees its owned
+ * key/child and unwinds with p->failed=1); the old void form assigned
+ * straight through a failed realloc (a NULL items write + the old
+ * buffer leaked). The temp pointer keeps the old array intact on
+ * failure, per the realloc contract. */
+static int jpush(JValue *arr, char *key, JValue *child) {
     if (arr->count >= arr->cap) {
-        arr->cap = arr->cap ? arr->cap * 2 : 8;
-        arr->items = (JValue **)realloc(arr->items, sizeof(JValue *) * (size_t)arr->cap);
+        int ncap = arr->cap ? arr->cap * 2 : 8;
+        JValue **grown = (JValue **)realloc(arr->items,
+                                            sizeof(JValue *) * (size_t)ncap);
+        if (!grown) return 0;
+        arr->items = grown;
+        arr->cap   = ncap;
     }
     arr->items[arr->count] = child;
     if (key) child->key = key;
     arr->count++;
+    return 1;
 }
 
 static void jskip_ws(JParser *p) {
@@ -60,6 +74,7 @@ static char *jparse_string_raw(JParser *p) {
     p->pos++;
     size_t cap = 32, n = 0;
     char *out = (char *)malloc(cap);
+    if (!out) { p->failed = 1; return NULL; }   /* W176: the OOM law */
     /* W111 (perf): the escape-free run fast path. The GLB JSON chunk
      * carries megabytes of base64 payload strings (rawTex pixels, ANM
      * raw, audio) with NO escapes; scanning ahead to the closing quote or
@@ -78,7 +93,9 @@ static char *jparse_string_raw(JParser *p) {
         size_t run = q - p->pos;
         if (run) {
             while (n + run + 1 > cap) cap = cap * 2 + 4;
-            out = (char *)realloc(out, cap);
+            char *grown = (char *)realloc(out, cap);
+            if (!grown) { p->failed = 1; free(out); return NULL; }
+            out = grown;
             memcpy(out + n, p->s + p->pos, run);
             n += run;
             p->pos = q;
@@ -122,7 +139,12 @@ static char *jparse_string_raw(JParser *p) {
                  * C model cannot, so the reject is the accurate law. */
                 if (cp == 0) { p->failed = 1; free(out); return NULL; }
                 /* encode UTF-8 (surrogates: keep raw — glTF/camdat are ASCII) */
-                if (n + 4 >= cap) { cap = cap * 2 + 4; out = (char *)realloc(out, cap); }
+                if (n + 4 >= cap) {
+                    cap = cap * 2 + 4;
+                    char *grown = (char *)realloc(out, cap);
+                    if (!grown) { p->failed = 1; free(out); return NULL; }
+                    out = grown;
+                }
                 if (cp < 0x80) out[n++] = (char)cp;
                 else if (cp < 0x800) {
                     out[n++] = (char)(0xC0 | (cp >> 6));
@@ -137,7 +159,12 @@ static char *jparse_string_raw(JParser *p) {
             default: p->failed = 1; free(out); return NULL;
             }
         }
-        if (n + 1 >= cap) { cap *= 2; out = (char *)realloc(out, cap); }
+        if (n + 1 >= cap) {
+            cap *= 2;
+            char *grown = (char *)realloc(out, cap);
+            if (!grown) { p->failed = 1; free(out); return NULL; }
+            out = grown;
+        }
         out[n++] = c;
     }
     if (p->pos >= p->len) { p->failed = 1; free(out); return NULL; }
@@ -181,6 +208,7 @@ static JValue *jparse_value(JParser *p) {
     if (c == '{') {
         p->pos++; p->depth++;
         JValue *o = jnew(JV_OBJ);
+        if (!o) { p->failed = 1; return NULL; }   /* W176: the OOM law */
         jskip_ws(p);
         if (p->pos < p->len && p->s[p->pos] == '}') { p->pos++; p->depth--; return o; }
         for (;;) {
@@ -192,7 +220,12 @@ static JValue *jparse_value(JParser *p) {
             p->pos++;
             JValue *child = jparse_value(p);
             if (p->failed) { free(key); jfree(o); return NULL; }
-            jpush(o, key, child);
+            /* W176: the OOM law — free the owned key + child subtree,
+             * then unwind with failed=1 (no leak, no NULL deref). */
+            if (!jpush(o, key, child)) {
+                free(key); jfree(child); jfree(o);
+                p->failed = 1; return NULL;
+            }
             jskip_ws(p);
             if (p->pos < p->len && p->s[p->pos] == ',') { p->pos++; continue; }
             if (p->pos < p->len && p->s[p->pos] == '}') { p->pos++; p->depth--; return o; }
@@ -202,12 +235,17 @@ static JValue *jparse_value(JParser *p) {
     if (c == '[') {
         p->pos++; p->depth++;
         JValue *a = jnew(JV_ARR);
+        if (!a) { p->failed = 1; return NULL; }   /* W176: the OOM law */
         jskip_ws(p);
         if (p->pos < p->len && p->s[p->pos] == ']') { p->pos++; p->depth--; return a; }
         for (;;) {
             JValue *child = jparse_value(p);
             if (p->failed) { jfree(a); return NULL; }
-            jpush(a, NULL, child);
+            /* W176: the OOM law — same unwind as the object loop. */
+            if (!jpush(a, NULL, child)) {
+                jfree(child); jfree(a);
+                p->failed = 1; return NULL;
+            }
             jskip_ws(p);
             if (p->pos < p->len && p->s[p->pos] == ',') { p->pos++; continue; }
             if (p->pos < p->len && p->s[p->pos] == ']') { p->pos++; p->depth--; return a; }
@@ -218,20 +256,27 @@ static JValue *jparse_value(JParser *p) {
         char *s = jparse_string_raw(p);
         if (p->failed) return NULL;
         JValue *v = jnew(JV_STR);
+        if (!v) { free(s); p->failed = 1; return NULL; }   /* W176 */
         v->str = s;
         return v;
     }
     if (c == 't' && p->pos + 4 <= p->len && !strncmp(p->s + p->pos, "true", 4)) {
         p->pos += 4;
-        JValue *v = jnew(JV_BOOL); v->boolean = 1; v->num = 1; return v;
+        JValue *v = jnew(JV_BOOL);
+        if (!v) { p->failed = 1; return NULL; }   /* W176 */
+        v->boolean = 1; v->num = 1; return v;
     }
     if (c == 'f' && p->pos + 5 <= p->len && !strncmp(p->s + p->pos, "false", 5)) {
         p->pos += 5;
-        JValue *v = jnew(JV_BOOL); v->boolean = 0; return v;
+        JValue *v = jnew(JV_BOOL);
+        if (!v) { p->failed = 1; return NULL; }   /* W176 */
+        v->boolean = 0; return v;
     }
     if (c == 'n' && p->pos + 4 <= p->len && !strncmp(p->s + p->pos, "null", 4)) {
         p->pos += 4;
-        return jnew(JV_NULL);
+        JValue *v = jnew(JV_NULL);
+        if (!v) { p->failed = 1; }                 /* W176 */
+        return v;
     }
     /* number */
     {
@@ -275,6 +320,7 @@ static JValue *jparse_value(JParser *p) {
             p->failed = 1; return NULL;
         }
         JValue *v = jnew(JV_NUM);
+        if (!v) { if (buf != small) free(buf); p->failed = 1; return NULL; }
         v->num = strtod(buf, NULL);
         if (buf != small) free(buf);
         return v;
@@ -410,6 +456,23 @@ static int js_toint32(double v) {
 static int jint32(const JValue *obj, const char *key, int def) {
     const JValue *v = jget(obj, key);
     return (v && v->type == JV_NUM) ? js_toint32(v->num) : def;
+}
+/* W189-F: the FLOAT twin of jd2i's law — defined double->float demotion
+ * for JSON fields (the (float) twin of the 6.3.1.4 cast class: C11
+ * 6.3.1.5 leaves a FINITE double outside float's range undefined — the
+ * hostile "baseColorFactor":[1e39] — while 1e999->inf and NaN pass
+ * through Annex F like the parser's own jvec3). No console ground truth
+ * exists for JSON parsing (the jd2i doctrine): replicate the host
+ * cvtsd2ss round-to-nearest result EXACTLY — the overflow threshold is
+ * 2^128-2^103 (half an ulp above FLT_MAX, 0x1.ffffffp+127), at or past
+ * which every validated build's raw (float) gave +/-inf; strictly below
+ * it the raw cast is already defined (exact or rounds). In-range values
+ * are unchanged bit-for-bit. */
+static float jd2f(double d) {
+    if (isnan(d)) return (float)d;    /* Annex F: the NaN passthrough */
+    if (d >= 3.4028235677973366e+38) return INFINITY;
+    if (d <= -3.4028235677973366e+38) return -INFINITY;
+    return (float)d;   /* in range: exact or rounds (defined) */
 }
 static const char *jstr(const JValue *obj, const char *key, const char *def) {
     const JValue *v = jget(obj, key);

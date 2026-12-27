@@ -64,6 +64,11 @@ static void glb_walk_node(Glb *g, const JValue *nodes, int nodeIdx, mat4 parent,
                           int *path, int pathLen) {
     const JValue *node = jat(nodes, nodeIdx);
     if (!node) return;
+    /* W189-M (the W176 OOM law): a growable buffer already refused — the
+     * load will be rejected by scene_load_glb_q's sb.failed check right
+     * after the walk; stop the recursion instead of walking the rest of
+     * the tree with every push no-op'ing. */
+    if (sb->failed) return;
     /* W55 (a1q-F1): the glTF 2.0 node hierarchy MUST be acyclic (spec §5.24
      * nodes; the official glTF validator's NODE_CYCLIC) — a malformed
      * <room>.glb whose children indices close a cycle (A a child of B, B a
@@ -99,7 +104,8 @@ static void glb_walk_node(Glb *g, const JValue *nodes, int nodeIdx, mat4 parent,
     /* v24: the node extras also tag WHICH model buffer this instance
      * belongs to (converter emits SH1X.buffer on every instance node) —
      * used by the WorldMap_Draw window at render. add_seq was DROPPED
-     * v48 RIP-8 (D4-5) (ipd2gltf.py:9417); the tolerant -1 parse stays
+     * v48 RIP-8 (D4-5) (ipd2gltf.py:9785-9790 — W186-I re-pointed from the
+     * rotted :9417); the tolerant -1 parse stays
      * for old GLBs (never read) — the draw order is the emission order
      * (sh1x["render"]["addOrder"]).                                     */
     const JValue *ex = jget(node, "extras");
@@ -143,6 +149,20 @@ static void glb_walk_node(Glb *g, const JValue *nodes, int nodeIdx, mat4 parent,
             item.addSeq = nodeAddSeq;      /* v24: engine add slot         */
             item.isBillboard = nodeIsBillboard;
             item.animIdx = -1;   /* v26.3: bound in sh1x_anims_bind */
+            /* W186-E: the uninit-copy guard — animInst/instAnchor[]/
+             * hasInstAnchor were the ONLY DrawItem fields glb_walk_node
+             * never wrote before sb_push_item's struct copy carried
+             * them (stack garbage into the item buffer). Every current
+             * read is gated (animInst under animIdx >= 0 — the bind
+             * pass at sh1_render.c:2433/:2458/:2488 writes both; the
+             * anchor pass zeroes hasInstAnchor for every item at :637
+             * and sh1_render.c:916 reads under it), so this changes no
+             * behavior today — but the values were garbage-by-luck, and
+             * the neighbor path (:812-813) already inits animIdx/animInst
+             * explicitly. Zeros = the gated-off semantics of all three. */
+            item.animInst = 0;
+            item.hasInstAnchor = 0;
+            item.instAnchor[0] = 0.0f; item.instAnchor[1] = 0.0f; item.instAnchor[2] = 0.0f;
             item.posedInst = nodePosedInst;   /* v27.2                  */
             item.cutsceneOnly = nodeCutsceneOnly; /* v27.2               */
             item.nbMerged = 0;   /* v43 (E-03-1/E-03-2): native item      */
@@ -178,9 +198,21 @@ static void glb_walk_node(Glb *g, const JValue *nodes, int nodeIdx, mat4 parent,
     }
     const JValue *children = jarr(node, "children");
     int nc = jcount(children);
-    for (int c = 0; c < nc; c++)
-        glb_walk_node(g, nodes, (int)jat(children, c)->num, world, sb, meshes,
-                      depth + 1, path, pathLen + 1);
+    for (int c = 0; c < nc; c++) {
+        /* W189-F: the raw (int)jat(...)->num was the unguarded C11
+         * 6.3.1.4 cast class (hostile "children":[1e999] -> strtod inf
+         * -> (int)inf UB — UBSAN float-cast-overflow on this line), and
+         * the element type was unchecked. jint's law for array
+         * elements — strict JV_NUM + jd2i — keeps every well-formed
+         * index bit-identical (jd2i == (int) wherever (int) is
+         * defined) and sends every hostile one to INT_MIN, the x86-64
+         * cvttsd2si "integer indefinite" every validated build
+         * produced there (jat NULL -> the benign skip). */
+        const JValue *ch = jat(children, c);
+        if (ch && ch->type == JV_NUM)
+            glb_walk_node(g, nodes, jd2i(ch->num), world, sb, meshes,
+                          depth + 1, path, pathLen + 1);
+    }
 }
 
 /* W88: defined later in the unity build (sh1_render.c) — the anim
@@ -226,13 +258,39 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
     }
     mat4 ident = mat4_identity();
     int walkPath[65];
-    for (int i = 0; i < nRoots; i++)
-        glb_walk_node(&g, nodes, (int)jat(roots, i)->num, ident, &sb, meshes, 0,
-                      walkPath, 0);
+    for (int i = 0; i < nRoots; i++) {
+        /* W189-F: the children walk's own law (see above) — a hostile
+         * "scenes":[{"nodes":[1e999]}] took the same (int)inf UB
+         * here; strict JV_NUM + jd2i keeps every well-formed root
+         * identical and sends every hostile one to INT_MIN -> jat NULL
+         * -> skipped. */
+        const JValue *rn = jat(roots, i);
+        if (rn && rn->type == JV_NUM)
+            glb_walk_node(&g, nodes, jd2i(rn->num), ident, &sb, meshes, 0,
+                          walkPath, 0);
+    }
+
+    /* W189-M (the W176 OOM law — the catch-up for the sb_push family):
+     * a growable buffer's grow realloc refused mid-assembly. The old
+     * unchecked form assigned the NULL over the only live pointer and
+     * wrote through it (the immediate NULL-deref SEGV at the first
+     * pushed vert/index/item after the OOM). Refuse the load cleanly:
+     * free whatever the walk did assemble (the failed realloc leaves
+     * the OLD block intact — the refuse path owns it), close the GLB,
+     * return 0 — the caller's scene_load_glb failure contract, the
+     * same clean-refuse the checked allocators 90 lines around this
+     * file already follow (read_whole_file, glb_open, jnew's W176). */
+    if (sb.failed) {
+        free(sb.v); free(sb.i); free(sb.it);
+        glb_close(&g);
+        if (!quiet) LOG_ERR("scene assembly out of memory\n");
+        return 0;
+    }
 
     /* W149 (the RSU boot law): a NODEFUL but MESHLESS room GLB is NOT a
      * parse failure — it is the v51 emission's authentic ZERO-MODEL
-     * chunk contract (ipd2gltf.py:9729-9751: a zero-model IPD —
+     * chunk contract (ipd2gltf.py:10103-10113 — W186-I re-pointed from the
+     * rotted :9729-9751: a zero-model IPD —
      * modelInfoCount == modelBufferCount == modelOrderSize == 0,
      * include/bodyprog/formats/ipd.h:168-170, e.g. RSUFF05/RSUFF06 —
      * emits ONE identity root node precisely so "the GLB must stay
@@ -243,8 +301,8 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
      * ZERO times: the engine boots the room and draws NOTHING (the RSU
      * cutscene map6_s00.c:170 func_800EB11C runs over a black screen).
      * The old hard reject made the boot die before the walk could start
-     * ("GLB has no drawable meshes" -> return 0 -> sh1_main.c:5197
-     * return 1). ACCEPT the room: itemCount 0 — the render loop iterates
+     * ("GLB has no drawable meshes" -> return 0 -> sh1_main.c:5530
+     * return 1 — W186-I re-pointed from the rotted :5197). ACCEPT the room: itemCount 0 — the render loop iterates
      * zero times, exactly WorldMap_Draw's own zero iterations. The v43
      * quiet family keeps its teeth: a GLB with NO scene nodes at all is
      * still rejected above (nRoots == 0), and a meshless NEIGHBOR still
@@ -362,7 +420,15 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
                         for (int k = 0; k < clN; k++) {
                             const JValue *cv = jat(cl, k);
                             if (cv)
-                                clut[k] = (uint16_t)((int)cv->num & 0xFFFF);
+                                /* W189-F: (int)cv->num was the unguarded
+                                 * C11 6.3.1.4 cast class (hostile clut
+                                 * row 1e999 -> inf); jd2i keeps every
+                                 * in-range RGB555 row bit-identical and
+                                 * maps every hostile one to INT_MIN —
+                                 * & 0xFFFF = 0x0000 (the low 16 bits of
+                                 * the x86-64 cvttsd2si indefinite),
+                                 * exactly the pre-fix x86-64 result */
+                                clut[k] = (uint16_t)(jd2i(cv->num) & 0xFFFF);
                         }
                         /* the 4bpp nibble read masks to the row's own 16;
                          * an 8bpp index beyond a short row reads the
@@ -529,17 +595,26 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
                 const JValue *bcf = jget(pm, "baseColorFactor");
                 float cr = 0.5f, cg = 0.5f, cb = 0.5f;
                 if (bcf && bcf->type == JV_ARR && bcf->count >= 3) {
-                    cr = (float)jat(bcf, 0)->num;
-                    cg = (float)jat(bcf, 1)->num;
-                    cb = (float)jat(bcf, 2)->num;
+                    /* W189-F: the raw (float)jat(bcf,k)->num is the C11
+                     * 6.3.1.5 demotion UB class (a hostile FINITE
+                     * baseColorFactor 1e39 is past float's range) and it
+                     * feeds (int)(cr*255.0f+0.5f) below — the 6.3.1.4
+                     * cast of an inf-derived value (1e999 -> inf).
+                     * jd2f/jd2i keep every in-range color bit-identical
+                     * and define the hostile path (inf -> the flat byte
+                     * 0, the x86-64 result every validated build
+                     * produced). */
+                    cr = jd2f(jat(bcf, 0)->num);
+                    cg = jd2f(jat(bcf, 1)->num);
+                    cb = jd2f(jat(bcf, 2)->num);
                 }
                 while (blobN + 4 > blobCap) {
                     blobCap = blobCap ? blobCap * 2 : 1 << 20;
                     s->texBlob = (uint8_t *)realloc(s->texBlob, blobCap);
                 }
-                s->texBlob[blobN + 0] = (uint8_t)(int)(cr * 255.0f + 0.5f);
-                s->texBlob[blobN + 1] = (uint8_t)(int)(cg * 255.0f + 0.5f);
-                s->texBlob[blobN + 2] = (uint8_t)(int)(cb * 255.0f + 0.5f);
+                s->texBlob[blobN + 0] = (uint8_t)jd2i(cr * 255.0f + 0.5f);
+                s->texBlob[blobN + 1] = (uint8_t)jd2i(cg * 255.0f + 0.5f);
+                s->texBlob[blobN + 2] = (uint8_t)jd2i(cb * 255.0f + 0.5f);
                 s->texBlob[blobN + 3] = 255;
                 int ti = s->texCount++;
                 s->tex[ti].w = 1; s->tex[ti].h = 1; s->tex[ti].off = (uint32_t)blobN;
@@ -579,7 +654,8 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
      * modelOrder iterations, map.c:1348) leaves the sentinel box
      * inverted (+/-1e30) — the loop above never ran. Collapse it to the
      * degenerate zero box so every bounds consumer (the mapdata plane
-     * anchor sh1_main.c:5205, the camera fit sh1_main.c:5844) stays
+     * anchor sh1_main.c:5538, the camera fit sh1_main.c:6194-6200 —
+     * both W186-I re-pointed from the rotted :5205/:5844) stays
      * finite; the 10.0 diag floor below then applies. */
     if (s->itemCount == 0) {
         bmin.x = bmin.y = bmin.z = 0.0f;
@@ -802,7 +878,8 @@ static int scene_merge(Scene *dst, Scene *src) {
          * VALID destination index, so the render-time skip (matIdx < 0 ||
          * matIdx >= matCount) never fired and the quad drew with the
          * destination map's last material. First-party GLBs always emit
-         * "material" on every primitive (ipd2gltf.py:7133/:7721) — this
+         * "material" on every primitive (ipd2gltf.py:7491/:8079 — W186-I
+         * re-pointed from the rotted :7133/:7721) — this
          * is the hand-edited/malformed-input class.                        */
         it.matIdx = (it.matIdx >= 0) ? it.matIdx + matOff : -1;
         it.vbase += vertOff;
@@ -1047,16 +1124,23 @@ static void sh1x_nbchunk_record(Scene *sc, int chunkX, int chunkZ,
 
 /* Load the mapLink neighbors of the room at glbPath into sc. Returns the
  * number merged. Rooms without mapLink extras or without join-data
- * neighbors are a no-op. W59: the old isExterior gate was RETIRED — the
- * engine's own chunk streaming has no such split: WorldMap_MakeGrid
- * (decomp world/map.c:386-419) attaches EVERY <tag><XX><ZZ>.IPD of the
- * map into the chunks grid and Fs_QueueChunksLoad streams the joined
- * neighbors for interior maps exactly like exterior ones (the Nowhere
- * ER chain: e.g. ERFDFE <-> ERFDFF, activeChunks=2 — the elevator bay's
- * authentic surroundings are the streamed neighbor chunk, not a door
- * transition). isExterior stays in the extras as the unbiased MAP_INFOS
- * flag (it feeds the env-pair drawCase, effects.c:221-268 — never the
- * chunk load). */
+ * neighbors are a no-op. W59: the old isExterior MERGE gate was RETIRED —
+ * every join-data neighbor merges regardless of interior/exterior (the
+ * W181-S5 law below then admits/draws them exactly like the engine).
+ * WorldMap_MakeGrid (decomp world/map.c:386-419) attaches EVERY
+ * <tag><XX><ZZ>.IPD of the map into the chunks grid — but the ADMISSION
+ * is NOT unsplit: Fs_QueueChunksLoad's ring (map.c:774) admits all nine
+ * cells for EXTERIOR maps and ONLY the own cell (dx=dz=0) for INTERIOR
+ * ones, and WorldMap_ChunkPositionMatchCheck (map.c:1136-1145) draw-
+ * matches the position cell for interiors (the Nowhere ER chain: e.g.
+ * ERFDFE <-> ERFDFF, activeChunks=2 — the elevator bay's authentic
+ * surroundings are the streamed neighbor chunk, not a door transition).
+ * (W186-I: the old text claimed interiors stream "exactly like exterior
+ * ones" and isExterior "never feeds the chunk load" — both false at the
+ * pinned decomp; superseded by the W181-S5 block below.) isExterior
+ * stays in the extras as the unbiased MAP_INFOS flag (it feeds the
+ * env-pair drawCase, effects.c:221-268 — and the engine's own admission
+ * + draw-match law above). */
 static int sh1x_load_neighbors(Scene *sc, const char *glbPath) {
     if (!g_mapLinkLoad || !sc->sh1x.hasMapLink) return 0;
     if (!sc->sh1x.mapLink.nNbs) return 0;

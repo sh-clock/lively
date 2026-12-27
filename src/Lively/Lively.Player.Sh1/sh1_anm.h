@@ -3,7 +3,7 @@
  * W134-A3 (runtime half): the header exists so the driver (sh1_dms.c) and
  * the boot (sh1_main.c) wire the alias-ANM + finale-swap surface through
  * ONE declared face instead of the scattered local `extern` declarations
- * (sh1_dms.c:780-782/:2208-2213 — replace those with #include "sh1_anm.h"
+ * (sh1_dms.c:738/:829-849 — replace those with #include "sh1_anm.h"
  * at the primary's wiring pass; sh1_anm.c itself includes this header so
  * every definition is signature-checked against it at build time).
  *
@@ -14,8 +14,8 @@
  *          payloads + the charaIds row metadata; the runtime decodes EVERY
  *          entry into its own ANM parse and stages the rows as their own
  *          AnmChara-registry identity (the name-keyed lookup binds their
- *          own anim-info tables — EndingCybil 63 / EndingDahlia 45 /
- *          EndingKaufmann 34 rows in src/sh1_anm_npc_infos.h).
+ *          own anim-info tables — EndingCybil 64 / EndingDahlia 52 /
+ *          EndingKaufmann 46 rows in src/sh1_anm_npc_infos.h).
  *   RC-1 — the finale's runtime rewrite of CHARA_FILE_INFOS[...].animFileIdx
  *          to the four *_LAST.ANM files (func_800E94C0,
  *          map7_s03_3.c:8106-8117: EndingCybil->SBL_LAST,
@@ -43,7 +43,18 @@ void sh1_anm_npc_status_decrement(const char *charaName);
 int  sh1_anm_npc_playback_end(const char *charaName);
 int  sh1_anm_npc_rebind(const char *from, const char *to);
 void sh1_anm_player_set_status(int packedStatus);
+/* W190: Player_AnimLock/Unlock — AnimFlag_Unlocked cleared/set on both
+ * halves (player.c:636-649; the timestep gate anim.c:17-29). */
+void sh1_anm_player_set_unlocked(int set);
 int  sh1_anm_player_playback_end(void);
+/* W187: the hero's OWN anim clock — the engine's
+ * g_Cutscene_Timer = PLAYER_CHARA().model.anim.time -
+ * Q12(Player_AnimGetSomething()) (map7_s02_2.c:1489; Player_AnimGetSomething
+ * = HARRY_BASE_ANIM_INFOS[status].startKeyframeIdx, player_control.c:
+ * 8561-8564). 1 = a player instance is staged (the Q12 clock + the LIVE
+ * status's ACTIVE bit); 0 = none. */
+int  sh1_anm_player_anim_clock_q12(int32_t *outClockQ12,
+                                   int *outStatusActiveBit);
 int  sh1_anm_player_map_load_glb(const char *name, int baseKf);
 void sh1_anm_player_map_clip_served(const char *mapAnmFile, int status);
 const char *sh1_anm_dms_chara_name(const char *dmsName);
@@ -126,6 +137,12 @@ void sh1_anm_chara_anim_file_restore(void);
  * state).  Returns 1 = the row's instance is live, 0 = the loud
  * refusal (no staged chara row / no live host instance). */
 int  sh1_anm_chara_slot_spawn(const char *charaName);
+/* W188: the Chara_Spawn position law (spawn.c:111-115): the slot write
+ * (the _at form calls sh1_anm_chara_slot_spawn) + posX/posZ/rotY on the
+ * row's instances -- the floor via the room-plane datum (the
+ * Collision_SurfaceGet substitute, the charaSpawn fallback's own law). */
+int  sh1_anm_chara_slot_spawn_at(const char *charaName, int32_t xQ12,
+                                 int32_t zQ12, int32_t rotYQ312);
 /* W159: THE DESPAWN — Chara_ModelCharaIdClear (spawn.c:139) and
  * func_800E9490 (map7_s03_3.c:8089) are both the single write
  * `chara->model.charaId = Chara_None;`, and Chara_None is what removes
@@ -137,6 +154,24 @@ int  sh1_anm_chara_slot_spawn(const char *charaName);
 int  sh1_anm_chara_slot_despawn(const char *charaName);
 int  sh1_anm_chara_is_despawned(const char *charaName);
 int  sh1_anm_item_despawned(int vbase);
+/* W187: THE Chara_Spawn PAYLOAD LAW (spawn.c:35-127) — the kind-0 walk
+ * row's engine writes the port used to drop. spawn_pending(): the boot's
+ * staged instances of a chara with a kind-0 spawn row start despawned
+ * (the engine's NPC slot is Chara_None until Chara_Spawn —
+ * npc_main.c:256-260) and the row's fire (sh1_anm_chara_slot_spawn's
+ * W170 despawn-undo) makes them live. spawn_place(): the row's
+ * position/rotation (spawn.c:107-113, x/z q19_12 + rotY q3_12; vy from
+ * the port's g_mapdataPlaneY floor datum) + the CONTROLLER SEED ANIM
+ * (spawn.c:96's model.stateStep -> the chara's own first-tick law —
+ * Stalker-family/Bloodsucker stateStep 17, the Parasite/MonsterCybil/Cat
+ * init forms; see ANM_SPAWN_SEEDS in sh1_anm.c for the verbatim cites).
+ * hasPos 0 = a non-literal driver argument (NURSE2's
+ * PLAYER_CHARA().position.vx class) — the TRS write is skipped, the seed
+ * anim still applies. */
+void sh1_anm_chara_spawn_pending(const char *charaName);
+void sh1_anm_chara_spawn_place(const char *charaName, int hasPos,
+                               int32_t xQ12, int32_t zQ12,
+                               int32_t rotYQ312, int stateStep);
 /* W179: THE REGISTERED-MODEL TRANSPARENCY — WorldGfx_CharaModel
  * TransparentSet/CharaModelMaterialSet's port twin (draw.c:1034-1070 /
  * :1072-1079). transparent_set: the whole-model semi-transparency state

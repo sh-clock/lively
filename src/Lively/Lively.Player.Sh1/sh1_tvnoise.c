@@ -13,15 +13,15 @@
 /* byte-identical — W87-F verified). THIS file owns the LCG + the       */
 /* master/channel state machine.                                        */
 /* ==================================================================== */
-/* VERBATIM port of the LCG (func_800D7394:405-413), the master/channel */
-/* state machine (func_800D7808:561-578 over D_800E0698.field_0), the   */
-/* per-state sub-walks (func_800D78F4:608-678 state 1, func_800D7AE0:   */
-/* 681-827 state 2, func_800D7F1C:830-958 state 3) and the duration/UV  */
+/* VERBATIM port of the LCG (func_800D7394:406-415), the master/channel */
+/* state machine (func_800D7808:562-596 over D_800E0698.field_0), the   */
+/* per-state sub-walks (func_800D78F4:616-695 state 1, func_800D7AE0:   */
+/* 697-830 state 2, func_800D7F1C:832-962 state 3) and the duration/UV  */
 /* helpers (func_800D81FC/8230/826C/8354/84C0/85E4/8620/87AC/8874:     */
 /* 964-1251), for the ALL-TEN-SCREEN master/channel machine + the      */
 /* tracked screen's quad paint — the REF_NEAR near screen              */
 /* (field_8[9], the D_800DB7D4-bound 3x3-subdivided one,                */
-/* func_800D7548:472).                                                  */
+/* func_800D7548:473).                                                  */
 /*                                                                      */
 /* v31 HISTORY (superseded by the v36 VIN decode above, kept for the  */
 /* record): the SCREEN QUAD PAINT was initially data-blocked —          */
@@ -37,7 +37,7 @@
 /* stays engine-shaped.                                                 */
 /* ==================================================================== */
 
-/* func_800D7394 — the TV noise LCG, VERBATIM (map4_s03.c:405-413):
+/* func_800D7394 — the TV noise LCG, VERBATIM (map4_s03.c:406-415):
  * s1 = ((s32)(s2 * 0x7169AC35) >> 3) ^ 0xA547B39E;      (arithmetic >>)
  * s2 = ((u32)(s1 * 0x892D719C) >> 3) ^ 0xC65A4B97;    (logical >>)
  * returns (u16)s1 & SHRT_MAX (0x7FFF). The multipliers/XORs come
@@ -217,7 +217,7 @@ static const int sh_tv_caca8[10] = {
 };
 
 /* func_800D78F4 — master state 1, the power-on attract sequence
- * (map4_s03.c:608-678; screenIdx = the tracked screen index 9)          */
+ * (map4_s03.c:616-695; screenIdx = the tracked screen index 9)          */
 static int sh_tv_state1(Sh1xPropAnim *a, int si, int dtRaw) {
     int var_s0 = 0, var_s2 = 0;
     switch (a->tvSub[si]) {
@@ -244,7 +244,7 @@ static int sh_tv_state1(Sh1xPropAnim *a, int si, int dtRaw) {
 }
 
 /* func_800D7AE0 — master state 2, the channel-change noise walk
- * (map4_s03.c:681-827); durations (LCG>>5) + the per-state bases        */
+ * (map4_s03.c:697-830); durations (LCG>>5) + the per-state bases        */
 static int sh_tv_state2(Sh1xPropAnim *a, int si, int dtRaw) {
     int var_s0 = 0, var_s2 = 0;
     switch (a->tvSub[si]) {
@@ -285,7 +285,7 @@ static int sh_tv_state2(Sh1xPropAnim *a, int si, int dtRaw) {
 }
 
 /* func_800D7F1C — master state 3, the ON program walk (map4_s03.c:
- * 830-958): clip segments (var_s0) finish -> JUMP to a random checkpoint
+ * 832-962): clip segments (var_s0) finish -> JUMP to a random checkpoint
  * (LCG % 17) * 10; static segments (var_s2) finish -> the next entry.  */
 static void sh_tv_state3(Sh1xPropAnim *a, int si, int dtRaw) {
     int var_s0 = 0, var_s2 = 0;
@@ -878,15 +878,23 @@ static void sh1x_anims_tick(Sh1x *sx, double dt, const v3 *camGltf) {
         case 2: { /* tvNoise — map4_s03.c VERBATIM LCG + master/channel
                     * state machine + duration timers (see the helpers
                     * above for the full citations). v36: ALL TEN SCREENS
-                    * tick (func_800D7718's loop map4_s03.c:554-558), each
+                    * tick (func_800D7718's loop map4_s03.c:555-559), each
                     * drawing its 3 paint LCG values per frame
                     * (temp_s6/spB0/temp_s4, map4_s03.c:1285-1287) in loop
                     * order — the shared LCG stream (D_800DB914/918) is
                     * consumed exactly at the engine's per-screen rate.
-                    * The SCREEN QUAD PAINT itself is sh_tv_paint (below). */
+                    * The SCREEN QUAD PAINT itself is sh_tv_paint (below).
+                    * W189: a dtRaw==0 frame skips the 3 paint draws too —
+                    * the engine still paints, u0/u1/v0 all the SAME frozen
+                    * LCG term (func_800D7394's g_DeltaTime gate,
+                    * map4_s03.c:408); unreachable engine-side (the TV
+                    * update is chunk-gated (3|4),1, map4_s03.c:1779-1782,
+                    * away from the rifle freeze's dt=0 frames (2|3),3,
+                    * map4_s03.c:104); PoC-side needs dt < ~0.24 ms — the
+                    * one-frame approximation is deliberate.               */
             if (dtRaw == 0) break;   /* func_800D7808: g_DeltaTime == 0   */
             for (int si = 0; si < 10; si++) {
-                /* func_800D7808 (map4_s03.c:561-578) over the master state */
+                /* func_800D7808 (map4_s03.c:562-596) over the master state */
                 switch (a->tvChannel) {
                     case 0:  /* off: the screens run func_800D78D4 = 81FC(0) */
                         sh_tv_81FC(a, si, 0, dtRaw);

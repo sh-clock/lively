@@ -3,7 +3,7 @@
 /*                                                                      */
 /* The data side is W76-W78: tools/gen_map_data.py ->                   */
 /* tools/map_data_table.json -> scenes[0].extras.SH1X.mapData on the   */
-/* 92 GLBs (ipd2gltf.py:_room_mapdata 6484-6521, build_sh1x 6593-6598). */
+/* 92 GLBs (ipd2gltf.py:_room_mapdata 8905, build_sh1x 8951).          */
 /* The PLAYERS did not consume it — this component is the verbatim      */
 /* consumption path for the render engine (no player controller):      */
 /*                                                                      */
@@ -29,8 +29,8 @@
 /*                                                                      */
 /* COORDINATE FRAME: the mapData units are the decomp's own (q19_12     */
 /* meters in the decomp world frame). The GLB's vertices are the SAME   */
-/* world mapped (x,-y,-z) (ipd2gltf.py:_instance_marker_matrix 5995-    */
-/* 6000: R*local + t + MAP_CELL*chunk, then (x,-y,-z)*SCALE), so this   */
+/* world mapped (x,-y,-z) (ipd2gltf.py:_instance_marker_matrix 8161-    */
+/* 8175: R*local + t + MAP_CELL*chunk, then (x,-y,-z)*SCALE), so this   */
 /* component draws/queries at glTF (X, y, -Z).                          */
 /* ==================================================================== */
 
@@ -81,7 +81,7 @@ static const char *sh1x_chara_name(int id) {
 }
 
 /* e_PaperMapIdx (map.h:74-101). The GLB carries the BARE member name
- * ("OldTown" — gen_map_data.py:157 `PaperMapIdx_(\\w+)` group(1)), not
+ * ("OldTown" — gen_map_data.py:215 `PaperMapIdx_(\\w+)` group(1)), not
  * the full enumerator; the resolver takes either form. */
 static const struct { int idx; const char *name; } SH1X_PAPER_MAPS[] = {
     { 0, "OtherPlaces"},    { 1, "OldTown"},       { 2, "FogCentralTown"},
@@ -174,7 +174,7 @@ static int sh1x_game_difficulty(const char *tok) {
     if (!strcmp(tok, "GameDifficulty_Hard")) return 1;
     return 0; /* GameDifficulty_Normal */
 }
-/* e_InvItemId (items/items.h:55-182) — the u8 @6 of s_EventData (the
+/* e_InvItemId (items/items.h:57-169) — the u8 @6 of s_EventData (the
  * mapEvents' requiredItemId tokens are full member names, so the
  * verbatim value needs the table; the map-event domain = the key/puzzle
  * members, the table carries the whole enum) */
@@ -222,7 +222,7 @@ static int sh1x_inv_item_id(const char *tok) {
     return 0;
 }
 /* e_SpeedZoneType: the GLB carries the token WITHOUT the
- * SpeedZoneType_ prefix (gen_map_data.py:124 strips it) */
+ * SpeedZoneType_ prefix (gen_map_data.py:169 strips it) */
 static int sh1x_speed_zone_type(const char *tok) {
     if (!tok) return 0;
     if (!strcmp(tok, "Normal")) return 1;
@@ -299,7 +299,8 @@ static void sh1x_mapdata_parse(Sh1x *sx, const JValue *sh) {
     snprintf(md->mapType, sizeof(md->mapType), "%s", jstr(m, "mapType", ""));
 
     /* speedZones — s_SpeedZone (map.h:260-269), the map TYPE's table
-     * (MAP_INFOS[tag].speedZones, map_info.c:403-497) */
+     * (the SPEED_ZONES_* tables map_info.c:403-513, bound by
+     * MAP_INFOS[tag].speedZones at map_info.c:515-531) */
     {
         const JValue *zs = jarr(m, "speedZones");
         int n = jcount(zs);
@@ -309,7 +310,7 @@ static void sh1x_mapdata_parse(Sh1x *sx, const JValue *sh) {
             Sh1xSpeedZone *o = &md->speedZones[md->nSpeedZones++];
             o->type = sh1x_speed_zone_type(jstr(z, "type", ""));
             /* the GLB emits the Q4 literal decoded to meters — repack the
-             * q11_4 (TO_FIXED <<4, gen_map_data.py:90-96 q4) */
+             * q11_4 (TO_FIXED <<4, gen_map_data.py:135-141 q4) */
             o->minX = sh1x_q12f(jnum(z, "minX", 0.0)) / 256;
             o->maxX = sh1x_q12f(jnum(z, "maxX", 0.0)) / 256;
             o->minZ = sh1x_q12f(jnum(z, "minZ", 0.0)) / 256;
@@ -355,7 +356,7 @@ static void sh1x_mapdata_parse(Sh1x *sx, const JValue *sh) {
     /* collisionTriggers — s_CollisionTrigger (trigger.h:34-43). The GLB
      * emits the unpacked C initializer fields; this packs the verbatim
      * 32-bit word (the ripper drops the isEndOfArray terminator record,
-     * gen_map_data.py:175-176 — so no end bit is ever set here). */
+     * gen_map_data.py:242-243 — so no end bit is ever set here). */
     {
         const JValue *ts = jarr(m, "collisionTriggers");
         int n = jcount(ts);
@@ -545,8 +546,17 @@ static void sh1x_mapdata_parse(Sh1x *sx, const JValue *sh) {
  * Q12(16.0) AABB_BUFFER contains the position. Port verbatim — the walk
  * breaks on isEndOfArray (collision.c:57) like the decomp; our packed
  * table never carries the terminator record (the ripper drops it,
- * gen_map_data.py:175-176), so the count is the bound. out[] receives
- * the trigger indices. */
+ * gen_map_data.py:242-243), so the count is the bound. out[] receives
+ * the trigger indices.
+ *
+ * THE ONE DEVIATION, documented: the decomp's walk is UNBOUNDED —
+ * collision.c:75-78 stores at [collisionTriggerCount] and increments
+ * with NO cap, so >20 nearby triggers overflow its own [20] global
+ * (trigger.h:50, whose own TODO admits "Guessed size" — a PS1 BSS
+ * overflow quirk whose victim depends on the link order). This port
+ * stops the walk at outMax (the first-outMax in table order) — the
+ * only memory-safe reading; corpus census max nearby = 12, so no
+ * shipped file ever reaches the seam. */
 static int sh1x_collision_triggers_nearby(const Sh1xMapData *md,
                                            int posX, int posZ, /* q19_12 */
                                            int out[], int outMax) {
@@ -555,7 +565,7 @@ static int sh1x_collision_triggers_nearby(const Sh1xMapData *md,
     for (int i = 0; i < md->nCollTriggers && nOut < outMax; i++) {
         unsigned raw = md->collTriggers[i].raw;
         if (sh1x_ct_end(raw)) break;   /* the isEndOfArray walk stop */
-        /* W138-D: positionX/Z are s32:10 (trigger.h:36-37) and can be
+        /* W138-D: positionX/Z are s32:10 (trigger.h:38-39) and can be
          * negative; the old `<< 12` is UB in C for a negative left
          * operand (the W87-D class, missed on this overlay path). The
          * decomp's FP_TO is a MIPS sll (defined); `* 4096` is the same
@@ -614,11 +624,23 @@ static void sh1x_mapdata_spawn_exec(Sh1x *sx) {
          * :113-120 (the active-chunk proximity + the 22 m/20 m player
          * distance, Math_Distance2dCheck npc_main.c:473-506) are
          * gameplay-only gates — a render engine has no savegame/player
-         * position, so every live slot places its actor (engine-fresh). */
+         * position, so every live slot places its actor (engine-fresh).
+         * ALSO omitted, same reason (no savegame / no NPC array / no
+         * VBlank budget in a render engine): the g_VBlanks < 4 walk
+         * budget (:91), the cutscene npcFlags break (:93-96), the
+         * savegame visit/death gates — SysFlag_NoEnemySpawn,
+         * !HAS_FLAG(mapEnemyStates, i), HAS_FLAG(field_228C, i)
+         * (:99-101) — and the free-NPC-slot search (:122-125); only
+         * the flags == CharaSpawnFlag_None skip (:102) is ported. */
         Sh1xSpawnInst *si = &md->spawnInst[md->nSpawnInst++];
         si->taken = 1;
-        si->slot = i;                 /* attackingNpcIdx (npc_main.c:142) —
-                                       * the savegame mapEnemyStates bit */
+        si->slot = cs->group * 16 + cs->slot;   /* attackingNpcIdx
+                                       * (npc_main.c:142) — the LINEAR index
+                                       * over the full charaSpawnInfos[2][16]
+                                       * table (curCharaSpawn = &[0][0] :74,
+                                       * the i++ walk :91; 16 = the row width,
+                                       * map.h:553), the savegame
+                                       * mapEnemyStates bit (npc_main.c:100) */
         si->charaId = cs->charaIdEffective;  /* :131-139 (resolved at
                                        * parse, the group fallback) */
         si->stateStep = cs->flags;    /* model.stateStep (npc_main.c:
@@ -658,7 +680,7 @@ float g_mapdataPlaneY = -1e30f; /* the main room's own floor: set in
                                  * (pre-neighbor-merge) */
 
 /* world (GLB frame) -> fb pixel; 0 when behind the camera (the same
- * projection as the snow flake path, sh1_water.c:2138-2147) */
+ * projection as the snow flake path, sh1_water.c:2892-2919) */
 static int sh1x_md_project(const mat4 *vp, float wx, float wy, float wz,
                            const Frame *fb, float *sx, float *sy) {
     float cx = vp->m[0] * wx + vp->m[4] * wy + vp->m[8] * wz + vp->m[12];
@@ -847,6 +869,22 @@ static void sh1x_md_shape_floors(Sh1xMapData *md, const Scene *sc,
  * (player_pos_update.c:52-60) sets Harry's feet on it after the room load,
  * and the through-door rail start is that feet height - 1.95
  * (vcSetTHROUGH_DOOR_CAM_PARAM_in_VC_WORK, vc_main.c:849).                   */
+/* W188: THE SPAWN-FLOOR PROBE SEAM -- sh1_anm.c's Chara_Spawn twin needs
+ * Collision_SurfaceGet's floorHeight at the spawn (spawn.c:112-113) but
+ * holds no Scene pointer; the boot registers its scene right where
+ * g_mapdataPlaneY is captured (the pre-merge main room). The engine-
+ * frame wrapper takes the ENGINE (x, y-down, z) and returns the ENGINE
+ * floor height (GLB y-up negated: the same -Y hand-off the DMS/TRS
+ * frame uses). */
+static const Scene *g_floorProbeScene;
+static float sh1x_mapdata_floor_at(const Scene *sc, float x, float z);
+void sh1x_floor_probe_scene_set(const Scene *sc) { g_floorProbeScene = sc; }
+float sh1x_floor_at_engine(float x, float zEngine) {
+    if (!g_floorProbeScene) return -g_mapdataPlaneY;
+    /* GLB frame = (x, y-up, -zEngine); the engine floor = -GLB floor */
+    return -sh1x_mapdata_floor_at(g_floorProbeScene, x, -zEngine);
+}
+
 float sh1x_mapdata_floor_at(const Scene *sc, float x, float z) {
     const float flat = (g_mapdataPlaneY > -1e29f) ? g_mapdataPlaneY : sc->bounds.bmin.y;
     const float lo = sc->bounds.bmin.y - 1.0f, hi = sc->bounds.bmin.y + 10.0f;
@@ -917,11 +955,11 @@ static void sh1_mapdata_debug_draw(Frame *fb, const Renderer *R,
         int x = sh1x_ct_x(raw), z = sh1x_ct_z(raw);
         /* the decoded TRIGGER_HEIGHT_GET ceiling (trigger.c:21-22:
          * -(steps/2 + 1.5) m) colors the class: the tall ledges (steps
-         * 4+ decode to >= -0.5 m — the step-up family) magenta, the
+         * 4+ decode to <= -3.5 m — the step-up family) magenta, the
          * sidewalk/step family (steps 1-3 -> -2.0..-3.0 m) cyan; the
          * ACTIVE (nearby-collected) triggers draw bright */
         unsigned r = 0, g = 200, b = 220;
-        if (sh1x_ct_ceiling_m(raw) > -0.9f) { r = 255; g = 90; b = 255; }
+        if (sh1x_ct_ceiling_m(raw) <= -3.5f) { r = 255; g = 90; b = 255; }
         int active = 0;
         for (int k = 0; k < nNearby; k++)
             if (nearby[k] == i) { active = 1; break; }
@@ -960,7 +998,12 @@ static void sh1_mapdata_debug_draw(Frame *fb, const Renderer *R,
                          x + pr0 * 0.25f, z + pr1 * 0.25f, 0, 255, 128);
         } else if (tt == 2) {
             /* TouchFacing (events_main.c:215-265): the 0.8 m radius
-             * circle around the point (the facing cone is player state) */
+             * circle around the point (the facing cone is player state).
+             * The engine measures from a point 1/8 m BEHIND the player
+             * along their heading (position - (sin,cos)/8, the DIV_FAST
+             * /8 reference offset, events_main.c:229-230) — a player-
+             * position shift, not part of the cone; the overlay draws
+             * the anchor disc at the map point */
             float cx[12], cz[12];
             for (int v = 0; v < 12; v++) {
                 float a = (float)v * (360.0f / 12.0f);

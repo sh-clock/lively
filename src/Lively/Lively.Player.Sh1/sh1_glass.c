@@ -26,7 +26,7 @@
 /*              Particle_FreeSlotGet(ParticleType_Glass0 + arg7) (field_A */
 /*              = 23); the full buffer stops the walk (NO_VALUE ->       */
 /*              return).                                                  */
-/*   advance    sharedFunc_800CD1F8_0_s01(poly, idx) (glass.c:160-371) = */
+/*   advance    sharedFunc_800CD1F8_0_s01(poly, idx) (glass.c:160-367) = */
 /*              the map header's func_8C (header.c:77), dispatched for   */
 /*              field_A 23..26 (env_effects.c:619-624). TWO states keyed  */
 /*              on field_B bit 7:                                        */
@@ -82,11 +82,11 @@
 /*              g_GravitySpeed = Q12_MULT(vCount, 10419) = 1337 at     */
 /*              interval 2 (the verbatim producer game_main.c:294,     */
 /*              Q12_MULT = FP_MULTIPLY = ((a)*(b)) >> 12 — the >> 12   */
-/*              is INSIDE the macro, fixed_point.h:87-88/:177-178;     */
+/*              is INSIDE the macro, fixed_point.h:85-86/:177-178;     */
 /*              vCount = 526 at interval 2 (2 x H_BLANKS_PER_TICK 263, */
 /*              game_main.c:131), H_BLANKS_GRAVITY_SCALE = Q12(9.8f *  */
 /*              H_BLANKS_TO_SEC_CONVERSION_FACTOR) = 10419             */
-/*              (game_main.c:134) — (526 * 10419) >> 12 = 1337; the     */
+/*              (game_main.c:135) — (526 * 10419) >> 12 = 1337; the     */
 /*              V_BLANKS_MAX stall frame 273 / 2675, vCount =           */
 /*              H_BLANKS_PER_FRAME_MIN 1052 (game_main.c:287) ->        */
 /*              (1052 * 10419) >> 12 = 2675).                           */
@@ -115,9 +115,11 @@
 /*              two MAP0_S01 breaks 53 ticks apart (the cutscene timer  */
 /*              115 -> 146 at 18/s, map0_s01_events.c:693).            */
 /*                                                                      */
-/* THE WALK'S CONTINUE LAW (binary-proven — MAP0_S01.BIN @ 0x800CCB8C,  */
-/* sha1 83a43c7f vs the decomp's splat map0_s01.yaml; the disasm      */
-/* re-derived in harness/glass_spawn_disasm.txt): BOTH skip paths      */
+/* THE WALK'S CONTINUE LAW (source-proven — glass.c:97's for loop has    */
+/* NO increment clause (the increment is the body tail at :149-151),    */
+/* so BOTH skip paths RETRY the same cell; W185: the W151-era disasm   */
+/* artifact was never checked in — the law is re-derived LIVE by      */
+/* tools/tests/w151_glass_walk_law_test.py, 12/12): BOTH skip paths    */
 /* RETRY the same cell — the disc cull's continue (glass.c:103) and     */
 /* the rim roll's continue (glass.c:108) branch straight to the loop   */
 /* condition (0x800CCDA8 / 0x800CCE04 -> 0x800CD154, the beqz after    */
@@ -128,7 +130,7 @@
 /* with fresh RNG — the roll NEVER culls; every walk cell spawns (it   */
 /* only burns extra draws). The RNG-free DISC continue would re-test   */
 /* the same cell forever — but no shipped break uses disc mode (all    */
-/* three calls pass arg5 != 0 -> field_4C = 0, glass.c:64-69), so it    */
+/* three calls pass arg5 != 0 -> field_4C = 0, glass.c:64-74), so it    */
 /* never fires on the shipped corpus; the PoC ports the continue       */
 /* verbatim (a hypothetical disc pane would hang exactly like the       */
 /* binary).                                                            */
@@ -142,9 +144,9 @@
 /* rasterizes the quad from the GLASS sheet with the ABR-1 blend.        */
 /* r2_ratan2 is the double-atan2 Q12-grid APPROXIMATION of the linked    */
 /* PsyQ ratan2 (its own definition comment, sh1_playback_selfview.c:     */
-/* 835-848, admits the sub-unit difference) — consumed at the spawn      */
-/* pane angles, the spin sign tests (:424-425) and the decel heading     */
-/* (:452): a boundary-population +-1 flip class, not a 1:1 primitive.    */
+/* 1045-1053, admits the sub-unit difference) — consumed at the spawn    */
+/* pane angles, the spin sign tests (:463-464) and the decel heading     */
+/* (:501): a boundary-population +-1 flip class, not a 1:1 primitive.    */
 /* The engine draws the particles from the PLAYER's integer-metre       */
 /* position (func_8005E89C posX/Y/Z + Vw_WorldScreenMatrixAtPositionGet); */
 /* the PoC projects from the real camera like every other particle      */
@@ -168,25 +170,36 @@
  * arithmetic over the decomp's own constants; the deterministic waits
  * only — the fade / TIM-load / player-message frames inside the same
  * events are I/O-paced and have no static tick):
- *   MAP7_S01  func_800D8FF8 (map7_s01_2.c:886-992) — the Nowhere window:
+ *   MAP7_S01  func_800D8FF8 (map7_s01_2.c:891-992) — the Nowhere window:
  *             the break at STEP 6 (:962) arrives after step 4's five SFX
- *             beats (:934-955 — D_800E1680 == 5 at :939, the stepData
+ *             beats (:933-955 — D_800E1680 == 5 at :939, the stepData
  *             reset at Q12(1.4f) :951) and step 5's Event_WaitTimer
- *             (Q12(2.5f)) (:958): 4 * 1.4 s + 2.5 s = 8.1 s = 243
- *             ticks on the 30 Hz grid (g_DeltaTime = 136).
- *   MAP0_S01  MapEvent_AirScreamerIntroCutscene (map0_s01_events.c:577-729)
- *             — the cafe: the break at STEP 15 (:688) arrives after the
- *             g_Cutscene_Timer ramp chain 0 -> 37 -> 52 (case 4 :619 and
- *             case 9 :643, both +Q12(15)/s), the case-10 jump to 53 +
- *             Event_WaitTimer(Q12(1.5f)) (:651-655), 53 -> 75 (case 12
- *             :663, +Q12(15)/s), the case-13 jump to 76 (:675) and
- *             76 -> 115 (case 14 :680, +Q12(18)/s): 37/15 + 15/15 +
- *             22/15 + 39/18 s + 1.5 s = 8.6 s = 258 ticks; break 2
- *             (step 17 :701) at timer 146 = 53 ticks later. The two
- *             player-paced message steps (5 :627 / 7 :635) sit BEFORE the
- *             deterministic chain and are excluded (event-internal I/O). */
-#define GLASS_BREAK_EVENT_TICK_MAP7_S01 243
-#define GLASS_BREAK_EVENT_TICK_MAP0_S01 258
+ *             (Q12(2.5f)) (:958). W185: on the engine's own Q12 frame
+ *             grid (g_DeltaTime = 136) a beat cycle is 44 frames (the
+ *             beat frame sets stepData = 1 via the bare ++, then
+ *             43 accumulate frames to exceed Q12(1.4) = 5734:
+ *             1 + 43*136 = 5849 > 5734) — the five beats land at
+ *             frames 0/44/88/132/176; the Q12(2.5) = 10240 wait takes
+ *             76 frames (76*136 = 10336 > 10240) and the case-6 frame
+ *             is the 253rd: 4 * 44 + 76 + 1 = 253 ticks (the old 243
+ *             was the flat seconds-grid 4*1.4 + 2.5 = 8.1 s x 30).
+ *   MAP0_S01  MapEvent_AirScreamerIntroCutscene (map0_s01_events.c:577-745)
+ *             — the cafe: the break at STEP 15 (:688) arrives after
+ *             case 0's head start g_Cutscene_Timer = Q12(26.0f) (:599 —
+ *             W185: the old derivation started the chain at 0 and
+ *             overstated the wait by the full 26/15 s) and the ramp
+ *             chain 26 -> 37 -> 52 (case 4 :619 and case 9 :643, both
+ *             +Q12(15)/s), the case-10 jump to 53 + Event_WaitTimer
+ *             (Q12(1.5f)) (:651-655), 53 -> 75 (case 12 :663,
+ *             +Q12(15)/s), the case-13 jump to 76 (:675) and 76 -> 115
+ *             (case 14 :680, +Q12(18)/s): 11/15 + 15/15 + 22/15 +
+ *             39/18 s + 1.5 s = 6.8667 s = 206 ticks; break 2 (step 17
+ *             :701) at timer 146 = 53 ticks later. The two player-paced
+ *             message steps (5 :627 / 7 :635) sit INSIDE the chain
+ *             (cases 5-8, after the 26->37 ramp, before the 37->52
+ *             ramp) and are excluded (event-internal I/O). */
+#define GLASS_BREAK_EVENT_TICK_MAP7_S01 253
+#define GLASS_BREAK_EVENT_TICK_MAP0_S01 206
 #define GLASS_SEED_DEFAULT     1u
 
 /* the decomp's fixed-point macros, verbatim (fixed_point.h / arithmetic.h) */
@@ -594,9 +607,11 @@ static float   g_glassAt[3];               /* glTF metres                       
 
 static int glass_event_tick(const Glass *G) {
     /* W117: the overlay's own break-event clock — MAP7_S01 the Nowhere
-     * window (func_800D8FF8 step 6, 243 ticks), MAP0_S01 the cafe
-     * (MapEvent_AirScreamerIntroCutscene step 15, 258 ticks); the
-     * derivation is the banner's verbatim arithmetic. */
+     * window (func_800D8FF8 step 6, 253 ticks), MAP0_S01 the cafe
+     * (MapEvent_AirScreamerIntroCutscene step 15, 206 ticks); the
+     * derivation is the banner's verbatim arithmetic (W185: both
+     * re-derived — the cafe's Q12(26.0f) head start, the Nowhere
+     * window's 44-frame beat cycles on the dt=136 grid). */
     return G->overlay == 1 ? GLASS_BREAK_EVENT_TICK_MAP7_S01
                            : GLASS_BREAK_EVENT_TICK_MAP0_S01;
 }

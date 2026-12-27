@@ -124,17 +124,19 @@
 #define MAPMSG_MAX_LINES            9        /* FONT_12X16_LINE_COUNT_MAX */
 /* W141-V1b F8: the +0.5 is identical to the decomp's truncating Q12(x)
  * = (s32)((x) * (1 << 12)) (fixed_point.h:30-31/:311-312) for every
- * input here — the ~J parse passes the INTEGER digit accumulator (:275;
- * the decimals divide out after the Q12, text_draw.c:831-835), and
- * n*4096 is exact in double. */
+ * input here — the ~J parse passes the INTEGER digit accumulator
+ * (text_draw.c:797-824: `digit = 0` at :799, `digit *= 10; digit -= '0'
+ * - c` at :823-824; the decimals divide out after the Q12, :831-835),
+ * and n*4096 is exact in double. */
 #define MAPMSG_Q12(x)               ((int32_t)((x) * 4096.0 + 0.5))
 
 /* W134-A9 (A4 root cause A — THE CRASH FIX): the chain's own bound.
  * The engine's V54 law chains the Terminate-form successors
  * (g_MapMsg_CurrentIdx++, map_msg.c:229-283) with NO length cap of its
  * own; the PORT's caller sizes it: sh1_dms.c's page extraction built
- * chain[SH1_DMS_SEM_PAGES - 1] = 63 successor pointers (sh1_dms.c:
- * 2645-2652, SH1_DMS_SEM_PAGES 64 — the W127 "F4 the 8-page extraction
+ * chain[SH1_DMS_SEM_PAGES - 1] = 63 successor pointers (the marshal at
+ * sh1_dms.c:8221-8227, SH1_DMS_SEM_PAGES 64 defined at sh1_dms.c:774 —
+ * the W127 "F4 the 8-page extraction
  * cap" fix raised the extractor to 64 pages WITHOUT raising the 8-slot
  * consumer). The corpus's live data (tools/driver_semantics.json)
  * proves 11 msg rows carry 10-15 pages (AQSH1 23/29/36, CAFE 14,
@@ -223,6 +225,16 @@ typedef struct Sh1MapMsg {
                                * struct tail on the 10-15-page rows) */
     int         chainN;      /* the chain length                        */
     int         chainIdx;    /* the next chain slot                     */
+    int         chainIdle;   /* W187-A F2: the Idle-class chain advance —
+                               * 1 = the last chain advance went into a ~J2
+                               * (VoiceStream) successor: map_msg.c:271-275
+                               * returns Idle (loadAudio=false, NO SD_Call(19)
+                               * stop, NO next-audioCmd fire — the single XA
+                               * stream keeps playing, the videotape class,
+                               * map_msg.h:71); the CALLER consults it on
+                               * both the tick path (sh1_dms.c's chainIdx
+                               * observation) and the input path
+                               * (sh1_mapmsg_input_advance's return)        */
     int         half;        /* W103-C: g_SysWork.enableHalfHeightGlyphs
                                * (text_draw.c:880-881) — a LATCH armed by
                                * ~H anywhere in the message (the engine's
@@ -251,10 +263,55 @@ static Sh1MapMsg *g_mapMsg = NULL;
  * linebuf/linemax: the caller's storage for the SPLIT, PLAIN lines
  * (control codes stripped, '_' preserved — the glyph module maps '_'
  * to the 6px space, text_draw.c:241-243); each line's leading '\t's
- * are dropped (text_draw.c:224-226: '\t' advances str with NO pen move
- * and NO budget consume). posIdxOut receives the walk's final
+ * are dropped (the mapmsg walk's own free-skip case, text_draw.c:
+ * 757-761: ' '/'\t' advances mapMsg with NO pen move and NO budget
+ * consume — Gfx_StringDraw's plain '\t' is the if-chain fall-through,
+ * :230-331 with strCpy++ at :330, the same no-op law). posIdxOut
+ * receives the walk's final
  * g_MapMsg_ActiveLine.positionIdx (the ~L codes' law below). Returns
  * the number of lines (>= 1). */
+/* W187-A F2: the chain advance's successor-side ~J2 test — the engine
+ * runs Gfx_MapMsg_WidthsCompute over the SUCCESSOR at the chain advance
+ * (map_msg.c:248), whose ~J case sets g_MapMsg_AudioType =
+ * MapMsgAudioType_VoiceStream when posIdx == 2 (text_draw.c:543-547)
+ * — the widths-pass walk THROUGH the arg to the next ' '/'\t'
+ * (:545-547), then the switch-tail mapMsg++ (:560). This scan mirrors
+ * that pass's ~-code arithmetic AND its terminations exactly: the
+ * loop head's j < FONT_12X16_LINE_COUNT_MAX cap (nine ~N's exit the
+ * walk, :533-534), ~E's j = LINE_COUNT_MAX (:552-554), marker+code+
+ * arg+tail for the plain codes, and the walk-to-space/tab for ~J —
+ * the drive-by test the engine performs before the :271 VoiceStream
+ * branch. */
+static int mapmsg_j2_scan(const char *p)
+{
+    int lineCount = 0;                     /* the widths pass's j            */
+    while (*p) {
+        if (*p == '~') {
+            unsigned char code = (unsigned char)p[1];
+            int posIdx = (unsigned char)p[2] - '0';
+            if (code == 'E') return 0;     /* j = LINE_COUNT_MAX — the walk ends */
+            if (code == 'N') {
+                if (++lineCount >= 9) return 0;   /* the j < 9 loop cap     */
+            }
+            if (code == 'J') {
+                if (posIdx == 2) return 1; /* VoiceStream (text_draw.c:543-545) */
+                p += 2;                   /* p at the arg byte               */
+                while (posIdx != ' ' && posIdx != '\t') {
+                    if (!*++p) return 0;   /* the defensive NUL guard (the
+                                           * engine walks the ROM string)  */
+                    posIdx = (unsigned char)*p;
+                }
+                if (*p) p++;               /* the switch-tail mapMsg++       */
+            } else {
+                p += 3;                   /* marker+code+arg + the tail ++   */
+            }
+            continue;
+        }
+        p++;
+    }
+    return 0;
+}
+
 static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
                        unsigned char linecol[][MAPMSG_LINE_MAX],
                        int linemax, int *glyphCountOut, int *colorIdOut,
@@ -296,7 +353,21 @@ static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
              * #18/#21/#25/#26/#30...). The engine also DRAWS a garbage
              * atlas sprite for it (idx = '\n'-'\\'' = -29); we consume
              * the budget but draw nothing — the layout stays the widths
-             * law (no line split, no width). */
+             * law (no line split, no width).
+             *
+             * W187-A F1: the budget unit is spent in the DRAW path too
+             * — the engine's default case spends it in the SAME stream
+             * position (between the glyphs it precedes), so the visible
+             * rollout must not run ahead by the '\n' count. The walk
+             * now writes the raw '\n' into the line buffer as a
+             * placeholder UNIT (the draw treats it as: 1 budget spent,
+             * nothing drawn, no pen move — the OOB
+             * FONT_12X16_GLYPH_WIDTHS[-29] byte is unknowable, the
+             * documented no-width stand-in). */
+            if ((size_t)(out - linebuf[nlines]) < cap) {
+                if (linecol) linecol[nlines][out - linebuf[nlines]] = (unsigned char)color;
+                *out++ = '\n';
+            }
             glyphs++;
             s++;
             continue;
@@ -336,11 +407,29 @@ static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
                     for (int i = 0; i < decimals; i++) t /= 10;
                     m->timerQ12 = t;
                     m->audioType = arg + 1;   /* g_MapMsg_AudioType = arg+1 */
-                } else {                       /* already armed: skip the   */
-                    while (*s && *s != ')' && *s != ' ' && *s != '\t') s++;
+                    /* W187-A F3: the arm tail eats TWO bytes past the ')'
+                     * — mapMsg = mapMsg + 1 (:838) THEN the switch-tail
+                     * mapMsg++ (:885). The byte after ')' is consumed
+                     * unconditionally: the 6-row "~Jd(d.d)\n\t" class
+                     * (map2_s00.c:43-44, map1_s02.c:61-63) never presents
+                     * that '\n' to the W119 unit case, and a bare glyph
+                     * there is EATEN (the engine's own quirk — no shipped
+                     * row has one: the 1484-form census is 1465 '\t' +
+                     * 13 ' ' + 6 '\n'). */
                     if (*s == ')') s++;
+                    if (*s) s++;    /* the defensive NUL guard (the engine
+                                    * walks the ROM string past its end) */
+                } else {
+                    /* W187-A F3: the engine's armed branch walks THROUGH
+                     * the arg to the next ' '/'\t' (text_draw.c:843-846:
+                     * while (arg != ' ' && arg != '\t') arg = *++mapMsg),
+                     * then the switch-tail mapMsg++ (:885) — the whole
+                     * "~Jd(d.d)\n" form is consumed: the post-')' '\n'
+                     * never reaches the W119 unit case (the old form
+                     * stopped at ')' and spent it). */
+                    while (*s && *s != ' ' && *s != '\t') s++;
+                    if (*s) s++;    /* the switch-tail mapMsg++ */
                 }
-                if (*s == ')') s++;
                 break;
             }
             case 'E':                          /* END: the walk stops here  */
@@ -595,12 +684,16 @@ int sh1_mapmsg_tick(Sh1MapMsg *m, double dt)
      * `if (loadAudio) break` can never see the check return None on
      * this path — every shipped audioCmd id has a gSDXATable row, so the
      * fire always arms xaAudioIdx (:840). The PORT's corpus payload gap
-     * (the W134 data-only ids — the fire returns early WITHOUT arming
-     * the twin, sh1_audio.c:5094-5098) reaches a state the engine never
+     * (the W134 data-only ids) reaches a state the engine never
      * ships: an armed loadAudio with an idle stream, where the engine's
      * own form would hold the page FOREVER. The port releases the hold
      * instead (the reject-not-crash law — the page proceeds unheld, the
-     * line stays silent exactly as the data-only fire left it).       */
+     * line stays silent exactly as the data-only fire left it). W183-F3:
+     * the data-only fire now COMPLETES the engine's task-pool arm (the
+     * twin timeline — sh1_audio.c's W183-F3 block), so a real data-only
+     * fire arms the twin and the ladder runs normally; the release stands
+     * for the genuinely-idle class (the disabled-audio boot — the twin
+     * never arms there) as the port's own never-hang guard.            */
     if (m->voiceDialog) {
         int xaChk = sh1_audio_dialogue_xa_check();
         if (xaChk == SH1_XA_CHK_LOAD_PENDING) {
@@ -706,12 +799,28 @@ int sh1_mapmsg_tick(Sh1MapMsg *m, double dt)
                                  * (map_msg.c:248), whose head resets
                                  * g_MapMsg_AudioType = None (text_draw.c:
                                  * 368) */
-            m->loadAudio = 1;   /* W181-S2: map_msg.c:282 — the chain
-                                 * body re-arms the lead hold (the
-                                 * successor's own XA line loads; the
-                                 * VoiceStream ~J2 form sets it FALSE
-                                 * instead, :273 — not modelled, no
-                                 * shipped row chains a ~J2 successor) */
+            if (mapmsg_j2_scan(m->text)) {
+                /* W187-A F2: map_msg.c:271-275 — the successor's own
+                 * WidthsCompute sets VoiceStream (~J2, text_draw.c:
+                 * 543-547): the chain advance arms NO lead hold
+                 * (loadAudio = false, :273) and returns Idle — the
+                 * CALLER stops no line and fires no next audioCmd;
+                 * the single XA stream keeps playing through the page
+                 * (the videotape class, map_msg.h:71). Shipped in the
+                 * rendered corpus: AQRM msg95, HALLWAY msg62 x3, LAST3
+                 * msg68, LAST5 msg78 (6 sites chain INTO a ~J2
+                 * successor); the engine's own block is map3_s03.c:
+                 * 47-60 (the ~J0 -> ~J2 head + eleven ~J2 -> ~J2
+                 * chains). */
+                m->audioType = 3;   /* VoiceStream (arg + 1, text_draw.c:808) */
+                m->loadAudio = 0;   /* :273 */
+                m->chainIdle = 1;   /* the Idle-class advance */
+            } else {
+                m->loadAudio = 1;   /* W181-S2: map_msg.c:282 — the chain
+                                     * body re-arms the lead hold (the
+                                     * successor's own XA line loads) */
+                m->chainIdle = 0;
+            }
             m->displayLength = 0;
             m->rolloutDone   = 0;  /* rolloutState = 0 (map_msg.c:269) —
                                     * the successor's head-latch reads it
@@ -771,8 +880,17 @@ int sh1_mapmsg_input_advance(Sh1MapMsg *m)
                                 * chain body (map_msg.c:239-283) —
                                 * WidthsCompute (:248) resets the
                                 * audioType (text_draw.c:368)          */
-        m->loadAudio    = 1;   /* W181-S2: the same shared body's
-                                * :282 re-arm (the lead hold)          */
+        if (mapmsg_j2_scan(m->text)) {
+            /* W187-A F2: the shared chain body's :271-275 VoiceStream
+             * branch — no hold, Idle, no stop, no next-cmd fire */
+            m->audioType = 3;   /* VoiceStream (arg + 1) */
+            m->loadAudio = 0;   /* :273 */
+            m->chainIdle = 1;
+        } else {
+            m->loadAudio    = 1;   /* W181-S2: the same shared body's
+                                    * :282 re-arm (the lead hold)      */
+            m->chainIdle    = 0;
+        }
         m->displayLength = 0;
         m->rolloutDone   = 0;
         m->freshText = 1;    /* W141-V1b F7: the skip-chain tick draws
@@ -862,7 +980,10 @@ void sh1_mapmsg_draw_fb(int w, int h, unsigned char *rgb)
     for (int i = 0; i < nlines; i++) {
         int wpx = 0;
         for (const char *p = lines[i]; *p; p++)
-            wpx += sh1_glyph_char_advance((unsigned char)*p);
+            if (*p != '\n')          /* W187-A F1: the raw-'\n' placeholder — the */
+                wpx += sh1_glyph_char_advance((unsigned char)*p);
+                                       /* widths pass ignores newlines (text_draw.c:
+                                        * 505-512) — no width, no line split */
         if (wpx > longestW) longestW = wpx;
     }
     const int posX = 160 - (longestW >> 1);
@@ -895,10 +1016,27 @@ void sh1_mapmsg_draw_fb(int w, int h, unsigned char *rgb)
              * walk-LOCAL 400 flood (text_draw.c:866-868) */
             if (m->dGlyphs >= 0 && drawnGlyphs >= m->dGlyphs)
                 budget = MAPMSG_DISPLAY_ALL_LENGTH;
+            /* W187-A F1: the raw-'\n' placeholder UNIT — the engine's
+             * default case spends 1 budget here, at this stream position
+             * (text_draw.c:888-896), and draws the garbage atlas sprite;
+             * the port's documented stand-in draws nothing and moves the
+             * pen 0. Runs BEFORE the run build so a '\n' never reaches
+             * the glyph string (sh1_glyph_string_draw's own '\n' is the
+             * Gfx_StringDraw line-break law — a DIFFERENT function). */
+            if (lines[i][pos] == '\n') {
+                pos++;
+                budget--;
+                drawnGlyphs++;   /* the ~D flood gate counts units, and
+                                 * m->dGlyphs (the walk's count at the
+                                 * ~D) has always included them */
+                continue;
+            }
             int runColor = linecol[i][pos];
             char run[MAPMSG_LINE_MAX];
             int rlen = 0, runGlyphs = 0;
-            while (lines[i][pos] && linecol[i][pos] == runColor) {
+            while (lines[i][pos] && linecol[i][pos] == runColor &&
+                   lines[i][pos] != '\n') {   /* the placeholder is its own
+                                               * unit — never inside a run */
                 char ch = lines[i][pos++];
                 run[rlen++] = ch;
                 if (ch != ' ' && ch != '\t' && ch != '_') runGlyphs++;

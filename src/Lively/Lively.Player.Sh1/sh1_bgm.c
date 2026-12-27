@@ -1,8 +1,8 @@
 /* sh1_bgm.c — the KDT BGM playback sequencer (W99-G: schema w99-bgm-1)
  *
- * THE CONTRACT (the ripper's emission, tools/ipd2gltf.py:3463-3468 —
- * _room_bgm, tools/ipd2gltf.py:3495-3595; the event stream = kdt_bgm.py
- * render_events, tools/kdt_bgm.py:1001-1066):
+ * THE CONTRACT (the ripper's emission, tools/ipd2gltf.py:3950-3955 —
+ * _room_bgm, tools/ipd2gltf.py:3950-4240; the event stream = kdt_bgm.py
+ * render_events, tools/kdt_bgm.py:1006-1071):
  *   extras.SH1X.audio.bgm = {
  *     schema: "w99-bgm-1",
  *     src:  { kdt, vab, task, bgmCmd, bgmIdx, kdtRow, vabRow,
@@ -29,16 +29,20 @@
  *
  * THE PLAYBACK LAWS (every constant cited at its use site):
  *   - the ADPCM decode is the DuckStation SPU::Voice::DecodeBlock port
- *     the ripper itself uses (ipd2gltf.py:3048-3080) — byte-equivalent
+ *     the ripper itself uses (ipd2gltf.py:3194-3221) — byte-equivalent
  *     by construction (the FOGPOC_BGMDUMP harness proves it against the
  *     Python on the real VAB data).
  *   - the gain: (vel/127)*(toneVol/127)*(1/32) — the documented player
  *     simplification of the key_on volume law (smf_io.c:1148-1151:
  *     volume_calc * the seq mvol >> 7) with the BGM layer-volume cap
- *     Q12(0.0312) = 1/32 (bgm_update.c:260-264) — the same law
- *     tools/kdt_bgm.py render_wav documents (kdt_bgm.py:1117).
- *   - 24 live voices, oldest-steal (PORT smf_port[24], smf_io.c:14;
- *     voice_check, smf_io.c:818-879).
+ *     (bgm_update.c:260-264): the engine cap is Q12(0.0312f) = 127/4096
+ *     (0.031006; fixed_point.h TO_FIXED truncation); the documented
+ *     player/ripper simplification uses 1/32 (0.03125) — +0.79%
+ *     (0.07 dB), sub-audible — the same law tools/kdt_bgm.py render_wav
+ *     documents (kdt_bgm.py:1096-1098/:1122).
+ *   - 24 live voices, oldest-steal (the documented deviation from the
+ *     engine's drop — PORT smf_port[24], smf_io.c:14; voice_check's
+ *     4-pass DROP law, smf_io.c:818-879/:1036-1043).
  *   - the loop: the NRPN marker wrap (smf_mid.c:438-476 + the jump at
  *     smf_mid.c:931-973): play to the end marker's time, jump the
  *     clock to the start marker's time, rewind the cursor past the
@@ -47,10 +51,10 @@
  *     session — the documented viewer convenience.
  *   - the mix: the W110 SPU output stage — the same pitch-counter walk
  *     as the bed's mix_frame_at (sh1_audio.c: the SPU::Voice::Interpolate
- *     4-tap Gaussian, swanstation spu.cpp:1252-1329, + the counter law
- *     spu.cpp:1400-1410), ADDITIVE onto the caller's per-frame int
+ *     4-tap Gaussian, swanstation spu.c:607-614 (the table :242), + the
+ *     counter law spu.c:665-676), ADDITIVE onto the caller's per-frame int
  *     ACCUMULATOR (the bed owns the zero-init; the integrator sums
- *     bed + BGM and saturates ONCE — the DAC Clamp16 law, spu.cpp:1726).
+ *     bed + BGM and saturates ONCE — the DAC Clamp16 law, spu.c:1112-1113).
  */
 
 #include <stdio.h>
@@ -58,7 +62,7 @@
 #include <string.h>
 
 /* ==================================================================== */
-/* the unity seam (the sh1_audio.c:96 pattern)                        */
+/* the unity seam (the sh1_audio.c:103-110 pattern)                   */
 /* ==================================================================== */
 /* This TU is a unity-build fragment: fog_poc.c includes sh1_json.c (the
  * JValue parser + accessors) and sh1_scene.c (sh_b64_decode) BEFORE this
@@ -69,7 +73,7 @@
  * (el->type / el->num — the int-array rows have no keys for the
  * object-keyed accessors), the sh1_camdat.c:429-439 value-node precedent
  * — which REQUIRES the sh1_json.c-before-sh1_bgm.c include order the
- * unity already guarantees (fog_poc.c:18 before :31). A standalone .o
+ * unity already guarantees (fog_poc.c:31 before :44). A standalone .o
  * compile of this TU without that order breaks on the incomplete type
  * (documented; the Makefile builds the unity only — no per-TU check
  * exists, same as sh1_camdat.c).                                      */
@@ -83,7 +87,7 @@ extern int jint(const JValue *obj, const char *key, int def);
 extern const char *jstr(const JValue *obj, const char *key, const char *def);
 extern int sh_b64_decode(const char *s, unsigned char *out, int outMax);
 
-/* ---- the public API (declared before use — the sh1_audio.c:697
+/* ---- the public API (declared before use — the sh1_audio.c:1021-1030
  * style; the integrator wires these into the scene/audio lifecycle) ---- */
 int  sh1_bgm_parse(const JValue *aud);   /* aud = the extras.SH1X.audio node */
 void sh1_bgm_free(void);
@@ -165,8 +169,8 @@ static void bgm_pending_swap(void);
 #define BGM_DUMP_WALK_S  10.0   /* the FOGPOC_BGMDUMP self-check walk      */
 
 /* the SPU ADPCM predictor taps — the ripper's own tables verbatim
- * (_VADPCM_FILTER_POS/_VADPCM_FILTER_NEG, ipd2gltf.py:3049-3050) =
- * DuckStation spu.cpp:1221-1222 (the game's SPU hardware filters).   */
+ * (_VADPCM_FILTER_POS/_VADPCM_FILTER_NEG, ipd2gltf.py:3189-3191) =
+ * DuckStation spu.c:569-570 (the game's SPU hardware filters).       */
 static const int bgm_vad_pos[5] = { 0, 60, 115, 98, 122 };
 static const int bgm_vad_neg[5] = { 0, 0, -52, -55, -60 };
 
@@ -225,12 +229,12 @@ typedef struct {
     int startSeq;       /* the allocation order (the oldest-steal key)   */
     const BgmPcm *pcm;  /* the shared decode-cache entry                 */
     unsigned pitch;     /* W110: the SPU pitch register (capped 0x3FFF —
-                         * the counter advance, spu.cpp:1400)           */
+                         * the counter advance, spu.c:672-673)          */
     double gain;
     Sh1Adsr adsr;        /* W111: the live envelope (sh1_audio.c's port —
                          * the unity includes it before this file)      */
     unsigned long long counter; /* W110: the SPU pitch counter (12-bit
-                         * fraction — the walk law, spu.cpp:1400-1410)  */
+                         * fraction — the walk law, spu.c:665-676)      */
     int looping;        /* the sustain loop while unreleased            */
     int playing;
 } BgmLiveVoice;
@@ -293,7 +297,7 @@ static int g_bgmStopping = 0;
 /*   gSDVolConfig.volumeBgm      — the TARGET                            */
 /*   gSDVolConfig.volumeBgmToSet — the SMOOTHED value, moved toward the  */
 /*                                 target one unit per task update      */
-/* (sd_call.h:180-186; the smoothing is Sd_TaskPoolExecute's tail,      */
+/* (sd_call.h:211-212; the smoothing is Sd_TaskPoolExecute's tail,      */
 /* sd_call.c:1764-1781, VOL_EPSILON = Q7(1/64) = 2 units of the 0..40  */
 /* scale, sd_call.c:1688). The full scale is 40 (SD_InitStruct's        */
 /* volumeBgmToSet = volumeBgm = 40, sd_call.c:375-376; Sd_MidiChannels- */
@@ -513,29 +517,29 @@ static int g_bgmStatFired, g_bgmStatNoteOns, g_bgmStatKeyoffs,
 
 /* ==================================================================== */
 /* the ADPCM decode — DuckStation SPU::Voice::DecodeBlock, the ripper's */
-/* verbatim port (_vadpcm_decode_block, ipd2gltf.py:3053-3080;          */
-/* spu.cpp:1211-1250; shift>12 acts as 9 + filter clamps to 4 —         */
-/* spu.h:191-197; nibbles LOW first — spu.h:199)                        */
+/* verbatim port (_vadpcm_decode_block, ipd2gltf.py:3194-3221;          */
+/* spu.c:567-605; shift>12 acts as 9 + filter clamps to 4 —             */
+/* spu.c:572-576; nibbles LOW first — spu.c:584-599)                    */
 /* ==================================================================== */
 static void bgm_adpcm_block(const unsigned char *blk, int *s1p, int *s2p,
                             short *out28) {
     int shift = blk[0] & 0x0F;
     int fidx = (blk[0] >> 4) & 0x07;
-    if (shift > 12) shift = 9;        /* ipd2gltf.py:3059-3060 / spu.h:191-197 */
-    if (fidx > 4) fidx = 4;           /* ipd2gltf.py:3061-3062 / spu.h:191-197 */
+    if (shift > 12) shift = 9;        /* ipd2gltf.py:3200-3201 / spu.c:572-576 */
+    if (fidx > 4) fidx = 4;           /* ipd2gltf.py:3202-3203 / spu.c:572-576 */
     int fp = bgm_vad_pos[fidx];
     int fn = bgm_vad_neg[fidx];
     int s1 = *s1p, s2 = *s2p;
     for (int i = 0; i < 14; i++) {
         unsigned char b = blk[2 + i];
-        for (int lo = 0; lo < 2; lo++) {   /* the LOW nibble first (spu.h:199) */
+        for (int lo = 0; lo < 2; lo++) {   /* the LOW nibble first (spu.c:584-599) */
             int nib = lo ? (b >> 4) : (b & 0x0F);
             /* (nib<<12) sign-extended to 16 bits, >> shift (arithmetic —
              * the Python floor shift; gcc/clang/mingw >> is arithmetic) */
             int sample = (nib < 8 ? (nib << 12) : (nib << 12) - 0x10000) >> shift;
             /* sample + ((s1*fp)>>6) + ((s2*fn)>>6), masked to 32 bits, then
              * read back as the two's-complement i32 (the Python
-             * &0xFFFFFFFF / bit31 branch, ipd2gltf.py:3070-3072) — the
+             * &0xFFFFFFFF / bit31 branch, ipd2gltf.py:3211-3213) — the
              * defined C form: (u-2^31) - 2^31 == u - 2^32 for bit31 set */
             unsigned u = (unsigned)(sample + ((s1 * fp) >> 6) +
                                     ((s2 * fn) >> 6));
@@ -554,9 +558,9 @@ static void bgm_adpcm_block(const unsigned char *blk, int *s1p, int *s2p,
 }
 
 /* decode a RAW VAG block stream -> PCM16 + the SPU loop points — the
- * _VabBank.decode_vag law (ipd2gltf.py:3160-3187): flag 0x04 = loop
+ * _VabBank.decode_vag law (ipd2gltf.py:3301-3328): flag 0x04 = loop
  * start (the repeat address), 0x01 = loop end (the jump-after-this-block
- * semantics: loop_end = 28*(le+1) — swanstation spu.cpp:1421-1428), 0x02
+ * semantics: loop_end = 28*(le+1) — swanstation spu.c:678-693), 0x02
  * = the sustain-loop end (key-off releases it).                        */
 static int bgm_decode_vag(const unsigned char *raw, int nb, BgmPcm *dst) {
     memset(dst, 0, sizeof *dst);
@@ -576,11 +580,11 @@ static int bgm_decode_vag(const unsigned char *raw, int nb, BgmPcm *dst) {
     }
     dst->pcm = pcm;
     dst->frames = frames;
-    if (ls >= 0) dst->loopStart = 28 * ls;      /* ipd2gltf.py:3184 */
-    if (le >= 0) dst->loopEnd = 28 * (le + 1);  /* ipd2gltf.py:3185 */
-    dst->sustain = (leFlags & 0x02) ? 1 : 0;    /* ipd2gltf.py:3186 */
+    if (ls >= 0) dst->loopStart = 28 * ls;      /* ipd2gltf.py:3325 */
+    if (le >= 0) dst->loopEnd = 28 * (le + 1);  /* ipd2gltf.py:3326 */
+    dst->sustain = (leFlags & 0x02) ? 1 : 0;    /* ipd2gltf.py:3327 */
     /* the malformed-loop guard — the wav_parse one-shot law
-     * (sh1_audio.c:675-677) / render_wav's holds test (kdt_bgm.py:1134) */
+     * (sh1_audio.c:999-1001) / render_wav's holds test (kdt_bgm.py:1139) */
     if (dst->sustain && (dst->loopStart < 0 || dst->loopEnd > frames ||
                          dst->loopStart >= dst->loopEnd))
         dst->sustain = 0;
@@ -638,23 +642,37 @@ static int bgm_ev_cmp(const void *a, const void *b) {
  *     smf_io.c:1036-1043 — the engine never steals).
  * W137 (the port's documented deviation): the PoC tries the identity
  * pass FIRST, then any free slot, then steals the OLDEST — the ripper's
- * render_wav slot law (kdt_bgm.py:1121-1145). On a polyphonic retrigger
+ * render_wav slot law (kdt_bgm.py:1126-1150). On a polyphonic retrigger
  * with free voices the engine starts a SECOND voice (both sounding)
  * while the PoC restarts the held one; the drop-vs-steal class is
  * unobservable on the corpus (peak voices 7 of 24, B2.KDT). The
  * retriggers exist only in B2/T/T2 (rare, held-note re-keys).        */
-static int bgm_voice_alloc(int channel, int note, int keyOnSeq) {
+/* W189-I: the caller must know WHICH pass took the slot — the old
+ * fire-side classification (v->evSeq != keyOnSeq) could never reach its
+ * steal else: pass 1 excludes evSeq == keyOnSeq by its own condition,
+ * pass 2 hands back a slot the live-guard (inUse && playing) rejects,
+ * and pass 3 takes the MINIMUM startSeq, which no slot of the CURRENT
+ * key-on can hold (every same-fire assignment bumps ++g_bgmSeq to the
+ * newest value) except the >=25-voices-in-one-event degenerate — so
+ * every oldest-steal was counted as a rekey and the dump's "steals"
+ * printed a dead 0. The honest split is by the PASS: *stolen is set
+ * only on the pass-3 handback (a steal is a steal, even when the
+ * victim happens to carry the same key-on ordinal).                   */
+static int bgm_voice_alloc(int channel, int note, int keyOnSeq,
+                           int *stolen) {
     int i;
+    if (stolen) *stolen = 0;
     for (i = 0; i < BGM_MAX_VOICES; i++)
         if (g_bgmVoice[i].inUse && g_bgmVoice[i].evSeq != keyOnSeq &&
             g_bgmVoice[i].channel == channel && g_bgmVoice[i].note == note)
-            return i;
+            return i;              /* pass 1: the identity retrigger    */
     for (i = 0; i < BGM_MAX_VOICES; i++)
         if (!g_bgmVoice[i].inUse)
-            return i;
+            return i;              /* pass 2: a free slot              */
     int best = 0;
     for (i = 1; i < BGM_MAX_VOICES; i++)
         if (g_bgmVoice[i].startSeq < g_bgmVoice[best].startSeq) best = i;
+    if (stolen) *stolen = 1;       /* pass 3: the oldest steal          */
     return best;
 }
 
@@ -670,9 +688,9 @@ static void bgm_release(int channel, int note) {
         if (v->adsr.on) {
             /* W111: the engine's key-off law — key_off (smf_io.c:1221-
              * 1263: adsr_set (the tone's own pair) + SpuSetKey(SPU_OFF))
-             * -> the SPU KeyOff (spu.cpp:990-997) = the Release phase.
+             * -> the SPU KeyOff (spu.c:532-539) = the Release phase.
              * The sustain loop KEEPS LOOPING through the release (the
-             * key-off never touches the loop flags — spu.cpp:1421-1428);
+             * key-off never touches the loop flags — spu.c:678-693);
              * the voice dies when the envelope level reaches 0.        */
             sh1_adsr_key_off(&v->adsr);
         } else {
@@ -692,11 +710,20 @@ static void bgm_fire(const BgmEvent *ev) {
         for (int k = 0; k < ev->nVoices; k++) {
             const BgmEventVoice *evv = &g_bgmEventVoices[ev->firstVoice + k];
             if (evv->cacheIdx < 0) { g_bgmStatDrops++; continue; } /* no payload */
-            int slot = bgm_voice_alloc(ev->channel, ev->note, keyOnSeq);
+            int stolen = 0;   /* W189-I: which pass took the slot      */
+            int slot = bgm_voice_alloc(ev->channel, ev->note, keyOnSeq,
+                                       &stolen);
             BgmLiveVoice *v = &g_bgmVoice[slot];
             if (v->inUse && v->playing) {
-                if (v->evSeq != keyOnSeq) g_bgmStatRekeys++;  /* the retrigger */
-                else g_bgmStatSteals++;                        /* the oldest steal */
+                /* W189-I: a rekey = the identity pass (pass 1)
+                 * retriggering a held (channel,note) voice (the W137
+                 * documented deviation); a steal = the oldest pass
+                 * (pass 3) taking a LIVE voice. The old evSeq!=keyOnSeq
+                 * test never reached its else (see bgm_voice_alloc),
+                 * so steals was dead at 0 and every oldest-steal
+                 * inflated the rekey count.                          */
+                if (stolen) g_bgmStatSteals++;   /* the oldest steal */
+                else g_bgmStatRekeys++;          /* the retrigger    */
             }
             const BgmPcm *pcm = &g_bgmCache[evv->cacheIdx];
             v->inUse = 1;
@@ -707,8 +734,8 @@ static void bgm_fire(const BgmEvent *ev) {
             v->startSeq = ++g_bgmSeq;
             v->pcm = pcm;
             /* W110: the SPU pitch register (the counter advance,
-             * spu.cpp:1400: step = std::min(step, 0x3FFF)) + the key-on
-             * counter reset (spu.cpp:975: counter.bits = 0)           */
+             * spu.c:672-673: step = std::min(step, 0x3FFF)) + the key-on
+             * counter reset (spu.c:516: counter.bits = 0)             */
             v->pitch = (evv->pitch > 0x3FFF) ? 0x3FFFu
                           : (evv->pitch < 0 ? 0u : (unsigned)evv->pitch);
             /* W137: the unmanaged-channel stream CC7 rides the voice's
@@ -721,7 +748,7 @@ static void bgm_fire(const BgmEvent *ev) {
             v->counter = 0;
             /* W111: the key-on writes the tone's own ADSR pair (the
              * key_on law, smf_io.c:1064-1073) — the envelope starts its
-             * Attack from level 0 (Voice::KeyOn, spu.cpp:972-988). A
+             * Attack from level 0 (Voice::KeyOn, spu.c:513-530). A
              * pair-less voice keeps the flat W110 law exactly.        */
             sh1_adsr_set_regs(&v->adsr, (unsigned)evv->adsr1,
                               (unsigned)evv->adsr2);
@@ -1088,7 +1115,7 @@ void sh1_bgm_fade_to_silence_speed1(void) {
  * reset — the W149 cite at :726-727 — + the fade-speed clear, the Sd_
  * MidiChannelTaskUpdate cite at :704-706; the clock/cursor reset is the
  * SdSeqPlay's own restart). CORPUS: the family is corpus-reachable in the
- * ENGINE (song_control.c:134 — Sd_BgmSet's own channel-set row, the
+ * ENGINE (song_control.c:134 — Sd_BgmChannelSet's own channel-set row,
  * table g_BgmChannelSetTask[42] = SD_TASK_CHANNEL_SET(1..40) = 769..808,
  * sd_call.h:81-82 — every BGM change walks it) but LATENT at the PoC's
  * sd_call surface: the PoC's BGM switches ride the W135-A6 surface
@@ -1152,7 +1179,9 @@ typedef struct {
                                     * (mvol_3) mid-session state */
     /* the LIVE session state (the pending-parse round trip must not
      * disturb the armed song's playback: clock/cursor/session/loops +
-     * the layer fade state travel with the song) */
+     * the layer fade state travel with the song; W189-H: the sounding
+     * voices ride too — the stash pair's keepLive form leaves the
+     * live bank g_bgmVoice[] lit through the round trip) */
     int            playing;
     double         clock, session;
     int            cursor, loops;
@@ -1168,7 +1197,7 @@ static int g_bgmHavePending(void) { return g_bgmPendingN > 0; }
 /* move the globals into a stash (the globals ZEROED, never freed — the
  * next parse starts from a clean slate without touching the stashed
  * ownership) */
-static void bgm_stash_save(BgmSongStash *s) {
+static void bgm_stash_save(BgmSongStash *s, int keepLive) {
     memset(s, 0, sizeof(*s));
     memcpy(s->cache, g_bgmCache, sizeof(s->cache));
     s->cacheCount = g_bgmCacheCount;
@@ -1224,11 +1253,25 @@ static void bgm_stash_save(BgmSongStash *s) {
     /* W137: the fresh-slot CC7 seed (the sound_seq_off default,
      * smf_io.c:700 — the moved-out session keeps its own in the stash) */
     for (int c = 0; c < 16; c++) g_bgmCc7[c] = 127;
-    /* the playback state resets with the swap-out (the voices note-off;
-     * the session state travels WITH the stash — a stashed-out song
-     * resumes from its own clock/cursor on the restore) */
-    bgm_all_off();
-    g_bgmPlaying = 0;
+    /* the playback state resets with the swap-out (the session state
+     * travels WITH the stash — a stashed-out song resumes from its own
+     * clock/cursor on the restore). W189-H: the note-off walk is the
+     * SWITCH's own kill — the engine stops the old seq at the swap-in
+     * itself (Bgm_CrossfadeToTrack's case-2 Sd_BgmSet, bgm_utils.c:51-58
+     * — the FIRE, after the mute fade; Bgm_NewSongPlay :14-22 the same
+     * Sd_BgmSet with no fade), and NOTHING at load time touches the
+     * playing seq. The pending-parse round trip is the ARM, not the
+     * switch: its keep-restore passes keepLive and the armed bed's
+     * sounding voices ride the stash out-and-back whole (the stash
+     * struct's own contract above; the W178 twin — sh1_audio.c:5267-
+     * 5270: sh1_bgm_parse's leading sh1_bgm_free would kill the still-
+     * sounding room song, the exact class this stash pair exists to
+     * avoid). The kill stays where the engine has it: the fire
+     * (bgm_pending_swap passes keepLive = 0). */
+    if (!keepLive) bgm_all_off();
+    g_bgmPlaying = 0;   /* W189-H: transient mid-round-trip — the restore
+                         * re-seeds s->playing; the zeroed window keeps the
+                         * payload's own stash a fresh slot (playing = 0) */
     g_bgmClock = 0.0;
     g_bgmCursor = 0;
     g_bgmLoops = 0;
@@ -1240,8 +1283,12 @@ static void bgm_stash_save(BgmSongStash *s) {
 }
 
 /* free the CURRENT globals' ownership + move a stash in (the restored
- * song: NOT playing — sh1_bgm_start() opens the fresh session) */
-static void bgm_stash_restore(const BgmSongStash *s) {
+ * song: NOT playing — sh1_bgm_start() opens the fresh session; W189-H:
+ * keepLive skips the trailing note-off — the ARM's keep-restore must not
+ * kill the armed bed's sounding voices, the engine's own load-time law
+ * (nothing at arm touches the playing seq — the KDT load is the FIRE's
+ * case-2 Sd_BgmSet, bgm_utils.c:51-58); the fire keeps the kill) */
+static void bgm_stash_restore(const BgmSongStash *s, int keepLive) {
     for (int i = 0; i < g_bgmCacheCount; i++) free(g_bgmCache[i].pcm);
     free(g_bgmEvents);
     free(g_bgmEventVoices);
@@ -1282,7 +1329,12 @@ static void bgm_stash_restore(const BgmSongStash *s) {
     g_bgmStopping = s->stopping;
     g_bgmStopVol = s->stopVol;
     g_bgmStopRate = s->stopRate;
-    bgm_all_off();
+    /* W189-H: the swap-in's own note-off — the FIRE's law (the engine's
+     * Sd_BgmSet moment stops the old seq, bgm_utils.c:51-58; the fire
+     * path bgm_pending_swap passes keepLive = 0; sh1_bgm_start's own
+     * bgm_all_off re-runs it there). The ARM's keep-restore passes
+     * keepLive = 1 and the armed bed's voices stay lit. */
+    if (!keepLive) bgm_all_off();
     g_bgmCrossPending = 0;
 }
 
@@ -1320,20 +1372,31 @@ int sh1_bgm_pending_parse(const JValue *aud) {
         return 0;
     }
     BgmSongStash keep;
-    bgm_stash_save(&keep);           /* the armed bed out */
+    /* W189-H: keepLive = 1 through the WHOLE round trip — the arm is
+     * not a switch (the engine's KDT load is the FIRE's own case-2
+     * Sd_BgmSet, bgm_utils.c:51-58; nothing at load time touches the
+     * playing seq), so the stash pair's note-off must not run here:
+     * the armed bed's sounding voices ride the stash out-and-back
+     * whole (the stash struct's :1153 contract; the W178 twin —
+     * sh1_audio.c:5267-5270). The bed's playback globals still zero
+     * for the parse window (the payload's own stash stages a fresh
+     * slot) and the restore re-seeds them. */
+    bgm_stash_save(&keep, 1);        /* the armed bed out */
     int ok = bgm_parse_body(aud);    /* the payload in (the bed globals
                                       * were just ZEROED by the stash —
                                       * no free needed, and the queue's
                                       * staged slots SURVIVE the parse) */
     if (!ok) {
-        bgm_stash_restore(&keep);    /* the parse failed — the bed back */
+        bgm_stash_restore(&keep, 1); /* the parse failed — the bed back */
         return 0;
     }
     /* the payload -> the first free slot; the armed bed back in place */
     BgmSongStash payload;
-    bgm_stash_save(&payload);
+    bgm_stash_save(&payload, 1);     /* the bed's voices still lit; the
+                                      * zeroed globals stash the payload
+                                      * as a fresh slot (playing = 0) */
     g_bgmPending[g_bgmPendingN++] = payload;
-    bgm_stash_restore(&keep);
+    bgm_stash_restore(&keep, 1);
     LOG_DBG("[bgm] the crossfade target staged: %s (the pending queue "
            "slot %d — %d events, the EAGER arm-side parse)\n",
            g_bgmPending[g_bgmPendingN - 1].cmd, g_bgmPendingN - 1,
@@ -1385,7 +1448,11 @@ void sh1_bgm_pending_select(const char *track) {
  * Kaufmann SetStates; glibc's tcache caught it, ASAN pinpointed it). */
 static void bgm_pending_swap(void) {
     snprintf(g_bgmPrevCmd, sizeof(g_bgmPrevCmd), "%s", g_bgmCmd);
-    bgm_stash_restore(&g_bgmPending[0]);
+    /* W189-H: keepLive = 0 — the FIRE: the engine's Sd_BgmSet swap-in
+     * (bgm_utils.c:51-58) is exactly where the old seq stops, so the
+     * swap-in keeps the stash restore's note-off (sh1_bgm_start's own
+     * bgm_all_off re-runs it right after at every caller). */
+    bgm_stash_restore(&g_bgmPending[0], 0);
     /* W181: the queue's FIFO shift — the next slot becomes the front
      * (the splice already put the fired target at the front; a fire
      * without a second payload just empties the queue) */
@@ -1450,10 +1517,10 @@ void sh1_bgm_new_song_now(void) {
 /* the mixer — the W110 SPU output stage: the SAME walk the bed's
  * mix_frame_at runs (sh1_audio.c's sh1_spu_walk_pos + sh1_spu_gauss_
  * sample — the SPU::Voice::Interpolate 4-tap Gaussian, swanstation
- * spu.cpp:1252-1329, on the pitch counter law spu.cpp:1400-1410; the
- * sustain-loop wrap spu.cpp:1421-1428; a released/one-shot voice runs
+ * spu.c:607-614 (the table :242), on the pitch counter law spu.c:665-676;
+ * the sustain-loop wrap spu.c:678-693; a released/one-shot voice runs
  * to the file end), ADDITIVE onto the caller's per-frame int ACCUMULATOR
- * — the integrator (mix_frame_at) clamps ONCE at the DAC (spu.cpp:1726
+ * — the integrator (mix_frame_at) clamps ONCE at the DAC (spu.c:1112-1113
  * Clamp16): the old (short)(out[f]+(short)(s*vgain)) wrapped mod 2^16 on
  * every over-FS bed+BGM sum.
  * ==================================================================== */
@@ -1473,7 +1540,7 @@ void sh1_bgm_mix(int *acc, int nOut) {
      * replaces the layer master until the hard stop.                  */
     /* W149: the engine's volumeBgm pair multiplies the whole BGM output
      * on top of the layer/slot volumes (Sd_BgmVolumeSet's master,
-     * sd_call.c:1765-1781/:783). While a stop/crossfade fade is armed
+     * sd_call.c:1765-1781/:1165-1168). While a stop/crossfade fade is armed
      * g_bgmStopVol IS that master (it started from the ducked value and
      * the engine's ToSet decrement is the same variable) — multiplying
      * g_bgmVolSet in again would square the duck.                    */
@@ -1498,7 +1565,7 @@ void sh1_bgm_mix(int *acc, int nOut) {
             if (idx < 0) {
                 /* the natural end: the voice dies here — the hardware's
                  * own stop is loop_end without loop_repeat -> ForceOff
-                 * (spu.cpp:1421-1428 / :999-1006): the envelope goes
+                 * (spu.c:678-693 / :541-548): the envelope goes
                  * Off too                                                   */
                 sh1_adsr_force_off(&v->adsr);
                 v->playing = 0;
@@ -1512,14 +1579,14 @@ void sh1_bgm_mix(int *acc, int nOut) {
                                            v->looping, wrapped, idx, ii);
             /* W111: the envelope product — ApplyVolume(sample,
              * adsr_volume), the truncating (sample*level)>>15
-             * (spu.cpp:1377-1391 / spu.h:309), BEFORE the layer/gain
+             * (spu.c:654-658 / :97), BEFORE the layer/gain
              * volume; TickADSR runs after the frame's sample
-             * (spu.cpp:1395-1396) and the voice dies at envelope zero
-             * (Release -> Off, spu.cpp:1025-1030)                      */
+             * (spu.c:662-663) and the voice dies at envelope zero
+             * (Release -> Off, spu.c:559-563)                          */
             if (v->adsr.on)
                 smp = (smp * v->adsr.level) >> 15;
             /* the SPU keeps the per-voice product in the wide bus
-             * (ApplyVolume's int32 domain, spu.h:309) — no per-voice
+             * (ApplyVolume's int32 domain, spu.c:97) — no per-voice
              * cast; the integrator saturates once at the DAC.        */
             if (vgain > 0.0)
                 acc[f] += (int)((double)smp * vgain);
@@ -1570,7 +1637,7 @@ static int bgm_parse_body(const JValue *aud) {
         g_bgmLayerVol[s] = 0.0;
         g_bgmLayerTarget[s] = 0.0;
     }
-    { const char *e = getenv("FOGPOC_AUDIO");   /* the sh1_audio.c:2078
+    { const char *e = getenv("FOGPOC_AUDIO");   /* the sh1_audio.c:3068
                                                  * contract: FOGPOC_AUDIO=0
                                                  * disables audio entirely */
       if (e && e[0] == '0') { g_bgmDisabled = 1; return 0; } }
@@ -1739,13 +1806,17 @@ static int bgm_parse_body(const JValue *aud) {
                 int toneVol = jint(vj, "toneVol", 127);
                 /* the gain law — the documented player simplification of
                  * the key_on volume domain (smf_io.c:1148-1151) with the
-                 * BGM layer-volume cap Q12(0.0312) = 1/32
-                 * (bgm_update.c:260-264; kdt_bgm.py render_wav :1001)    */
+                 * BGM layer-volume cap: the engine cap is Q12(0.0312f) =
+                 * 127/4096 (0.031006; fixed_point.h TO_FIXED truncation);
+                 * the documented player/ripper simplification uses 1/32
+                 * (0.03125) — +0.79% (0.07 dB), sub-audible
+                 * (bgm_update.c:260-264; kdt_bgm.py
+                 * render_wav :1096-1098/:1122)                        */
                 dv->gain = ((double)d->vel / 127.0) *
                            ((double)toneVol / 127.0) * (1.0 / 32.0);
                 /* the SPU playback rate — the emitted sampleRate
                  * (44100*pitch/0x1000, Note2Pitch smf_io.c:27-57; the
-                 * emission's rounding (kdt_bgm.py:1032:
+                 * emission's rounding (kdt_bgm.py:1037:
                  * (44100*pitch+0x800)//0x1000) as the fallback)          */
                 int sr = jint(vj, "sampleRate", 0);
                 if (sr <= 0)
@@ -1762,7 +1833,7 @@ static int bgm_parse_body(const JValue *aud) {
                      * walk). The engine's reject-not-crash law at every
                      * other hostile field applies: the voice drops as
                      * payload-less (the wav_parse else-branch free class,
-                     * sh1_audio.c:971-974; bgm_fire's cacheIdx < 0 drop). */
+                     * sh1_audio.c:990-995; bgm_fire's cacheIdx < 0 drop). */
                     dv->rate = 0.0;
                     dv->cacheIdx = -1;   /* memset left 0 — a VALID index */
                     g_bgmSilentVoices++;
@@ -1774,7 +1845,7 @@ static int bgm_parse_body(const JValue *aud) {
                  * emitted Note2Pitch value is authoritative; a block that
                  * carries only sampleRate derives it (the rateLaw's own
                  * inverse); the hardware cap 0x3FFF applies at the fire
-                 * (spu.cpp:1400). The emitted rate (dv->rate) stays the
+                 * (spu.c:672-673). The emitted rate (dv->rate) stays the
                  * dump/provenance field.                                 */
                 if (dv->pitch <= 0)
                     dv->pitch = (int)(((long long)sr * 0x1000LL + 22050)
@@ -1790,11 +1861,12 @@ static int bgm_parse_body(const JValue *aud) {
                     bgm_pcm_cache(dv->vag, dv->pitch, b64) : -1;
                 if (dv->cacheIdx < 0) g_bgmSilentVoices++;
                 /* W111: the tone's ADSR pair — the event voice's "adsr":
-                 * [adsr1, adsr2] (the kdt_bgm.py:1056 emission — the same
-                 * VagAtr law the bed voices ride, ipd2gltf.py:3394). The
+                 * [adsr1, adsr2] (the kdt_bgm.py:1061 emission — the same
+                 * VagAtr law the bed voices ride, ipd2gltf.py:3531). The
                  * element reads are the array value-node law (this file's
-                 * layerChannels precedent, :689-704); a hostile element
-                 * or an absent field keeps the flat law (0,0).         */
+                 * layerChannels precedent, sh1_bgm.c:1604-1614); a
+                 * hostile element or an absent field keeps the flat
+                 * law (0,0).                                          */
                 {
                     const JValue *aj = jarr(vj, "adsr");
                     if (jcount(aj) >= 2) {
@@ -1940,10 +2012,10 @@ static void bgm_selfcheck(void) {
            g_bgmVoiceCount, g_bgmSilentVoices);
 
     /* the simulated walk: 10 s at the 60 Hz vsync cadence (the
-     * sh1_audio_tick top-up cadence, sh1_audio.c:4326), the mixer
+     * sh1_audio_tick top-up cadence, sh1_audio.c:6507-6537), the mixer
      * consuming the same frames the clock advances. W110: the walk
      * accumulates in the WIDE int domain — the reported peak is the
-     * TRUE pre-clamp sum peak (the DAC saturation, spu.cpp:1726
+     * TRUE pre-clamp sum peak (the DAC saturation, spu.c:1112-1113
      * Clamp16, is the integrator's stage, not the sequencer's).       */
     sh1_bgm_start();
     double dt = 1.0 / 60.0;

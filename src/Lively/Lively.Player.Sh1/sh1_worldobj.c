@@ -48,8 +48,14 @@
 /*              (documented; the gate needs the controller).            */
 /*        events: Event_Update (events_main.c:14-213) — the walk to the   */
 /*              EndOfArray terminator, the requiredFlag/completeFlag      */
-/*              gates (fresh: none set), Tick fires immediately,         */
-/*              Button activation needs the pad (skipped, documented),   */
+/*              gates (W183-E1b: BOTH consult the in-session event-flag  */
+/*              state g_sh1xEventFlags — the plain EventFlag_NNN rows    */
+/*              fire under their set flags, NAMED stay -1 = never set;   */
+/*              the completeFlag gate carries the MapMark re-trigger    */
+/*              exception :85-93), Tick fires immediately, Button        */
+/*              activation takes the synthesized click (the               */
+/*              FOGPOC_EVENT_BUTTON latch — the :182-191 world-lit       */
+/*              second gate stays unported, no flashlight surface),      */
 /*              the four touch shapes VERBATIM (TouchAabb :119-134,       */
 /*              TouchFacing :215-265 incl. the cached 1/8 m anchor,      */
 /*              TouchObbFacing :267-344, TouchObb :346-393), the         */
@@ -57,11 +63,20 @@
 /*              event's sysState + eventParam (the EventCallback func    */
 /*              game_sys_states.c:806-813). Logged EDGE-TRIGGERED on     */
 /*              the walk verdict change (the engine's g_MapEventData     */
-/*              hold). The subject: the engine's PLAYER_CHARA()           */
-/*              stand-in — the staged player instance's live TRS (the     */
-/*              DMS HERO track during a cutscene, the charaSpawns/       */
-/*              --chara-pos pose otherwise; no instance = the walk       */
-/*              idles, the documented no-player case).                   */
+/*              hold). W183-E1b (the E-SPLIT surface): the fire ACTION   */
+/*              — EventCallback rows call sh1_dms_esplit_arm (the        */
+/*              follow-up fn's re-arm), Fmv rows log the movie id +     */
+/*              set the completeFlag (the documented no-playback        */
+/*              substitution), LoadOverlay/LoadRoom rows log the       */
+/*              mapIdx transition (no room swap — one-room residency,  */
+/*              DISCLOSED), the EventSetFlag fire WRITES the flag state  */
+/*              (:197-201's own law). The subject: the engine's           */
+/*              PLAYER_CHARA() stand-in — the staged player instance's   */
+/*              live TRS (the DMS HERO track during a cutscene, the       */
+/*              charaSpawns/--chara-pos pose otherwise; no instance =   */
+/*              the walk idles, the documented no-player case; the      */
+/*              FOGPOC_EVENT_SUBJECT seam overrides the loop — the       */
+/*              E2E harness's stand-in for the player at the door).     */
 /*        zones: Map_SpeedZoneTypeGet (draw.c:146-175 — already ported    */
 /*              sh1_mapdata.c:581-594) + GET_MOVE_SPEED                 */
 /*              (player_control.c:4603-4605 — sh1_mapdata.c:596-598):    */
@@ -98,6 +113,35 @@ static int     wobj_evt_item_last = -2;
 static int     wobj_evt_setflag_last = -2;  /* the EventSetFlag fire edge */
 static int     wobj_zone_last = -1;
 static int     wobj_subject_logged = 0;
+
+/* W183-E1b: THE SYNTHESIZED ACTION CLICK — the FOGPOC_EVENT_BUTTON
+ * latch (the harness seam). The engine's Button activation needs the
+ * pad's Pad_ButtonClickedBind(action) edge (events_main.c:108-113); a
+ * render engine has no pad, so the seam stands the click in when the
+ * env var is set (present every tick the latch is on — the walk's own
+ * completeFlag gate and the fire-action's verdict edge carry the
+ * once-only law; the engine's own second press re-fires only under the
+ * flag gates). Unset = the old form (no pad, the row skips). */
+/* W183-E1c: THE GAMEPLAY-TICK PLACEMENT. The engine runs Event_Update
+ * once per SysState_Gameplay tick (events_main.c:14-213, called from
+ * game_sys_states.c:197) — the port's only tick site was the RENDER
+ * frame (W130's placement), so the dump/shot modes (ONE render at the
+ * window's end) armed the E-SPLIT follow-up fn only at the LAST frame:
+ * the re-armed walk never ticked. The playback advance (the port's
+ * gameplay tick) now ticks the machine too, through the scene the
+ * render binds each frame (the double-tick in the live window is inert
+ * by the hold law — the same verdict k returns before acting). */
+static Scene *s_wobjScene;
+void sh1_worldobj_scene_bind(Scene *sc) { s_wobjScene = sc; }
+void sh1_worldobj_frame_tick_bound(void) {
+    if (s_wobjScene) sh1_worldobj_frame_tick(s_wobjScene);
+}
+
+static int wobj_button_click(void) {
+    static int parsed = -1;
+    if (parsed < 0) parsed = getenv("FOGPOC_EVENT_BUTTON") ? 1 : 0;
+    return parsed;
+}
 
 /* ==================================================================== */
 /* (b) THE COLLISION-TRIGGER + MAP-EVENT + SPEED-ZONE CONSUMPTION         */
@@ -312,27 +356,51 @@ static int wobj_event_walk(const Sh1xMapData *md, int32_t posX,
         /* triggerType == NO_VALUE) break` — NO_VALUE in the 4-bit       */
         /* triggerType field is 0xF; the GLB carries the record)         */
         if (tt == 15) break;
-        /* requiredFlag gate (events_main.c:80-83 VERBATIM): a required */
-        /* flag that is not EventFlag_None and not set -> continue. The  */
-        /* W115 draft gated on `requiredFlagIdx != 0` — WRONG twice over: */
-        /* the parse maps an ABSENT token to -1 (the C table's zero-init  */
-        /* = EventFlag_None; gen_map_data emits only the written fields)  */
-        /* and a NAMED flag ("EventFlag_M2S00_...") also to -1, so EVERY  */
-        /* zero-initialized event (the MAJORITY of the table) skipped as  */
-        /* if gated and NO event ever fired — the walk had never run     */
-        /* (the wiring was missing) so the bug was invisible. The gate is */
-        /* the TOKEN: a non-empty tokReq != "EventFlag_None" = a genuine */
-        /* requirement = skipped at engine-fresh (no flags set).          */
-        if (ev->tokReq[0] != '\0' &&
-            strcmp(ev->tokReq, "EventFlag_None") != 0) continue;
-        /* completeFlag gate (:85-95): fresh = clear -> not skipped      */
-        /* (the MapMark re-trigger exception is flag-state domain)      */
+        /* requiredFlag gate (events_main.c:80-83 VERBATIM): a required
+         * flag that is not EventFlag_None and not set -> continue. The
+         * W115 draft gated on `requiredFlagIdx != 0` — WRONG twice over:
+         * the parse maps an ABSENT token to -1 (the C table's zero-init
+         * = EventFlag_None; gen_map_data emits only the written fields)
+         * and a NAMED flag ("EventFlag_M2S00_...") also to -1, so EVERY
+         * zero-initialized event (the MAJORITY of the table) skipped as
+         * if gated and NO event ever fired — the walk had never run
+         * (the wiring was missing) so the bug was invisible. W115 gated
+         * on the TOKEN (a non-empty tokReq != "EventFlag_None" = skipped
+         * at engine-fresh); W183-E1b consults the REAL flag state
+         * (g_sh1xEventFlags): the plain EventFlag_NNN tokens resolve and
+         * FIRE under their set flags (the E-SPLIT chains' own arms:
+         * row [18] requires 306, PARK's rows their 44x). The ABSENT token
+         * (tokReq empty — the C table's zero-init EventFlag_None) is no
+         * gate at all; a NAMED token keeps idx -1 = never set = the
+         * engine-faithful fresh-session skip (savegame.h:148-149's bit-law,
+         * the -1 guard inside sh1x_event_flag_get). */
+        if (ev->tokReq[0] != '\0' && ev->requiredFlagIdx != 0 &&
+            !sh1x_event_flag_get(ev->requiredFlagIdx)) continue;
+        /* completeFlag gate (events_main.c:85-93 VERBATIM, now LIVE with
+         * the flag state): the row already completed -> skip, UNLESS the
+         * MapMark re-trigger exception (completeFlag >=
+         * EventFlag_MapMark_Begin 867, event_flags.h:800, && activation-
+         * Type != Exclusive && sysState != EventSetFlag). This is the
+         * gate that keeps a fired E-SPLIT row from re-arming forever:
+         * AQRM's row [17] writes 306 at the arm (its transitionFlags
+         * law) and at fn1's END — the next walk skips it (306 set). */
+        if (ev->tokCmp[0] != '\0' && ev->completeFlagIdx != 0 &&
+            sh1x_event_flag_get(ev->completeFlagIdx) &&
+            !(ev->completeFlagIdx >= 867 &&
+              ((ev->f4 >> 4) & 0xF) != 1 && (int)(ev->w8 & 0x1F) != 11))
+            continue;
         /* Tick fires immediately (:98-105) */
         if (tt == 0) return k;
-        /* Button activation needs the pad (:108-113 + the                */
-        /* WorldEnv_IsWorldLit gate :182-191) — a render engine has      */
-        /* no pad: skipped, documented                                  */
-        if (((ev->f4 >> 4) & 0xF) == 2) continue;
+        /* Button activation (:108-113): the engine needs the pad's action
+         * CLICK — the port takes the synthesized click, the
+         * FOGPOC_EVENT_BUTTON latch (the harness seam: set = the click
+         * is present, the documented stand-in for Pad_ButtonClickedBind
+         * (action); unset = no pad = the old skip). The :182-191
+         * WorldEnv_IsWorldLit second gate stays unported (no flashlight/
+         * lit-state surface in the render engine; the engine's own
+         * post-fn0 world IS lit — Game_TurnFlashlightOn at fn0's case 0
+         * — so the gate passes for the E-SPLIT chains anyway). */
+        if (((ev->f4 >> 4) & 0xF) == 2 && !wobj_button_click()) continue;
         const Sh1xMapPoint *pt =
             ev->mapPointIdx < (unsigned)md->nPoints
                 ? &md->points[ev->mapPointIdx] : NULL;
@@ -379,23 +447,27 @@ static int wobj_event_walk(const Sh1xMapData *md, int32_t posX,
             continue;
         }
         /* the EventSetFlag fire (events_main.c:197-201): the engine SETS */
-        /* completeFlag and BREAKS the WHILE LOOP — the trigger switch    */
-        /* closed at :156, so the :200 break is NOT a case break; the     */
-        /* walk TERMINATES and falls to the loop-exit clear (:210-212:    */
-        /* g_MapEventData = NULL, g_MapEventSysState = SysState_Invalid,  */
-        /* eventParam = 0 — the fired set-flag does not hold the event    */
-        /* and no later event is checked this tick, the decomp's own      */
-        /* :95-97 note). The render engine LOGS the set (edge-gated; the  */
-        /* savegame write is the controller domain), stops the walk and   */
-        /* reports the clear verdict (-1), verbatim.                      */
+        /* completeFlag (Savegame_EventFlagSetAlt — the inline twin of */
+        /* the macro, savegame.h:182-191) and BREAKS the WHILE LOOP —  */
+        /* the trigger switch closed at :156, so the :200 break is NOT  */
+        /* a case break; the walk TERMINATES and falls to the loop-exit  */
+        /* clear (:210-212: g_MapEventData = NULL, g_MapEventSysState = */
+        /* SysState_Invalid, eventParam = 0 — the fired set-flag does   */
+        /* not hold the event and no later event is checked this tick,  */
+        /* the decomp's own :95-97 note). W183-E1b: the write is now     */
+        /* REAL — the in-session event-flag state (g_sh1xEventFlags)    */
+        /* carries it, the same state the required/complete gates read; */
+        /* the render engine stops the walk and reports the clear       */
+        /* verdict (-1), verbatim.                                       */
         if (((ev->w8 & 0x1F)) == 11) {   /* SysState_EventSetFlag */
             if (k != wobj_evt_setflag_last) {
                 wobj_evt_setflag_last = k;
+                sh1x_event_flag_set(ev->completeFlagIdx);
                 LOG_DBG("[worldobj] event fire #%d: EventSetFlag -> set "
-                       "%s (events_main.c:197-201 + the :210-212 loop-exit "
-                       "clear; the savegame write is the controller "
-                       "domain)\n",
-                       k, ev->tokCmp[0] ? ev->tokCmp : "EventFlag_None");
+                       "EventFlag_%d (events_main.c:197-201 + the :210-212 "
+                       "loop-exit clear; WRITTEN to the in-session flag "
+                       "state, savegame.h:182-191's own law)\n",
+                       k, ev->completeFlagIdx);
             }
             return -1;   /* the break->clear law: no held event this tick */
         }
@@ -436,6 +508,77 @@ static void wobj_event_fire_log(const Sh1xMapData *md, int k) {
     LOG_DBG("\n");
 }
 
+/* ==================================================================== */
+/* W183-E1b: THE FIRE ACTION — the fired row's own side effects.          */
+/* ==================================================================== */
+/* The engine's fire is a STATE TRANSITION (events_main.c:203-210 sets
+ * g_MapEventData/sysState/eventParam; SysState_Gameplay_Update then
+ * dispatches the state, game_sys_states.c:238-241). The W115 port only
+ * LOGGED the verdict; the E-SPLIT surface needs the transitions that
+ * arm the follow-up fns:
+ *   - SysState_EventCallback (10): SysState_EventCallback_Update calls
+ *     g_MapOverlayHdr.mapEventFuncs[g_MapEventParam]() (game_sys_states.
+ *     c:805-813) — the port's arm surface (sh1_dms_esplit_arm) re-arms
+ *     the walk at the armed driver's fn group. THE E-SPLIT.
+ *   - SysState_Fmv (4): the movie (open_main over file
+ *     FILE_XA_ZC_14392 - eventParam, game_sys_states.c:576-578), and
+ *     after playback Savegame_EventFlagSetAlt(g_MapEventData->
+ *     completeFlag) (:587-588) — the render engine has no FMV
+ *     playback: the DOCUMENTED SUBSTITUTION logs the movie id and
+ *     writes the completeFlag now (the chain's own next-row gate).
+ *   - SysState_LoadOverlay (5) / LoadRoom (6): the area transition
+ *     (SysState_LoadArea_Update's own mapPoint/mapIdx read, :600-618)
+ *     — the render engine keeps ONE room resident (the --glb boot's
+ *     own room): the transition is LOGGED, no room swap (DISCLOSED).
+ * Edge-triggered on the walk verdict (its own latch, the fire log's
+ * own law — a held row acts once; the completeFlag gate holds the
+ * re-fire law above). The mid-flight refusal lives in the arm surface
+ * itself (the engine's Event_Update never runs outside Gameplay). */
+static int wobj_evt_action_last = -2;
+
+static void wobj_event_fire_action(const Sh1xMapData *md, int k) {
+    if (k == wobj_evt_action_last) return;   /* the hold — already acted */
+    if (k < 0) { wobj_evt_action_last = k; return; }  /* the idle release: silent */
+    const Sh1xMapEvent *ev = &md->events[k];
+    int ss = (int)(ev->w8 & 0x1F);
+    int param = (int)((ev->w8 >> 5) & 0xFF);
+    int mapIdx = (int)((ev->w8 >> 25) & 0x3F);
+    if (ss == 10) {
+        /* THE E-SPLIT ARM — the follow-up fn's own re-arm. The REFUSED arm
+         * does NOT latch the hold: the engine's scan re-arms EVERY
+         * SysState_Gameplay tick while the row's conditions hold (the
+         * mid-flight refusal is the state law, not a consumed fire — the
+         * row re-fires the tick after the fn's own END). The SUCCESSFUL
+         * arm latches (its own transitionFlags completeFlag gate holds
+         * the row off afterwards — events_main.c:85-93). */
+        if (!sh1_dms_esplit_arm(&g_cutPlayer, param, ev->eventFunc))
+            return;
+        wobj_evt_action_last = k;
+    } else {
+    wobj_evt_action_last = k;
+    if (ss == 4) {
+        /* Fmv: log the movie id + set the completeFlag (the :587-588
+         * law's substitution — no FMV playback in the render engine) */
+        sh1x_event_flag_set(ev->completeFlagIdx);
+        LOG_INFO("[worldobj] event fire #%d: Fmv movie %d (file %d, "
+               "game_sys_states.c:576-578) — the completeFlag "
+               "EventFlag_%d WRITTEN (the :587-588 law at the movie's "
+               "end; the render engine's documented substitution — no "
+               "FMV playback, the flag sets now)\n",
+               k, param, 14392 - param, ev->completeFlagIdx);
+    } else if (ss == 5 || ss == 6) {
+        /* LoadOverlay / LoadRoom: the area transition logged, no swap */
+        LOG_INFO("[worldobj] event fire #%d: %s param %d -> mapIdx %d "
+               "(the area transition, SysState_LoadArea_Update :600-618) "
+               "— LOGGED, no room swap: the render engine keeps one room "
+               "resident (the --glb boot's own room; DISCLOSED — the "
+               "engine's overlay load is the load-state family's own "
+               "lane)\n",
+               k, ss == 5 ? "LoadOverlay" : "LoadRoom", param, mapIdx);
+    }
+    }
+}
+
 static void sh1_worldobj_mapdata_tick(Scene *sc) {
     if (!sc) return;
     const Sh1xMapData *md = &sc->sh1x.mapData;
@@ -443,9 +586,47 @@ static void sh1_worldobj_mapdata_tick(Scene *sc) {
     /* the subject: the engine's PLAYER_CHARA() stand-in — the staged     */
     /* player instance's live TRS (the DMS HERO track during a cutscene,   */
     /* the charaSpawns/--chara-pos pose otherwise). No instance = the     */
-    /* walk idles (the render engine's no-player case).                   */
+    /* walk idles (the render engine's no-player case). W183-E1b: the     */
+    /* FOGPOC_EVENT_SUBJECT="X,Z,headingDeg" seam OVERRIDES the loop —   */
+    /* the E2E gate's stand-in for the player standing at the door       */
+    /* (the engine's PLAYER_CHARA() at the mapPoint; the render engine    */
+    /* has no player controller to walk him there — the harness seam,     */
+    /* the FOGPOC_EVENT_BUTTON latch's own class).                          */
     int32_t posX = 0, posZ = 0, rotYQ12 = 0;
     int have = 0;
+    {
+        static int seamParsed = -1;
+        static int32_t seamX = 0, seamZ = 0, seamRot = 0;
+        if (seamParsed < 0) {
+            seamParsed = 0;
+            const char *e = getenv("FOGPOC_EVENT_SUBJECT");
+            if (e && e[0]) {
+                double x = 0.0, z = 0.0, deg = 0.0;
+                if (sscanf(e, "%lf,%lf,%lf", &x, &z, &deg) == 3) {
+                    seamX = (int32_t)(x * 4096.0);
+                    seamZ = (int32_t)(z * 4096.0);
+                    seamRot = (int32_t)(deg * (4096.0 / 360.0)) & 0xFFF;
+                    seamParsed = 1;
+                    LOG_INFO("[worldobj] the staged subject seam: "
+                           "FOGPOC_EVENT_SUBJECT (%.2f, %.2f) m, heading "
+                           "%.1f deg — the E2E harness's PLAYER_CHARA() "
+                           "stand-in (the render engine has no player "
+                           "controller; the walk's own subject law holds "
+                           "the rest)\n", x, z, deg);
+                } else {
+                    LOG_INFO("[worldobj] bad FOGPOC_EVENT_SUBJECT (need "
+                           "X,Z,HEADINGDEG) — the seam stands down\n");
+                }
+            }
+        }
+        if (seamParsed > 0) {
+            posX = seamX;
+            posZ = seamZ;
+            rotYQ12 = seamRot;
+            have = 1;
+            wobj_subject_logged = 0;
+        }
+    }
     for (int i = 0; i < g_anmInstCount && !have; i++) {
         const AnmCharaInst *inst = &g_anmInsts[i];
         if (!inst->c || !inst->c->isPlayer) continue;
@@ -458,11 +639,19 @@ static void sh1_worldobj_mapdata_tick(Scene *sc) {
         if (!wobj_subject_logged) {
             wobj_subject_logged = 1;
             LOG_INFO("[worldobj] mapdata: no player subject (stage a chara "
-                   "or a cutscene) — the event/trigger walk idles\n");
+                   "or a cutscene) — the SHAPE rows idle; the Tick rows "
+                   "still fire (the engine's Event_Update runs regardless "
+                   "of the player presence, events_main.c:14-213)\n");
         }
-        return;
+        /* W183-E1c: NO subject = the shape rows can't hit, but the FLAG-
+         * only rows still walk — the engine's Tick cascade (PARK's
+         * 441->Fmv->442->fn-group chain) never consults the player. */
+        posX = -(1 << 30);   /* an impossible position: every OBB misses */
+        posZ = -(1 << 30);
+        rotYQ12 = 0;
+    } else {
+        wobj_subject_logged = 0;
     }
-    wobj_subject_logged = 0;
 
     /* ---- (1) the collision-trigger flags + the nearby collect ------- */
     /* Collision_TriggerFlagsLocationUpdate runs PER NPC inside the NPC
@@ -522,6 +711,10 @@ static void sh1_worldobj_mapdata_tick(Scene *sc) {
     {
         int k = wobj_event_walk(md, posX, posZ, rotYQ12);
         wobj_event_fire_log(md, k);
+        /* W183-E1b: the fire ACTION — the state transition the fired row
+         * carries (the E-SPLIT arm on EventCallback rows, the Fmv
+         * substitution, the load-row disclosure log) */
+        wobj_event_fire_action(md, k);
     }
 
     /* ---- (3) the speed-zone verdict at the subject -------------------- */

@@ -1,5 +1,5 @@
 /* ==================================================================== */
-/* OPTIONAL TIM PAGE VIEWER (--tim-file PATH [--tim N])                   */
+/* OPTIONAL TIM PAGE VIEWER (--tim-file PATH [--tim N,PAL])                */
 /* PSX TIM decoder (4bpp/8bpp + CLUT) — lets the user inspect the original */
 /* BG_ETC/FLAME/WATER.TIM pages; NOT required by the scene (GLTF only).   */
 /* ==================================================================== */
@@ -19,9 +19,26 @@ static int tim_load(TimImage *t, const char *path) {
     uint32_t magic, flag;
     memcpy(&magic, d, 4); memcpy(&flag, d + 4, 4);
     if (magic != 0x10) { free(d); return 0; }
-    int bpp = (flag & 3) == 0 ? 4 : (flag & 3) == 1 ? 8 : 0;
+    /* W187-D F2: the TIM type word's PMODE field is BITS 0-2 (0 = 4bpp
+     * CLUT, 1 = 8bpp CLUT, 2 = 16bpp, 3 = 24bpp, 4 = mixed — the CLUT
+     * bit is bit 3; the container's own spec, the same law this repo's
+     * gpu_clut fetchers carry). The old `flag & 3` masked only bits 0-1:
+     * a PMODE=4 ("mixed") TIM silently decoded as 4bpp and PMODE=5 as
+     * 8bpp — the only two modes the viewer supports are 0 and 1, and
+     * every other PMODE must be REJECTED LOUDLY (the file's own
+     * hardening law, E-5). The shipped tree's 74 input TIMs are all
+     * flag 0x08 (PMODE 0 + CLUT) — machine-verified; the fix changes
+     * behavior only for the malformed 4/5/6/7 class. */
+    int pmode = (int)(flag & 7);
+    int bpp = pmode == 0 ? 4 : pmode == 1 ? 8 : 0;
     int hasClut = (flag & 8) != 0;
-    if (!bpp) { free(d); return 0; }
+    if (!bpp) {
+        LOG_ERR("tim %s: unsupported TIM PMODE %d (the type word 0x%08X "
+                "— the viewer loads 4bpp/8bpp CLUT pages only)\n",
+                path, pmode, flag);
+        free(d);
+        return 0;
+    }
     size_t p = 8;
     if (hasClut) {
         /* v41 audit (E-5): every block is validated against the file length
@@ -53,7 +70,17 @@ static int tim_load(TimImage *t, const char *path) {
             free(d); return 0;
         }
         t->clutCount = ch;
-        if (ch > 16) ch = t->clutCount = 16;
+        if (ch > 16) {
+            /* W187-D F3: the capacity is the 4bpp convention's 16 rows —
+             * a legal longer CLUT (input/chara/PRS.TIM carries 16x48)
+             * now reports its TRUE row count loudly instead of silently
+             * restating 16 in the caller's message; the rows past 16
+             * stay unreachable (the owner's capacity call). */
+            LOG_WARN("tim %s: %d CLUT rows — the viewer loads the first "
+                     "16 (the 4bpp page convention; rows 16.. are "
+                     "unreachable)\n", path, ch);
+            ch = t->clutCount = 16;
+        }
         for (int r = 0; r < ch; r++)
             for (int c = 0; c < cw && c < 256; c++)
                 memcpy(&t->clut[r][c], d + p + 12 + (size_t)(r * cw + c) * 2, 2);
@@ -105,10 +132,12 @@ static int tim_load(TimImage *t, const char *path) {
             memcpy(&hw, d + p + 12 + bit, 2);
             /* V43 E-17-2: PS1 8bpp = 2 texels per halfword, 8 bits each
              * (low byte = even x) — ipd2gltf.py's TimFile decoder
-             * (:4987-4996, :5084) and tools/tests/clut_8bpp_decode_test.py
-             * (hw_fetch_8bpp, the independent swanstation-fetch oracle)
-             * document the same packing; extract_snow_tim.py documents
-             * only the 4bpp nibble law (:19-20). The old
+             * (the class at :5342, the 8bpp fetch docstring :5345-5352,
+             * the 8bpp CLUT row law :5400-5408) and tools/tests/
+             * clut_8bpp_decode_test.py (hw_fetch_8bpp, the independent
+             * swanstation-fetch oracle) document the same packing;
+             * extract_snow_tim.py documents only the 4bpp nibble law
+             * (:19-20). The old
              * nibble form read BOTH texels as nibbles of the LOW byte:
              * every 8bpp index truncated to 4 bits and the high byte was
              * never sampled. 4bpp is unchanged (4 texels/halfword, 4

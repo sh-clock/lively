@@ -41,7 +41,25 @@ static struct {
 };
 
 static int    g_perfOn = 0;            /* FOGPOC_STALLTAB — default OFF    */
+static int    g_perfTrace = 0;        /* FOGPOC_PERFTRACE — the live wire */
 static double g_perfWall0 = 0.0;       /* the arm-time wall reference      */
+
+/* W-PERF2: FOGPOC_PERFTRACE — the per-second streaming form of the same    */
+/* table (the W128-F report only prints ONCE at exit; a freeze's WHERE     */
+/* needs the WHEN).  Every ~1 s of wall time one compact line: the zone    */
+/* DELTAS accumulated in that second (mean ms per frame, i.e. the          */
+/* composition of a typical frame in that second) + the worst single       */
+/* frame of the second (the freeze meter).  The very first line also      */
+/* carries the boot wall (arm -> first frame) — the "time to first frame"  */
+/* measurement.  Rides the FOGPOC_STEPTRACE env convention (set the env,   */
+/* get the stream; unset -> zero prints, zero allocation, the zone hooks   */
+/* early-out on the same g_perfOn int).                                    */
+static long long g_perfTraceCalls[SH1_PERF_ZONE_N];
+static double    g_perfTraceMs[SH1_PERF_ZONE_N];
+static double    g_perfTraceNext = 0.0;   /* the next 1 s wall boundary    */
+static double    g_perfSecMaxFrame = 0.0;
+static long long g_perfSecFrames = 0;
+static int       g_perfFirstFrame = 1;
 
 /* the nesting stack (inclusive zones: the parent's clock keeps running)  */
 #define SH1_PERF_MAX_DEPTH 32
@@ -79,9 +97,11 @@ static double perf_now(void) {
 }
 
 void sh1_perf_init(void) {
-    if (getenv("FOGPOC_STALLTAB")) {
+    if (getenv("FOGPOC_STALLTAB") || getenv("FOGPOC_PERFTRACE")) {
         g_perfOn = 1;
+        g_perfTrace = getenv("FOGPOC_PERFTRACE") ? 1 : 0;
         g_perfWall0 = perf_now();
+        g_perfTraceNext = g_perfWall0 + 1.0;
         atexit(sh1_perf_report);
     }
 }
@@ -102,6 +122,39 @@ void sh1_perf_exit(void) {
     g_perfZone[z].calls++;
     g_perfZone[z].totalMs += ms;
     if (ms > g_perfZone[z].maxMs) g_perfZone[z].maxMs = ms;
+    if (g_perfTrace) {                 /* W-PERF2: the per-second deltas    */
+        g_perfTraceCalls[z]++;
+        g_perfTraceMs[z] += ms;
+    }
+}
+
+/* W-PERF2: the per-second trace line — the zones that RAN in the second,  */
+/* each as "NAME tot.ms[/frames]" (the total spent in the second; for     */
+/* per-tick zones the total, for once-a-frame zones the per-frame cost),  */
+/* then the second's worst single frame.  Zones are INCLUSIVE (the        */
+/* W128-F law) — FRAME absorbs its children; read the leaves for the      */
+/* exclusive costs.                                                        */
+static void sh1_perf_trace_flush(double now) {
+    printf("[perftrace] t=%+5.1fs f=%-4lld mx=%7.1fms |",
+           now - g_perfWall0, g_perfSecFrames, g_perfSecMaxFrame);
+    for (int z = 0; z < SH1_PERF_ZONE_N; z++) {
+        if (g_perfTraceCalls[z] == 0) continue;
+        if (z == SH1_PERF_FRAME) {
+            /* FRAME = every loop body: report the MEAN frame ms            */
+            printf(" FRAME %5.1fms", g_perfTraceMs[z] /
+                   (double)(g_perfTraceCalls[z] > 0 ? g_perfTraceCalls[z]
+                                                   : 1));
+        } else {
+            printf(" %s %6.1fms/%-4lld", g_perfZone[z].name,
+                   g_perfTraceMs[z], g_perfTraceCalls[z]);
+        }
+        g_perfTraceCalls[z] = 0;          /* the delta window slides         */
+        g_perfTraceMs[z] = 0.0;
+    }
+    printf("\n");
+    fflush(stdout);
+    g_perfSecFrames = 0;
+    g_perfSecMaxFrame = 0.0;
 }
 
 void sh1_perf_frame(double ms) {
@@ -112,6 +165,22 @@ void sh1_perf_frame(double ms) {
     int b = 0;
     while (b < SH1_PERF_NB && ms >= kPerfBucketMs[b]) b++;
     g_perfHist[b]++;
+    if (!g_perfTrace) return;
+    double now = perf_now();
+    if (g_perfFirstFrame) {
+        /* the BOOT wall (arm -> first presented frame): the time-to-first- */
+        /* frame measurement the freeze audit asked for                    */
+        printf("[perftrace] first frame at t=%+5.1fs (arm -> present)\n",
+               now - g_perfWall0);
+        fflush(stdout);
+        g_perfFirstFrame = 0;
+    }
+    g_perfSecFrames++;
+    if (ms > g_perfSecMaxFrame) g_perfSecMaxFrame = ms;
+    if (now >= g_perfTraceNext) {
+        sh1_perf_trace_flush(now);
+        while (g_perfTraceNext <= now) g_perfTraceNext += 1.0;
+    }
 }
 
 void sh1_perf_report(void) {
