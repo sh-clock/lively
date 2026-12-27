@@ -121,7 +121,7 @@ typedef struct {
                              consumes + clears it, and ORs in the LIVE
                              same-frame read (vcam_flare_chase_kill) */
     int counter;          /* D_800AFDAC (water wave scroll counter) */
-    int skipWater;        /* v43: the Gate-2 verdict (lens_flare.c:73-75) —
+    int skipWater;        /* v43: the Gate-2 verdict (lens_flare.c:69-79) —
                               the z<=proj/2 early-return skips the water
                               branch; carried by the exec for the collect */
 } LensFlareWork;
@@ -139,6 +139,18 @@ static int g_fxLightPos[3];   /* v26: the engine-anchored FX light pos (Q12, glT
 void sh1_lens_flare_enable(void)
 {
     g_flaresys.flareInhibit = 0;
+}
+/* W171 (lens-flare audit): LensFlare_LensFlareDisable -- lens_flare.c:36-39
+ * VERBATIM (`g_LensFlareWork.flare_inhibit_f = true`). The drivers' case
+ * BODIES call it (36 sites over 18 corpus fns, 0 guarded): 12 drivers
+ * disable at their first case so the `if (!flare_inhibit_f)` gate at
+ * lens_flare.c:63-64 keeps the flare (AND, through the same flag, the
+ * water-shimmer walk) off for the whole cutscene, and the driver's own
+ * default clause re-enables. The PoC had only the Enable half, so every
+ * one of those cutscenes drew the flare the engine held off. */
+void sh1_lens_flare_disable(void)
+{
+    g_flaresys.flareInhibit = 1;
 }
 /* v45 (N1-F1): the tick-fired easing gate. The ENGINE eases the rate
  * once per 30 Hz MainLoop iteration (shLensFlareDraw inside the single
@@ -158,7 +170,7 @@ void sh1_lens_flare_enable(void)
  * one halving-step ahead of the engine: t=1/30 showed 75% where the
  * engine displays 50%). */
 static int g_fxEasePending;
-/* shLensFlareMakeEffectTargetRate — lens_flare.c:225-250 VERBATIM (tables
+/* shLensFlareMakeEffectTargetRate — lens_flare.c:230-255 VERBATIM (tables
  * copied 1:1; vwOresenHokan over the exact ranges).                    */
 static int fx_flare_target_rate(int light_eff_pow, int scr_z, int scr_ang_z) {
     static const int pow_rate_dat[2] = { 0, 4096 };              /* Q12 0/1 */
@@ -172,7 +184,7 @@ static int fx_flare_target_rate(int light_eff_pow, int scr_z, int scr_ang_z) {
      * TRUNCATES — 0.3f = 0.3000000119 * 4096 = 1228.8 -> 1228 (the v30
      * 1229/1434 pairs rounded up); 0.35f = 0.3499999940 * 4096 = 1433.6
      * -> 1433. Values now bit-exact vs the decomp .data (lens_flare.c:
-     * 232-242).                                                          */
+     * 237-247).                                                          */
     int pow_rate  = fx_oresen_hokan(pow_rate_dat, 2, light_eff_pow, 0, 4096);
     int dist_rate = fx_oresen_hokan(dist_rate_dat, 7, scr_z, 204, 3328);
     int ang_z_rate = fx_oresen_hokan(ang_z_rate_dat, 7, scr_ang_z,
@@ -190,7 +202,7 @@ static int fx_flare_target_rate(int light_eff_pow, int scr_z, int scr_ang_z) {
  * v31 'mode-1 average' comments (the audit V32-C follow-up): the
  * visuals were pixel-verified before AND after; the change is comment-
  * only for the sprites (the code already did B+F). EXCEPT the flare
- * GHOST-3 sprite: its tpage is 76 (lens_flare.c:481, the ONLY non-
+ * GHOST-3 sprite: its tpage is 76 (lens_flare.c:486, the ONLY non-
  * 44/45 tpage in the flare chain) — 76>>5&3 = 10 = ABR 2 =
  * BackgroundMinusForeground, the per-channel saturating B5-F5 clamp
  * 0 (swanstation gpu_types.h:56-57 + gpu_sw_backend.cpp:181-190) —
@@ -274,10 +286,10 @@ static void fx_blit_sprite_quad(
      * (a,b) are the quad's own parallelogram coordinates P = P0 +
      * a*(P1-P0) + b*(P2-P0) — u follows the V0->V1 EDGE, v the V0->V2
      * edge, whatever the screen heading (the streaks' setUV4,
-     * lens_flare.c:424: u along V0->V1, v along V0->V2 at every
+     * lens_flare.c:429: u along V0->V1, v along V0->V2 at every
      * rotation angle). The old solve took u from screen-x and v from
      * screen-y alone — correct only for upright quads: the 16 STREAK
-     * kites (rotated, lens_flare.c:304-309) sheared their texture (u
+     * kites (rotated, lens_flare.c:309-314) sheared their texture (u
      * pinned to screen-x) and collapsed to 0 painted px whenever an
      * edge went screen-vertical (the 0.0001 epsilon: x1-x0 or y2-y0 =
      * 0 -> du_dx ~ sw/eps -> every sample lands outside the u window
@@ -353,7 +365,7 @@ static void fx_blit_sprite_quad(
                  * W125-R1: the PLANE SPAN is sw-1, not sw. The engine's
                  * setUV4 windows are INCLUSIVE [u0,u1] with u1-u0+1 == the
                  * sheet width (streaks u 0x20..0x3F v 0x40..0x5F = the
-                 * 32x32 kFlareStreak sheet, lens_flare.c:424; cores
+                 * 32x32 kFlareStreak sheet, lens_flare.c:429; cores
                  * 0..63, :336/:363/:392), so the GPU interpolates u from
                  * u0 to u0+sw-1 across the quad — CalcIDeltas derives the
                  * steps from the corner UVs (gpu_sw_backend.cpp:287-322)
@@ -435,7 +447,7 @@ static void fx_blit_sprite_quad(
  * (func_8008EA68's caustic ring): the GTE interpolates the u8 corner
  * colors linearly per screen pixel; the GPU truncates each channel to
  * 5 bits on write. semi=1: tpage 32 (the trailing SetDrawTPage(..,32),
- * decomp lens_flare.c:821-823) — 32>>5&3 = 01 = ADDITIVE, and the OT
+ * decomp lens_flare.c:826-828) — 32>>5&3 = 01 = ADDITIVE, and the OT
  * order proves it applies to the ring: the DR_TPAGE is AddPrim'd to the
  * SAME spD4 bucket AFTER the ring prims = drawn FIRST (OTs draw in
  * reverse insertion order), so the ring's semi G4/G3 pair renders with
