@@ -13,6 +13,14 @@
  * (byte-identical, md5-proven at split time; gcc -E -P and the object file
  * are unchanged — comments and #include lines aside, the TU text is the
  * same text).
+ * (W186-J: the W66 identity is the SPLIT-TIME proof, not a standing
+ * property — 19 of the 43 components postdate the split, and
+ * src/sh1_worldobj.c has been TU-nested inside sh1_mapdata.c since W130
+ * (no stub include of its own). The MAINTAINED invariant: fog_poc.c
+ * stays the SINGLE translation unit and every src/sh1_*.c component is
+ * reachable through its #include graph — which is exactly why the
+ * Makefiles' prerequisite lists must carry every component and every
+ * component-owned header.)
  * ============================================================================ */
 #include "sh1_platform.c"
 

@@ -5,7 +5,8 @@
  * DIRECTLY in-app (no pre-extracted assets — the room renders purely through
  * the GLTF pipeline) and applies the authentic Silent Hill PS1 engine fog and
  * snow effects, replicated verbatim from the silent-hill-decomp sources, with
- * the exact CamTrack Editor (camdat.html) camera system.
+ * the exact CamTrack Editor (camtrack.html — v2, supersedes camdat.html)
+ * camera system.
  *
  * TARGET CONSTRAINT: RK3326 / Mali-G31 MP2 handhelds run EmulationStation with
  * Desktop GL 2.1 / OpenGLES 1.0 (fixed function only). This renderer is a
@@ -91,9 +92,14 @@
  * NO ASSET EXTRACTION: the room/geometry/textures load straight from the GLB
  * at runtime (embedded JSON + BIN chunks, PNG textures decoded in-app with a
  * self-contained inflate). Nothing is extracted from the GLTF to external
- * files. The only non-GLTF assets are the snow sprite/CLUT halfwords baked
- * into the binary (engine BG_ETC.TIM particle data) and the camdat.json
- * camera track (the camera data file, not a scene asset).
+ * files. The embedded non-GLTF assets are the engine's own effect data
+ * baked into the binary — the BG_ETC.TIM particle sheets (snow, rain,
+ * lens flare), the FIRE/GLASS/BLOOD-acid/SMOKE/DROOL/UFO/TV/DR_WAVE/
+ * waterRipple/elast sheets, the sine table and the 8x8 font (the
+ * *_tim_data.h / sh_sine_table.h / sh_font8.h headers) — plus the
+ * camdat.json camera track (the camera data file, not a scene asset).
+ * (W186-H: the old text claimed snow + camdat.json were the ONLY ones —
+ * stale since v8, the rain header's own add.)
  * ==========================================================================*/
 
 #define _POSIX_C_SOURCE 200809L
@@ -184,7 +190,7 @@
 #include "blood_bld_data.h"
 /* W149 (ufo): the UFO family's sheet = ENBAN.TIM (the effect texture the
  * five Channeling-Stone cutscene drivers load per map — map1_s03.c:1479 /
- * map4_s05.c:360 / map5_s01.c:830 / map6_s01_2.c:725 / map6_s02_2.c:423):
+ * map4_s05.c:360 / map5_s01.c:830 / map6_s01_2.c:724 / map6_s02_2.c:423):
  * the 128x128-texel 4bpp sheet at VRAM (896,0) page 12 (page-local u 128
  * — the prim's u 128..255 window, ufo.c:146) + the ONE 16-entry CLUT row
  * at (768,128) (the draw's tpage word 44 / clut getClut(768,128),
@@ -328,30 +334,33 @@ static void put_u32be(FILE *f, uint32_t v) {
     fputc((v >> 24) & 255, f); fputc((v >> 16) & 255, f);
     fputc((v >> 8) & 255, f); fputc(v & 255, f);
 }
-static uint32_t crc32b(const uint8_t *p, size_t n) {
+/* W186-D: the CRC split — crc32b_run is the RUNNING feed (no init/xor
+ * wrapper) so png_chunk can CRC type||data as two spans; the old form
+ * malloc'd a len+4 scratch and memcpy'd into it UNCHECKED (an OOM
+ * NULL-deref at :350). Same table, same polynomial — the PNG output is
+ * byte-identical (md5-proven vs pristine main; every chunk CRC of the
+ * probe PNG re-validated by an independent decoder). */
+static uint32_t crc32b_run(uint32_t c, const uint8_t *p, size_t n) {
     static uint32_t tab[256]; static int init;
     if (!init) {
         for (uint32_t i = 0; i < 256; i++) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            tab[i] = c;
+            uint32_t c0 = i;
+            for (int k = 0; k < 8; k++) c0 = (c0 & 1) ? (0xEDB88320u ^ (c0 >> 1)) : (c0 >> 1);
+            tab[i] = c0;
         }
         init = 1;
     }
-    uint32_t c = 0xFFFFFFFFu;
     for (size_t i = 0; i < n; i++) c = tab[(c ^ p[i]) & 255] ^ (c >> 8);
-    return c ^ 0xFFFFFFFFu;
+    return c;
 }
 static void png_chunk(FILE *f, const char *type, const uint8_t *data, size_t len) {
     put_u32be(f, (uint32_t)len);            /* PNG: big-endian length */
     fwrite(type, 1, 4, f);
     if (len) fwrite(data, 1, len, f);
-    size_t n = len + 4;
-    uint8_t *buf = (uint8_t *)malloc(n);
-    memcpy(buf, type, 4);
-    if (len) memcpy(buf + 4, data, len);
-    put_u32be(f, crc32b(buf, n));
-    free(buf);
+    /* W186-D: CRC over type||data via the two-span feed — allocation-free */
+    uint32_t c = crc32b_run(0xFFFFFFFFu, (const uint8_t *)type, 4);
+    if (len) c = crc32b_run(c, data, len);
+    put_u32be(f, c ^ 0xFFFFFFFFu);
 }
 
 /* write 8-bit RGB PNG; uses zlib when available, else stored deflate */
@@ -369,6 +378,7 @@ static int write_png_rgb(const char *path, const uint8_t *rgb, int w, int h) {
 
     size_t rawlen = (size_t)h * (1 + (size_t)w * 3);
     uint8_t *raw = (uint8_t *)malloc(rawlen);
+    if (!raw) { fclose(f); return 0; }   /* W186-D: OOM — read_whole_file's own checked law (:283) */
     for (int y = 0; y < h; y++) {
         raw[(size_t)y * (1 + (size_t)w * 3)] = 0;
         memcpy(raw + (size_t)y * (1 + (size_t)w * 3) + 1, rgb + (size_t)y * w * 3, (size_t)w * 3);
@@ -380,11 +390,13 @@ static int write_png_rgb(const char *path, const uint8_t *rgb, int w, int h) {
             ? p_compressBound((unsigned long)rawlen)
             : (unsigned long)rawlen + (rawlen / 100) + 1024;
         zbuf = (uint8_t *)malloc(est);
-        unsigned long zl = est;
-        if (p_compress2(zbuf, &zl, raw, (unsigned long)rawlen, 6) == 0 /*Z_OK*/) {
-            zlen = zl;
-        } else {
-            free(zbuf); zbuf = NULL;
+        if (zbuf) {                       /* W186-D: OOM -> the stored path below */
+            unsigned long zl = est;
+            if (p_compress2(zbuf, &zl, raw, (unsigned long)rawlen, 6) == 0 /*Z_OK*/) {
+                zlen = zl;
+            } else {
+                free(zbuf); zbuf = NULL;
+            }
         }
     }
     if (!zbuf) {
@@ -396,6 +408,7 @@ static int write_png_rgb(const char *path, const uint8_t *rgb, int w, int h) {
         size_t nblocks = (rawlen + 65534) / 65535;
         zlen = rawlen + nblocks * 5 + 6;
         zbuf = (uint8_t *)malloc(zlen);
+        if (!zbuf) { free(raw); fclose(f); return 0; }   /* W186-D: OOM */
         size_t o = 0;
         zbuf[o++] = 0x78; zbuf[o++] = 0x01;
         size_t off = 0;

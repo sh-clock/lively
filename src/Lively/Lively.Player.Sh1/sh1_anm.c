@@ -19,7 +19,7 @@
 /*     the HARRY_UPPER/LOWER_BODY_BONE_MASKs (player.h:23-24) and the      */
 /*     two-pass upper/lower player update (player_control.c:1248-1262).   */
 /*                                                                        */
-/* The chara GLB binding (F1b's contract, tools/ilm2gltf.py:690-775):     */
+/* The chara GLB binding (F1b's contract, tools/ilm2gltf.py:1345-1400):     */
 /* one node per ANM bone (extras.sh1xAnmBone = the bone index, node TRS   */
 /* = the bind locals, hierarchy = bindPoses[].parentBone), skin.joints    */
 /* in bone order, IBM = inverse(bind world) (identity rotations at bind), */
@@ -33,15 +33,15 @@
 /*      cheryl.c:94-96, alessa.c:242-243 — every chara does this per       */
 /*      tick). Math_RotMatrixZxyNegGte (libkmath.s:490-511) computes the  */
 /*      same 9 matrix slots as Math_RotMatrixZxyNeg (libkmath.s:360-382): */
-/*      its GTE products (GPL: MAC_i = IR_i*IR0 + MAC_i >> 12 = the       */
-/*      P4/P3/P2 triple, swanstation gte.cpp:1107-1124; GPF:              */
-/*      MAC_i = IR_i*IR0 >> 12 = RotMatrix1's t5/t6/t7, gte.cpp:1126-     */
-/*      1143) reproduce RotMatrix0/1's P-values exactly, and the final    */
+/*      its GTE products (GPL: MAC_i = (MAC_i*4096 + IR_i*IR0) >> 12 =   */
+/*      the P4/P3/P2 triple, swanstation gte.c:905-918; GPF:             */
+/*      MAC_i = IR_i*IR0 >> 12 = RotMatrix1's t5/t6/t7, gte.c:920-931)    */
+/*      reproduce RotMatrix0/1's P-values exactly, and the final          */
 /*      store maps t1/t3/t5/t6/t7/t8/t0/t2/t4 to                          */
 /*      0x0/0x2/0x4/0x6/0x8/0xA/0xC/0xE/0x10 — the same slot->value map   */
 /*      as the non-Gte form's R0.t2/R0.t4/R1.t1/R1.t2/R1.t3/R0.t0/R0.t1/  */
 /*      R0.t3/R1.t0. The engine's own register-exact port                 */
-/*      sh1x_rot_matrix_zxy_neg (sh1_render.c:2409) is therefore the      */
+/*      sh1x_rot_matrix_zxy_neg (sh1_render.c:2764-2798) is therefore the      */
 /*      bone-0 builder here too.                                          */
 /*   3. The world matrices compose down the parent chain exactly like     */
 /*      GsGetLws (parent_world * local, integer Q12 rotation + Q8         */
@@ -49,7 +49,7 @@
 /*   4. The skinned write maps each bone's engine-frame world to the GLB   */
 /*      frame with the project-wide S = diag(1,-1,-1) conjugation         */
 /*      (M_gl = S*M_eng*S, t_gl = (x,-y,-z); the same idiom the item      */
-/*      binder uses — sh1_render.c:2447-2479), then skins the GLB's       */
+/*      binder uses — sh1_render.c:2810-2858), then skins the GLB's       */
 /*      vertices through the joint's inverseBindMatrices exactly like a   */
 /*      glTF skinning viewer (skinned = W_j * IBM_j * v).                 */
 /*                                                                        */
@@ -57,10 +57,12 @@
 /*   - --cutscene (W93-D): Dms_CharacterTransformGet per tick for the     */
 /*     chara's DMS entry (the drivers' own API — map0_s00_2.c:229).       */
 /*   - the room's charaSpawns (the Game_NpcRoomInitSpawn exec,            */
-/*     sh1_mapdata.c:599-629) when the cutscene has no record for the     */
+/*     sh1_mapdata.c:614-656) when the cutscene has no record for the     */
 /*     chara — one instance per spawn, at the spawn position + the q0_8   */
 /*     heading (npc_main.c:147-151).                                      */
-/*   - --chara-pos/--chara-rot (the standalone render path).             */
+/*   - --chara-pos/--chara-rot (the standalone render path; an explicit
+ *     --chara-pos/--chara-rot OVERRIDES both sources above — the port's
+ *     sh1_chara_set_standalone_trs clears dmsIdx/hasSpawn first).        */
 /* ==================================================================== */
 
 #include <strings.h>  /* strcasecmp (the map-table registry lookups) */
@@ -104,9 +106,12 @@
 #define ANM_MAX_CHARAS 6  /* W111: the decomp's own NPC_COUNT_MAX (chara.h:14) — the 6-slot NPC work array the finale roster fills */
 #define ANM_MAX_INSTANCES 16
 
-/* defined later in the unity build (sh1_mapdata.c:651, non-static) — the
+/* defined later in the unity build (sh1_mapdata.c:678, non-static) — the
  * main room's own floor plane, the charaSpawn vy datum */
 extern float g_mapdataPlaneY;
+/* W188: the spawn-floor probe (sh1_mapdata.c's seam -- the boot scene's
+ * own Collision_SurfaceGet stand-in) */
+extern float sh1x_floor_at_engine(float x, float zEngine);
 /* W143 (the owner's log prune): the verbose tier accessor (sh1_main.c). */
 #include "sh1_log.h" /* W155: the canonical log law */
 extern int sh1_log_verbose(void);
@@ -269,7 +274,7 @@ static void sh1_anm_free(Sh1Anm *a) {
 
 /* ==================================================================== */
 /* the GsCOORDINATE2 port: rotation Q12 3x3 (row-major, v' = M*v — the    */
-/* GTE MulMatVec convention, swanstation gte.cpp) + translation Q8       */
+/* GTE MulMatVec convention, swanstation gte.c) + translation Q8       */
 /* meters, engine y-down frame                                           */
 /* ==================================================================== */
 typedef struct {
@@ -327,11 +332,19 @@ static int32_t anm_timestep_get(const AnmModel *model, const AnmInfo *info,
     return 0;
 }
 
-/* Anim_BonesInit (anim.c:31-69, VERBATIM) — bone 0 stays zeroed
- * (GsInitCoordinate2, anim.c:39); the super chain lives in the header's
- * parent table (the port composes by index). */
+/* Anim_BonesInit (anim.c:31-69, VERBATIM) — bone 0 carries the IDENTITY
+ * GsInitCoordinate2 writes (anim.c:39): GsInitCoordinate2(NULL, boneCoords)
+ * copies GsIDMATRIX — the unit matrix: rotation diag Q12(360) = 4096,
+ * zero translation, flg 0 (libgs matrix.o @0x8009507C; GsIDMATRIX is the
+ * .bss unit matrix GsInitGraph2 fills, gs_001.o @0x80094900; the decomp's
+ * own comment at items/item_screens_3.c:3529: "base->coord is set to
+ * identity matrix (GsIDMATRIX)").  The memset gives t = 0 / flg = 0; the
+ * diagonal below completes the GsIDMATRIX copy.  The super chain lives
+ * in the header's parent table (the port composes by index). */
 static void anm_bones_init(const Sh1Anm *a, AnmBoneCoord *bc) {
     memset(&bc[0], 0, sizeof(AnmBoneCoord));
+    for (int i = 0; i < 3; i++)
+        bc[0].m[i * 3 + i] = ANM_Q12_ANGLE_360;   /* the GsIDMATRIX diag */
     for (int boneIdx = 1; boneIdx < a->boneCount; boneIdx++) {
         /* no translation channel: copy translationInitial (anim.c:49-55) */
         if (a->traIdx[boneIdx] < 0) {
@@ -880,7 +893,7 @@ static const AnmInfo NPC_BLOODY_LISA_ANIM_INFOS[] = {
  * kf 548-572 (case 17, :334) — cross-checked against the census's
  * LS.ANM subAnims idx 3/29/31 kfEnds 9/547/572. */
 static const AnmInfo NPC_LISA_ANIM_INFOS[] = {
-    { anm_blend_linear, ANIM_STATUS(0, 0),  0, ANIM_STATUS(0, 1),
+    { anm_blend_linear, ANIM_STATUS(0, 0),  0, ANIM_STATUS(0, 0),
       ANM_Q12(0.0f),   ANM_NO_VALUE, 0 },
     { anm_play_loop,    ANIM_STATUS(0, 1),  0, ANM_NO_VALUE,
       ANM_Q12(30.0f),  ANM_NO_VALUE, 1 },
@@ -958,11 +971,18 @@ static const AnmInfo NPC_LISA_ANIM_INFOS[] = {
  * rows the ripper consumes; the A5 audit's finding — the old 2-entry
  * registry left every other staged NPC on the synthetic PlayLoop default
  * = the owner's "the models play their default animations in sequence"
- * symptom).  BloodyLisa/Lisa keep the W119 hand tables (the row-0
- * linkStatus corrections); Kaufmann/Cybil/Dahlia/Parasite/GhostChild-
+ * symptom).  BloodyLisa/Lisa keep the W119 hand tables (W185: Lisa's
+ * row-0 linkStatus restored to the decomp/ROM self-link 0); Kaufmann/
+ * Cybil/Dahlia/Parasite/GhostChild-
  * Alessa/Incubator/... all register through the generated tables. */
 #include "sh1_anm_npc_infos.h"
 #define ANM_CHARA_NPC_INFOS ANM_CHARA_NPC_INFOS_ALL
+
+/* W187 (the #896 table's runtime hook): the NPC per-keyframe animation
+ * SFX law table — GENERATED (tools/gen_npc_anim_sfx.py; never hand-edit).
+ * The twin-law rows ("Dahlia"/"EndingDahlia"...) + the per-overlay
+ * volume switch k_npcSfxVol; consumed by anm_npc_sfx_gate below. */
+#include "sh1_npc_anim_sfx.h"
 
 /* the chara's own NPC table (NULL = the synthetic PlayLoop class) */
 static const AnmInfo *sh1_anm_npc_table(const char *charaName, int *countOut) {
@@ -1066,8 +1086,8 @@ static void anm_player_two_pass(const Sh1Anm *a, AnmBoneCoord *bc,
 /*    the STATIC set (the row's own animFileIdx — the SBL2 set for          */
 /*    EndingCybil; the primary parse for the anmIn=="anm" sharers like     */
 /*    Incubator) + the anim-info table by the NAME-KEYED lookup into       */
-/*    ANM_CHARA_NPC_INFOS (EndingCybil 63 / EndingDahlia 45 /              */
-/*    EndingKaufmann 34 rows — already registered in                        */
+/*    ANM_CHARA_NPC_INFOS (EndingCybil 64 / EndingDahlia 52 /              */
+/*    EndingKaufmann 46 rows — already registered in                        */
 /*    src/sh1_anm_npc_infos.h).                                            */
 /*  - the CURRENT SET pointer: per-instance anmSet — the engine reads      */
 /*    CHARA_FILE_INFOS[charaId].animFileIdx through every load            */
@@ -1106,7 +1126,7 @@ typedef struct {
 typedef struct {
     int      loaded;
     char     name[32];           /* scene extras.chara.name ("Harry"...) */
-    int      charaId;            /* e_CharaId (chara.h:86-128) */
+    int      charaId;            /* e_CharaId (chara.h:73-121) */
     Sh1Anm   anm;
     int      hasAnm;
     int      isPlayer;           /* the Harry skeleton + the player table */
@@ -1253,6 +1273,18 @@ typedef struct {
      * `model.charaId = charaId` + `anim.flags |= AnimFlag_Visible`
      * (spawn.c:117-121) / func_800E9444 (map7_s03_3.c:8078-8085). */
     int      despawned;
+    /* W187 (the Npc_SfxPlay runtime hook): the SubCharacter's OWN NPC
+     * control/flags words — the engine's properties.npc.controlState
+     * (written by Chara_AnimStateSet, chara_util.c:58-66 — the driver's
+     * SetState row; zeroed by the spawn bzero, func_800E9444) and
+     * properties.npc.flags (the PlayerFlag_SfxActive 1<<13 latch the
+     * per-keyframe SFX gate rides, player.h:47; zeroed by the same
+     * bzero). The port never modelled either word before: the SetState
+     * rows resolved straight to the anim status through k_npcStateMap,
+     * so the controllers' per-frame SFX switches had no state to gate
+     * on (the #802/#896 law's missing runtime half). */
+    int      npcControlState;
+    uint32_t npcFlags;
 } AnmCharaInst;
 
 static AnmChara     g_anmCharas[ANM_MAX_CHARAS];
@@ -1343,8 +1375,8 @@ static void sh1_anm_alias_stage(AnmChara *c, const JValue *chInfo,
      * Ending-name/Incubator identities), each with its STATIC set (its own
      * animFileIdx — the SBL2 set for EndingCybil; the primary's own
      * parse for the anmIn=="anm" sharers, the MAR.ANM class) + its
-     * anim-info table by the NAME-KEYED lookup (EndingCybil's own 63
-     * rows / EndingDahlia 45 / EndingKaufmann 34 — the generated
+     * anim-info table by the NAME-KEYED lookup (EndingCybil's own 64
+     * rows / EndingDahlia 52 / EndingKaufmann 46 — the generated
      * src/sh1_anm_npc_infos.h registry). */
     const JValue *rows = jarr(jget(chInfo, "charaIds"), "rows");
     int nRows = jcount(rows);
@@ -1667,11 +1699,35 @@ void sh1_anm_chara_anim_file_restore(void) {
  * (chara_file_infos.c:9/:19/:34/:36/:42). V46-V: the corpus's own
  * Alessa spellings join the map — the 44 staged rosters name her
  * ARSI (AMUSE2/AMUSE2B/LAST12/LOOKAR), ARIS (DWSTWY) and ALES
- * (HALLWAY) and NEVER use the "AR" ILM stem itself. */
+ * (HALLWAY) and NEVER use the "AR" ILM stem itself.
+ * W189 (the HALLWAY ghost audit): ALES binds the GHOST CHILD, not
+ * Alessa — the name's ONLY consumer is HALLWAY's driver func_800DF21C,
+ * which loads Chara_GhostChildAlessa (map7_s02_2.c:2124, the TAR.ILM
+ * trio, chara_file_infos.c:35) and feeds the ALESSA DMS track to
+ * NPC_CHARA(0) (the Dms_CharacterTransformGet "ALESSA" at :2241);
+ * "ALES" appears in no other driver's queries or rosters. The old
+ * Alessa (AR.glb) row put the OPAQUE Alessa model on the ghost's
+ * track while the real ghost (TAR.glb — 467/467 AB-flagged prims,
+ * the STP-set CLUT) never bound a track: the wrong actor rendered
+ * at the ghost's spot and the ghost contributed 0 pixels. */
 static const struct { const char *dms; const char *chara; } ANM_DMS_NAMES[] = {
     { "HERO", "Harry" }, { "CHRY", "Cheryl" }, { "SRL",  "Cheryl" },
-    { "CYBL", "Cybil" }, { "ALES", "Alessa" }, { "AR",   "Alessa" },
+    { "CYBL", "Cybil" }, { "ALES", "GhostChildAlessa" }, { "AR",   "Alessa" },
     { "ARSI", "Alessa" }, { "ARIS", "Alessa" },
+    /* W187 (HALLWAY): "ALES" is HALLWAY.DMS's OWN roster spelling (the
+     * corpus's only one — ARSI spells her in AMUSE2/AMUSE2B/LAST12/
+     * LOOKAR, ARIS in DWSTWY), and the ONLY driver call that resolves
+     * through it is HALLWAY's pre-switch feed
+     * Dms_CharacterTransformGet(&NPC_CHARA(0).position, ..., "ALESSA",
+     * ...) (map7_s02_2.c:2241 — strncmp(call, entry, 4), dms.c:79-93).
+     * NPC0 is the GhostChildAlessa the driver spawned at case 0
+     * (Chara_Spawn(Chara_GhostChildAlessa, 0, Q12(100.0f), Q12(-100.0f),
+     * 0, 3), map7_s02_2.c:2128) — the GHOST CHILD rides the ALES track,
+     * not the adult Alessa (Chara_Alessa, the AR.ILM model). The old
+     * ALES->Alessa row staged AR.glb and paired the ADULT to the track:
+     * the cutscene's ghost child rendered as Alessa while the staged TAR
+     * (ghost child) instance stood at the origin. GhostChildAlessa's
+     * staged stem is TAR (ANM_CHARA_STEMS). */
     { "LISA", "Lisa" },
     { "BLS",  "BloodyLisa" },   /* W110: NURSE2.DMS's own roster name —
                                    * the Lisa DEATH cutscene (map7_s01_2.c:555
@@ -1776,7 +1832,7 @@ static const struct { const char *name; int id; } ANM_CHARA_IDS[] = {
     { NULL, 0 }
 };
 /* the staged chara-GLB ILM STEMS (chara_file_infos.c:9 Harry
- * FILE_CHARA_HERO_ILM, :19 Creeper FILE_CHARA_COC_ILM, :34 Cheryl
+ * FILE_CHARA_HERO_ILM, :19 Creeper FILE_CHARA_COC_ILM, :36 Cheryl
  * FILE_CHARA_SRL_ILM, :42 Alessa FILE_CHARA_AR_ILM, :41 BloodyLisa
  * FILE_CHARA_BLISA_ILM, :40 Lisa FILE_CHARA_LISA_ILM) — the corpus'
  * glbs_chara/<STEM>.glb file names (the stem-named emission law:
@@ -1834,8 +1890,9 @@ static const struct { const char *chara; const char *stem; } ANM_CHARA_STEMS[] =
  * the drivers' own 4-char DMS name -> the STAGED chara-GLB stem.
  * ANM_DMS_NAMES pairs the DMS name to the chara, ANM_CHARA_STEMS to the
  * ILM stem; the corpus rosters never use the stems themselves for the
- * non-Harry charas (Alessa is ARSI/ARIS/ALES, never "AR"), so probing
- * glbs_chara/<DMS-NAME>.glb by direct name alone left AR/SRL/COC
+ * non-Harry charas (Alessa is ARSI/ARIS, never "AR"; HALLWAY's ALES is
+ * the GHOST CHILD GhostChildAlessa -> TAR, W189), so probing
+ * glbs_chara/<DMS-NAME>.glb by direct name alone left TAR/AR/SRL/COC
  * unreachable (HALLWAY.DMS's ALES was silently skipped). Returns NULL
  * when the DMS name has no map entry or the chara has no staged stem
  * (the light/helper names, the unripped charas — Lisa, Cybil...). */
@@ -1878,7 +1935,7 @@ const char *sh1_anm_chara_glb_stem(const char *charaName) {
 /* W127: the map-ANM clip name law — "<STEM>_st<animIdx>_<playback>"
  * (the W118 <ANM-STEM>_ namespace law + the W114-R3 rowname idiom; the
  * anim idx is the row's engine identity — the per-map anims have no
- * decomp enum names, harry.h:44 "Anims 38 and above are per-map").
+ * decomp enum names, harry.h:46 "Anims 38 and above are per-map").
  * Parses one animations[] entry name into (stemLen, animIdx, pb: 1 once /
  * 2 loop / 3 blend); returns 0 when the name is not a map clip (the
  * base/alias clips' own name laws). The playback suffix anchors the
@@ -2023,7 +2080,7 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
      * HERE while the GLB is open: the runtime's GLB-first map-ANM
      * resolution (sh1_anm_player_map_load_glb) reads the roster BEFORE
      * the extras payload, and the driver-fired status trace resolves the
-     * clip by the anim idx (ANIM_STATUS_IDX_GET, anim.h:53-54).
+     * clip by the anim idx (ANIM_STATUS_IDX_GET, anim.h:58-59).
      * A pre-W127 vintage GLB carries none — the roster stays empty and
      * the extras payload/raw file serve (the documented fallback). */
     {
@@ -2335,9 +2392,13 @@ static int sh1anm_skin_parse(Glb *g, AnmChara *c, const char *path) {
 
 /* the no-ANM bind init: the GLB's own skeleton (the F1b node TRS = the
  * ANM bind locals, so this mirrors Anim_BonesInit's static-bone output;
- * bone 0 stays zeroed exactly like GsInitCoordinate2, anim.c:39) */
+ * bone 0 carries the IDENTITY GsInitCoordinate2 writes (anim.c:39 — the
+ * GsIDMATRIX copy: diag 4096, zero translation, flg 0; see the full law
+ * note at anm_bones_init above)) */
 static void anm_bones_init_glb(const AnmChara *c, AnmBoneCoord *bc) {
     memset(&bc[0], 0, sizeof(AnmBoneCoord));
+    for (int i = 0; i < 3; i++)
+        bc[0].m[i * 3 + i] = ANM_Q12_ANGLE_360;   /* the GsIDMATRIX diag */
     for (int b = 1; b < c->boneCount; b++) {
         for (int i = 0; i < 3; i++)
             bc[b].t[i] = c->glbBindT[b][i];
@@ -2354,7 +2415,7 @@ static void anm_bones_init_glb(const AnmChara *c, AnmBoneCoord *bc) {
 
 /* bone 0's rotation: Math_RotMatrixZxyNegGte — see the header note; the
  * engine's own verbatim ZxyNeg port (sh1x_rot_matrix_zxy_neg,
- * sh1_render.c:2409) writes the same 9 slots; this TU is unity-included
+ * sh1_render.c:2764-2798) writes the same 9 slots; this TU is unity-included
  * AFTER sh1_render.c, so the definition is already in scope. */
 
 /* one instance's per-tick skin write: composes the bone worlds in the
@@ -2390,9 +2451,11 @@ static void anm_inst_skin_write(AnmCharaInst *inst) {
     have[0] = 1;
     memcpy(wR[0], bc0.m, sizeof(bc0.m));
     memcpy(wT[0], bc0.t, sizeof(bc0.t));
-    int remaining = boneCount;
-    for (int pass = 0; pass < remaining && remaining > 1; pass++) {
-        for (int b = 1; b < remaining; b++) {
+    const int boneTotal = boneCount;   /* a fixed bound (W185 rename:
+                                          * the old `remaining` was never
+                                          * decremented) */
+    for (int pass = 0; pass < boneTotal && boneTotal > 1; pass++) {
+        for (int b = 1; b < boneTotal; b++) {
             if (have[b]) continue;
             int p = c->hasAnm ? a->parent[b] : c->glbParent[b];
             if (p < 0 || !have[p]) continue;
@@ -2426,7 +2489,7 @@ static void anm_inst_skin_write(AnmCharaInst *inst) {
      * negated iff exactly one of r,c in {1,2}), t_gl = (x,-y,-z)/256 m */
     float wRgl[ANM_MAX_BONES][9];
     float wTgl[ANM_MAX_BONES][3];
-    for (int b = 0; b < remaining; b++) {
+    for (int b = 0; b < boneTotal; b++) {
         if (!have[b]) continue;
         for (int r = 0; r < 3; r++)
             for (int cc = 0; cc < 3; cc++) {
@@ -2453,7 +2516,7 @@ static void anm_inst_skin_write(AnmCharaInst *inst) {
      * files). */
     for (int v = 0; v < c->vertCount; v++) {
         int b = c->joint[v];
-        if (b < 0 || b >= remaining || !have[b]) continue;
+        if (b < 0 || b >= boneTotal || !have[b]) continue;
         /* the spec column-major IBM: l = IBM * v with the translation at
          * flat[12..14] (row r = flat[r],flat[r+4],flat[r+8],flat[r+12]) */
         const float *ib = &c->ibm[b * 16];
@@ -2497,12 +2560,12 @@ static void anm_inst_skin_write(AnmCharaInst *inst) {
      * GsGetLws product in the ENGINE frame: R Q12 + t Q8; the consumer is
      * the camera runtime's head law (sh1_vcam.c vcMakeHeroHeadPos). */
     if (c->isPlayer) {
-        for (int b = 0; b < remaining; b++) {
+        for (int b = 0; b < boneTotal; b++) {
             if (!have[b]) continue;
             memcpy(inst->worldT[b], wT[b], sizeof(wT[b]));
             memcpy(inst->worldR[b], wR[b], sizeof(wR[b]));
         }
-        inst->worldCount = remaining;
+        inst->worldCount = boneTotal;
     }
 }
 
@@ -2555,8 +2618,381 @@ static void sh1_anm_vert_dump_rows(const AnmChara *c, int instIdx,
 
 int32_t sh1_dms_actor_shift_x(const Sh1DmsPlayer *p);   /* sh1_dms.c */
 int32_t sh1_dms_actor_rot_y_add(const Sh1DmsPlayer *p); /* sh1_dms.c */
+
+/* ==================================================================== */
+/* W187: THE NPC PER-KEYFRAME ANIMATION SFX GATE — Npc_SfxPlay's runtime  */
+/* twin (chara_util.c:466-562), consuming the #896 law table             */
+/* (src/sh1_npc_anim_sfx.h, GENERATED by tools/gen_npc_anim_sfx.py).     */
+/*                                                                        */
+/* THE ENGINE LAW (verbatim, chara_util.c:466-562):                       */
+/*   if (chara->model.anim.status == animStatus)                     :468 */
+/*       if (chara->model.anim.keyframeIdx >= keyframeIdx)           :470 */
+/*           if (!(chara->properties.npc.flags & PlayerFlag_SfxActive)):472 */
+/*               switch (sfxId) { the per-map volume arms }     :474-550 */
+/*               chara->properties.npc.flags |= PlayerFlag_SfxActive; :552 */
+/*               return true;                                        :553 */
+/*       else chara->properties.npc.flags &= ~PlayerFlag_SfxActive;  :558 */
+/*                                                                        */
+/* PlayerFlag_SfxActive = 1 << 13 (include/bodyprog/player/player.h:47).  */
+/* The CALL SITE (the NPC's own controller, the per-frame SECOND switch   */
+/* over properties.npc.controlState — dahlia.c:354-426) chooses its one   */
+/* (keyframeIdx, sfxId) pair per frame through its own if/else arm        */
+/* (`keyframeIdx < K` / `mapIdx == X`), both reading the SAME frame's     */
+/* keyframeIdx the gate then tests; the branch law is the table's         */
+/* branchKind/branchArm/branchArg columns.  The gate runs BEFORE the      */
+/* anim advance (the placement inside sh1_chara_tick), so the keyframeIdx */
+/* tested is the one the PREVIOUS tick produced — the engine's own        */
+/* ControlUpdate-before-AnimUpdate order (dahlia.c:42-44).                */
+/*                                                                        */
+/* The fire is Sfx_WithFlagsPlay(sfxId, &chara->position, vol, flags) —   */
+/* the sh1_audio_sfx_play_at_world twin (the source is the instance's     */
+/* CURRENT TRS sample, the listeners the DMS HERO + camera, the same      */
+/* sem_sfxpos_fire law, sh1_dms.c:5962-6016).  The volume is the          */
+/* per-OVERLAY switch arm (k_npcSfxVol — the compiled arm of the ACTIVE   */
+/* overlay, the room GLB's SH1X.env.overlay) with the Q8(0.5f)/None       */
+/* default arm (chara_util.c:548-550).                                    */
+/* ==================================================================== */
+extern int sh1_audio_sfx_play_at_world(int sfxId, int volQ8,
+                                       double sx, double sy, double sz,
+                                       double px, double py, double pz,
+                                       double cx, double cy, double cz,
+                                       int flags);
+extern int sh1_dms_sfx_listeners(const Sh1DmsPlayer *p,
+                                 int32_t playerQ12[3], int32_t camQ12[3]);
+
+#define ANM_NPC_SFX_LATCH (1u << 13)   /* PlayerFlag_SfxActive, player.h:47 */
+
+/* the current overlay's volume arm for sfxId — the compiled switch arm
+ * (chara_util.c:474-550), the default arm Q8(0.5f)/SfxFlag_None
+ * (:548-550) for an id with no row under this overlay */
+static void anm_npc_sfx_vol(int sfxId, const char *overlay,
+                            int *volQ8, int *flags) {
+    for (int i = 0; i < k_npcSfxVolCount; i++) {
+        if (k_npcSfxVol[i].sfxId != sfxId || !k_npcSfxVol[i].maps)
+            continue;
+        /* the |-joined overlay list of the arm's #if/#elif guards */
+        const char *m = k_npcSfxVol[i].maps;
+        size_t ol = overlay ? strlen(overlay) : 0;
+        if (!ol) continue;
+        const char *seg = m;
+        while (seg) {
+            const char *bar = strchr(seg, '|');
+            size_t sl = bar ? (size_t)(bar - seg) : strlen(seg);
+            if (sl == ol && strncmp(seg, overlay, sl) == 0) {
+                *volQ8 = k_npcSfxVol[i].volQ8;
+                *flags = k_npcSfxVol[i].flags;
+                return;
+            }
+            seg = bar ? bar + 1 : NULL;
+        }
+    }
+    *volQ8 = K_NPC_SFX_VOL_DEFAULT_Q8;
+    *flags = K_NPC_SFX_VOL_DEFAULT_FLAGS;
+}
+
+static void anm_npc_sfx_gate(AnmCharaInst *inst, const Sh1DmsPlayer *cut) {
+    const AnmChara *c = inst->c;
+    if (!c || !c->hasAnm) return;
+    /* the instance's IDENTITY row name — the twin law's key (an
+     * EndingDahlia-row instance runs the Dahlia controller exactly as
+     * the engine's charaUpdateFuncs[Chara_EndingDahlia] = Dahlia_Update,
+     * map7_s03/header.c:147-153) */
+    const char *name = sh1_anm_row_name(c, inst->idRow);
+    if (!name || !name[0]) return;
+    /* the ACTIVE overlay — the volume switch's compile-time arm */
+    const char *overlay =
+        (g_anmHostScene && g_anmHostScene->sh1x.envOverlay[0])
+            ? g_anmHostScene->sh1x.envOverlay : NULL;
+    const int kf = (int)inst->lower.anim.keyframeIdx;
+    const int status = (int)inst->lower.anim.status;
+    for (int t = 0; t < k_npcAnimSfxCount; t++) {
+        const Sh1NpcAnimSfxRow *r = &k_npcAnimSfx[t];
+        if (strcmp(r->chara, name) != 0) continue;
+        if (r->control != inst->npcControlState) continue;
+        /* the site's #if overlay guard (NULL = compiles under every).
+         * A guarded row with NO known overlay is UNPROVABLE — the engine
+         * compiled the site only under its guard list, so the port must
+         * NOT fire it on an overlay-less room (the no-false-positives
+         * law); skip, never assume. */
+        if (r->maps) {
+            const char *seg = r->maps;
+            int in = 0;
+            while (seg && overlay) {
+                const char *bar = strchr(seg, '|');
+                size_t sl = bar ? (size_t)(bar - seg) : strlen(seg);
+                if (sl == strlen(overlay) &&
+                    strncmp(seg, overlay, sl) == 0) { in = 1; break; }
+                seg = bar ? bar + 1 : NULL;
+            }
+            if (!in) continue;
+        }
+        /* the site's own if/else arm — the engine picks its ONE call of
+         * the frame by the arm condition on the SAME keyframeIdx/map the
+         * gate reads (dahlia.c:368-377, :382-402, :415-425) */
+        if (r->branchKind == 1) {          /* `keyframeIdx < branchArg` */
+            int arm = kf < r->branchArg ? 0 : 1;
+            if (arm != r->branchArm) continue;
+        } else if (r->branchKind == 2) {   /* `mapIdx == branchMap` */
+            int arm = (overlay && strcmp(overlay, r->branchMap) == 0)
+                          ? 0 : 1;
+            if (arm != r->branchArm) continue;
+        }
+        /* THE GATE (chara_util.c:468-561, verbatim structure) */
+        if (r->status >= 0 && r->status != status) continue;      /* :468 */
+        if (kf >= r->keyframe) {                                  /* :470 */
+            if (!(inst->npcFlags & ANM_NPC_SFX_LATCH)) {          /* :472 */
+                int volQ8, sfxFlags;
+                anm_npc_sfx_vol(r->sfxId, overlay, &volQ8, &sfxFlags);
+                int32_t pp[3], cp[3];
+                int32_t sx = inst->posQ12[0], sy = inst->posQ12[1],
+                        sz = inst->posQ12[2];
+                if (!cut || !sh1_dms_sfx_listeners(cut, pp, cp)) {
+                    /* no cutscene feed: the source stands in for both
+                     * listeners (the attenuation collapses; the engine
+                     * always has PLAYER_CHARA() — the free-roam class
+                     * never reaches here with a controlState set) */
+                    pp[0] = sx; pp[1] = sy; pp[2] = sz;
+                    cp[0] = sx; cp[1] = sy; cp[2] = sz;
+                }
+                sh1_audio_sfx_play_at_world(
+                    r->sfxId, volQ8,
+                    sx / 4096.0, sy / 4096.0, sz / 4096.0,
+                    pp[0] / 4096.0, pp[1] / 4096.0, pp[2] / 4096.0,
+                    cp[0] / 4096.0, cp[1] / 4096.0, cp[2] / 4096.0,
+                    sfxFlags);
+                inst->npcFlags |= ANM_NPC_SFX_LATCH;              /* :552 */
+                if (getenv("FOGPOC_STEPTRACE"))
+                    printf("[anm-sfx] t%03d %s Npc_SfxPlay: "
+                           "Sfx_Unk%d at kf %d (control %d, status %d, "
+                           "vol Q8 %d, flags %d) — %s\n",
+                           g_anmTick, name, r->sfxId, kf,
+                           inst->npcControlState, status, volQ8,
+                           sfxFlags, r->cite);
+            }
+        } else {
+            inst->npcFlags &= ~(uint32_t)ANM_NPC_SFX_LATCH;       /* :558 */
+        }
+        /* the engine calls Npc_SfxPlay at most ONCE per chara per frame
+         * (the second switch holds one site per controlState case) */
+        return;
+    }
+}
+
+/* W187-CULL2 (sh1_dms.c :9746): the DMS camera position sample — the
+ * driver's vcUserCamTarget feed (map7_s03_3.c:5236-5238), the port's
+ * vwGetViewPosition while a cutscene camera runs. */
+int sh1_dms_camera_targets(const Sh1DmsPlayer *p, int32_t posQ12[3],
+                           int32_t lookQ12[3], int32_t *projOut);
+/* W187-CULL2 (sh1_env.c): the live WorldEnv_IsFlashlightAllowed read
+ * (-1 = no env ever synced) + the preset-column fallback. */
+int sh1_env_live_flashlight_allowed(void);
+int sh1_env_preset_flashlight_allowed(int decompIdx);
+/* W187-CULL2 (below, post-instance-block): the staged player's CURRENT TRS
+ * — the port's PLAYER_CHARA().position read (npc_main.c:237-238) */
+int sh1_anm_player_pos(int32_t outPosQ12[3], int32_t outRotQ312[3]);
+
+/* ---- W187-CULL2: THE ENEMY-NPC DISTANCE CULLS (npc_main.c:323-345) --------
+ * Game_NpcUpdate runs EVERY in-game tick — cutscene sysStates included —
+ * from GameState_InGame_Update's common tail (game_sys_states.c:183), i.e.
+ * AFTER the state func's driver rows (:119), AFTER updateWorldObjects'
+ * Dms_CharacterTransformGet per-tick TRS (:139) and AFTER vcMoveAndSetCamera
+ * (:151) — the cull is the LAST writer of AnimFlag_Visible in the tick, and
+ * the draw gate `if (curNpc->model.anim.flags & AnimFlag_Visible)
+ * WorldGfx_CharaDraw(...)` (npc_main.c:362-365) reads its verdict. For NPC
+ * slots with model.charaId <= CHARA_LAST_ENEMY_ID (Chara_MonsterCybil = 24,
+ * chara.h:19; the loop's own Chara_None/Chara_Padlock skip is :256-260 —
+ * ids 2..24, exactly the vcam far-watch gate's enemy class):
+ *
+ *   UNLOAD (npc_main.c:323-332, verbatim):
+ *       curDistToNpc = Q12_SQUARE_PRECISE(Q12_TO_Q6(npc.x) - Q12_TO_Q6(
+ *           player.x)) + Q12_SQUARE_PRECISE(Q12_TO_Q6(npc.z) - Q12_TO_Q6(
+ *           player.z))                    (whole m^2; Q12_TO_Q6 = >>6,
+ *           Q12_SQUARE_PRECISE = (s64)x*x>>12 — Q6^2>>12 = m^2 exactly)
+ *       if (curDistToNpc > ((!isLowVisInterior && health < Q12(0))
+ *                           ? SQUARE(24) : SQUARE(40)))
+ *           model.charaId = Chara_None; ... continue;
+ *     — the slot leaves Game_NpcUpdate's loop PERMANENTLY (until a
+ *       Chara_Spawn / func_800E9444 row refills it): no charaUpdateFunc, no
+ *       draw. isLowVisInterior = Interior && (One|TwoActiveChunks)
+ *       (:269-275) — the ER endings rooms are ALWAYS low-vis, so their
+ *       threshold is SQUARE(40) = 1600 m^2 (40 m) unconditionally. health:
+ *       the cutscene spawn func_800E9444 (map7_s03_3.c:8078-8085) bzeros
+ *       the s_SubCharacter — health = 0, never < 0 — so the SQUARE(24) arm
+ *       (a DEAD enemy culled closer) can never fire for a cutscene actor;
+ *       the port has no other health carrier, health := 0 verbatim.
+ *
+ *   HIDE (npc_main.c:334-344, verbatim):
+ *       if ((WorldEnv_IsFlashlightAllowed() && curDistToNpc > SQUARE(15)) ||
+ *           (!WorldEnv_IsFlashlightAllowed() &&
+ *            Camera_Distance2dGet(&npc->position) > SQUARE(15)))
+ *           flags &= ~AnimFlag_Visible;  else  flags |= AnimFlag_Visible;
+ *     — square(15) = 225 m^2. The two reference points: the PLAYER when the
+ *       flashlight is allowed (WorldEnv_IsFlashlightAllowed = the live
+ *       preset's SpecialEnvEventFlags bit 1, effects.h:65-66 — the endings'
+ *       {9,9} pair has it SET), else the CAMERA — Camera_Distance2dGet
+ *       (npc_main.c:513-523) = Q12_MULT_PRECISE(Q12_TO_Q6(camPos.vx -
+ *       pos->vx), ...) + (vz) to vwGetViewPosition (NOTE: subtract-THEN-
+ *       shift, the mirror order of the player form). The HIDE clears the
+ *       draw flag only — the charaUpdateFunc (the ANM advance) STILL runs
+ *       (npc_main.c:356), exactly like the driver's own AnimFlag_Visible
+ *       rows (sh1_anm.c's W155 gate note).
+ *
+ *   THE DRIVER INTERACTION (why the driver's rows do not fight the cull):
+ *       the drivers' Model_AnimFlagsSet/Clear(&npc->model, AnimFlag_Visible)
+ *       rows are ONE-SHOT case-body writes at steps — they run in the state
+ *       func (:119) BEFORE Game_NpcUpdate (:183) in the same tick, so for an
+ *       enemy-class slot the per-tick cull ALWAYS has the last word (a row
+ *       that clears Visible is re-set the same tick if within 15 m; a row
+ *       that sets it is re-cleared if beyond). Cutscene charas (id >= 25 —
+ *       SIBYL/DARIA/ARSIA/KAU/MAR/BAR, the endings' Incubator 36) are NOT
+ *       subject: their slots skip the whole enemy block, so the driver rows
+ *       are their ONLY visibility authority (the port's W155 law, unchanged).
+ *
+ *   THE LAST CUTSCENES (the defect's stage): the Incubus "BOS" of
+ *   LAST3/LAST4 is exactly such an enemy slot — Chara_Incubus = 22
+ *   (chara.h:97) <= 24, spawned into NPC_CHARA(2) (map7_s03_3.c:5409
+ *   func_800E9260(Chara_Incubus, 1), :5415 func_800E9444(Chara_Incubus,
+ *   &NPC_CHARA(2))) and driven per-tick by the DMS "BOS" track
+ *   (map7_s03_3.c:5223-5226) — the cull applies to it the whole flight,
+ *   hiding it > 15 m from Harry and unloading it > 40 m (the ER room's
+ *   low-vis threshold). LAST5's god (Chara_Incubator = 36, :5447/:5453) is
+ *   id >= 25 — NOT subject, exactly as on PS1.
+ *
+ *   PORT MAPPING: the NPC slots are the staged non-player AnmCharaInsts
+ *   (the engine's g_SysWork.npcs analog; the player is PLAYER_CHARA(), a
+ *   different record — never culled); the identity-row charaId is
+ *   sh1_anm_row_chara_id (the W134-A3 row law); the unload is the W159
+ *   despawn flag (model.charaId = Chara_None — the anim+draw skip at the
+ *   loop top, npc_main.c:256-260's `continue`), undone only by a real
+ *       spawn row (the W159 revival, spawn.c:117-121); the hide/show writes
+ *   BOTH model halves (the port's one-model/two-half convention,
+ *   sh1_anm_npc_set_visible). The camera reference is the DMS camera
+ *   sample while a cutscene player is live (vwGetViewPosition during
+ *   cutscenes = the vcUserCamTarget feed); with NO cutscene player the
+ *   port's tick has no camera at all — the !flashlight branch then leaves
+ *   the flags untouched this tick (a no-op, documented: the engine always
+ *   has a camera; the port's cut==NULL surfaces are the free-roam debug
+ *   views with no engine camera runtime wired into the tick). The
+ *   flashlight-allowed read: the LIVE env (sh1_env_live_flashlight_
+ *   allowed, bound by the per-frame sh_env_sync_live) with the room GLB's
+ *   boot pair (extras SH1X.env presetIdx0) as the pre-first-sync
+ *   fallback — the engine reads the map-boot pair the same way until a
+ *       driver's WorldEnv_PresetsSet row swaps it. */
+/* SQUARE(x) (arithmetic.h:9) — whole m^2 thresholds, verbatim */
+#define SH_CULL_SQUARE15 225   /* SQUARE(15) */
+#define SH_CULL_SQUARE24 576   /* SQUARE(24) */
+#define SH_CULL_SQUARE40 1600  /* SQUARE(40) */
+
+/* the W159 any-despawn latch (its primary definition sits with the W159
+ * block below; this early tentative declaration makes it visible to the
+ * cull's unload write — C99 6.9.2, one object) */
+static int g_anmDespawnAny;
+
+/* the player-distance form (npc_main.c:237-238 + :266-267): shift EACH
+ * operand to Q6 first, then subtract, then the precise square (whole m^2) */
+static uint32_t sh_cull_player_dist2_m2(const int32_t npcQ12[3],
+                                        const int32_t playerQ12[3]) {
+    int32_t dx6 = (npcQ12[0] >> 6) - (playerQ12[0] >> 6);  /* Q12_TO_Q6 */
+    int32_t dz6 = (npcQ12[2] >> 6) - (playerQ12[2] >> 6);
+    int64_t sx = ((int64_t)dx6 * dx6) >> 12;   /* Q12_SQUARE_PRECISE */
+    int64_t sz = ((int64_t)dz6 * dz6) >> 12;
+    return (uint32_t)(sx + sz);
+}
+
+/* the camera-distance form (Camera_Distance2dGet, npc_main.c:513-523):
+ * subtract the Q12 positions FIRST, then the single Q12_TO_Q6 shift, then
+ * Q12_MULT_PRECISE (whole m^2) — the mirror order of the player form */
+static uint32_t sh_cull_camera_dist2_m2(const int32_t npcQ12[3],
+                                        const int32_t camQ12[3]) {
+    int32_t dx6 = (camQ12[0] - npcQ12[0]) >> 6;
+    int32_t dz6 = (camQ12[2] - npcQ12[2]) >> 6;
+    int64_t sx = ((int64_t)dx6 * dx6) >> 12;   /* Q12_MULT_PRECISE(d,d) */
+    int64_t sz = ((int64_t)dz6 * dz6) >> 12;
+    return (uint32_t)(sx + sz);
+}
+
+/* returns 1 = the slot was UNLOADED (the caller `continue`s — npc_main.c:
+ * 331); 0 = the slot lives on (its Visible flag may have been re-written) */
+static int sh_cull_npc_enemy(AnmCharaInst *inst, const Sh1DmsPlayer *cut,
+                             const int32_t playerQ12[3],
+                             int isLowVisInterior, int flashlightAllowed) {
+    /* health: the cutscene spawn's bzero (func_800E9444, map7_s03_3.c:8080)
+     * — health = 0, so the SQUARE(24) dead-arm can never fire for a staged
+     * cutscene actor (npc_main.c:325 tests health < Q12(0)) */
+    const int32_t healthQ12 = 0;
+    /* the audit trace (FOGPOC_NPCULL_TRACE): one row per enemy-slot cull
+     * consult — the measured d2 (whole m^2) and the verdict, the gate's
+     * own evidence surface (the W187-CULL2 discipline) */
+    static int s_cullTrace = -1;
+    if (s_cullTrace < 0) s_cullTrace = getenv("FOGPOC_NPCULL_TRACE") ? 1 : 0;
+    /* UNLOAD — npc_main.c:323-332 verbatim */
+    uint32_t curDistToNpc = sh_cull_player_dist2_m2(inst->posQ12, playerQ12);
+    if (curDistToNpc >
+        (uint32_t)((!isLowVisInterior && healthQ12 < 0)
+                       ? SH_CULL_SQUARE24 : SH_CULL_SQUARE40)) {
+        inst->despawned = 1;   /* model.charaId = Chara_None (W159 carrier) */
+        g_anmDespawnAny = 1;
+        printf("[cull] %s d2=%u -> UNLOAD (npc_main.c:323-332)\n",
+               inst->c->name, curDistToNpc);
+        printf("[anm-chara] %s: UNLOADED by the enemy distance cull "
+               "(%u m^2 > %u, npc_main.c:323-332 — model.charaId = "
+               "Chara_None; out of Game_NpcUpdate's loop)\n",
+               inst->c->name, curDistToNpc,
+               (!isLowVisInterior && healthQ12 < 0)
+                   ? (uint32_t)SH_CULL_SQUARE24
+                   : (uint32_t)SH_CULL_SQUARE40);
+        return 1;
+    }
+    /* HIDE/SHOW — npc_main.c:334-344 verbatim */
+    if (flashlightAllowed) {
+        /* the player branch: no camera needed */
+        if (curDistToNpc > (uint32_t)SH_CULL_SQUARE15) {
+            inst->lower.flags &= ~(uint32_t)AnmFlag_Visible;
+            inst->upper.flags &= ~(uint32_t)AnmFlag_Visible;
+            if (s_cullTrace)
+                printf("[cull] %s d2=%u -> HIDE (player branch, "
+                       "npc_main.c:335/:338)\n", inst->c->name, curDistToNpc);
+        } else {
+            inst->lower.flags |= AnmFlag_Visible;
+            inst->upper.flags |= AnmFlag_Visible;
+            if (s_cullTrace)
+                printf("[cull] %s d2=%u -> SHOW (player branch, "
+                       "npc_main.c:335/:343)\n", inst->c->name, curDistToNpc);
+        }
+    } else if (cut && cut->dms.buf) {
+        /* the camera branch — Camera_Distance2dGet to vwGetViewPosition
+         * (the DMS camera while a cutscene runs). Without a live cutscene
+         * player the port's tick has no camera reference: leave the flags
+         * as they stand this tick (the documented no-op of the free-roam
+         * debug surfaces — see the law note above). */
+        int32_t camPos[3], camLook[3], camProj = 0;
+        if (sh1_dms_camera_targets(cut, camPos, camLook, &camProj)) {
+            uint32_t camD2 = sh_cull_camera_dist2_m2(inst->posQ12, camPos);
+            if (camD2 > (uint32_t)SH_CULL_SQUARE15) {
+                inst->lower.flags &= ~(uint32_t)AnmFlag_Visible;
+                inst->upper.flags &= ~(uint32_t)AnmFlag_Visible;
+                if (s_cullTrace)
+                    printf("[cull] %s cam_d2=%u -> HIDE (camera branch, "
+                           "npc_main.c:336/:338)\n",
+                           inst->c->name, camD2);
+            } else {
+                inst->lower.flags |= AnmFlag_Visible;
+                inst->upper.flags |= AnmFlag_Visible;
+                if (s_cullTrace)
+                    printf("[cull] %s cam_d2=%u -> SHOW (camera branch, "
+                           "npc_main.c:336/:343)\n",
+                           inst->c->name, camD2);
+            }
+        }
+    }
+    return 0;
+}
+
 static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
     if (g_anmInstCount == 0) return;
+    if (getenv("FOGPOC_NPCULL_TRACE"))
+        printf("[cull] tick: insts=%d cut=%s\n", g_anmInstCount,
+               cut ? "live" : "null");
     /* V54: the engine's own dt law (game_main.c:287-292) — vCount =
      * MIN(GsGetVcount(), H_BLANKS_PER_FRAME_MIN 1052), then
      * g_DeltaTime = Q12_MULT(vCount, H_BLANKS_Q12_TO_SEC_SCALE 1063).
@@ -2574,6 +3010,52 @@ static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
         int32_t vCount = (int32_t)(dt * 15780.0 + 0.5);   /* H_BLANKS_PER_SECOND */
         if (vCount > 1052) vCount = 1052;                 /* H_BLANKS_PER_FRAME_MIN */
         dtQ12 = (int32_t)((uint32_t)vCount * 1063u) >> 12; /* Q12_MULT(_, 1063) */
+    }
+    /* W187-CULL2: the enemy-cull frame constants (Game_NpcUpdate computes
+     * them per NPC slot, but they are tick-static: the player position
+     * read npc_main.c:237-238, the map class :269-275, the flashlight
+     * gate :335). The player reference: PLAYER_CHARA().position — no
+     * staged player instance (free-roam without a Harry chara) means no
+     * cull this tick: the engine ALWAYS has a player, so that surface has
+     * no engine counterpart to be faithful to. FOGPOC_NPCULL=0 is the A/B
+     * evidence toggle (the FOGPOC_NPCLEAR discipline): set BEFORE the
+     * first tick, it disables the whole cull so the pre-fix render (the
+     * always-drawn Incubus) is one env var away. */
+    static int s_npcCullEnabled = -1;
+    if (s_npcCullEnabled < 0) {
+        /* default ON (the engine law); the EXPLICIT value "0" disables */
+        const char *e = getenv("FOGPOC_NPCULL");
+        s_npcCullEnabled = (e && e[0] == '0' && !e[1]) ? 0 : 1;
+    }
+    int32_t cullPlayerQ12[3] = { 0, 0, 0 };
+    int haveCullPlayer = s_npcCullEnabled &&
+                         sh1_anm_player_pos(cullPlayerQ12, NULL);
+    int cullLowVisInterior = 0;
+    int cullFlashlightAllowed = -1;
+    if (haveCullPlayer) {
+        /* isLowVisInterior (npc_main.c:269-275): MapFlag_Interior &&
+         * (MapFlag_OneActiveChunk | MapFlag_TwoActiveChunks) — the room
+         * GLB's mapLink carries the same MAP_INFOS facts (the W181-S5
+         * interior-multi test, sh1_water.c:2694-2700) */
+        if (g_anmHostScene) {
+            const Sh1xMapLink *ml = &g_anmHostScene->sh1x.mapLink;
+            cullLowVisInterior =
+                !ml->isExterior &&
+                (ml->activeChunks == 1 || ml->activeChunks == 2);
+        }
+        /* WorldEnv_IsFlashlightAllowed (effects.h:65-66): the LIVE env's
+         * current preset bit; before any env sync, the room GLB's boot
+         * pair (extras SH1X.env presetIdx0 — the engine's WorldEnv_
+         * MapPresetSet map-default, effects.c:220-267). -1 (no env data
+         * at all) reads as NOT allowed — the camera-reference branch,
+         * which needs a cutscene camera (the documented no-op when none
+         * is live). */
+        cullFlashlightAllowed = sh1_env_live_flashlight_allowed();
+        if (cullFlashlightAllowed < 0 && g_anmHostScene &&
+            g_anmHostScene->sh1x.hasEnv)
+            cullFlashlightAllowed =
+                sh1_env_preset_flashlight_allowed(
+                    g_anmHostScene->sh1x.envIdx0);
     }
     for (int i = 0; i < g_anmInstCount; i++) {
         AnmCharaInst *inst = &g_anmInsts[i];
@@ -2629,6 +3111,39 @@ static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
             inst->rotQ312[1] = (int32_t)(inst->spawnRotDeg * (4096.0f / 360.0f));
             inst->rotQ312[2] = 0;
         }
+        /* W187-CULL2: 1b. the enemy-NPC distance culls — Game_NpcUpdate's
+         * own per-slot block (npc_main.c:263-345), placed exactly where the
+         * engine has it: AFTER the TRS sample (updateWorldObjects,
+         * game_sys_states.c:139) and BEFORE the charaUpdateFunc/ANM
+         * advance (:356) — an UNLOADED slot `continue`s past the anim and
+         * the draw this very tick (npc_main.c:331), a HIDDEN one keeps
+         * animating and skips only WorldGfx_CharaDraw (:362-365). The
+         * enemy class: model.charaId in 2..24 (<= CHARA_LAST_ENEMY_ID
+         * with the :256-260 None/Padlock skip; the player is PLAYER_CHARA
+         * (), never an NPC record) — the identity ROW's id (W134-A3), so
+         * an alias row (the endings' SBL2/KAU2 staged identities) keeps
+         * its own class exactly like the engine's model.charaId. */
+        if (haveCullPlayer && !c->isPlayer) {
+            int cullId = sh1_anm_row_chara_id(c, inst->idRow);
+            if (cullId >= 2 && cullId <= 24) {
+                if (sh_cull_npc_enemy(inst, cut, cullPlayerQ12,
+                                      cullLowVisInterior,
+                                      cullFlashlightAllowed))
+                    continue;   /* npc_main.c:331 — the unloaded slot */
+            }
+        }
+        /* 1b. W187: THE NPC PER-KEYFRAME ANIMATION SFX GATE — the engine's
+         * ControlUpdate BEFORE the AnimUpdate (Dahlia_Update's own order,
+         * dahlia.c:42-44: Dahlia_ControlUpdate [the Npc_SfxPlay gate] ->
+         * Dahlia_MovementUpdate -> Dahlia_AnimUpdate [the keyframe
+         * advance]); Game_NpcUpdate runs it inside the same frame after
+         * the driver's updateWorldObjects write (game_sys_states.c:139
+         * -> :183).  The gate therefore reads the PREVIOUS tick's
+         * keyframeIdx and THIS tick's TRS sample — the placement here,
+         * after the actor TRS read (1) and before the playback (2), is
+         * that exact order. */
+        if (!c->isPlayer)
+            anm_npc_sfx_gate(inst, cut);
         /* 2. the ANM playback (Anim_CharaUpdate per tick — the anim runs
          * even at dt=0, the engine's own Creeper_Update discipline:
          * control at g_DeltaTime!=0, the anim ALWAYS, creeper.c:24-31) */
@@ -2964,9 +3479,18 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
          * re-merges exactly the GLB the boot staged). */
         snprintf(c->glbPath, sizeof(c->glbPath), "%s", glbPath);
     }
-    /* the defaults: Harry walks (the cutscene driver's own flow —
-     * Player_AnimStateSet(PlayerState_WalkForward) then the standard
-     * blend-in entry; the packed status is the table index). The NPCs:
+    /* W188: the defaults — Harry STANDS (status 52 = the
+     * freeze path's own write: Player_ControlFreeze -> sharedFunc_
+     * 800CDAA8_0_s02.h:305-306 Model_AnimStatusSet(HarryAnim_Idle,
+     * false) = ANIM_STATUS(26, false) = 52 — the standing
+     * blend that lands on the idle loop at kf 503). The OLD default
+     * (HA_WalkForward,false = status 4) armed a WALK on every chara
+     * add — the engine NEVER sets WalkForward at boot
+     * (load_screen.c:84-90 = flags/time only), and on the no-freeze
+     * drivers (NURSE2/ENDAA/ENDAB/ENDBA/ENDBB/ENDC, whose
+     * first PLAYER SetState comes at step 1+, AQSH1's at step 0)
+     * Harry walked in place through the step-0 window — the
+     * owner's "HERO animations playing default walking". The NPCs:
      * CREEPER_ANIM_INFOS is extern-only in the decomp (creeper.h:53 —
      * the map overlays are unreconstructed), so the synthetic range is
      * the documented substitution: PlayLoop over [kfStart, kfEnd] at
@@ -2988,7 +3512,7 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
      * overflow int32 -> garbage kf -> anm_frame_data OOB -> SEGV).
      * Override: --anm-kf. */
     c->lowerStatus = c->isPlayer
-        ? ANIM_STATUS(HA_WalkForward, false) : -1;
+        ? ANIM_STATUS(HA_Idle, false) : -1;
     c->upperStatus = c->lowerStatus;
     c->kfStart = -1;
     c->kfEnd = -1;
@@ -3331,7 +3855,7 @@ static int sh1_chara_dms_pairs(const Sh1Dms *dms, const char *glbPath) {
  * contract: the drivers call Dms_CharacterTransformGet only for THEIR
  * chara; every other actor keeps its map/anm position — an unnamed
  * entry returning the zero TRS is the Text_Debug_Draw debug state,
- * dms.c:85-93). No blind fallback: pairing e.g. a Creeper to a "HERO"
+ * dms.c:59-74). No blind fallback: pairing e.g. a Creeper to a "HERO"
  * entry would teleport it onto Harry's track. */
 void sh1_chara_bind_dms(const Sh1Dms *dms) {
     int paired[ANM_MAX_INSTANCES];
@@ -3461,7 +3985,7 @@ static int sh1_anm_player_map_assign(const uint8_t *src, size_t len,
 static char s_mapAnmFile[32];
 
 /* the decomp's force-reload quirk: these three maps are re-read even when
- * mapAnimIdx already matches (player_control.c:8294-8296) */
+ * mapAnimIdx already matches (player_control.c:8295-8297) */
 static int sh1_anm_map_anm_force_reload(const char *name) {
     return !strcasecmp(name, "HB_M6S04.ANM") ||
            !strcasecmp(name, "HB_M7S01.ANM") ||
@@ -3712,7 +4236,7 @@ int sh1_anm_player_weapon_load_glb(const char *name) {
 /* W127: the driver-fired map status's clip — the [anm-chara] trace line
  * (the dedicated-field proof the owner's law asks for). The driver's
  * anim row fired a map-range packed status (>= 76); the row's anim idx
- * is the packed status's own (ANIM_STATUS_IDX_GET, anim.h:53-54 — the
+ * is the packed status's own (ANIM_STATUS_IDX_GET, anim.h:58-59 — the
  * armed table's slot 76+i IS the row whose ANIM_STATUS wrote that idx),
  * and the chara GLB's animations[] carries the idx's play-row clip
  * "<STEM>_st<idx>_<playback>". A blend-row fire (the even statuses)
@@ -3886,6 +4410,58 @@ int sh1_anm_player_keyframe(void) {
     return -1;
 }
 
+/* W187: the hero's OWN anim clock — the engine's
+ * g_Cutscene_Timer = PLAYER_CHARA().model.anim.time -
+ * Q12(Player_AnimGetSomething()) (map7_s02_2.c:1489/:1512/:1551/:1561;
+ * Player_AnimGetSomething =
+ * HARRY_BASE_ANIM_INFOS[PLAYER_CHARA().model.anim.status].
+ * startKeyframeIdx, player_control.c:8561-8564): the CURRENT status's
+ * own row start is the clock's zero (the anim kf elapsed since the row
+ * began — KITCHEN1's DMS timeline is the hero's animation itself).
+ * outStatusActiveBit: the LIVE status's ANIM_STATUS active half
+ * (`PLAYER_CHARA().model.anim.status & 1`, map7_s02_2.c:1487).
+ * Returns 1 when a player instance is staged, 0 otherwise. */
+int sh1_anm_player_anim_clock_q12(int32_t *outClockQ12,
+                                  int *outStatusActiveBit) {
+    for (int i = 0; i < g_anmInstCount; i++) {
+        const AnmCharaInst *inst = &g_anmInsts[i];
+        if (!inst->c || !inst->c->isPlayer) continue;
+        int st = inst->lower.anim.status;
+        int32_t start = 0;
+        if (st >= 0 &&
+            st < (int)(sizeof(HARRY_BASE_ANIM_INFOS) / sizeof(AnmInfo)))
+            start = ANM_Q12((float)HARRY_BASE_ANIM_INFOS[st].startKeyframeIdx);
+        if (outClockQ12) *outClockQ12 = inst->lower.anim.time - start;
+        if (outStatusActiveBit) *outStatusActiveBit = st & 1;
+        return 1;
+    }
+    return 0;
+}
+
+/* W190: Player_AnimLock/Unlock (player.c:636-649) via
+ * Player_AnimFlagsClear/Set (include/bodyprog/player/player.h:523-538)
+ * — the write on BOTH models (chara + extra = the port's lower + upper
+ * halves). Locked: Anim_TimestepGet (anim.c:17-29) returns Q12(0) — the
+ * anim HOLDS ITS POSE while the bones still update under Visible
+ * (anim.c:267/:332/:387/:451); the port's own gates are already
+ * VERBATIM (anm_timestep_get + the anm_play_* guards, sh1_anm.c) —
+ * this is the missing WRITER the driver rows ride
+ * (Event_CharaAnimCmdExecute(CharaAnimCmd_AnimLock/Unlock, &PLAYER_
+ * CHARA(), ...), events_util.c:135-155). */
+void sh1_anm_player_set_unlocked(int set) {
+    for (int i = 0; i < g_anmInstCount; i++) {
+        AnmCharaInst *inst = &g_anmInsts[i];
+        if (!inst->c || !inst->c->isPlayer) continue;
+        if (set) {
+            inst->lower.flags |= AnmFlag_Unlocked;
+            inst->upper.flags |= AnmFlag_Unlocked;
+        } else {
+            inst->lower.flags &= ~AnmFlag_Unlocked;
+            inst->upper.flags &= ~AnmFlag_Unlocked;
+        }
+    }
+}
+
 /* W137: PlayerState_Unk134's case (sharedFunc_800CDAA8_0_s02.h, HSPTL5): his
  * animation, once active, keeps the pace of the character he sits with:
  * time = Q12(startKeyframeIdx) + npcs[0].time - Q12(npcStartKf) */
@@ -4005,6 +4581,45 @@ void sh1_anm_npc_set_status(const char *charaName, int packedStatus) {
     LOG_DBG("[anm-chara] %s: driver SetState -> anim status %d "
            "(%d instance%s%s)\n", charaName, packedStatus,
            written, written == 1 ? "" : "s", seedNote);
+}
+
+/* W187 (the #896 table's runtime hook, step 2 of #802): THE CONTROL-STATE
+ * WRITE — Chara_AnimStateSet's OWN first half (chara_util.c:58-66):
+ *
+ *     npc->properties.npc.moveSpeed         = Q12(0.0f);
+ *     npc->properties.npc.resetControlState = false;
+ *     npc->properties.npc.freeze            = false;
+ *     npc->properties.npc.controlState      = controlState;   // :63
+ *     npc->model.stateStep                  = 0;
+ *
+ * The port's SetState rows resolved straight to the anim STATUS through
+ * k_npcStateMap, so the controlState the NPC controllers' per-frame SFX
+ * switches gate on (e_GeneralProps.controlState — the second switch of
+ * e.g. dahlia.c:354) never existed.  This write stages it on the chara's
+ * instances; anm_npc_sfx_gate (the sh1_chara_tick hook below) consumes
+ * it against k_npcAnimSfx.  Called for EVERY NPC SetState row — the
+ * engine writes the word unconditionally, whether or not the controller
+ * maps the state to a static anim (the port's no-map row is a print-only
+ * for the STATUS half only; the CONTROL half always lands). */
+void sh1_anm_npc_set_control_state(const char *charaName, int controlState) {
+    if (!charaName || !charaName[0] || controlState < 0) return;
+    int row = -1;
+    AnmChara *c = sh1_anm_chara_find(charaName, &row);
+    if (!c) {
+        LOG_DBG("[anm-chara] driver SetState -> '%s': control %d — no "
+               "staged instance (the write has no target)\n",
+               charaName, controlState);
+        return;
+    }
+    int written = 0;
+    for (int k = 0; k < g_anmInstCount; k++) {
+        if (g_anmInsts[k].c != c || g_anmInsts[k].idRow != row) continue;
+        g_anmInsts[k].npcControlState = controlState;
+        written++;
+    }
+    LOG_DBG("[anm-chara] %s: driver SetState -> controlState %d "
+           "(%d instance%s)\n", charaName, controlState,
+           written, written == 1 ? "" : "s");
 }
 
 /* W160-F6: ModelAnim_StatusIncrement(&NPC_CHARA(n).model.anim) — the
@@ -4536,6 +5151,13 @@ int sh1_anm_chara_slot_spawn(const char *charaName) {
             AnmCharaInst *inst = &g_anmInsts[k];
             if (!inst->c || inst->c != host || inst->idRow >= 0) continue;
             inst->despawned = 0;
+            /* W187: the spawn bzero's OWN words — the SubCharacter is
+             * zeroed whole (func_800E9444, map7_s03_3.c:8079), so the
+             * NPC controlState AND the properties.npc.flags latch
+             * (PlayerFlag_SfxActive 1<<13) reset with it: a respawned
+             * slot re-enters its controller at control 0, latch clear. */
+            inst->npcControlState = 0;
+            inst->npcFlags = 0;
         }
         LOG_DBG("[anm-chara] slot spawn %s: the host primary already "
                 "staged — the identity row is the primary itself\n",
@@ -4556,6 +5178,11 @@ int sh1_anm_chara_slot_spawn(const char *charaName) {
         if (!inst->c || inst->c != host) continue;
         if (row >= 0 && inst->idRow != row) continue;
         inst->despawned = 0;
+        /* W187: the same bzero words on the row-keyed rebind path (the
+         * func_800E9444 twin — the controlState + the SfxActive latch
+         * zero with the rest of the SubCharacter). */
+        inst->npcControlState = 0;
+        inst->npcFlags = 0;
     }
     if (ok)
         LOG_DBG("[anm-chara] slot spawn %s: the row-keyed rebind took the "
@@ -4567,6 +5194,195 @@ int sh1_anm_chara_slot_spawn(const char *charaName) {
                "took the row (the host never staged) — the honest "
                "print-only\n", charaName, host->name);
     return ok;
+}
+
+/* W188: THE CHARA_SPAWN POSITION LAW — the engine's own writes
+ * (spawn.c:111-115): posX/posZ + the Collision_SurfaceGet floor + rotY,
+ * beside the charaId/AnimFlag_Visible pair the slot spawn already
+ * models. The PoC's instance: hasSpawn=1 arms the charaSpawn fallback
+ * path (the per-tick TRS else-branch — a DMS-BOUND instance keeps its
+ * track sample, exactly like the engine: the driver's per-tick
+ * Dms_CharacterTransformGet overwrites the position AFTER the spawn).
+ * The floor: the walkable-surface probe sh1x_floor_at_engine (the W84
+ * Collision_SurfaceGet stand-in: the render mesh's up-facing surface in
+ * the bmin.y-1..+10 band, the highest walkable surface wins -- NOT the
+ * raw bounds bmin.y, which is the LOWEST geometry: ER00FE's -5 m drain
+ * basement would hang the Bloodsucker 2.5 m up in the air). The rotY:
+ * the engine's q3_12 angle (spawn.c:115) -> the instance's
+ * spawnRotDeg. */
+int sh1_anm_chara_slot_spawn_at(const char *charaName, int32_t xQ12,
+                                int32_t zQ12, int32_t rotYQ312) {
+    int ok = sh1_anm_chara_slot_spawn(charaName);
+    if (!ok) return 0;
+    int row = -1;
+    AnmChara *host = sh1_anm_chara_find(charaName, &row);
+    if (!host) return 0;
+    for (int k = 0; k < g_anmInstCount; k++) {
+        AnmCharaInst *inst = &g_anmInsts[k];
+        if (!inst->c || inst->c != host) continue;
+        if (row >= 0 && inst->idRow != row) continue;
+        inst->hasSpawn = 1;
+        inst->spawnX = (float)xQ12 / 4096.0f;
+        inst->spawnZ = (float)zQ12 / 4096.0f;
+        inst->spawnFloorY = sh1x_floor_at_engine(inst->spawnX, inst->spawnZ);
+        inst->spawnRotDeg = (float)rotYQ312 * (360.0f / 4096.0f);
+    }
+    LOG_DBG("[anm-chara] slot spawn %s at Q12(%d,%d) rotY q3_12 %d "
+           "(spawn.c:111-115)%s\n", charaName, (int)xQ12, (int)zQ12,
+           (int)rotYQ312,
+           row >= 0 ? " -- the identity row's instances" : "");
+    return 1;
+}
+
+/* ==================================================================== */
+/* W187: THE Chara_Spawn PAYLOAD LAW (spawn.c:35-127).                    */
+/*                                                                        */
+/* The engine's Chara_Spawn writes FIVE things the port's kind-0 fire      */
+/* used to drop:                                                          */
+/*   position.vx = posX; position.vz = posZ   (spawn.c:107/:111, q19_12)   */
+/*   position.vy = Collision_SurfaceGet(...)  (spawn.c:108-110 — the       */
+/*                 port's floor datum g_mapdataPlaneY, the same law        */
+/*                 sh1_chara_bind_spawns applies)                          */
+/*   rotation.vy  = rotY                      (spawn.c:113, q3_12)         */
+/*   model.stateStep = stateStep              (spawn.c:96 — the CONTROLLER */
+/*                 anim seed, consumed on the chara's first update tick)   */
+/*   anim.flags |= AnimFlag_Visible          (spawn.c:117-121 — already    */
+/*                 the W170 slot_spawn's despawn-undo)                     */
+/* and NOTHING draws the slot before that write: Game_NpcUpdate skips      */
+/* charaId == Chara_None (npc_main.c:256-260) and WorldGfx_CharaDraw       */
+/* never sees it (npc_main.c:362-364). The port's boot stages the spawn-   */
+/* row charas as LIVE instances (the W130 load-row staging + the W97       */
+/* roster staging), so an enemy the engine only shows from its spawn step  */
+/* rendered from frame 0 (AMUSE1's Parasite 4.6 s early, OPEN's exit-only  */
+/* Cheryl the whole cutscene) and an enemy with no DMS track stood at the  */
+/* memset-zero origin (KITCHEN1's Bloodsucker ~1.2 m off, facing 0 instead */
+/* of -90 deg).                                                           */
+/*                                                                        */
+/* THE SEED-ANIM TABLE — the controller's own first-tick law. The engine   */
+/* seeds model.stateStep and the chara's OWN controller consumes it        */
+/* (Game_NpcUpdate -> g_MapOverlayHdr.charaUpdateFuncs[charaId],           */
+/* npc_main.c:356); for the cutscene ENEMIES no SetState row ever follows, */
+/* so the seed IS the anim. Every row verbatim from the controller:        */
+/*   - the STALKER family (Stalker_Update serves LarvalStalker/GreyChild/  */
+/*     Mumbler — map5_s02/header.c charaUpdateFuncs[6..8]), stateStep 17   */
+/*     -> StalkerControl_13 + Chara_AnimSet(ANIM_STATUS(StalkerAnim_14,   */
+/*     true), 176) — stalker.c:135-138                                    */
+/*   - Bloodsucker, stateStep 17 -> BloodsuckerControl_1 +                */
+/*     Chara_AnimSet(ANIM_STATUS(BloodsuckerAnim_7, true), 81) —          */
+/*     bloodsucker.c:120-123 (the MAP7_S02 branch)                         */
+/*   - Parasite: the init law ignores the seed (controlState None ->      */
+/*     Chara_AnimSet(ANIM_STATUS(ParasiteAnim_1, true), 0) regardless,     */
+/*     parasite.c:9-14)                                                    */
+/*   - MonsterCybil: Init zeroes the seed (monster_cybil.c:316-322) and    */
+/*     func_800D87B0's stateStep==0 gate writes Model_AnimStatusSet(9,    */
+/*     false) — status ONLY, no keyframe seed (monster_cybil.c:259-263)    */
+/*   - Cat: the init law (controlState None -> ANIM_STATUS(CatAnim_       */
+/*     IdleToJump, true) at kf 7, cat.c:16-26)                             */
+/* GhostDoctor (ghost_doctor.c:37-45: the Still + stateStep!=0 gate leaves */
+/* the status at 0) and GhostChildAlessa (ghost_child_alessa.c:48-51: the  */
+/* None state writes nothing) keep status 0 — the port's staged default —  */
+/* so they carry no row. The NPC drivers (Kaufmann/Dahlia/Lisa/Cybil/      */
+/* Alessa/Flauros/BloodyLisa) have NO AnimUpdateFromStep — their stateStep */
+/* seed is inert (kaufmann.c:424-441) and their anims come from the        */
+/* drivers' own SetState rows (the npcSetState family).                    */
+/* ==================================================================== */
+static const struct { const char *chara; int stateStep; int status;
+                      int kfStart; } ANM_SPAWN_SEEDS[] = {
+    { "Stalker",        17, ANIM_STATUS(14, true), 176 }, /* stalker.c:135-138 */
+    { "LarvalStalker",  17, ANIM_STATUS(14, true), 176 }, /* the Stalker_Update family */
+    { "GreyChild",      17, ANIM_STATUS(14, true), 176 },
+    { "Mumbler",        17, ANIM_STATUS(14, true), 176 },
+    { "Bloodsucker",    17, ANIM_STATUS(7,  true), 81  }, /* bloodsucker.c:120-123 */
+    { "Parasite",       -1, ANIM_STATUS(1,  true), 0   }, /* parasite.c:9-14 */
+    { "MonsterCybil",   -1, ANIM_STATUS(9,  false), -1 }, /* monster_cybil.c:259-263 */
+    { "Cat",            -1, ANIM_STATUS(3,  true), 7   }, /* cat.c:16-26 */
+    { NULL, 0, 0, 0 }
+};
+
+/* W187: the spawn-step VISIBILITY gate — the engine's NPC slot is
+ * Chara_None until the driver's Chara_Spawn fires (Game_NpcUpdate skips
+ * it, npc_main.c:256-260). Called once per arm from the walk's top for
+ * every kind-0 row's chara: the staged instances start despawned and the
+ * row's own fire (sh1_anm_chara_slot_spawn, the W170 despawn-undo) makes
+ * them live — the engine's absent-until-spawned law, end to end. */
+void sh1_anm_chara_spawn_pending(const char *charaName) {
+    if (!charaName || !charaName[0]) return;
+    const char *c = (!strncmp(charaName, "Chara_", 6) &&
+                     charaName[6]) ? charaName + 6 : charaName;
+    int n = 0;
+    for (int k = 0; k < g_anmInstCount; k++) {
+        if (!g_anmInsts[k].c) continue;
+        if (strcmp(g_anmInsts[k].c->name, c) != 0) continue;
+        g_anmInsts[k].despawned = 1;
+        n++;
+    }
+    if (n > 0) g_anmDespawnAny = 1;
+    if (n > 0 && sh1_log_verbose())
+        LOG_DBG("[anm-chara] %s: spawn-pending (the NPC slot is Chara_None"
+                " until Chara_Spawn — npc_main.c:256-260; %d staged"
+                " instance%s held off)\n", c, n, n == 1 ? "" : "s");
+}
+
+/* W187: the spawn-step PAYLOAD — the Chara_Spawn position/rotation/anim
+ * seed write (spawn.c:96/:107-113), applied to the chara's live instances
+ * at the row's fire. x/z are q19_12 engine-frame meters, rotY q3_12.
+ * hasPos 0 (a non-literal driver argument, e.g. NURSE2's
+ * PLAYER_CHARA().position.vx — map7_s01_2.c:555's BloodyLisa) keeps the
+ * instance's standing TRS: those charas are DMS-track-driven anyway. */
+void sh1_anm_chara_spawn_place(const char *charaName, int hasPos,
+                               int32_t xQ12, int32_t zQ12,
+                               int32_t rotYQ312, int stateStep) {
+    if (!charaName || !charaName[0]) return;
+    const char *cn = (!strncmp(charaName, "Chara_", 6) &&
+                      charaName[6]) ? charaName + 6 : charaName;
+    int row = -1;
+    AnmChara *c = sh1_anm_chara_find(cn, &row);
+    if (!c) return;
+    /* the seed-anim lookup (the controller's first-tick law, verbatim) */
+    int seedStatus = -1, seedKf = -1, seedHave = 0;
+    for (int t = 0; ANM_SPAWN_SEEDS[t].chara; t++)
+        if (!strcmp(ANM_SPAWN_SEEDS[t].chara, cn) &&
+            (ANM_SPAWN_SEEDS[t].stateStep < 0 ||
+             ANM_SPAWN_SEEDS[t].stateStep == stateStep)) {
+            seedStatus = ANM_SPAWN_SEEDS[t].status;
+            seedKf = ANM_SPAWN_SEEDS[t].kfStart;
+            seedHave = 1;
+            break;
+        }
+    int placed = 0;
+    for (int k = 0; k < g_anmInstCount; k++) {
+        AnmCharaInst *inst = &g_anmInsts[k];
+        if (!inst->c || inst->c != c) continue;
+        if (row >= 0 && inst->idRow != row) continue;
+        if (hasPos) {
+            /* spawn.c:107-113: vx/vz from the args, vy from the floor
+             * (Collision_SurfaceGet -> the port's g_mapdataPlaneY datum,
+             * the sh1_chara_bind_spawns law), rotation.vy = rotY */
+            inst->posQ12[0] = xQ12;
+            inst->posQ12[1] = (int32_t)(-g_mapdataPlaneY * 4096.0f);
+            inst->posQ12[2] = zQ12;
+            inst->rotQ312[0] = 0;
+            inst->rotQ312[1] = rotYQ312 & 0xFFF;
+            inst->rotQ312[2] = 0;
+        }
+        if (seedHave) {
+            /* Chara_AnimSet (chara.h:259-268): status + time = Q12(kf) +
+             * keyframeIdx; the -1 kf form is Model_AnimStatusSet's
+             * status-only write (model.h:144-151) */
+            inst->lower.anim.status = (uint8_t)seedStatus;
+            if (seedKf >= 0) {
+                inst->lower.anim.time = ANM_Q12((float)seedKf);
+                inst->lower.anim.keyframeIdx = seedKf;
+            }
+        }
+        placed++;
+    }
+    if (placed && sh1_log_verbose())
+        LOG_DBG("[anm-chara] %s: Chara_Spawn payload (%s) — %d instance%s"
+                "%s%s\n", cn, hasPos ? "pos+rot" : "no literal pos",
+                placed, placed == 1 ? "" : "s",
+                seedHave ? ", the controller seed anim" : "",
+                seedHave ? "" : " (no seed row — the engine's status 0)");
 }
 
 /* W159: THE DESPAWN — Chara_ModelCharaIdClear / func_800E9490's own law.

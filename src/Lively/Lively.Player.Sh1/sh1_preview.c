@@ -355,6 +355,10 @@ static CamPose live_advance(LiveApp *A, double dt) {
          * self-view camera; the env light + snow then anchor to it exactly
          * like the engine (the light follows the active camera). The
          * non-active path is untouched — bit-identical to v22. */
+        A->r2.roads = A->sc->sh1x.camZones;   /* W194 (P2-1): the LIM_UP
+         * clamp's road table — re-read per tick (the R-reload can swap
+         * the scene; NULL when the GLB carries no SH1X.cameras.zones —
+         * the clamp stays disarmed, the pre-W194 behavior) */
         r2view_tick(&A->r2, &cp, DMS_DT_Q12(stepT));
         if (A->r2.active || A->r2.returning)
             cp = r2view_pose(&A->r2, &cp);

@@ -2,8 +2,13 @@
 /* SH1 GTE — THE FIXED-POINT VERTEX TRANSFORM (RTPS)                    */
 /*                                                                      */
 /* The console's own per-vertex perspective transform, ported VERBATIM */
-/* from swanstation's GTE core (src/core/gte.cpp, GPL-3 — the same       */
-/* port source the sh1_env.c GTE color opcodes cite). Everything here   */
+/* from swanstation's GTE core (GPL-3). W185 note: the current tree's   */
+/* file is src/core/gte.c — the C port of the upstream gte.cpp; every   */
+/* gte.cpp:NNN cite below carries the UPSTREAM line numbers (the W185   */
+/* audit re-verified every claim against the corresponding gte.c body   */
+/* and its differential harness — 40,438,531 cases, 0 mismatches; the   */
+/* full gte.cpp->gte.c mapping table is the W185 gte report §6).        */
+/* Everything here   */
 /* is value-faithful: the GTE FLAG register is diagnostic only (it      */
 /* feeds nothing the game reads on this path — the decomp NEVER calls   */
 /* gte_stflg), so the saturation and overflow FLAG writes are cited    */
@@ -64,7 +69,7 @@ static const uint8_t SH1_GTE_UNR_TABLE[257] = {
 /* CountLeadingZeros (common/bitutils.h:11-28), whose uint16_t           */
 /* specialization is the plain 16-bit CLZ (the "& 15" of the non-Windows  */
 /* path folds the 32-bit builtin back down to 16 bits). Same helper as   */
-/* sh1_env.c:321-328 (clz16).                                            */
+/* sh1_env.c:319-326 (clz16).                                            */
 static unsigned sh1_gte_clz16(unsigned v)
 {
     v &= 0xFFFFu;
@@ -170,7 +175,7 @@ void sh1_gte_rtps(int16_t vx, int16_t vy, int16_t vz,
                   int lm, int sf,
                   int16_t out_xy[2], uint16_t *sz_out)
 {
-    const int shift = sf ? 12 : 0;       /* Instruction::GetShift, gte_types.h:133 */
+    const int shift = sf ? 12 : 0;       /* GTE_INSTRUCTION_SHIFT, gte_types.h:150 */
 
     /* IR1/IR2/IR3 = MAC1/MAC2/MAC3 = (TR*1000h + RT·V) SAR (sf*12) —      */
     /* gte.cpp:634-647: the three 64-bit dot rows, then                     */

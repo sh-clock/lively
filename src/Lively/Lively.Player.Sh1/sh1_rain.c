@@ -16,13 +16,31 @@ extern void sh1_blood_set_data190(int v);  /* sh1_blood.c (unity order: after ra
 #define RAIN_Y_START_SPEED   150    /* Q12(0.03675f) — rain fall speed     */
 #define RAIN_INTENSITY_MAX   135000 /* sharedData_800E32D0 clamp           */
 
-/* Particle_Spawn case 1 (RAIN) — 1:1 */
+/* Particle_Spawn case 1 (RAIN) — 1:1.
+ * W189: the RAIN spawn laws are PER-COMPILE (particle.c:3551-3557) —
+ *   #if defined(MAP5_S00) || defined(MAP6_S03)          (the sewer pair)
+ *       position1.vy = position0.vy - Q12(0.125f);   (= pos0.vy - 512)
+ *       movement.vy  = Q12(0.0091f);                 (= 37 — TO_FIXED's
+ *                                                  (s32) cast truncates
+ *                                                  4096*0.0091 = 37.2736)
+ *   #else (every other rain compile — MAP0_S00/MAP1_S02/MAP1_S03/
+ *       MAP4_S02-S05/MAP6_S00)
+ *       position1.vy = g_WeatherParticle_Position.vy; (= SNOW_BOX_Y)
+ *       movement.vy  = Q12(0.03675f);                (= 150)
+ * Note pos0.vy is read AFTER its own assignment (:3549 precedes :3552),
+ * so the random 0-2 Q12 draw rides into the sewer tail — the port reads
+ * p->pos[1] (already updated) the same way.                                        */
 static void rain_spawn(Snow *S, SnowPart *p, uint16_t *randv) {
     p->type = 2;                 /* ParticleType_Rain */
     /* g_WeatherParticle_Position.vy + Q12(Rng_GenerateInt(0, 2)) — one fresh draw */
     p->pos[1] = SNOW_BOX_Y + (int32_t)((int32_t)snow_rand16(S) % 3) * 4096;
-    p->pos1[1] = SNOW_BOX_Y;     /* g_WeatherParticle_Position.vy */
-    p->mv[1] = RAIN_Y_START_SPEED;
+    if (S->sewerRain) {
+        p->pos1[1] = p->pos[1] - 512;  /* pos0.vy - Q12(0.125f) (particle.c:3552) */
+        p->mv[1]   = 37;               /* Q12(0.0091f)        (particle.c:3553) */
+    } else {
+        p->pos1[1] = SNOW_BOX_Y;     /* g_WeatherParticle_Position.vy (particle.c:3555) */
+        p->mv[1] = RAIN_Y_START_SPEED;
+    }
     snow_position_randomize_r(S, p, randv, RAIN_XZ_RANGE); /* RAIN_XZ_SPAWN_RANGE = 6 */
     p->pos1[0] = p->pos[0];
     p->pos1[2] = p->pos[2];
@@ -41,20 +59,48 @@ static void rain_spawn_movement_apply(Snow *S, SnowPart *p, int dt) {
 }
 
 /* Particle_MovementUpdate case 1 (RAIN steady state) — 1:1.
- * delta from g_ParticleVectors1.viewPosition (the PREVIOUS tick's view
- * position) — the PoC tracks prevViewX/Z (updated at the end of each
- * SystemUpdate, like g_ParticleVectors1 = g_ParticleVectors0).           */
+ * The anchor DELTA source is PER-COMPILE (the engine selects it at the
+ * particle.c build): the GENERIC rain compiles take the VIEW delta
+ * inside case 1 — g_ParticleVectors1.viewPosition (the PREVIOUS tick's
+ * view position) minus g_ParticleVectors0.viewPosition
+ * (particle.c:3273-3275, `#if !defined(MAP5_S00) && !defined(MAP6_S03)`) —
+ * the PoC tracks prevViewX/Z (updated at the end of each SystemUpdate,
+ * like g_ParticleVectors1 = g_ParticleVectors0); the SEWER pair
+ * (MAP5_S00 || MAP6_S03) takes the BOX delta — the function-head
+ * `#elif` (particle.c:3191-3194): deltaXCase1 = g_WeatherParticle_
+ * PrevPosition - g_WeatherParticle_Position, the SAME source as the snow
+ * pass's deltaXCase0 (particle.c:3189-3190) — snow_tick routes it in
+ * (W189). The tail (position1) store points differ too: generic stores at
+ * the case head (pre-update), the sewer pair AFTER the vy/vz updates. */
 static void rain_movement_update(Snow *S, SnowPart *p, uint16_t *randv,
                                  int32_t deltaX, int32_t deltaZ, int dtQ12) {
     /* v43 (E-09-4): dtQ12 threads g_DeltaTime through the TS30 factors
      * (engine particle.c:3281-3289 — vx/vy/vz all TS30(dt, ·)). */
-    p->pos1[0] = p->pos[0];
-    p->pos1[2] = p->pos[2];
-    p->pos1[1] = p->pos[1] - p->mv[1];
+    if (!S->sewerRain) {
+        /* the GENERIC head assignment (particle.c:3277-3279): the tail
+         * snapshot BEFORE the updates — pos1.vy off the OLD movement.vy. */
+        p->pos1[0] = p->pos[0];
+        p->pos1[2] = p->pos[2];
+        p->pos1[1] = p->pos[1] - p->mv[1];
+    }
     p->pos[0] += (S->windX + deltaX) * dtQ12 / SNOW_TS30;
     p->mv[1] = (int16_t)(p->mv[1] + S->rainGravity);
     p->pos[1] += (p->mv[1] << 2) * dtQ12 / SNOW_TS30;
+    if (S->sewerRain) {
+        /* W189: the SEWER compile's tail stores — particle.c:3285-3287
+         * (`#if defined(MAP5_S00) || defined(MAP6_S03)`):
+         *   position1.vy = position0.vy - Q12(0.125f);
+         * AFTER the vy update — the POST-update pos0.vy, with a FIXED
+         * 0.125 tail (NOT movement.vy like the generic head store). */
+        p->pos1[1] = p->pos[1] - 512;   /* pos0.vy - Q12(0.125f) */
+    }
     p->pos[2] += (S->windZ + deltaZ) * dtQ12 / SNOW_TS30;
+    if (S->sewerRain) {
+        /* particle.c:3291-3294 (same sewer #if): the XZ tail copy AFTER
+         * the vz update (the generic compile takes it at the head). */
+        p->pos1[0] = p->pos[0];
+        p->pos1[2] = p->pos[2];
+    }
     if (S->camMoved) {
         p->pos1[0] = p->pos[0];
         p->pos1[2] = p->pos[2];
@@ -148,7 +194,7 @@ static void particle_environment_set(Snow *S, int arg0, uint32_t arg1) {
         default:
             var_s0 = 0; var_s1 = 0; S->snowEnable = 0; S->rainEnable = 0; break;
     }
-    /* the engine's OWN flag write in this switch (particle.c:3761-3802):
+    /* the engine's OWN flag write in this switch (particle.c:3758-3807):
      * sharedData_800DFB70_0_s00 = 1 on the explicit 5/6 cases only, 0
      * otherwise (3/4/7/8 fall to default -> 0). */
     S->data190 = (arg0 == 5 || arg0 == 6) ? 1 : 0;
@@ -175,7 +221,7 @@ static void particle_environment_set(Snow *S, int arg0, uint32_t arg1) {
 
 /* sharedFunc_800D0B18_0_s00 — 1:1 (the weather TARGET re-pack that starts
  * the sine cross-fade transition; the engine calls it right after a
- * Particle_EnvironmentSet + SystemUpdate(0) re-init — the map6_s00.c:159-161
+ * Particle_EnvironmentSet + SystemUpdate(0) re-init — the map6_s00.c:184-186
  * snow->rain recipe). The bit alchemy below is transcribed verbatim.
  * v12 VERBATIM (D6): the ENTIRE function is gated on g_SysWork.field_234A
  * (engine line 3886) — the transition lock, true at map load and when a
@@ -291,14 +337,14 @@ static void sh_particle_weather_tick(Snow *S) {
         int temp_s0_2 = (int)(((int64_t)sh_math_sin(ang270) * 150) >> 12) + 150;
         int temp_a2   = (int)(((int64_t)sh_math_sin(ang180) * 150) >> 12) + 150;
         /* temp_t0 = E0CB6 >> 14 — the CURRENT weather class (engine line
-         * 396; used by the i==0 800DD592 gate below)                        */
+         * 444; used by the i==0 800DD592 gate below)                        */
         int temp_t0 = (int)(S->weatherCurrent >> 14);
         for (int i = 0; i < 2; i++) {
             /* temp_v1_2 = (E0CB4 >> ((1-i)*6)) & 0x3F — the bank field  */
             int field = (int)((S->weatherTarget >> ((1 - i) * 6)) & 0x3F);
             /* temp_v0 = (E0CB4 >> 6) & 0x3F — the SNOW-bank field (the
              * 800DD592 switch keys on it regardless of i; engine sets
-             * temp_v1_3 = temp_v0 unconditionally at lines 400-402)      */
+             * temp_v1_3 = temp_v0 unconditionally at lines 448-450)      */
             int snowField = (int)((S->weatherTarget >> 6) & 0x3F);
             int *count = (i == 0) ? &S->addedCount : &S->addedCount1;
             switch (field) {
@@ -614,7 +660,7 @@ static void snow_tick(Snow *S, v3 camPos, v3 camFwd, int dtQ12) {
     }
 
     /* v12 VERBATIM (D4): the engine draws the per-tick rand BEFORE the
-     * wind ramp (WeatherParticle_Update line 888 vs lines 892-918); v11 drew it
+     * wind ramp (WeatherParticle_Update line 888 vs lines 891-933); v11 drew it
      * after the ramp. No behavioral difference while the wind ramp
      * consumes no RNG (non-windy boots), but with windy weather live
      * (D0B18 args 2-4/6-8) the ramp draws 2 per tick — the order must
@@ -651,7 +697,9 @@ static void snow_tick(Snow *S, v3 camPos, v3 camFwd, int dtQ12) {
     int32_t deltaZ = S->prevZ - S->boxZ;
     /* v8: the RAIN anchor delta — g_ParticleVectors1.viewPosition minus
      * g_ParticleVectors0.viewPosition (the raw view positions, NOT the box
-     * origins) — Particle_MovementUpdate case 1                          */
+     * origins) — Particle_MovementUpdate case 1 (the GENERIC compile's
+     * :3274-3275; W189: the sewer pair's build takes the box delta instead
+     * — see the pass-1 routing below)                            */
     int32_t curViewX = (int32_t)floorf(camPos.x * 4096.0f + 0.5f);
     int32_t curViewZ = (int32_t)floorf(camPos.z * 4096.0f + 0.5f);
     /* W117: the pending case-0 tail write — Vectors1 takes THIS reset's
@@ -706,6 +754,19 @@ static void snow_tick(Snow *S, v3 camPos, v3 camFwd, int dtQ12) {
     }
 
     /* ---- v8 pass 1: RAIN bank [addedCount, +addedCount1) — 1:1 ---- */
+    /* W189: the rain anchor delta is COMPILE-SELECTED (the engine picks it
+     * per particle.c build): the SEWER pair (MAP5_S00 || MAP6_S03) takes
+     * the BOX delta — the MovementUpdate function-head `#elif`
+     * (particle.c:3191-3194): deltaXCase1 = g_WeatherParticle_PrevPosition
+     * - g_WeatherParticle_Position, the SAME source as the snow pass's
+     * deltaXCase0 (particle.c:3189-3190, our deltaX/deltaZ above); every
+     * other rain compile takes the VIEW delta inside case 1
+     * (particle.c:3273-3275, `#if !defined(MAP5_S00) &&
+     * !defined(MAP6_S03)`): Vectors1.viewPosition - Vectors0.viewPosition
+     * (our deltaX1/deltaZ1). The old port passed the view delta
+     * unconditionally. */
+    int32_t rainDX = S->sewerRain ? deltaX : deltaX1;
+    int32_t rainDZ = S->sewerRain ? deltaZ : deltaZ1;
     for (int i = S->addedCount;
          i < S->addedCount + S->addedCount1 && i < SNOW_COUNT_MAX; i++) {
         SnowPart *p = &S->p[i];
@@ -727,7 +788,7 @@ static void snow_tick(Snow *S, v3 camPos, v3 camFwd, int dtQ12) {
             }
             break;
         case 1:
-            rain_movement_update(S, p, &randv, deltaX1, deltaZ1, dtQ12);
+            rain_movement_update(S, p, &randv, rainDX, rainDZ, dtQ12);
             break;
         default:
             p->state++;
@@ -836,7 +897,12 @@ static void snow_sync_live(Snow *S, double t, v3 camPos, v3 camFwd,
  * stream step, one spawn gate, one stateStep advance, one weatherTick,
  * one camera sample — while the session clock advances the full 2
  * tick-times. The grid bookkeeping advances 2 ticks to stay in lockstep
- * with the session clock for the next sync.                         */
+ * with the session clock for the next sync.
+ * W189-E (known approximation — the intermediate 204): the engine's dt
+ * is MIN(GsGetVcount(), 1052)·1063>>12 (game_main.c:287-292) — 136 (2
+ * vblanks), 204 (3), 273 (4+ capped); only {136, 273} are modeled — a
+ * frame spanning 1..2 tick-times runs one 136 tick vs the engine's ONE
+ * dt=204 update: ~68 Q12 under-advance per such frame, RNG 1/frame.  */
 static void snow_sync_live_stall(Snow *S, double t, v3 camPos, v3 camFwd) {
     snow_tick(S, camPos, camFwd, 273);
     S->ticksDone += 2;

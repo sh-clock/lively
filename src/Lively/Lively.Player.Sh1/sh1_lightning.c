@@ -703,8 +703,14 @@ static void ln_blit_sprite(int x0, int y0, int x1, int y1, int x2, int y2,
  * split, TR_i = dot(R_i, A - cam) >> 12, then the RTPS instruction
  * (sh1_gte.c — the engine's Vw_TransformAndProjectPoint,
  * vw_calc.c:196-231). Outputs CENTER-RELATIVE engine px (SXY2) + the Q8
- * depth (SZ3). Returns 0 when the depth collapses to 0 (the gate the
- * engine's flags&(1<<17) performs). The ctx's rt/camQ8 are the
+ * depth (SZ3). Returns 0 when the GTE's divide-overflow FLAG (bit 17)
+ * fires — UNRDivide(H, SZ3) sets it when SZ3*2 <= H (gte.cpp:416-420,
+ * lhs=H, rhs=SZ3) — the engine's near-plane cull, read through the
+ * projection helpers' flag output (func_800DBA08:3097-3106 gates BOTH
+ * endpoints on it; func_800DADE0:2764-2768 and func_800D8954:1645-1649
+ * gate the flat sprites on 0x20000; func_800D8D90:1794's quad gate is
+ * 0x60000 — the bit-18 half is SZ saturation, depth >= 256 m,
+ * unreachable in-room). The ctx's rt/camQ8 are the
  * renderer's ShGteView fields (gte_build_view's form: camQ8 =
  * (x, -y, -z)*256 of the world camera) — the fx pass fills them from
  * the live view. */
@@ -735,7 +741,10 @@ static int ln_project(const int32_t worldQ12[3], int32_t *sx, int32_t *sy,
     *sx = outXY[0];
     *sy = outXY[1];
     *sz = (int32_t)sz3;
-    return sz3 != 0;
+    /* the bit-17 law above: UNRDivide(H, SZ3) overflow ⟺ SZ3*2 <= H
+     * (u32 compare — sz3 is the PUSHED u16, H the u16 viewH; sz3=0
+     * fires it too, subsuming the old `sz3 != 0` gate) */
+    return !((unsigned)sz3 * 2u <= (unsigned)c->viewH);
 }
 
 /* the ctx's actor reads: the engine's NPC_CHARA(4).position (the god),
@@ -1024,7 +1033,13 @@ static void ln_beam_draw(int bi) {
      * the shipped behavior for the BA3C8-anchored rows) */
     ln_project(w0, &sx0, &sy0, &sz0);
     ln_project(w1, &sx1, &sy1, &sz1);
-    int32_t projDepth = sz0 * 4;
+    /* (SZ3>>2)*4 — the engine's func_800E24A0:4992 multiplies
+     * Vw_TransformAndProjectPoint's return by 4, and that return is
+     * SZ3>>2 (vw_calc.c:234-236 `mfc2 $v0, $19; sra $v0, $v0, 2`);
+     * ln_project's *sz is the RAW SZ3 register (sh1_gte.h), so the >>2
+     * lands the Q6 return before the *4 (the same law the codebase
+     * already carries at lens_flare.c:640 and map4_s03.c:1292's *4) */
+    int32_t projDepth = (sz0 >> 2) * 4;
     int32_t var_a1 = LN_Q8(16.0f);
     if (beam->field_1E != 0) {
         int32_t mx = projDepth > LN_Q8(1.5f) ? projDepth : LN_Q8(1.5f);
@@ -1729,16 +1744,21 @@ static void ln_static_draw_slot(LnStatic *p) {
         g_lnStaticAnchor[2] + p->pos[2],
     };
     int32_t sx, sy, sz;
-    if (!ln_project(world, &sx, &sy, &sz) || sz == 0) return;
+    if (!ln_project(world, &sx, &sy, &sz)) return;
 
     const LnTexDesc *desc =
         ln_node_walk((LnWalk *)&p->node, g_lnDt);
     int32_t temp_v0 = g_lnCtx ? g_lnCtx->viewH : 224;   /* ReadGeomScreen */
 
-    int32_t offsetX = ((desc->w * temp_v0) / 4) / sz;
-    int32_t offsetY = ((desc->h * temp_v0) / 4) / sz;
-    int32_t pullX = ((desc->uExt / 4) * temp_v0) / sz;
-    int32_t pullY = ((desc->vExt / 4) * temp_v0) / sz;
+    /* temp_s1 = RotTransPers's return = SZ3>>2 (smp_02.o `mfc2 $2, $19;
+     * sra $2, $2, 2`; the law the codebase carries at lens_flare.c:640) —
+     * ln_project's *sz is the RAW SZ3, so the divisor takes the >>2
+     * (func_800DADE0:2777-2782 `((offsetX * temp_v0) / 4) / temp_s1`) */
+    int32_t otz = sz >> 2;
+    int32_t offsetX = ((desc->w * temp_v0) / 4) / otz;
+    int32_t offsetY = ((desc->h * temp_v0) / 4) / otz;
+    int32_t pullX = ((desc->uExt / 4) * temp_v0) / otz;
+    int32_t pullY = ((desc->vExt / 4) * temp_v0) / otz;
 
     offsetX = LN_Q12_MULT_PRECISE(offsetX, p->scale);
     offsetY = LN_Q12_MULT_PRECISE(offsetY, p->scale);
@@ -2148,16 +2168,19 @@ static void ln_world_draw_flat(LnWorld *w) {
         g_lnStaticAnchor[2] + w->pos[2],
     };
     int32_t sx, sy, sz;
-    if (!ln_project(world, &sx, &sy, &sz) || sz == 0) return;
+    if (!ln_project(world, &sx, &sy, &sz)) return;
     LnWalk walk = { w->node, w->countdown, w->isB };
     const LnTexDesc *desc = ln_node_walk(&walk, g_lnDt);
     w->node = walk.node; w->countdown = walk.countdown;
 
     int32_t temp_v0 = g_lnCtx ? g_lnCtx->viewH : 224;
-    int32_t offsetX = ((desc->w * temp_v0) / 4) / sz;
-    int32_t offsetY = ((desc->h * temp_v0) / 4) / sz;
-    int32_t pullX = ((desc->uExt / 4) * temp_v0) / sz;
-    int32_t pullY = ((desc->vExt / 4) * temp_v0) / sz;
+    /* temp_s1 = RotTransPers's return = SZ3>>2 (func_800D8954:1666-1671,
+     * DADE0's twin) — ln_project's *sz is the RAW SZ3, >>2 lands the Q6 */
+    int32_t otz = sz >> 2;
+    int32_t offsetX = ((desc->w * temp_v0) / 4) / otz;
+    int32_t offsetY = ((desc->h * temp_v0) / 4) / otz;
+    int32_t pullX = ((desc->uExt / 4) * temp_v0) / otz;
+    int32_t pullY = ((desc->vExt / 4) * temp_v0) / otz;
     offsetX = LN_Q12_MULT_PRECISE(offsetX, w->sizeScale);
     offsetY = LN_Q12_MULT_PRECISE(offsetY, w->sizeScale);
     int32_t x0 = sx - LN_Q12_MULT_PRECISE(pullX, w->sizeScale);

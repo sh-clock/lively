@@ -13,7 +13,9 @@
 /*              sharedFunc_800CBB30_1_s01 (type 14) — map1_s01/header.c:  */
 /*              75-77, map6_s04/header.c:76-78. Their field_16 = 2 /       */
 /*              field_17 = 0 are the WorldEnv preset index and the weather */
-/*              recipe (effects.c:234-267), NOT effect-texture flags;      */
+/*              recipe (field_16: effects.c:234-267 case 2 :247-256;       */
+/*              field_17: load_screen.c:36 → particle.c:3733               */
+/*              Particle_EnvironmentSet), NOT effect-texture flags;        */
 /*              Map_EffectTexturesLoad has NO row for either map           */
 /*              (env_effects.c:123-169) — nothing is reloaded at map load. */
 /*   config     sharedData_800DEE50_1_s01, written by the cutscenes:      */
@@ -179,6 +181,23 @@
 #define SMOKE_COUNT_MAX       300  /* MAP_PARTICLE_COUNT_MAX (map1_s01.h:18, map6_s04.h:32) */
 #define SMOKE_TS30            136  /* TIMESTEP_30_FPS = g_DeltaTime          */
 #define SMOKE_TS30_STALL     273  /* the V_BLANKS_MAX stall dt (fire parity) */
+/* W189-C: the H-law is LIVE — field_2C is a per-frame gte_ReadGeomScreen
+ * live read (env_effects.c:410, inside the per-frame driver
+ * func_8005E89C) — NOT a constant. During the chemical-pour cutscene (the
+ * family's only MAP1_S01 display) the type-2 fade shows the letterbox
+ * WITHOUT SysFlag_CutsceneActive, so cutscene_border.c:179-182
+ * re-projects to SCREEN_GEOM_DIST + Q12_MULT(377 - SCREEN_GEOM_DIST,
+ * shade) → SetGeomScreen(376) (vc_main.c:314) from before the emitter
+ * starts until the +6 s kill — the shipped scene's puffs run at
+ * 376/224 ≈ 1.68x this constant. MAP6_S04 is ALSO not 224 in the
+ * shipped scene: the parasite cutscene sets SysFlag_CutsceneActive
+ * first (no letterbox override) but map6_s04_2.c:2706 re-projects
+ * EVERY frame from the DMS camera (Dms_CameraTargetsGet) while
+ * g_Cutscene_Timer > 0 — the smoke window is entirely inside it
+ * (stage 6: timer = Q12(59.0f) + func_800E7944(0)) — and AMUSE1.DMS's
+ * projDist runs 250-358 (none 224). This 224 constant is the
+ * normal-gameplay law (both scenes' cutscene-driven H values are
+ * outside the PoC's documented presentation — banner :118-131). */
 #define SMOKE_GEOM_SCREEN    224  /* field_2C = SCREEN_GEOM_DIST (screen/data.h:49 — NTSC
                                  * g_GameWork.gsScreenHeight; :47 is the PAL
                                  * SCREEN_HEIGHT=240 branch; the 224 value =

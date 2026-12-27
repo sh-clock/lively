@@ -193,95 +193,127 @@ static const Sh1PlayerStateRow k_playerStateMap[] = {
     { "UFO3", 0, 52, 52, "HB_M5S01.ANM" },   /* direct */
     { "UFO4", 0, 52, 52, "HB_M6S01.ANM" },   /* direct */
     { "UFO5", 0, 52, 52, "HB_M6S02.ANM" },   /* direct */
+    { "UFO5", 1, 52, 52, "HB_M6S02.ANM" },   /* direct */
+    { "UFO5", 2, 52, 52, "HB_M6S02.ANM" },   /* direct */
     { 0, 0, 0, -1, 0 }
 };
 /* the other calls on him, by step (-1: the default clause). kind 0:
  * Player_ControlFreeze, 1: AnimReset (every tick of the step), 2/3:
- * Player_ControlUnfreeze(false/true) */
-typedef struct { const char *name; int fnGroup, step, kind; } Sh1PlayerCallRow;
+ * Player_ControlUnfreeze(false/true), 4/5: CharaAnimCmd_AnimLock/
+ * AnimUnlock (events_util.c:135-155 -> Player_AnimLock/Unlock,
+ * player.c:636-649: AnimFlag_Unlocked cleared/set on BOTH models,
+ * player.h:523-538 -- Anim_TimestepGet returns 0, anim.c:17-29: the
+ * anim holds its pose). gate: the call sits inside the case body's
+ * own if/else block -- the row fires at the block's own crossing
+ * (the wait fire, sh1_dms.c's W190 gate block), not the step entry;
+ * consumed for kinds 4/5 (kinds 0-3 record it only -- OPEN's
+ * skip-steered default pair / UFO5 fn0's else unfreeze keep their
+ * end-fire law). */
+typedef struct { const char *name; int fnGroup, step, kind, gate; } Sh1PlayerCallRow;
 static const Sh1PlayerCallRow k_playerControlCalls[] = {
-    { "AMUSE1", 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2457 */
-    { "AMUSE1", 0, -1, 2 },   /* src/maps/map6_s04/map6_s04_2.c:2663 */
-    { "AMUSE2", 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2750 */
-    { "AMUSE2", 0, -1, 2 },   /* src/maps/map6_s04/map6_s04_2.c:3148 */
-    { "AMUSE2B", 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2750 */
-    { "AMUSE2B", 0, -1, 2 },   /* src/maps/map6_s04/map6_s04_2.c:3148 */
-    { "AQRM", 0, 0, 0 },   /* src/maps/map4_s01/map4_s01_2.c:690 */
-    { "AQRM", 0, -1, 2 },   /* src/maps/map4_s01/map4_s01_2.c:764 */
-    { "AQRM", 1, 0, 0 },   /* src/maps/map4_s01/map4_s01_2.c:823 */
-    { "AQRM", 1, -1, 2 },   /* src/maps/map4_s01/map4_s01_2.c:1058 */
-    { "AQSH1", 0, -1, 2 },   /* src/maps/map4_s01/map4_s01_2.c:627 */
-    { "CAFE", 0, 0, 0 },   /* src/maps/map0_s01/map0_s01_events.c:163 */
-    { "CAFE", 0, -1, 2 },   /* src/maps/map0_s01/map0_s01_events.c:453 */
-    { "CAFE2", 0, 0, 0 },   /* src/maps/map0_s01/map0_s01_events.c:584 */
-    { "CAFE2", 0, -1, 2 },   /* src/maps/map0_s01/map0_s01_events.c:736 */
-    { "CHRC", 0, 0, 0 },   /* src/maps/map2_s01/map2_s01_2.c:219 */
-    { "CHRC", 0, 8, 1 },   /* src/maps/map2_s01/map2_s01_2.c:295 */
-    { "CHRC", 0, -1, 2 },   /* src/maps/map2_s01/map2_s01_2.c:460 */
-    { "DRIVR", 0, 0, 0 },   /* src/maps/map7_s01/map7_s01_2.c:1671 */
-    { "DRIVR", 0, -1, 3 },   /* src/maps/map7_s01/map7_s01_2.c:1737 */
-    { "DWSTWY", 0, 0, 0 },   /* src/maps/map3_s02/map3_s02_2.c:310 */
-    { "DWSTWY", 0, -1, 2 },   /* src/maps/map3_s02/map3_s02_2.c:355 */
-    { "ENDAA", 0, -1, 2 },   /* src/maps/map7_s03/map7_s03_3.c:7599 */
-    { "ENDAB", 0, -1, 2 },   /* src/maps/map7_s03/map7_s03_3.c:7599 */
-    { "ENDBA", 0, -1, 2 },   /* src/maps/map7_s03/map7_s03_3.c:7820 */
-    { "ENDBB", 0, -1, 2 },   /* src/maps/map7_s03/map7_s03_3.c:7820 */
-    { "ENDC", 0, -1, 2 },   /* src/maps/map7_s03/map7_s03_3.c:7983 */
-    { "GARAGE1", 0, 0, 0 },   /* src/maps/map5_s03/map5_s03_2.c:329 */
-    { "GARAGE1", 0, -1, 2 },   /* src/maps/map5_s03/map5_s03_2.c:567 */
-    { "HALLWAY", 0, 0, 0 },   /* src/maps/map7_s02/map7_s02_2.c:2108 */
-    { "HALLWAY", 0, -1, 2 },   /* src/maps/map7_s02/map7_s02_2.c:2215 */
-    { "HIDDEN1", 0, 0, 0 },   /* src/maps/map7_s02/map7_s02_2.c:1811 */
-    { "HIDDEN1", 0, -1, 2 },   /* src/maps/map7_s02/map7_s02_2.c:2048 */
-    { "HP1F03", 0, 0, 0 },   /* src/maps/map3_s00/map3_s00_2.c:148 */
-    { "HP1F03", 0, -1, 2 },   /* src/maps/map3_s00/map3_s00_2.c:438 */
-    { "HSPTL2", 0, 0, 0 },   /* src/maps/map3_s06/map3_s06_2.c:138 */
-    { "HSPTL2", 0, -1, 3 },   /* src/maps/map3_s06/map3_s06_2.c:367 */
-    { "HSPTL3", 0, 0, 0 },   /* src/maps/map3_s04/map3_s04_2.c:270 */
-    { "HSPTL3", 0, -1, 2 },   /* src/maps/map3_s04/map3_s04_2.c:433 */
-    { "HSPTL4", 0, 0, 0 },   /* src/maps/map4_s04/map4_s04_2.c:301 */
-    { "HSPTL4", 0, -1, 2 },   /* src/maps/map4_s04/map4_s04_2.c:413 */
-    { "HSPTL5", 0, 0, 0 },   /* src/maps/map4_s04/map4_s04_2.c:456 */
-    { "HSPTL5", 0, -1, 2 },   /* src/maps/map4_s04/map4_s04_2.c:626 */
-    { "HSPTL6", 0, 0, 0 },   /* src/maps/map7_s00/map7_s00_2.c:132 */
-    { "HSPTL6", 0, -1, 3 },   /* src/maps/map7_s00/map7_s00_2.c:303 */
-    { "KITCHEN1", 0, 0, 0 },   /* src/maps/map7_s02/map7_s02_2.c:1453 */
-    { "LOCKER", 0, 0, 0 },   /* src/maps/map1_s01/map1_s01.c:838 */
-    { "LOCKER", 0, -1, 2 },   /* src/maps/map1_s01/map1_s01.c:990 */
-    { "LOOKAR", 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:3286 */
-    { "LOOKAR", 0, -1, 2 },   /* src/maps/map6_s04/map6_s04_2.c:3352 */
-    { "NURSE1", 0, 0, 0 },   /* src/maps/map7_s01/map7_s01_2.c:232 */
-    { "NURSE2", 0, -1, 2 },   /* src/maps/map7_s01/map7_s01_2.c:531 */
-    { "OPEN", 0, 0, 0 },   /* src/maps/map0_s00/map0_s00_2.c:108 */
-    { "OPEN", 0, -1, 3 },   /* src/maps/map0_s00/map0_s00_2.c:202 */
-    { "OPEN", 0, -1, 2 },   /* src/maps/map0_s00/map0_s00_2.c:213 */
-    { "PARK", 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:1944 */
-    { "PARK", 0, -1, 2 },   /* src/maps/map6_s04/map6_s04_2.c:1991 */
-    { "PARK", 1, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2030 */
-    { "PARK", 1, -1, 2 },   /* src/maps/map6_s04/map6_s04_2.c:2098 */
-    { "PARK", 2, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2315 */
-    { "PARK", 2, -1, 2 },   /* src/maps/map6_s04/map6_s04_2.c:2386 */
-    { "PARK", 3, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2151 */
-    { "PARK", 3, 1, 2 },   /* src/maps/map6_s04/map6_s04_2.c:2201 */
-    { "POOL1", 0, 0, 0 },   /* src/maps/map5_s02/map5_s02_2.c:512 */
-    { "POOL1", 0, -1, 3 },   /* src/maps/map5_s02/map5_s02_2.c:801 */
-    { "RSU", 0, 0, 0 },   /* src/maps/map6_s00/map6_s00.c:165 */
-    { "RSU", 0, -1, 2 },   /* src/maps/map6_s00/map6_s00.c:288 */
-    { "SIP", 0, 0, 0 },   /* src/maps/map6_s01/map6_s01_2.c:243 */
-    { "SIP", 0, -1, 3 },   /* src/maps/map6_s01/map6_s01_2.c:554 */
-    { "SQSU", 0, 0, 0 },   /* src/maps/map4_s01/map4_s01_2.c:1158 */
-    { "SQSU", 0, -1, 3 },   /* src/maps/map4_s01/map4_s01_2.c:1256 */
-    { "UFO1", 0, 0, 0 },   /* src/maps/map1_s03/map1_s03.c:1475 */
-    { "UFO1", 0, -1, 2 },   /* src/maps/map1_s03/map1_s03.c:1560 */
-    { "UFO2", 0, 0, 0 },   /* src/maps/map4_s05/map4_s05.c:356 */
-    { "UFO2", 0, -1, 2 },   /* src/maps/map4_s05/map4_s05.c:465 */
-    { "UFO3", 0, 0, 0 },   /* src/maps/map5_s01/map5_s01.c:829 */
-    { "UFO3", 0, -1, 2 },   /* src/maps/map5_s01/map5_s01.c:1024 */
-    { "UFO4", 0, 0, 0 },   /* src/maps/map6_s01/map6_s01_2.c:721 */
-    { "UFO4", 0, -1, 2 },   /* src/maps/map6_s01/map6_s01_2.c:838 */
-    { "UFO5", 0, 0, 0 },   /* src/maps/map6_s02/map6_s02_2.c:413 */
-    { "UFO5", 0, -1, 2 },   /* src/maps/map6_s02/map6_s02_2.c:562 */
-    { 0, 0, 0, 0 }
+    { "AMUSE1", 0, 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2457 */
+    { "AMUSE1", 0, -1, 2, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2663 */
+    { "AMUSE2", 0, 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2750 */
+    { "AMUSE2", 0, -1, 2, 0 },   /* src/maps/map6_s04/map6_s04_2.c:3148 */
+    { "AMUSE2B", 0, 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2750 */
+    { "AMUSE2B", 0, -1, 2, 0 },   /* src/maps/map6_s04/map6_s04_2.c:3148 */
+    { "AQRM", 0, 0, 0, 0 },   /* src/maps/map4_s01/map4_s01_2.c:690 */
+    { "AQRM", 0, -1, 2, 0 },   /* src/maps/map4_s01/map4_s01_2.c:764 */
+    { "AQRM", 1, 0, 0, 0 },   /* src/maps/map4_s01/map4_s01_2.c:823 */
+    { "AQRM", 1, -1, 2, 0 },   /* src/maps/map4_s01/map4_s01_2.c:1058 */
+    { "AQSH1", 0, 28, 5, 0 },   /* src/maps/map4_s01/map4_s01_2.c:527 */
+    { "AQSH1", 0, -1, 2, 0 },   /* src/maps/map4_s01/map4_s01_2.c:627 */
+    { "CAFE", 0, 0, 0, 0 },   /* src/maps/map0_s01/map0_s01_events.c:163 */
+    { "CAFE", 0, 3, 4, 0 },   /* src/maps/map0_s01/map0_s01_events.c:196 */
+    { "CAFE", 0, 5, 5, 0 },   /* src/maps/map0_s01/map0_s01_events.c:204 */
+    { "CAFE", 0, -1, 2, 0 },   /* src/maps/map0_s01/map0_s01_events.c:453 */
+    { "CAFE2", 0, 0, 0, 0 },   /* src/maps/map0_s01/map0_s01_events.c:584 */
+    { "CAFE2", 0, -1, 2, 0 },   /* src/maps/map0_s01/map0_s01_events.c:736 */
+    { "CHRC", 0, 0, 0, 0 },   /* src/maps/map2_s01/map2_s01_2.c:219 */
+    { "CHRC", 0, 8, 1, 0 },   /* src/maps/map2_s01/map2_s01_2.c:295 */
+    { "CHRC", 0, -1, 2, 0 },   /* src/maps/map2_s01/map2_s01_2.c:460 */
+    { "DRIVR", 0, 0, 0, 0 },   /* src/maps/map7_s01/map7_s01_2.c:1671 */
+    { "DRIVR", 0, -1, 3, 0 },   /* src/maps/map7_s01/map7_s01_2.c:1737 */
+    { "DWSTWY", 0, 0, 0, 0 },   /* src/maps/map3_s02/map3_s02_2.c:310 */
+    { "DWSTWY", 0, -1, 2, 0 },   /* src/maps/map3_s02/map3_s02_2.c:355 */
+    { "ENDAA", 0, -1, 2, 0 },   /* src/maps/map7_s03/map7_s03_3.c:7599 */
+    { "ENDAB", 0, -1, 2, 0 },   /* src/maps/map7_s03/map7_s03_3.c:7599 */
+    { "ENDBA", 0, -1, 2, 0 },   /* src/maps/map7_s03/map7_s03_3.c:7820 */
+    { "ENDBB", 0, -1, 2, 0 },   /* src/maps/map7_s03/map7_s03_3.c:7820 */
+    { "ENDC", 0, 0, 5, 0 },   /* src/maps/map7_s03/map7_s03_3.c:7902 */
+    { "ENDC", 0, -1, 2, 0 },   /* src/maps/map7_s03/map7_s03_3.c:7983 */
+    { "GARAGE1", 0, 0, 0, 0 },   /* src/maps/map5_s03/map5_s03_2.c:329 */
+    { "GARAGE1", 0, 12, 4, 0 },   /* src/maps/map5_s03/map5_s03_2.c:421 */
+    { "GARAGE1", 0, 13, 5, 0 },   /* src/maps/map5_s03/map5_s03_2.c:429 */
+    { "GARAGE1", 0, -1, 2, 0 },   /* src/maps/map5_s03/map5_s03_2.c:567 */
+    { "HALLWAY", 0, 0, 0, 0 },   /* src/maps/map7_s02/map7_s02_2.c:2108 */
+    { "HALLWAY", 0, -1, 2, 0 },   /* src/maps/map7_s02/map7_s02_2.c:2215 */
+    { "HIDDEN1", 0, 0, 0, 0 },   /* src/maps/map7_s02/map7_s02_2.c:1811 */
+    { "HIDDEN1", 0, 6, 4, 1 },   /* src/maps/map7_s02/map7_s02_2.c:2020 */
+    { "HIDDEN1", 0, -1, 5, 0 },   /* src/maps/map7_s02/map7_s02_2.c:2047 */
+    { "HIDDEN1", 0, -1, 2, 0 },   /* src/maps/map7_s02/map7_s02_2.c:2048 */
+    { "HP1F03", 0, 0, 0, 0 },   /* src/maps/map3_s00/map3_s00_2.c:148 */
+    { "HP1F03", 0, -1, 2, 0 },   /* src/maps/map3_s00/map3_s00_2.c:438 */
+    { "HSPTL2", 0, 0, 0, 0 },   /* src/maps/map3_s06/map3_s06_2.c:138 */
+    { "HSPTL2", 0, 2, 4, 0 },   /* src/maps/map3_s06/map3_s06_2.c:172 */
+    { "HSPTL2", 0, 5, 5, 0 },   /* src/maps/map3_s06/map3_s06_2.c:189 */
+    { "HSPTL2", 0, -1, 5, 0 },   /* src/maps/map3_s06/map3_s06_2.c:364 */
+    { "HSPTL2", 0, -1, 3, 0 },   /* src/maps/map3_s06/map3_s06_2.c:367 */
+    { "HSPTL3", 0, 0, 0, 0 },   /* src/maps/map3_s04/map3_s04_2.c:270 */
+    { "HSPTL3", 0, -1, 2, 0 },   /* src/maps/map3_s04/map3_s04_2.c:433 */
+    { "HSPTL4", 0, 0, 0, 0 },   /* src/maps/map4_s04/map4_s04_2.c:301 */
+    { "HSPTL4", 0, 1, 4, 0 },   /* src/maps/map4_s04/map4_s04_2.c:341 */
+    { "HSPTL4", 0, 3, 5, 0 },   /* src/maps/map4_s04/map4_s04_2.c:353 */
+    { "HSPTL4", 0, -1, 5, 0 },   /* src/maps/map4_s04/map4_s04_2.c:412 */
+    { "HSPTL4", 0, -1, 2, 0 },   /* src/maps/map4_s04/map4_s04_2.c:413 */
+    { "HSPTL5", 0, 0, 0, 0 },   /* src/maps/map4_s04/map4_s04_2.c:456 */
+    { "HSPTL5", 0, -1, 2, 0 },   /* src/maps/map4_s04/map4_s04_2.c:626 */
+    { "HSPTL6", 0, 0, 0, 0 },   /* src/maps/map7_s00/map7_s00_2.c:132 */
+    { "HSPTL6", 0, -1, 3, 0 },   /* src/maps/map7_s00/map7_s00_2.c:303 */
+    { "KITCHEN1", 0, 0, 0, 0 },   /* src/maps/map7_s02/map7_s02_2.c:1453 */
+    { "LOCKER", 0, 0, 0, 0 },   /* src/maps/map1_s01/map1_s01.c:838 */
+    { "LOCKER", 0, -1, 2, 0 },   /* src/maps/map1_s01/map1_s01.c:990 */
+    { "LOOKAR", 0, 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:3286 */
+    { "LOOKAR", 0, -1, 2, 0 },   /* src/maps/map6_s04/map6_s04_2.c:3352 */
+    { "NURSE1", 0, 0, 0, 0 },   /* src/maps/map7_s01/map7_s01_2.c:232 */
+    { "NURSE2", 0, -1, 2, 0 },   /* src/maps/map7_s01/map7_s01_2.c:531 */
+    { "OPEN", 0, 0, 0, 0 },   /* src/maps/map0_s00/map0_s00_2.c:108 */
+    { "OPEN", 0, -1, 3, 1 },   /* src/maps/map0_s00/map0_s00_2.c:202 */
+    { "OPEN", 0, -1, 2, 1 },   /* src/maps/map0_s00/map0_s00_2.c:213 */
+    { "PARK", 0, 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:1944 */
+    { "PARK", 0, -1, 2, 0 },   /* src/maps/map6_s04/map6_s04_2.c:1991 */
+    { "PARK", 1, 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2030 */
+    { "PARK", 1, -1, 2, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2098 */
+    { "PARK", 2, 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2315 */
+    { "PARK", 2, 6, 5, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2367 */
+    { "PARK", 2, -1, 2, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2386 */
+    { "PARK", 3, 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2151 */
+    { "PARK", 3, 1, 2, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2201 */
+    { "POOL1", 0, 0, 0, 0 },   /* src/maps/map5_s02/map5_s02_2.c:512 */
+    { "POOL1", 0, 1, 4, 0 },   /* src/maps/map5_s02/map5_s02_2.c:552 */
+    { "POOL1", 0, 2, 5, 0 },   /* src/maps/map5_s02/map5_s02_2.c:557 */
+    { "POOL1", 0, -1, 3, 0 },   /* src/maps/map5_s02/map5_s02_2.c:801 */
+    { "RSU", 0, 0, 0, 0 },   /* src/maps/map6_s00/map6_s00.c:165 */
+    { "RSU", 0, -1, 2, 0 },   /* src/maps/map6_s00/map6_s00.c:288 */
+    { "SIP", 0, 0, 0, 0 },   /* src/maps/map6_s01/map6_s01_2.c:243 */
+    { "SIP", 0, -1, 3, 0 },   /* src/maps/map6_s01/map6_s01_2.c:554 */
+    { "SQSU", 0, 0, 0, 0 },   /* src/maps/map4_s01/map4_s01_2.c:1158 */
+    { "SQSU", 0, 0, 4, 0 },   /* src/maps/map4_s01/map4_s01_2.c:1172 */
+    { "SQSU", 0, 2, 5, 0 },   /* src/maps/map4_s01/map4_s01_2.c:1195 */
+    { "SQSU", 0, -1, 3, 0 },   /* src/maps/map4_s01/map4_s01_2.c:1256 */
+    { "UFO1", 0, 0, 0, 0 },   /* src/maps/map1_s03/map1_s03.c:1475 */
+    { "UFO1", 0, -1, 2, 0 },   /* src/maps/map1_s03/map1_s03.c:1560 */
+    { "UFO2", 0, 0, 0, 0 },   /* src/maps/map4_s05/map4_s05.c:356 */
+    { "UFO2", 0, -1, 2, 0 },   /* src/maps/map4_s05/map4_s05.c:465 */
+    { "UFO3", 0, 0, 0, 0 },   /* src/maps/map5_s01/map5_s01.c:829 */
+    { "UFO3", 0, -1, 2, 0 },   /* src/maps/map5_s01/map5_s01.c:1024 */
+    { "UFO4", 0, 0, 0, 0 },   /* src/maps/map6_s01/map6_s01_2.c:721 */
+    { "UFO4", 0, -1, 2, 0 },   /* src/maps/map6_s01/map6_s01_2.c:838 */
+    { "UFO5", 0, 0, 0, 0 },   /* src/maps/map6_s02/map6_s02_2.c:413 */
+    { "UFO5", 0, -1, 2, 1 },   /* src/maps/map6_s02/map6_s02_2.c:562 */
+    { "UFO5", 2, 0, 0, 0 },   /* src/maps/map6_s02/map6_s02_2.c:1790 */
+    { "UFO5", 2, 0, 4, 0 },   /* src/maps/map6_s02/map6_s02_2.c:1791 */
+    { 0, 0, 0, 0, 0 }
 };
 /* a state that goes on to another one by itself, at a keyframe */
 typedef struct { const char *name; int fnGroup, state, keyframe, next; } Sh1PlayerNextRow;

@@ -231,13 +231,11 @@ static int inflate_dynamic(InflateState *s) {
             if (n == 0) { s->failed = 1; return 0; }
             int rep = inf_bits(s, 2); if (rep < 0) return 0;
             rep += 3;
-            /* W154: a repeat that would run PAST nlen+ndist is REJECTED,
-             * not truncated — puff.c's law ("if (index + symbol > nlen +
-             * ndist) return -6; too many lengths!") and zlib's inflate
-             * ("invalid bit length repeat" / "too many length or distance
-             * symbols"). The old bounded-fill loop silently TRUNCATED the
-             * overrun and accepted streams the reference decoders reject.
-             * The exact-fill boundary (==) stays legal. */
+            /* W170 (W154/#742 law, restored): a repeat that would run PAST
+             * nlen+ndist is REJECTED, not truncated — puff.c:724-725
+             * ("if (index + symbol > nlen + ndist) return -6; too many
+             * lengths!") and zlib inflate.c TABLE ("invalid bit length
+             * repeat"). The exact-fill boundary (==) stays legal. */
             if (n + rep > nlit + ndist) { s->failed = 1; return 0; }
             short prev = lengths[n - 1];
             while (rep--) lengths[n++] = prev;
@@ -268,7 +266,9 @@ static int inflate_dynamic(InflateState *s) {
 /* raw DEFLATE stream decode (zlib wrapper: 2-byte hdr + adler32 trailer) */
 static uint8_t *inflate_zlib(const uint8_t *in, size_t inN, size_t *outN) {
     if (inN < 6) return NULL;
-    /* zlib header: CMF/FLG — check CM=8, FCHECK (ignore FDICT: rips never use it) */
+    /* zlib header: CMF/FLG — check CM=8, FCHECK (FDICT is REJECTED below:
+     * a preset-dictionary stream cannot be decoded without the dictionary —
+     * zlib itself errors; the rips never set it) */
     if ((in[0] & 0x0F) != 8 || ((in[0] << 8) | in[1]) % 31 != 0) return NULL;
     if (in[1] & 0x20) return NULL; /* FDICT unsupported (not produced by encoders) */
     InflateState s;

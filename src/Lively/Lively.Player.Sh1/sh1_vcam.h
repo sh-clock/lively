@@ -275,6 +275,19 @@ int vcam_zone_from_json(const float sw[4], const float rd[4], const char *flags,
  * the null road's Custom, screen/data.c:29 — the game's own fallback). */
 int vcam_zone_flare_follow(const VcRoadData *roads, v3 posGlb);
 
+/* ---- W194 (P2-1): the R2/self-view path's cur-road resolve -----------
+ * The engine's SELF_VIEW watch pipeline gates its LIM_UP far-view clamp
+ * (vcAdjustWatchYLimitHighWhenFarView, vc_main.c:1817-1833; the gate at
+ * :348-352 — the flag test + `cur_cam_mv_type == VC_MV_SELF_VIEW`) on the
+ * near road resolved from the character position every vcExecCamera tick.
+ * The r2 runtime (sh1_playback_selfview.c, EARLIER in the unity TU) calls
+ * this on its OWN persistent VcWork: one call = one engine tick's road
+ * half (the near-array scan + the full cur-road arbitration, the same
+ * verbatim pair vcam_zone_flare_follow runs). mv_ang_y_q12 is the
+ * movement heading in ENGINE q3_12 (the caller's own >1 cm motion gate). */
+void sh1_vcam_r2_road_resolve(VcWork *w, const VcRoadData *roads,
+                              const v3 *posGlb, int32_t mv_ang_y_q12);
+
 /* ---- W133 (C2): the cutscene-border projection zoom + ev_cam_rate law --
  * cutscene_border.c:179-182: while a border draws WITHOUT SysFlag_
  * CutsceneActive, vcChangeProjectionValue(SCREEN_GEOM_DIST + Q12_MULT(377
