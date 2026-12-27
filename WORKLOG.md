@@ -493,3 +493,63 @@ Per-TU standalone `-fsyntax-only` runs show only the unity-cut noise
 identical BY CONSTRUCTION to the PoC's own TUs compiled the same way
 (the twin's files are md5-identical to PoC main 6696c163). All 21
 carried files md5-identical to PoC main 6696c163.
+
+## SESSION W197 RECORD (2026-12-28) — THE AUTOMATED-AUDIT TWIN-SYNC WAVE: THE LIVELY TWIN TO PoC main 147c4ea1 (v33.359), 4 PRs (#74-#77, a stacked chain), THE W197-B/V1 FLEET, THE W143 SEAM COLLATERAL REPAIRED
+
+THE MANDATE (the AutomatedCodeAuditor cron order, Job 587966): the sequential
+workflow — commandments + worklog tail + open-PR state first (PoC main fetched
+fresh at 147c4ea1 v33.359; the twin mapped at PoC 6696c163 v33.345 = 262
+commits behind; lively had 0 open PRs — no collision territory), the randomized
+chunk order, the parallel zero-trust audit fleet (W197-B), the verification
+agent pass on every authored construction (W197-V1), one PR per verified issue,
+no false positives, decomp/PoC cites in every PR, never force push.
+
+THE 4 PRs (a stacked chain: #74 -> #76 -> #77, plus independent #75):
+- **#74 (link)** — the W183 interlock break: the carry brought sh1_dms.c to
+  6696c163 whose walk calls sh1_env_cutscene_pair_request (dms.c:6044) and
+  sh1_lens_flare_disable (dms.c:5965) while the providers stayed at W149
+  vintage — the engine has NOT LINKED since (reproduced with the CI's own
+  build form; the 2 symbols are the COMPLETE undefined set). The W183 record's
+  own gate was only -fsyntax-only — syntax does not link. Fixed: the 3
+  interlocked providers (env.c, lens_flare.c, billboard.c — the drain lives in
+  billboard.c:813-836, without it the request queues but the law never applies)
+  carried to PoC HEAD verbatim. Full link rc=0, nm 0 undefined.
+- **#75 (anm-data)** — the twin's sh1_anm_npc_infos.h 4 regenerations behind
+  (the d316fff7 vintage) while its consumer indexes BY PACKED STATUS:
+  STALKER/CLD2 93 vs 96 rows, Kaufmann 5 vs 46, no spacers, and the +0.5f Q12
+  law breaking every negative rate (CLD2 -12.0 -> -49151 vs the ROM's -49152).
+  Fixed: the PoC HEAD regeneration verbatim.
+- **#76 (the carry, stacked on #74)** — the 42 remaining TUs + the NEW
+  sh1_npc_anim_sfx.h at PoC HEAD (the W184-W196 law families), fog_poc.c =
+  HEAD + the LIVELY_PLAYER silencer prelude re-grafted at its documented slot.
+  PROOFS: the -DLIVELY_PLAYER build LINKS rc=0 with 0 undefined; the plain
+  build rc=0; the DRU0100 render BYTE-IDENTICAL to PoC main's own build.
+- **#77 (the seam, stacked on #76)** — THE W143 COLLATERAL: ff7c3a1 (12-23)
+  byte-carried sh1_main.c and deleted the entire 1423-line LIVELY_PLAYER IPC
+  block while Sh1Wallpaper.cs still launches the exe with --wallpaper-path +
+  the msg_hwnd/msg_wploaded handshake + stdin commands, and the CI ipc16 gate
+  still tests it — sh1-app-ci RED since run #134 (2026-12-21, 6 consecutive
+  failures through #139). Restored via the W94-G 3-way method (base a4e21cf,
+  ours 255766b, theirs PoC HEAD): all 11 seam regions verbatim, 4 conflicts
+  resolved keeping both the seam blocks and HEAD's new LOG_INFO forms. E2E on
+  the branch: the boot handshake {"Type":0,"Hwnd":1} + {"Type":2,"Success":
+  true} + the LIVE Type:14 scene switch ("scene switched: DRU0100") — the full
+  C# contract on the wire.
+
+THE W197-V1 VERIFICATION (the zero-trust pass on the merge resolution): the
+resolution is an exact algebraic reconstruction — resolved = theirs + seam
+(verbatim) and resolved = ours + PoC-HEAD-evolution, both multiset diffs
+empty; all 10 hunks seam content; the preprocessor stack balanced; the
+-DLIVELY_PLAYER syntax check rc=0. Verdict: SHIP.
+
+THE HONEST REMAINS: the merge order is #74 -> #76 -> #77 (the stack), #75
+independent. After all four: the twin is at PoC main v33.359 with the seam
+intact and BOTH CI red legs (link + handshake) green. The fog_poc.c silencer
+comment's lp_ipc() cite is accurate again (the function is restored). The
+W183 record's "seam count 0" doctrine line was FALSE for this twin — the
+IPC seam lived in sh1_main.c until W143 deleted it; the erratum is recorded
+here (the W164/W183 stale-set convention assumed staleness was benign — this
+wave proved 3 concrete breaks from it: the link break, the data mismatch, and
+the seam deletion).
+
+**THE COMMANDMENTS (embedded): PRIORITIZE ACCURACY ABOVE ALL ELSE; TEST ALL WORK PRIOR TO SHIPPING; NO FALSE POSITIVES; ONE PR PER ISSUE; CITE THE DECOMP LINES; NEVER FORCE PUSH; ACCURACY OVER MODERNITY; VERBATIM-GROUNDED FIXES; COORDINATE VIA WORKLOG.MD; RE-FETCH origin/main BEFORE OPENING ANY PR; ENGLISH ONLY.**
