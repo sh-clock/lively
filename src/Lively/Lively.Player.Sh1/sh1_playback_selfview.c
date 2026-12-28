@@ -163,29 +163,50 @@ void sh1_cutscene_anim_script_tick(Sh1DmsPlayer *cut) {
                     if (ok)
                         snprintf(s_cutMapAnm, sizeof(s_cutMapAnm),
                                  "%s", mn);
-                    if (!ok)
-                        LOG_WARN("[cutscene] map ANM %s not found — "
-                               "the map-status write is SKIPPED "
-                               "(the player keeps the previous "
-                               "row's anim; the row is latched, "
-                               "not retried)\n", mn);
+                    if (!ok) {
+                        /* W203-A: the engine's map-anim table is armed
+                         * at MAP BOOT from the overlay header
+                         * (func_8007E8C0, player_control.c:8193-8205)
+                         * and the fb74/fc48 status write is
+                         * UNCONDITIONAL (:8800-8862) — only the RAW
+                         * keyframe bytes ride the Fs_QueueStartRead
+                         * + the synchronous Fs_QueueWaitForEmpty at
+                         * case 0 (map7_s01_2.c:235-237 — the walk
+                         * WAITS, the write never depends on them).
+                         * The table-only arm keeps the write's row
+                         * resolvable; the playback skips the keyframe
+                         * decode (the frozen-pose degradation — the
+                         * engine's own wait made the bytes always
+                         * present). The OLD skip+latch gate produced
+                         * the owner's "default animations playing"
+                         * symptom: a chara GLB without the map-ANM
+                         * payload left the player on the base row for
+                         * the WHOLE cutscene. */
+                        sh1_anm_player_map_table_arm_only(mn);
+                        LOG_WARN("[cutscene] map ANM %s payload not "
+                               "found — the table armed from the "
+                               "compiled overlay rows; the status "
+                               "write LANDS (the engine's own "
+                               "unconditional fb74/fc48 law); the "
+                               "keyframe decode degrades to the "
+                               "frozen pose\n", mn);
+                    }
                 }
             }
-            if (status < 76 || s_cutMapAnmLoaded) {
-                sh1_anm_player_set_status(status);
-                if (pose) sh1_anm_player_idle_pose();
-                s_cutAnimState = st;
-                /* W127: the fired map status's clip — resolved from
-                 * the CHARA GLB's OWN animations[] field (GLB-first,
-                 * the owner's dedicated-field law; the armed C
-                 * table + the raw payload remain the runtime decode,
-                 * the W110-C dual law) */
-                if (status >= 76 && s_cutMapAnm[0])
-                    sh1_anm_player_map_clip_served(s_cutMapAnm,
-                                                   status);
-            } else {
-                s_cutAnimState = st;   /* the row is skipped, not retried */
-            }
+            /* W203-A: the status write ALWAYS lands (the engine's
+             * unconditional fb74/fc48 write; the payload gates only
+             * the clip-served trace below) */
+            sh1_anm_player_set_status(status);
+            if (pose) sh1_anm_player_idle_pose();
+            s_cutAnimState = st;
+            /* W127: the fired map status's clip — resolved from
+             * the CHARA GLB's OWN animations[] field (GLB-first,
+             * the owner's dedicated-field law; the armed C
+             * table + the raw payload remain the runtime decode,
+             * the W110-C dual law) */
+            if (status >= 76 && s_cutMapAnm[0])
+                sh1_anm_player_map_clip_served(s_cutMapAnm,
+                                               status);
         }
         if (bySteps && cut->semPlState == 134)
             sh1_anm_player_follow(sem_slot_chara(cut, 0), 261);

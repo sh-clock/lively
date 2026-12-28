@@ -426,7 +426,20 @@ static void anm_bones_update(const Sh1Anm *a, const AnmModel *model,
         : a->activeBoneFlags;     /* anim.c:107 */
 
     for (int boneIdx = 1; boneIdx < a->boneCount; boneIdx++) {
-        if (activeBoneFlags & (1u << boneIdx)) {
+        /* anim.c:119's gate is `activeBoneFlags & (1 << boneIdx)` — on the
+         * MIPS target that is SLLV, which masks the variable shift amount
+         * to the low 5 bits: the engine tests bit (boneIdx & 31), so bones
+         * 32..63 re-test bits 0..31 of the mask (the >32-bone charas' own
+         * law — MTH.ANM 44 bones / WRM.ANM 53, activeBoneFlags
+         * 0xFFFFFFFF: every channel-bearing bone past 31 rides its WRAPPED
+         * bit, e.g. the Floatstinger's tentacle segments 32..43). The bare
+         * `1u << boneIdx` was UB in ISO C for boneIdx >= 32 — x86-64's SHL
+         * happens to apply the same 5-bit count mask (the accidental match,
+         * now the guaranteed law), but AArch64's LSL does NOT mask and
+         * yields 0, so bones 32+ would never take their channels there.
+         * The `& 31` spells the engine's own wrap as defined C (the W194
+         * #993 class: the hardware wrap replicated, not modernized). */
+        if (activeBoneFlags & (1u << (boneIdx & 31))) {
             AnmBoneCoord *c = &boneCoords[boneIdx];
             c->flg = 0;
             int32_t scaleLog2 = a->scaleLog2;
@@ -771,6 +784,20 @@ static int s_mapTableArmedDefault = 0;
 static int sh1_anm_map_table_armed_default(void) { return s_mapTableArmedDefault; }
 static void sh1_anm_map_table_arm_default_set(void) { s_mapTableArmedDefault = 1; }
 
+/* W203-A: the engine's map-boot table arm, payload-INDEPENDENT —
+ * g_MapOverlayHdr.harryMapAnimInfos is armed at map boot from the
+ * overlay header (func_8007E8C0, player_control.c:8193-8205) and
+ * re-armed per tick (Combat_AttackPerform, combat.c:124-137); the
+ * fb74/fc48 status write is UNCONDITIONAL (:8800-8862) and only the
+ * RAW keyframe bytes ride the Fs_QueueStartRead + the synchronous
+ * Fs_QueueWaitForEmpty (map7_s01_2.c:235-237). The cutscene tick's
+ * payload-miss path arms the table from the compiled overlay tables
+ * so the write's row stays resolvable (the playback then skips the
+ * keyframe decode — the frozen-pose degradation). */
+int sh1_anm_player_map_table_arm_only(const char *mapAnmFile) {
+    return sh1_anm_map_table_arm(mapAnmFile);
+}
+
 /* ==================================================================== */
 /* W135-A3 — THE WEAPON REGION (statuses 56..75, kf 568..675)             */
 /*                                                                        */
@@ -983,6 +1010,7 @@ static const AnmInfo NPC_LISA_ANIM_INFOS[] = {
  * The twin-law rows ("Dahlia"/"EndingDahlia"...) + the per-overlay
  * volume switch k_npcSfxVol; consumed by anm_npc_sfx_gate below. */
 #include "sh1_npc_anim_sfx.h"
+#include "sh1_npc_footstep.h"   /* W197: the footstep law table (GENERATED) */
 
 /* the chara's own NPC table (NULL = the synthetic PlayLoop class) */
 static const AnmInfo *sh1_anm_npc_table(const char *charaName, int *countOut) {
@@ -2778,6 +2806,168 @@ static void anm_npc_sfx_gate(AnmCharaInst *inst, const Sh1DmsPlayer *cut) {
     }
 }
 
+/* ==================================================================== */
+/* W197/FOOTSTEP: THE Npc_FootstepSoundPlay RUNTIME HOOK — the #943      */
+/* twin for the footstep family (chara_util.c:425-464, the generated     */
+/* law table src/sh1_npc_footstep.h).                                    */
+/*                                                                      */
+/* THE GATE (verbatim):                                                  */
+/*   :430 the status mismatch returns false — NO latch clear (unlike     */
+/*        the kf < mark arms, a status change alone never resets a       */
+/*        latch; the latches ride the marks only);                        */
+/*   :435-447 the kf1 mark FIRST (latch 1<<4);                            */
+/*   :449-461 the kf0 mark SECOND (latch 1<<5);                           */
+/*   the fire = Sfx_WithPitchPlay(sfxId, &pos, Q8(0.5f), pitch) — the    */
+/*   FIXED volume (no per-overlay switch) + the pitch arg.               */
+/*                                                                      */
+/* THE SITE PICK: the controller's case picks ONE call per frame by its  */
+/* own if/elif/else arms on the SAME keyframeIdx the gate reads — the    */
+/* table's kfLo/kfHi window models the arm (kf in [kfLo, kfHi), -1       */
+/* open).  The rows of a case partition the axis, so at most one row     */
+/* matches per frame — the resolver's own law.                           */
+/*                                                                      */
+/* THE LIVENESS GATE (the no-false-positives law): the row's liveMaps    */
+/* carries the overlays whose compiled first-switch arm writes the       */
+/* site's status (the port's status comes from k_npcStateMap — the       */
+/* SAME first switch's first #if arm, overlay-blind).  A row not live    */
+/* under the CURRENT overlay ("NEVER" = engine-dead everywhere) must     */
+/* not fire even when the port's overlay-blind status happens to match.  */
+/* ==================================================================== */
+static int anm_footstep_rng(void) {
+    /* the kernel LCG twin (main/rng.c: Rng_Rand32 = seed*1664525+
+     * 1013904223; Rng_Rand16 = Rand32>>17).  The engine draws the
+     * pitch pair from the GLOBAL stream at the controller's every
+     * update — the stream position is session-wide (the whole game's
+     * consumption) and unprovable in a cutscene walk; the port draws
+     * at the fire from its OWN stream, the documented stand-in (the
+     * DRAW LAW — the group ranges — is the exact part; the values are
+     * the stand-in's own).  Fixed seed: deterministic per walk. */
+    static uint32_t seed = 0x19700001u;
+    seed = seed * 1664525u + 1013904223u;
+    return (int)(seed >> 17);
+}
+
+static void anm_npc_footstep_gate(AnmCharaInst *inst,
+                                  const Sh1DmsPlayer *cut) {
+    const AnmChara *c = inst->c;
+    if (!c || !c->hasAnm) return;
+    const char *name = sh1_anm_row_name(c, inst->idRow);
+    if (!name || !name[0]) return;
+    const char *overlay =
+        (g_anmHostScene && g_anmHostScene->sh1x.envOverlay[0])
+            ? g_anmHostScene->sh1x.envOverlay : NULL;
+    const int kf = (int)inst->lower.anim.keyframeIdx;
+    const int status = (int)inst->lower.anim.status;
+    for (int t = 0; t < k_npcFootstepCount; t++) {
+        const Sh1NpcFootstepRow *r = &k_npcFootstep[t];
+        if (strcmp(r->chara, name) != 0) continue;
+        if (r->control != inst->npcControlState) continue;
+        /* the case's own arm — the engine's ONE pick of the frame */
+        if (r->kfLo >= 0 && kf < r->kfLo) continue;
+        if (r->kfHi >= 0 && kf >= r->kfHi) continue;
+        /* THE LIVENESS GATE — the engine-dead rows never fire (the
+         * first switch never writes the site's status under any
+         * overlay); a live row fires only under its overlays (the
+         * port's status is the state map's overlay-blind first-arm
+         * write — the belt-and-suspenders law) */
+        if (!overlay || !r->liveMaps) return;   /* unprovable — skip */
+        {
+            const char *seg = r->liveMaps;
+            int in = 0;
+            while (seg) {
+                const char *bar = strchr(seg, '|');
+                size_t sl = bar ? (size_t)(bar - seg) : strlen(seg);
+                if (sl == strlen(overlay) &&
+                    strncmp(seg, overlay, sl) == 0) { in = 1; break; }
+                seg = bar ? bar + 1 : NULL;
+            }
+            if (!in) return;
+        }
+        /* THE GATE (chara_util.c:425-464, verbatim structure) */
+        if (r->status >= 0 && r->status != status) return;  /* :430 */
+        /* the kf1 mark first (the 1<<4 latch) */
+        if (kf >= r->kf1) {                                 /* :435 */
+            if (!(inst->npcFlags & K_NPC_FOOTSTEP_LATCH1)) { /* :437 */
+                /* the fire: the sfx law + the pitch draw */
+                int sfxId = r->sfxId;
+                if (r->sfxLaw == 2 && r->sfxIdOverlay >= 0 &&
+                    overlay && strcmp(overlay, "MAP6_S01") == 0)
+                    sfxId = r->sfxIdOverlay;
+                int g = r->pitchGroup;
+                int lo = r->pitchSel ? K_NPC_FOOTSTEP_P1_LO(g)
+                                     : K_NPC_FOOTSTEP_P0_LO(g);
+                int hi = r->pitchSel ? K_NPC_FOOTSTEP_P1_HI(g)
+                                     : K_NPC_FOOTSTEP_P0_HI(g);
+                int pitch = anm_footstep_rng() % (hi - lo + 1) + lo;
+                int32_t pp[3], cp[3];
+                int32_t sx = inst->posQ12[0], sy = inst->posQ12[1],
+                        sz = inst->posQ12[2];
+                if (!cut || !sh1_dms_sfx_listeners(cut, pp, cp)) {
+                    pp[0] = sx; pp[1] = sy; pp[2] = sz;
+                    cp[0] = sx; cp[1] = sy; cp[2] = sz;
+                }
+                sh1_audio_sfx_pitch_play_at_world(
+                    sfxId, K_NPC_FOOTSTEP_VOL_Q8,
+                    sx / 4096.0, sy / 4096.0, sz / 4096.0,
+                    pp[0] / 4096.0, pp[1] / 4096.0, pp[2] / 4096.0,
+                    cp[0] / 4096.0, cp[1] / 4096.0, cp[2] / 4096.0,
+                    pitch);
+                inst->npcFlags |= K_NPC_FOOTSTEP_LATCH1;    /* :440 */
+                if (getenv("FOGPOC_STEPTRACE"))
+                    printf("[anm-footstep] t%03d %s Npc_FootstepSoundPlay: "
+                           "sfx %d at kf %d (control %d, status %d, vol Q8 "
+                           "%d, pitch %d in [%d..%d], latch 1<<4) — %s\n",
+                           g_anmTick, name, sfxId, kf,
+                           inst->npcControlState, status,
+                           K_NPC_FOOTSTEP_VOL_Q8, pitch, lo, hi, r->cite);
+                return;                                     /* :441 */
+            }
+        } else {
+            inst->npcFlags &= ~(uint32_t)K_NPC_FOOTSTEP_LATCH1;  /* :446 */
+        }
+        /* the kf0 mark second (the 1<<5 latch) */
+        if (kf >= r->kf0) {                                 /* :449 */
+            if (!(inst->npcFlags & K_NPC_FOOTSTEP_LATCH0)) { /* :451 */
+                int sfxId = r->sfxId;
+                if (r->sfxLaw == 2 && r->sfxIdOverlay >= 0 &&
+                    overlay && strcmp(overlay, "MAP6_S01") == 0)
+                    sfxId = r->sfxIdOverlay;
+                int g = r->pitchGroup;
+                int lo = r->pitchSel ? K_NPC_FOOTSTEP_P1_LO(g)
+                                     : K_NPC_FOOTSTEP_P0_LO(g);
+                int hi = r->pitchSel ? K_NPC_FOOTSTEP_P1_HI(g)
+                                     : K_NPC_FOOTSTEP_P0_HI(g);
+                int pitch = anm_footstep_rng() % (hi - lo + 1) + lo;
+                int32_t pp[3], cp[3];
+                int32_t sx = inst->posQ12[0], sy = inst->posQ12[1],
+                        sz = inst->posQ12[2];
+                if (!cut || !sh1_dms_sfx_listeners(cut, pp, cp)) {
+                    pp[0] = sx; pp[1] = sy; pp[2] = sz;
+                    cp[0] = sx; cp[1] = sy; cp[2] = sz;
+                }
+                sh1_audio_sfx_pitch_play_at_world(
+                    sfxId, K_NPC_FOOTSTEP_VOL_Q8,
+                    sx / 4096.0, sy / 4096.0, sz / 4096.0,
+                    pp[0] / 4096.0, pp[1] / 4096.0, pp[2] / 4096.0,
+                    cp[0] / 4096.0, cp[1] / 4096.0, cp[2] / 4096.0,
+                    pitch);
+                inst->npcFlags |= K_NPC_FOOTSTEP_LATCH0;    /* :454 */
+                if (getenv("FOGPOC_STEPTRACE"))
+                    printf("[anm-footstep] t%03d %s Npc_FootstepSoundPlay: "
+                           "sfx %d at kf %d (control %d, status %d, vol Q8 "
+                           "%d, pitch %d in [%d..%d], latch 1<<5) — %s\n",
+                           g_anmTick, name, sfxId, kf,
+                           inst->npcControlState, status,
+                           K_NPC_FOOTSTEP_VOL_Q8, pitch, lo, hi, r->cite);
+                return;                                     /* :455 */
+            }
+        } else {
+            inst->npcFlags &= ~(uint32_t)K_NPC_FOOTSTEP_LATCH0;  /* :460 */
+        }
+        return;
+    }
+}
+
 /* W187-CULL2 (sh1_dms.c :9746): the DMS camera position sample — the
  * driver's vcUserCamTarget feed (map7_s03_3.c:5236-5238), the port's
  * vwGetViewPosition while a cutscene camera runs. */
@@ -3142,8 +3332,15 @@ static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
          * keyframeIdx and THIS tick's TRS sample — the placement here,
          * after the actor TRS read (1) and before the playback (2), is
          * that exact order. */
-        if (!c->isPlayer)
+        if (!c->isPlayer) {
             anm_npc_sfx_gate(inst, cut);
+            /* W197/FOOTSTEP: the Npc_FootstepSoundPlay twin — the SAME
+             * per-frame slot (the controller's second switch holds the
+             * footstep family's own case arms; a case can carry BOTH
+             * families' calls — cybil.c:403-404), so the gate runs
+             * right after the SfxPlay twin with the same tick's kf. */
+            anm_npc_footstep_gate(inst, cut);
+        }
         /* 2. the ANM playback (Anim_CharaUpdate per tick — the anim runs
          * even at dt=0, the engine's own Creeper_Update discipline:
          * control at g_DeltaTime!=0, the anim ALWAYS, creeper.c:24-31) */
@@ -3442,7 +3639,19 @@ static int sh1_chara_add(const char *glbPath, const char *anmPath,
             uint8_t *buf = c->anmRaw;
             c->anmRaw = NULL;
             if (!sh1_anm_load_buf(&c->anm, buf, c->anmRawSize, anmUse)) {
-                c->anmRaw = buf;   /* restore for the shutdown free */
+                /* W198-G F2: sh1_anm_load_buf's OWN ownership law freed
+                 * `buf` on every reject (its :177/:197/:206/:214/:237
+                 * paths) — the old `c->anmRaw = buf` restore re-stored
+                 * the FREED pointer into the never-counted slot (the
+                 * count happens only at the success tail): a dead store
+                 * today (the shutdown loop visits only i <
+                 * g_anmCharaCount), a DOUBLE-FREE the moment the slot
+                 * ever got counted (the shutdown's free(c->anmRaw) at
+                 * :5528). The reject returns with anmRaw NULL — the
+                 * freed pointer is never re-stored, nothing dangling is
+                 * left in the slot. The same law the alias caller
+                 * already spells (:1344-1347): "the parse's own loud
+                 * reject freed the buffer — the entry is skipped". */
                 return -1;
             }
             c->anmRawSize = 0;

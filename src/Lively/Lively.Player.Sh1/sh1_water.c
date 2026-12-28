@@ -21,9 +21,11 @@ int sh1_anm_item_abr_override(int vbase);
  * clut WATER_CLUT (224,0) = DR_WAVE row 0) re-drawn every frame into
  * the 32x32 live water tile (the write area D_800AFDA4 {832,224,32,32}):
  *   poly[0] OPAQUE: window (u 0..31, v (ctr>>1)&0x1F .. +31), prim
- *   (128,128,128) = the identity modulation (t5*128>>7 = t5);
+ *   (128,128,128) — the BARE modulation is the identity (t5*128>>7 =
+ *   t5), but the STORE is not (see the W198 note below: the DTE);
  *   poly[1] SEMI: window (u ((ctr+1)>>2)&0x1F .. +31, v 8..39),
- *   ADDITIVE over poly[0] (B5+F5 clamped 31 — PSX ABR mode 1).
+ *   ADDITIVE over poly[0] (B5+F5 clamped 31 — PSX ABR mode 1; B5 is
+ *   poly[0]'s DITHERED stored value, F5 is dithered BEFORE the blend).
  * ctr = D_800AFDAC, ++ per non-zero dt while the light is inside a water
  * zone (the fx_pass water-shimmer branch advances g_flaresys.counter).
  * Sampled from the embedded DR_WAVE left 64x64 (the scroll source).
@@ -31,7 +33,16 @@ int sh1_anm_item_abr_override(int vbase);
  * only sets the enable bit (libgpu.h:253-254); the ABR mode lives in
  * the TPAGE field bits 5-6 (getTPage, libgpu.h:259-261) and 45 = mode 1
  * = ADDITIVE. Draw order poly[0] then poly[1]-on-top stands (AddPrim
- * head-insert chain). */
+ * head-insert chain).
+ * W198 (audit D F1): both quads are textured non-raw POLY_FT4s, so
+ * under the engine's dtd=1 (GsInitGraph2 dith=1, draw.c:38; every
+ * SetDrawMode site passes dtd=1 — the W88-h law at the blitters below)
+ * EVERY pass goes through the PS1 DTE before it lands in VRAM: the
+ * modulated texel rides the ordered-dither LUT, THEN the ABR blend
+ * (5-bit exact, no second dither) — see fx_water_tile_update's own
+ * note for the per-pass formula. The v32..v45 claim that the composite
+ * is the raw tA+tB end-to-end was wrong: the engine tile is 1-2/31
+ * DARKER on the 8 negative-matrix cells of every 4x4 block. */
 /* v33 (S20): the RGBA view of the live DR_WAVE tile the water-floor
  * materials sample (MaterialInfo.waterLive). Updated from the same
  * composite fx_water_tile_update writes (RGB + opaque alpha).
@@ -180,9 +191,36 @@ static void fx_water_tile_update(int ctr) {
             unsigned iB = g_drWaveIdx[8 + y][uB + x];
             unsigned short cB = g_drWaveClut[0][iB];
             int rB = cB & 31, gB = (cB >> 5) & 31, bB = (cB >> 10) & 31;
-            int r5 = rA + rB; if (r5 > 31) r5 = 31;
-            int g5 = gA + gB; if (g5 > 31) g5 = 31;
-            int b5 = bA + bB; if (b5 > 31) b5 = 31;
+            /* W198 (audit D F1): BOTH passes are textured non-raw
+             * POLY_FT4s under the engine's dtd=1 (GsInitGraph2 dith=1,
+             * draw.c:38; every SetDrawMode site passes dtd=1 — the
+             * file's own W88-h law below), so EVERY store rides the
+             * PS1 DTE: the modulated foreground goes through the
+             * ordered-dither LUT BEFORE the ABR blend — quantize8((
+             * t5*prim8)>>4, 1, x, y) >> 3 IS swanstation's
+             * s_dither_lut[dy][dx][(t5*prim8)>>4] = clamp5((v+D)>>3)
+             * (gpu_sw_backend.cpp:60-77/:133-139; the sh1_raster.c
+             * helper is reached through the unity TU order, the same
+             * lift sh1_lens_flare.c/sh1_tvnoise.c use). The dither
+             * indices are the DEST texel coords (x,y) — the write-area
+             * origin (832,224) is 4-aligned, so the tile's (x,y) gives
+             * the same (x&3,y&3). The blend itself is 5-bit exact with
+             * NO second dither (the blended value is stored verbatim,
+             * gpu_sw_backend.cpp:154-216): pass 0 stores DQ(tA); pass 1
+             * adds DQ(tB) over that stored B. With the identity prim
+             * 128 (v = t5*8) the net per-pass law is DQ(t) = t-1 on
+             * the 8 negative DITHER4 cells (clamped at 0), t on the
+             * other 8 — the old raw tA+tB was 1-2/31 too bright on
+             * half the texels of every 4x4 block. */
+            int rA5 = quantize8((rA * 128) >> 4, 1, x, y) >> 3;
+            int gA5 = quantize8((gA * 128) >> 4, 1, x, y) >> 3;
+            int bA5 = quantize8((bA * 128) >> 4, 1, x, y) >> 3;
+            int rB5 = quantize8((rB * 128) >> 4, 1, x, y) >> 3;
+            int gB5 = quantize8((gB * 128) >> 4, 1, x, y) >> 3;
+            int bB5 = quantize8((bB * 128) >> 4, 1, x, y) >> 3;
+            int r5 = rA5 + rB5; if (r5 > 31) r5 = 31;
+            int g5 = gA5 + gB5; if (g5 > 31) g5 = 31;
+            int b5 = bA5 + bB5; if (b5 > 31) b5 = 31;
             g_waterTile15[y][x] = (unsigned short)((r5 & 31) | ((g5 & 31) << 5) |
                                                    ((b5 & 31) << 10));
             g_waterTileRGB[y][x][0] = (unsigned char)((r5 << 3) | (r5 >> 2));
@@ -894,13 +932,28 @@ static void sh1x_school_water_draw(Frame *fb, const Renderer *R,
                         sp18 = sg->y + var_s4;
                         sp1C = sg->z + f264[1][k];
                     }
-                    /* the Gouraud corner brightness (water.c:578)      */
+                    /* the Gouraud corner brightness (water.c:578). W198-D
+                     * F2: the engine's store is into the scratch struct's
+                     * u8 field_23C[16][2] (water.c:455), so the product's
+                     * LOW BYTE rides verbatim — a negative cos·light
+                     * product WRAPS mod 256 (−3 → 253, near-white), it
+                     * does not clamp to 0 (the old PoC form's black
+                     * corners). Negative needs the end-taper angle past
+                     * 90° (var_s2 > 4096 ⇒ cos < 0), i.e. a nonzero
+                     * terminator len AND var_s4 > field_26E + termLen;
+                     * UNREACHABLE on the shipped map1_s02 stream (the
+                     * terminator len 0, map1_s02.c:1517 — field_26E ==
+                     * len[i] ≥ var_s4 always, the taper branch is dead);
+                     * live only on authored nonzero-terminator streams.
+                     * The old upper clamp (>255) was mathematically dead
+                     * (cos ≤ 4096, light ≤ 255 ⇒ product ≤ 255); the
+                     * neighbor tapers below and the quad colors read
+                     * rowsB exactly like the engine re-reads the u8
+                     * field (water.c:597/:616/:688-691).               */
                     int br = (int)(((int64_t)sh_cos_q12(var_s2 >> 2) *
                             sh_light_query_pos(R->env, var_fp, sp18, sp1C))
                             >> 12);
-                    if (br < 0) br = 0;
-                    if (br > 255) br = 255;
-                    rowsB[j][k] = br;
+                    rowsB[j][k] = br & 0xFF;
                     /* the neighbor tapers (water.c:580-618)            */
                     if (sgi < a->wfSegCount - 1 && sg->horiz &&
                         a->wfSeg[sgi + 1].horiz) {
@@ -2677,6 +2730,60 @@ static int sh1_cutscene_npc_cleared(const DrawItem *it) {
  * THR box pin (pos.vz=Q12(200) when THR && player in x +/-40 m,
  * z 200..240 m; THR is FourActiveChunks exterior-class, so the corpus
  * rooms this law serves are unaffected).                        */
+
+/* ---- W198-F4: the close-range family's vwRet3DLength twin ----------------
+ * The engine feeds the 16 m leash's separation through vwRet3DLength
+ * (draw.c:377-379) — the SHIFT-QUANTIZED magnitude, vc_main.c:2944-2954:
+ *   mag = MAX(|x|,|y|,|z|); shift = Math_MagnitudeShiftGet(mag);
+ *   x >>= shift; y >>= shift; z >>= shift;
+ *   return Math_Vector3MagCalc(x,y,z) << shift;   [SquareRoot0 of the
+ *   squared sum, math.h:204-205]
+ * with Math_MagnitudeShiftGet (player_control.c:9390-9411): shift 0 below
+ * Q12(4), 4 up to Q12(64), 8 up to Q12(1024), else 12 — the overflow-safe
+ * pre-shift whose lattice step in the leash's 16 m band (max component
+ * ~65536 Q12 -> shift 4) is 16 Q12 counts (~3.9 mm): each component is
+ * floor-shifted (>> floors toward -inf, so magnitudes FLOOR for positive
+ * components and CEIL for negative ones) and the returned magnitude is a
+ * multiple of 16 within one lattice step (15 counts) of the exact
+ * floor(sqrt) on EITHER side. The #993 twin law (W194 P2-1:
+ * r2_sqrt0 / r2_magnitude_shift_get / r2_ret_3d_length,
+ * sh1_playback_selfview.c:1248-1272; the vc_* pair,
+ * sh1_vcam.c:176/240-255) ports these as statics LATER in the unity TU —
+ * unreachable from here — so the same law is mirrored locally (the
+ * TU-ordering twin discipline, cf. r2_ratan2 above). sh1_sh1x_ot.c's
+ * sh_cs_dist_edge_q8 keeps the exact double form BY PROOF, not convention:
+ * its components are Q8 counts, so every admission decision (< 16 m =
+ * 4096 Q8 counts) sits in the shift-0 class (max component < Q12(4) =
+ * 16384 counts = 64 m at the Q8 scale) where the pre-shift is the identity
+ * and the two forms are equal — the LEASH's components are Q12 counts
+ * (16 m = 65536), deep in the shift-4 class, which is why only this site
+ * rides the quantized form (W198-D F5).                            */
+static uint32_t sh_cs_sqrt0(uint32_t a) {
+    /* SquareRoot0 (libgte): the exact integer floor(sqrt(a)) */
+    uint32_t r = (uint32_t)sqrt((double)a);
+    while (r > 0 && r * r > a) r--;
+    while ((uint64_t)(r + 1) * (r + 1) <= a) r++;
+    return r;
+}
+/* Math_MagnitudeShiftGet (player_control.c:9390-9411) */
+static int32_t sh_cs_magnitude_shift_get(int32_t mag) {
+    if (mag < 16384) return 0;            /* < Q12(4.0)             */
+    if (mag > 262143) {                   /* > Q12(64.0) - 1        */
+        if (mag > 4194303) return 12;     /* > Q12(1024.0) - 1      */
+        return 8;
+    }
+    return 4;
+}
+/* vwRet3DLength (vc_main.c:2944-2954) — the overflow-safe q19.12 magnitude */
+static int32_t sh_cs_ret_3d_length(int32_t x, int32_t y, int32_t z) {
+    int32_t ax = x < 0 ? -x : x, ay = y < 0 ? -y : y, az = z < 0 ? -z : z;
+    int32_t mag = ax > ay ? (ax > az ? ax : az) : (ay > az ? ay : az);
+    int32_t shift = sh_cs_magnitude_shift_get(mag);
+    x >>= shift; y >>= shift; z >>= shift;
+    return (int32_t)sh_cs_sqrt0((uint32_t)x * (uint32_t)x + (uint32_t)y * (uint32_t)y +
+                                (uint32_t)z * (uint32_t)z) << shift;
+}
+
 static int sh1x_close_range_points(const Scene *sc, const Renderer *R,
                                    const CamPose *cam, const mat4 *view,
                                    int32_t *outPosX, int32_t *outPosZ,
@@ -2727,14 +2834,19 @@ static int sh1x_close_range_points(const Scene *sc, const Renderer *R,
         if (offZ < -PROJ_DIST_NEAR) offZ = -PROJ_DIST_NEAR;
         projX = camX + offX;
         projZ = camZ + offZ;
-        /* draw.c:377-384 — the 16 m leash: vwRet3DLength(projPos - player)
-         * > Q12(16) -> player + Q12(14) along the camera yaw. The magnitude
-         * is the port's exact-isqrt idiom (the sh_cs_dist_edge_q8 family's
-         * own documented convention vs the engine's pre-shift form). */
+        /* draw.c:377-384 — the 16 m leash: vwRet3DLength(projPos - player,
+         * Q12(0), projPos - player) > Q12(16) -> player + Q12(14) along the
+         * camera yaw. The magnitude is the engine's shift-quantized form —
+         * the sh_cs_ret_3d_length twin above (vc_main.c:2944-2954 + the
+         * #993 twin law): the multiple-of-16 (~3.9 mm) lattice verdict,
+         * NOT the exact floor(sqrt) — positive-axis separations in
+         * (Q12(16), Q12(16)+15] hold where the exact form leashed them,
+         * and the floor-shift's magnitude-ceil on negative components
+         * leashes some (mixed-sign) separations the exact form held
+         * (W198-D F5; the gate drives one of each).                   */
         {
             int32_t dx = projX - ppos[0], dz = projZ - ppos[2];
-            int64_t mag = (int64_t)floor(sqrt((double)dx * dx +
-                                              (double)dz * dz));
+            int32_t mag = sh_cs_ret_3d_length(dx, 0, dz);
             if (mag > LEASH_DIST) {
                 projX = ppos[0] +
                         (int32_t)(((int64_t)sh_sin_q12(yaw) * PROJ_DIST_FAR) >> 12);
@@ -3277,11 +3389,27 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                     r = g = b = (int)((unsigned)(base -
                         (engine_fog_80055A50(R->fog, otz) >> 5)) & 0xFFu);
                 } else {
+                    /* particle.c:2796-2806 — the non-(1||4) drawCase carries
+                     * the live RainColor r/g/b, EXCEPT the SEWER compiles:
+                     * #if defined(MAP5_S00) || defined(MAP6_S03)
+                     *     r = (g_WorldEnv_RainColor.r * 3) >> 1;   (per ch)
+                     * — the 1.5x streak (u8 locals particle.c:2731-2733:
+                     * int promotion, >>1, u8 store wrap & 0xFF). Runtime-
+                     * gated by the SAME W132-C1/#962 sewer flag as the
+                     * gravity/density/spawn/movement laws (S->sewerRain =
+                     * the boot's envOverlay MAP5_S00/MAP6_S03 pair,
+                     * sh1_main.c:7118-7120). Generic compiles: the raw
+                     * channel, byte-identical to the pre-fix form.        */
                     const uint8_t *base = R->env ? sh_env_rain_base(R->env)
                                                  : /* field_25 default */ NULL;
                     r = base ? base[0] : 14;
                     g = base ? base[1] : 14;
                     b = base ? base[2] : 30;
+                    if (S->sewerRain) {  /* the (x*3)>>1 sewer variant */
+                        r = ((r * 3) >> 1) & 0xFF;
+                        g = ((g * 3) >> 1) & 0xFF;
+                        b = ((b * 3) >> 1) & 0xFF;
+                    }
                 }
                 pe.kind = 2;
                 pe.rfd.x0 = (int)tsx; pe.rfd.y0 = (int)tsy;  /* tail */

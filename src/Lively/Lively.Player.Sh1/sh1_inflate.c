@@ -1,7 +1,10 @@
 /* ==================================================================== */
 /* INFLATE (RFC 1951) + PNG DECODER — in-app GLTF texture decoding        */
 /* (self-contained: no zlib dependency; puff-style bit-by-bit decode is   */
-/*  fast enough for the 26 small room textures even on ARM)              */
+/*  fast enough for the room-texture PNG set even on ARM — the three      */
+/*  shipped GLBs embed 65 PNGs: THRF9FD 29, DRU0100 11, SPU0401 25, all   */
+/*  depth-8 ctype-6 non-interlaced; the W200 decode audit drove all 65    */
+/*  through png_decode_rgba byte-identically vs the reference)            */
 /* ==================================================================== */
 typedef struct {
     const uint8_t *in;  size_t inN, inPos;
@@ -151,7 +154,17 @@ static int inflate_codes(InflateState *s, const Huff *lc, const Huff *dc) {
         int sym = huff_decode(s, lc);
         if (sym < 0) return 0;
         if (sym < 256) {
-            if (s->outPos >= s->outN) { s->outN += 4096; s->out = (uint8_t *)realloc(s->out, s->outN); }
+            if (s->outPos >= s->outN) {
+                /* W198 (the W176 OOM law, the #917/#985 class): never
+                 * assign the grow over the owner — a failed realloc
+                 * orphaned the old block (the silent leak) and NULL'd
+                 * the write below. Refuse: s->failed makes inflate_zlib
+                 * free the STILL-VALID s->out and return NULL. */
+                size_t ncap = s->outN + 4096;
+                uint8_t *t = (uint8_t *)realloc(s->out, ncap);
+                if (!t) { s->failed = 1; return 0; }
+                s->out = t; s->outN = ncap;
+            }
             s->out[s->outPos++] = (uint8_t)sym;
         } else if (sym == 256) {
             return 1;
@@ -169,8 +182,15 @@ static int inflate_codes(InflateState *s, const Huff *lc, const Huff *dc) {
             if (dextra) { int e = inf_bits(s, dextra); if (e < 0) return 0; dist += e; }
             if ((size_t)dist > s->outPos) { s->failed = 1; return 0; }
             if (s->outPos + (size_t)len > s->outN) {
-                while (s->outPos + (size_t)len > s->outN) s->outN += 4096;
-                s->out = (uint8_t *)realloc(s->out, s->outN);
+                /* W198 (the W176 OOM law): same temp-pointer grow as the
+                 * literal path above — the old block survives a refused
+                 * grow, the size commits only on success (the growth
+                 * arithmetic is unchanged: +4096 until the match fits) */
+                size_t ncap = s->outN;
+                while (s->outPos + (size_t)len > ncap) ncap += 4096;
+                uint8_t *t = (uint8_t *)realloc(s->out, ncap);
+                if (!t) { s->failed = 1; return 0; }
+                s->out = t; s->outN = ncap;
             }
             /* W111 (perf): dist >= len -> the copy ranges provably never
              * overlap, so memcpy is byte-identical to the loop; the
@@ -263,6 +283,45 @@ static int inflate_dynamic(InflateState *s) {
     return inflate_codes(s, &lc, &dc);
 }
 
+/* W198-I (integrity, the #936 loud-rejection law): the RFC checksums.
+ * Neither the PNG chunk CRC32 (RFC 2083 §5.5) nor the zlib adler32
+ * (RFC 1950 §2.2) was ever verified — a corrupt-but-inflatable rip
+ * decoded "successfully" with silently wrong pixels, exactly the
+ * failure the formats' checksums exist to catch. Both are checked now;
+ * a mismatch is ONE clean rejection — this module's own NULL failure
+ * contract (the callers' existing warn + w/h -1 + continue), never a
+ * partial decode, never a silent best-effort. Self-contained per the
+ * fragment's no-zlib law: the CRC table is the same 0xEDB88320
+ * polynomial the PNG writer's crc32b uses (sh1_platform.c), in the
+ * two-span running form of the W186-D fix (distinct name — the unity
+ * build would collide with the writer's static); the adler32 is the
+ * RFC 1950 §8.2 form with the standard 5552-byte deferred modulo. */
+static uint32_t inf_crc32_run(uint32_t c, const uint8_t *p, size_t n) {
+    static uint32_t tab[256]; static int init;
+    if (!init) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c0 = i;
+            for (int k = 0; k < 8; k++)
+                c0 = (c0 & 1) ? (0xEDB88320u ^ (c0 >> 1)) : (c0 >> 1);
+            tab[i] = c0;
+        }
+        init = 1;
+    }
+    for (size_t i = 0; i < n; i++) c = tab[(c ^ p[i]) & 255] ^ (c >> 8);
+    return c;
+}
+static uint32_t inf_adler32(const uint8_t *p, size_t n) {
+    uint32_t a = 1, b = 0;
+    size_t i = 0;
+    while (i < n) {
+        size_t k = n - i;
+        if (k > 5552) k = 5552;   /* NMAX: a,b provably < 2^32 until here */
+        for (size_t j = 0; j < k; j++) { a += p[i++]; b += a; }
+        a %= 65521; b %= 65521;
+    }
+    return (b << 16) | a;
+}
+
 /* raw DEFLATE stream decode (zlib wrapper: 2-byte hdr + adler32 trailer) */
 static uint8_t *inflate_zlib(const uint8_t *in, size_t inN, size_t *outN) {
     if (inN < 6) return NULL;
@@ -274,7 +333,14 @@ static uint8_t *inflate_zlib(const uint8_t *in, size_t inN, size_t *outN) {
     InflateState s;
     memset(&s, 0, sizeof(s));
     s.in = in + 2; s.inN = inN - 2 - 4;  /* skip trailing adler32 */
-    s.out = (uint8_t *)malloc(4096); s.outN = 4096;
+    s.out = (uint8_t *)malloc(4096);
+    /* W198 (the W176 OOM law): the initial output buffer — unchecked,
+     * every later write derefs NULL (inflate_codes' literal/match
+     * writes), or a stored-first stream MASKS the failure (the
+     * stored-block grow's realloc(NULL,..) "recovers" and the decode
+     * returns bogus success). Nothing is owned yet: clean refuse. */
+    if (!s.out) return NULL;
+    s.outN = 4096;
     int final = 0;
     while (!final) {
         final = inf_bits(&s, 1);
@@ -308,7 +374,24 @@ static uint8_t *inflate_zlib(const uint8_t *in, size_t inN, size_t *outN) {
             unsigned nlen = (unsigned)nlen16;
             if (len != (~nlen & 0xFFFF)) { s.failed = 1; break; }
             if (s.inPos + len > s.inN) { s.failed = 1; break; }
-            while (s.outPos + len > s.outN) { s.outN *= 2; s.out = (uint8_t *)realloc(s.out, s.outN); }
+            if (s.outPos + len > s.outN) {
+                /* W198 (the W176 OOM law): the temp-pointer grow — the
+                 * old form's failed realloc NULL'd s.out (SEGV at the
+                 * memcpy below) or orphaned the old block when the next
+                 * realloc(NULL,..) "recovered" (bogus success, a leak,
+                 * and an UNINITIALIZED head returned as decoded bytes).
+                 * One realloc per doubling, exactly the old sequence —
+                 * the refused step keeps the last-valid s.out, and the
+                 * break rides the block loop's own s.failed cleanup
+                 * (free(s.out); return NULL). */
+                while (s.outPos + len > s.outN) {
+                    size_t ncap = s.outN * 2;
+                    uint8_t *t = (uint8_t *)realloc(s.out, ncap);
+                    if (!t) { s.failed = 1; break; }
+                    s.out = t; s.outN = ncap;
+                }
+                if (s.failed) break;
+            }
             memcpy(s.out + s.outPos, s.in + s.inPos, len);
             s.outPos += len; s.inPos += len;
         } else if (type == 1) {
@@ -321,6 +404,21 @@ static uint8_t *inflate_zlib(const uint8_t *in, size_t inN, size_t *outN) {
         if (s.failed) break;
     }
     if (s.failed) { free(s.out); return NULL; }
+    /* W198-I: the adler32 trailer (RFC 1950 §2.2 — big-endian, over the
+     * decompressed bytes). The trailer was excluded from the decode
+     * input at the top; verify it now: a stream whose bytes do not
+     * sum to its own checksum is corrupt and must not decode
+     * "successfully" — one clean NULL. */
+    {
+        uint32_t want = ((uint32_t)in[inN - 4] << 24) |
+                        ((uint32_t)in[inN - 3] << 16) |
+                        ((uint32_t)in[inN - 2] << 8) |
+                        (uint32_t)in[inN - 1];
+        if (inf_adler32(s.out, s.outPos) != want) {
+            free(s.out);
+            return NULL;
+        }
+    }
     *outN = s.outPos;
     return s.out;
 }
@@ -364,6 +462,21 @@ static uint8_t *png_decode_impl(const uint8_t *d, size_t n, int *wOut, int *hOut
          * prior IDAT chunks) was NOT freed on this path (every other
          * failure path frees it); free it here like the rest. */
         if (p + 8 + (size_t)len + 4 > n) { free(idat); return NULL; }
+        /* W198-I: the chunk CRC32 (RFC 2083 §5.5) — CRC over type||data,
+         * big-endian trailing field (the bounds check above guarantees
+         * it is readable). A chunk with a bad CRC "shall be considered
+         * invalid": reject the whole decode — one clean failure, the
+         * #936 loud-rejection law (never silently decode a corrupt rip).
+         * Every chunk, ancillary included. */
+        {
+            uint32_t want = ((uint32_t)d[p + 8 + len] << 24) |
+                            ((uint32_t)d[p + 9 + len] << 16) |
+                            ((uint32_t)d[p + 10 + len] << 8) |
+                            (uint32_t)d[p + 11 + len];
+            uint32_t c = inf_crc32_run(0xFFFFFFFFu, (const uint8_t *)typ, 4);
+            if (len) c = inf_crc32_run(c, data, len);
+            if ((c ^ 0xFFFFFFFFu) != want) { free(idat); return NULL; }
+        }
         if (!memcmp(typ, "IHDR", 4) && len >= 13) {
             w = (int)(((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
                       ((uint32_t)data[2] << 8) | data[3]);
@@ -380,8 +493,14 @@ static uint8_t *png_decode_impl(const uint8_t *d, size_t n, int *wOut, int *hOut
             memcpy(trns, data, (size_t)trnsN);
         } else if (!memcmp(typ, "IDAT", 4)) {
             if (idatN + len > idatCap) {
-                idatCap = (idatN + len) * 2 + 1024;
-                idat = (uint8_t *)realloc(idat, idatCap);
+                /* W198 (the W176 OOM law): the IDAT concat grow — a
+                 * refused realloc must free the accumulated IDAT bytes
+                 * (the old form memcpy'd through NULL at the concat
+                 * below and lost the prior chunks' buffer) */
+                size_t ncap = (idatN + len) * 2 + 1024;
+                uint8_t *t = (uint8_t *)realloc(idat, ncap);
+                if (!t) { free(idat); return NULL; }
+                idat = t; idatCap = ncap;
             }
             memcpy(idat + idatN, data, len);
             idatN += len;
@@ -443,6 +562,10 @@ static uint8_t *png_decode_impl(const uint8_t *d, size_t n, int *wOut, int *hOut
      *                (b = c = 0): p = a, pa = 0 <= pb = pc = a ->
      *                predictor = a.                                              */
     uint8_t *lines = (uint8_t *)malloc(stride * (size_t)h);
+    /* W198 (the W176 OOM law): the un-filter's writes would deref NULL
+     * (the filter-0 memcpy / the per-row filter loops); raw is still
+     * owned here */
+    if (!lines) { free(raw); return NULL; }
     for (int y = 0; y < h; y++) {
         const uint8_t *src = raw + (size_t)y * (stride + 1);
         uint8_t filter = src[0];
@@ -507,6 +630,10 @@ static uint8_t *png_decode_impl(const uint8_t *d, size_t n, int *wOut, int *hOut
 
     /* expand to RGBA8 */
     uint8_t *rgba = (uint8_t *)malloc((size_t)w * h * 4);
+    /* W198 (the W176 OOM law): the expansion's writes would deref NULL
+     * (the dst[] stores below); raw is already freed, lines is still
+     * owned here */
+    if (!rgba) { free(lines); return NULL; }
     for (int y = 0; y < h; y++) {
         const uint8_t *line = lines + (size_t)y * stride;
         uint8_t *dst = rgba + (size_t)y * w * 4;

@@ -56,6 +56,7 @@ int  sh1_anm_player_playback_end(void);
 int  sh1_anm_player_anim_clock_q12(int32_t *outClockQ12,
                                    int *outStatusActiveBit);
 int  sh1_anm_player_map_load_glb(const char *name, int baseKf);
+int  sh1_anm_player_map_table_arm_only(const char *mapAnmFile);   /* W203-A */
 void sh1_anm_player_map_clip_served(const char *mapAnmFile, int status);
 const char *sh1_anm_dms_chara_name(const char *dmsName);
 const char *sh1_anm_dms_glb_stem(const char *dmsName);

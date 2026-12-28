@@ -461,6 +461,24 @@ static void smoke_tick(Smoke *S, int32_t dt) {
 static unsigned g_smokeSeed = SMOKE_SEED_DEFAULT;
 static int     g_smokeAtSet = 0;        /* --smoke-at X,Y,Z (glTF metres, debug) */
 static float   g_smokeAt[3];
+/* W197 (vfxwire): THE CUTSCENE SMOKE LAW's module state (the fire's own
+ * W179 carrier discipline). g_smokeCsHold: a cutscene is armed in the
+ * smoke-lit cutscene room (the overlay-1 MAP6_S04 binding) — smoke_reset
+ * parks the family FREE (the engine's all-zero buffer under a clear
+ * D_800C4414 bit 1; the room itself never lights the family — the ONE
+ * map6_s04 sharedFunc_800CB7F4_1_s01 call is func_800E7944's stage-0
+ * block, map6_s04_2.c:4044). g_smokeCsPending*: the walk's smokeStage
+ * row (func_800E7944's own stage + the re-anchored emitter origin, the
+ * walk's DMS-track stand-in for the engine's bone probe). The request
+ * is consumed at the head of the smoke sync — AFTER the backward-jump
+ * reset, BEFORE the tick loop — the engine's own order (the driver case
+ * body runs, then the same tick's func_8005E89C advances the family,
+ * game_sys_states.c:110-130/:184-185). */
+static int g_smokeCsHold = 0;              /* the armed-session hold */
+static int g_smokeCsPendingStage = -1;     /* the pending smokeStage row */
+static int32_t g_smokeCsPendingX = 0;      /* the re-anchored origin x (Q12) */
+static int32_t g_smokeCsPendingY = 0;      /* the re-anchored origin y (Q12) */
+static int32_t g_smokeCsPendingZ = 0;      /* the re-anchored origin z (Q12) */
 
 /* the verbatim MAP1_S01 config (map1_s01.c:238-250) */
 static const SmokeCfg kSmokeCfgMap1S01 = {
@@ -503,7 +521,21 @@ static void smoke_reset(Smoke *S) {
     }
     /* the cutscene's emitter start (map1_s01.c:252 / map6_s04_2.c:4044):
      * the developed column exists from frame 0 */
-    smoke_start(S);
+    /* W197 (vfxwire): the armed cutscene's smoke HOLD — the engine's
+     * MAP6_S04 room has NO smoke outside the AMUSE1 driver's own lit
+     * (the room never sets D_800C4414 bit 1 — the family's ACTIVE flag
+     * is set ONLY by sharedFunc_800CB7F4_1_s01, smoke.c:43, whose ONE
+     * map6_s04 call site is func_800E7944's own stage-0 block,
+     * map6_s04_2.c:4044). While ANY cutscene is armed in this room
+     * (AMUSE1/AMUSE2/AMUSE2B/LOOKAR/PARK share the overlay — only
+     * AMUSE1 lights it), the boot emitter start is held OFF: every
+     * slot stays FREE (the engine's all-zero buffer under a clear
+     * bit 1) until the walk's smokeStage row fires the driver's own
+     * stage. The plain no-cutscene room render keeps the standing
+     * boot column (the documented approximation, the fire family's
+     * own W179 law). */
+    if (!(g_smokeCsHold && S->overlay == 1))
+        smoke_start(S);
 }
 
 static void smoke_init(Smoke *S, int overlay) {
@@ -535,12 +567,113 @@ static void smoke_stage(Smoke *S, int stage) {
     }
 }
 
+/* ---- W197 (vfxwire): THE CUTSCENE SMOKE STAGES (func_800E7944,
+ * map6_s04_2.c:3981-4066 — the AMUSE1 parasite-smoke family's driver
+ * fn, ported stage-for-stage). The walk fires these through the pending
+ * request below (the fire family's own carrier discipline); the consume
+ * runs at the smoke sync head.
+ *
+ * The engine's law, verbatim (:3996-4065):
+ *   arg0 != 3 (stages 0/1/2): the RE-ANCHOR first — the follow bone's
+ *     world matrix transforms the bone-local SVECTOR offset (0, 0xFFD7,
+ *     -21) Q8 [D_800EBB7C == 0, the MSB/Cybil back] or (0, 0xFFF2, 20)
+ *     Q8 [!= 0, the ICU/parasite, npcBoneCoordBuffer[0x1F]] to world
+ *     Q8, * 16 -> Q12; field_14/18 = the bone x/z; temp_a3 = (the OLD
+ *     field_8 - the new bone y) >> 1 and every live 14-slot's vy_8 -=
+ *     temp_a3 (the live puffs track HALF the emitter's y motion per
+ *     call — the follow smoothing, :4017-4025); field_8 = the bone y,
+ *     field_6 = field_8 - Q12(0.2) (:4027-4028). The PoC stand-in: the
+ *     walk feeds the DMS track sample of the row's chara + the offset
+ *     in world space (no bone pipeline at the walk layer — the blood
+ *     family's own documented deviation, sh1_dms.c's sem_blood_pos).
+ *   stage 0: the verbatim s_MapOverlayHdr_7C block (:4034-4042 — the
+ *     kSmokeCfgMap6S04 table itself; the re-anchored field_14/18/8/6
+ *     survive — the engine's block does not touch them) + the 28-slot
+ *     seeded start (sharedFunc_800CB7F4_1_s01 :4044 -> smoke_start) +
+ *     D_800EBB7C = 0.
+ *   stage 1: field_A = 0x11E, field_1 = 0x10, field_12 = 0 (the
+ *     shrink) + D_800EBB7C = 1 (the follow switch to the parasite).
+ *   stage 2: the re-anchor alone (the case-7/9 timer-advance bodies
+ *     re-run it every tick the step holds).
+ *   stage 3: D_800C4414 &= ~(1 << 1) (flags2 = 0) + every 13/14 slot
+ *     freed (:4056-4064).
+ * ------------------------------------------------------------------ */
+void sh1_smoke_cutscene_hold(void) {
+    g_smokeCsHold = 1;
+}
+
+void sh1_smoke_cutscene_stage(int overlay, int stage,
+                              int32_t x, int32_t y, int32_t z) {
+    (void)overlay;
+    g_smokeCsPendingStage = stage;
+    g_smokeCsPendingX = x;
+    g_smokeCsPendingY = y;
+    g_smokeCsPendingZ = z;
+}
+
+static void smoke_cutscene_consume(Smoke *S) {
+    if (g_smokeCsPendingStage < 0) return;
+    /* the row's OWN family binding must match the booted overlay (the
+     * engine's driver writes ITS OWN room's sharedData table — a smoke
+     * family bound to another room's config is never this driver's
+     * stage; the honest no-op otherwise, the fire's own law) */
+    if (S->overlay == 1) {
+        const int stage = g_smokeCsPendingStage;
+        const int32_t x = g_smokeCsPendingX;
+        const int32_t y = g_smokeCsPendingY;
+        const int32_t z = g_smokeCsPendingZ;
+        if (stage != 3) {
+            /* the RE-ANCHOR (:3996-4028) — field_14/18 = the origin x/z,
+             * the live-puff half-follow, field_8/6 = the origin y */
+            S->cfg.field_14 = x;
+            S->cfg.field_18 = z;
+            {
+                const int32_t half = ((int32_t)S->cfg.field_8 - y) >> 1;
+                for (int i = 0; i < S->count; i++) {
+                    if (S->p[i].type == SMOKE_TYPE_PUFF)
+                        S->p[i].vy = smoke_s16((int32_t)S->p[i].vy - half);
+                }
+            }
+            S->cfg.field_8 = smoke_s16(y);
+            S->cfg.field_6 = smoke_s16(y - SMOKE_Q12F(0.2f));
+        }
+        if (stage == 0) {
+            /* the verbatim stage-0 config (the engine's own block does
+             * not rewrite the re-anchored field_14/18/8/6) + the start */
+            SmokeCfg c = kSmokeCfgMap6S04;
+            c.field_14 = S->cfg.field_14;
+            c.field_18 = S->cfg.field_18;
+            c.field_8  = S->cfg.field_8;
+            c.field_6  = S->cfg.field_6;
+            S->cfg  = c;
+            S->stage = 0;
+            smoke_start(S);
+        } else if (stage == 1) {
+            S->cfg.field_A  = 0x11E;
+            S->cfg.field_1  = 0x10;
+            S->cfg.field_12 = 0;
+            S->stage = 1;
+        } else if (stage == 3) {
+            S->flags2 = 0;                    /* D_800C4414 &= ~(1 << 1) */
+            for (int i = 0; i < S->count; i++) {
+                if (S->p[i].type == SMOKE_TYPE_RISE ||
+                    S->p[i].type == SMOKE_TYPE_PUFF) {
+                    S->p[i].type = 0;
+                }
+            }
+            S->stage = 3;
+        }
+    }
+    g_smokeCsPendingStage = -1;
+}
+
 static void smoke_sync_live(Smoke *S, double t) {
     int target = (int)floor(t * 30.0 + 1e-9);
     if (target < 0) target = 0;
     if (target < S->ticksDone || t < S->lastTickT - 1e-9) {
         smoke_reset(S);                 /* backward jump: re-simulate (the start re-fires) */
     }
+    smoke_cutscene_consume(S);         /* W197: the walk's pending stage rows */
     while (S->ticksDone < target) {
         smoke_tick(S, SMOKE_TS30);
         S->ticksDone++;
@@ -550,6 +683,7 @@ static void smoke_sync_live(Smoke *S, double t) {
 
 /* the engine's V_BLANKS_MAX stall frame: ONE update with dt = 273 */
 static void smoke_sync_live_stall(Smoke *S, double t) {
+    smoke_cutscene_consume(S);         /* W197: the walk's pending stage rows */
     smoke_tick(S, SMOKE_TS30_STALL);
     S->ticksDone += 2;
     S->lastTickT  = t;
