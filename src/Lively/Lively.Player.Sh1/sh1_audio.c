@@ -509,6 +509,37 @@ static int g_xaTaskPending = 0;  /* g_Sd_XaTaskPending                    */
 static int g_xaStopTicks = 0;    /* the stop task's walk countdown        */
 static int g_xaLoadTicks = 0;    /* the play task's walk countdown        */
 static int g_xaIdxQueued = 0;    /* xaAudioIdxCheck — the queued line     */
+static int g_xaKeyonVoice = -1;  /* W207-XAANCHOR: the STAGED audible
+                                   * key-on — the voice the load walk's
+                                   * EnableAudio edge keys on. THE ENGINE'S
+                                   * AUDIBLE START is NOT the fire: the
+                                   * fire's own tick is SILENT (the serial
+                                   * CD-mix is OFF — the standing Mute's
+                                   * SdSetSerialAttr(0,0,0), sd_call.c:1110
+                                   * — and stays off through the whole
+                                   * implicit-stop walk + the load walk);
+                                   * the mix only opens at the load walk's
+                                   * LAST state, XaLoadState_EnableAudio
+                                   * (SdSetSerialAttr(0, 0, 1), sd_call.c:
+                                   * 970 — SS_SERIAL_A/SS_MIX, SPU_COMMON_
+                                   * CDMIX on, smf_snd.c:440-466), the
+                                   * same tick that re-sets xaAudioIdx
+                                   * (:968) and re-anchors the stream
+                                   * clock (:971-972, the #925 law's
+                                   * origin). MEASURED on the cutscene
+                                   * emulator (the original code, serial
+                                   * taps): the audible key-on lands
+                                   * fire+11 (NURSE2 4662, first-try CD,
+                                   * S=4) .. fire+19 (real-CD, 2-vb rung)
+                                   * .. fire+24 (AMUSE2's longest) — the
+                                   * port's fire+0 was the W122 collapse.
+                                   * -1 = nothing staged (idle, cancelled
+                                   * by the stop compaction — the engine's
+                                   * TaskPoolAdd(2) removes the standing
+                                   * play task, sd_call.c:1203-1220, the
+                                   * line NEVER keys on; superseded by a
+                                   * re-fire; or the data-only fire — no
+                                   * payload voice). */
 static int g_dlgBindCount;      /* W187-C F1: the dialogue bind cache's count
                                  * (the cache itself lives at the XA registry,
                                  * :5244+ — the tentative declaration lets the
@@ -3507,12 +3538,15 @@ void sh1_audio_free(void) {
     g_xaVol = 84;            /* SD_InitStruct, sd_call.c:374 */
     g_xaVolToSet = 0;        /* not written at boot (:890-901 writes it) */
     /* W166: the task-pool timeline dies with the pool too (the same
-     * CD-reset class — xaAudioIdx/pending/the tasks all clear) */
+     * CD-reset class — xaAudioIdx/pending/the tasks all clear).
+     * W207: the staged key-on dies with it (no line keyed at the boot
+     * form — xaAudioIdx = 0, sd_call.c:356). */
     g_xaIdxEngine = 0;
     g_xaTaskPending = 0;
     g_xaStopTicks = 0;
     g_xaLoadTicks = 0;
     g_xaIdxQueued = 0;
+    g_xaKeyonVoice = -1;
     g_bedCount = 0;
     g_active = 0;
     g_vabName[0] = 0;
@@ -3591,6 +3625,7 @@ void sh1_audio_dialogue_xa_boot_form(void) {
     g_xaStopTicks = 0;
     g_xaLoadTicks = 0;
     g_xaIdxQueued = 0;
+    g_xaKeyonVoice = -1;   /* W207: no staged key-on at the boot form */
 }
 
 /* W181 (S3/BGM): the sticky-song-change room re-parse — the cutscene
@@ -3830,6 +3865,7 @@ static void cs_pool_reset(void) {
     g_xaStopping = 0;
     g_xaStopVoice = -1;
     g_xaStopState = XaStopState_FadeOut;
+    g_xaKeyonVoice = -1;   /* W207: the staged key-on dies with the pool */
     /* W134-A9: the fired-SFX binds die with the pool (a stale bind's
      * voice index would alias the re-parsed pool — the engine's own
      * cutscene switch kills the SFX program the same way) */
@@ -5919,12 +5955,14 @@ static int  g_dlgBindCount = 0;
 /* TaskAdd's Sd_TaskPoolAdd(2) + Sd_TaskPoolAdd(1), sd_call.c:838-842), so */
 /* the old line fades to silence and the new line starts only AFTER the   */
 /* walk — the single serial stream NEVER overlaps two lines. The port's   */
-/* synchronous fire (the established W122 collapse) keys the new line NOW: */
+/* fire (the W153-A synchronous supersede) ends the old line NOW and      */
+/* STAGES the new key-on for the EnableAudio edge (W207 — the engine's    */
+/* own audible start, SdSetSerialAttr(0,0,1), sd_call.c:970):            */
 /* xa_stop_supersede below completes any in-flight machine and ends the   */
-/* playing line BEFORE the key-on (the exclusivity law — the DAC-         */
-/* saturation family stays dead; the fade survives on every standalone    */
-/* SD_Call(19): the 38 map stop rows, the message-END/skip-gate stops —   */
-/* the stop task's own audible law).                                      */
+/* playing line BEFORE the staged key-on can run (the exclusivity law —   */
+/* the DAC-saturation family stays dead; the fade survives on every       */
+/* standalone SD_Call(19): the 38 map stop rows, the message-END/skip-    */
+/* gate stops — the stop task's own audible law).                          */
 /* ==================================================================== */
 
 /* the machine's Cleanup effects (sd_call.c:1125-1137), shared by the     */
@@ -5981,6 +6019,11 @@ static void xa_stop_supersede(void) {
     if (g_xaStopping)
         xa_stop_machine_complete();
     dlg_playing_end(-1);
+    /* W207: any STAGED key-on dies with the old stream — the new fire
+     * owns the timeline (the engine's TaskPoolAdd(2) compaction removes
+     * the standing play task, sd_call.c:1203-1220: the superseded line
+     * never reaches EnableAudio, so it never becomes audible). */
+    g_xaKeyonVoice = -1;
 }
 
 int sh1_audio_dialogue_xa_fire(int sfxId) {
@@ -6112,7 +6155,10 @@ int sh1_audio_dialogue_xa_fire(int sfxId) {
     /* W153-A: the play's Initialize law (sd_call.c:900-901): EVERY play
      * writes volumeXa = volumeXaToSet = the line's value — a stale
      * stepped gain (the machine's partial walk on this same voice) never
-     * bleeds into a (re-)keyed line. */
+     * bleeds into a (re-)keyed line. The write lands AT THE FIRE (the
+     * arm) exactly as the engine's load-walk Initialize state applies it
+     * mid-walk (sd_call.c:900-901): inaudible either way — the serial mix
+     * only opens at EnableAudio (:970). */
     int serialVol = xa_line_serial_vol(sfxId);
     g_xaVol = serialVol;                    /* gSDVolConfig.volumeXa      */
     g_xaVolToSet = serialVol;               /* gSDVolConfig.volumeXaToSet */
@@ -6127,10 +6173,25 @@ int sh1_audio_dialogue_xa_fire(int sfxId) {
      * law on purpose — the duck is the AUDIBLE line's own arm, and the
      * port's data-only line is silent (nothing to duck for).            */
     sh1_bgm_xa_duck(1);
-    v->counter = 0;                            /* the SPU key-on reset */
-    v->playing = 1;                             /* (spu.cpp:975)         */
-    sh1_adsr_key_on(&v->adsr);                  /* Attack from 0 (:986) */
-    g_active = 1;
+    /* W207-XAANCHOR: THE AUDIBLE KEY-ON IS STAGED, NOT FIRED. The engine
+     * keys the audible stream at the load walk's EnableAudio state —
+     * SdSetSerialAttr(0, 0, 1), sd_call.c:970 (the serial CD-mix ON,
+     * smf_snd.c:440-466) — the LAST of the 8 load-walk states, i.e. the
+     * implicit-stop walk (S ticks) + 8 states after the fire; every tick
+     * before that is SILENT (the mix off since the standing Mute,
+     * sd_call.c:1110; the volume writes of the Initialize state land
+     * inaudibly). The port's key-on now rides the SAME edge the W166
+     * ladder and the #925 stream clock already anchor to (the
+     * g_xaLoadTicks == 0 transition in sh1_audio_dialogue_xa_clock —
+     * the tick that re-arms g_xaIdxEngine). The old form keyed the
+     * voice HERE, at the fire (the W122 collapse): measured against the
+     * cutscene emulator's serial taps, that started every line
+     * fire+11..fire+24 ticks (~0.37-0.80 s at the 30 Hz tick) EARLY —
+     * the "voices skip ahead" family's residual. The pool-voice arm
+     * below stages the voice; the clock's edge applies the SPU key-on
+     * form verbatim (counter reset + playing + the ADSR Attack from 0,
+     * spu.cpp:975/:986 — the same three writes the fire used to make). */
+    g_xaKeyonVoice = vi;    /* staged: keyed at the EnableAudio edge */
     {
         int len = 0;
         for (int i = 0; i < g_xaCount; i++)
@@ -6142,7 +6203,8 @@ int sh1_audio_dialogue_xa_fire(int sfxId) {
                              * machine's Cleanup ends only the stream it
                              * stopped, never a newer fire's clock       */
     }
-    LOG_DBG("[audio] dialogue XA fires: sfxId %d (%.2f s line, gain %.3f)\n",
+    LOG_DBG("[audio] dialogue XA fires: sfxId %d (%.2f s line, gain %.3f,"
+           " key-on staged at EnableAudio — fire+S+8)\n",
            sfxId, (double)v->frames / (double)v->rate, (double)v->gain);
     return vi;
 }
@@ -6166,10 +6228,15 @@ void sh1_audio_dialogue_xa_stop(void) {
      * sd_call.c:1203-1220): a standing play task is REMOVED and the
      * pending flag cleared — a STOP issued during a pending play
      * cancels it (the check's pending classes die with it); the stop
-     * walk itself then clears xaAudioIdx at its Cleanup. */
+     * walk itself then clears xaAudioIdx at its Cleanup.
+     * W207: the STAGED key-on dies with the cancelled play task — the
+     * engine's line never reaches EnableAudio, so it never becomes
+     * audible (sd_call.c:1203-1220 removes the task-1 entry; the load
+     * walk's SdSetSerialAttr(0,0,1) at :970 never runs). */
     if (g_xaLoadTicks > 0) {
         g_xaLoadTicks = 0;
         g_xaTaskPending = 0;
+        g_xaKeyonVoice = -1;
     }
     g_xaStopTicks = xa_stop_walk_ticks(g_xaVol);   /* the stop task queues */
     if (!g_xaStopping) {
@@ -6212,9 +6279,12 @@ int sh1_audio_dialogue_xa_active(void) {
 }
 
 /* W166: Sd_AudioStreamingCheck (sd_call.c:151-186) — the exact ladder
- * on the twin timeline. The audible playback stays fire-synchronous
- * (the port's documented W122 approximation — the engine's audible
- * start is EnableAudio, ~the teardown+load walk later); THIS check is
+ * on the twin timeline. W207: the AUDIBLE playback now rides the same
+ * twin — the key-on lands at the load walk's EnableAudio edge (the
+ * engine's SdSetSerialAttr(0,0,1), sd_call.c:970 — the ladder's own
+ * XaPlaying window for the line OPENS at that tick, :968); the fire
+ * tick is silent (the old fire-synchronous key-on was the W122
+ * collapse, corrected by the measured emulator cadence). THIS check is
  * what the drivers' exit gates consult, and it carries the engine's
  * per-tick class exactly:
  *   xaAudioIdx != 0                          -> XaPlaying       (:156)
@@ -6289,8 +6359,34 @@ void sh1_audio_dialogue_xa_clock(double dt) {
         g_xaLoadTicks--;
         if (g_xaLoadTicks == 1)
             g_xaTaskPending = 0;          /* StartRead: :962             */
-        if (g_xaLoadTicks == 0)
+        if (g_xaLoadTicks == 0) {
             g_xaIdxEngine = g_xaIdxQueued; /* EnableAudio: :968           */
+            /* W207-XAANCHOR: THE AUDIBLE KEY-ON — the same EnableAudio
+             * tick the engine opens the serial CD-mix (SdSetSerialAttr
+             * (0, 0, 1), sd_call.c:970 — the load walk's 8th and last
+             * state; the fire was silent: the mix has been off since the
+             * standing Mute, sd_call.c:1110). The staged voice keys on
+             * NOW — the SPU key-on form the fire used to apply at the
+             * fire tick (the W122 collapse): the counter reset, playing,
+             * the ADSR Attack from 0 (spu.cpp:975/:986). The gain is NOT
+             * re-written here: the engine's EnableAudio state touches
+             * only the mix (xaAudioIdx :968, the attr :970, the tracking
+             * reset :971-972) — the volume rode the load walk's
+             * Initialize write (sd_call.c:900-901, ported to the fire's
+             * arm). A stage of -1 (cancelled / superseded / data-only)
+             * keys nothing — exactly the engine's silent classes. */
+            if (g_xaKeyonVoice >= 0 && g_xaKeyonVoice < g_voiceCount) {
+                Sh1AudioVoice *kv = &g_voices[g_xaKeyonVoice];
+                kv->counter = 0;              /* the SPU key-on reset */
+                kv->playing = 1;              /* (spu.cpp:975)        */
+                sh1_adsr_key_on(&kv->adsr);   /* Attack from 0 (:986) */
+                g_active = 1;
+                LOG_DBG("[audio] dialogue XA key-on at EnableAudio:"
+                       " voice %d — the serial mix opens (SdSetSerialAttr"
+                       "(0,0,1), sd_call.c:970)\n", g_xaKeyonVoice);
+            }
+            g_xaKeyonVoice = -1;              /* the stage is consumed */
+        }
     }
     /* W166: THE LINE-END AUTO-STOP — the executor's own length tail
      * (sd_call.c:1785-1797: xaAudioPlayCurrentTime > xaAudioLength ->

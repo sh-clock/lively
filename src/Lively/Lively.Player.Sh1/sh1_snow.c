@@ -144,6 +144,23 @@ typedef struct {
      * pool's growth/fade gate reads it live (env_effects.c:1926). */
     int       data190;
 
+    /* W207 (ENDSNOW): the MAP7_S03 per-tick call-site gate. The engine's
+     * GameState_InGame_Update runs g_MapOverlayHdr.weatherParticleSystem-
+     * Update(0, mapIdx, 1) every tick for EVERY map EXCEPT MapIdx_MAP7_S03
+     * (game_sys_states.c:166-169) -- on the endings map the weather system
+     * is DORMANT (the boot's case-0/NO_VALUE arm seeds the bank but never
+     * updates or draws it; WeatherParticle_Update IS the draw, particle.c
+     * :625/:1406) until the END drivers' OWN calls take over (the pre-
+     * switch pair, map7_s03_3.c:7258-7266 ENDAA step 31 / :7665-7673 ENDBA
+     * step 8). mapIdxGate = 1 on the MAP7_S03 overlay rooms (set at boot);
+     * cutsceneArmedTicks = the END drivers' per-tick SystemUpdate(0,
+     * mapIdx, 1) keep-alive window -- each walk row fire tops it up (3),
+     * each simulated tick decrements it, so the snow lives exactly as long
+     * as the driver keeps calling (the ending's own return to Gameplay on
+     * MAP7_S03 leaves the map weatherless again, engine-true). */
+    int       mapIdxGate;
+    int       cutsceneArmedTicks;
+
     /* ---- ground probe (Collision_SurfaceGet equivalent) --------------
      * The engine queries the IPD collision mesh per flake (particle.c
      * L3248: Collision_SurfaceGet(&surface, vx + g_WeatherParticle_Position.vx,

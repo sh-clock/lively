@@ -1012,6 +1012,14 @@ static const AnmInfo NPC_LISA_ANIM_INFOS[] = {
  * volume switch k_npcSfxVol; consumed by anm_npc_sfx_gate below. */
 #include "sh1_npc_anim_sfx.h"
 #include "sh1_npc_footstep.h"   /* W197: the footstep law table (GENERATED) */
+#include "sh1_incubus_anim_sfx.h" /* W206: the Incubus anim-SFX tables (GENERATED) */
+
+/* W197 (the player-half twin): the PLAYER per-keyframe animation SFX law
+ * table — GENERATED (tools/gen_player_anim_sfx.py; never hand-edit).
+ * func_80071620's own volume arms + the CUTSCENE-half site rows (the
+ * frozen player's func_B8, sharedFunc_800CDAA8_0_s02's per-state SFX
+ * switch); consumed by anm_player_sfx_gate below. */
+#include "sh1_player_anim_sfx.h"
 
 /* the chara's own NPC table (NULL = the synthetic PlayLoop class) */
 static const AnmInfo *sh1_anm_npc_table(const char *charaName, int *countOut) {
@@ -1314,6 +1322,14 @@ typedef struct {
      * on (the #802/#896 law's missing runtime half). */
     int      npcControlState;
     uint32_t npcFlags;
+    /* W197 (the player-half anim SFX): the SubCharacter's PLAYER props
+     * flags word — the engine's PLAYER_PROPS().flags (properties.player
+     * .flags), of which the runtime models the ONE bit func_80071620
+     * rides: PlayerFlag_SfxActive = 1 << 13 (player.h:47), the shared
+     * once-per-pass latch (set on fire, player_control.c:867; cleared
+     * only by a below-the-mark tick of the SELECTED arm's own mark,
+     * :872).  PLAYER-only (the NPC twin is npcFlags above). */
+    uint32_t plFlags;
 } AnmCharaInst;
 
 static AnmChara     g_anmCharas[ANM_MAX_CHARAS];
@@ -2969,6 +2985,215 @@ static void anm_npc_footstep_gate(AnmCharaInst *inst,
     }
 }
 
+/* ==================================================================== */
+/* W206: THE INCUBUS ANIM-SFX GATE — func_800DEE90's runtime twin        */
+/* (incubus.c:945-967), consuming the generated tables                   */
+/* (src/sh1_incubus_anim_sfx.h, tools/gen_incubus_sfx.py).               */
+/*                                                                        */
+/* THE ENGINE LAW (verbatim — the ONLY enemy-SFX family that runs in     */
+/* BOTH branches of its Update, incubus.c:1048 live AND :1056 frozen):  */
+/*   :954 prevSfxIdx = func_800DDBA4(FP_FROM(anim.time, Q12_SHIFT))       */
+/*          = D_800EC8FC[anim.time >> 12]   — read BEFORE the playback    */
+/*                                            advance (:954)             */
+/*   :955-958 if (anim.status != ANIM_STATUS(IncubusAnim_Still, false))   */
+/*              playbackFunc(&incubus->model, anmHdr, boneCoords, ...)    */
+/*   :960 sfxIdx = D_800EC8FC[anim.time >> 12]  — read AFTER the advance  */
+/*   :961-964 if (sfxIdx != 13 && sfxIdx != prevSfxIdx)                  */
+/*              func_800DDB68(incubus, sfxIdx)                            */
+/*   func_800DDB68 (:129-132): Sfx_WithFlagsPlay(D_800EC8C8[idx].id,      */
+/*     &incubus->position, D_800EC8C8[idx].volume_2.val16, SfxFlag_None)  */
+/*                                                                        */
+/* No latch word exists (unlike the Npc_SfxPlay family): the fire IS the */
+/* transition detector — the band read before the tick's playback       */
+/* advance vs after it; a band crossing fires the NEW band's row ONCE,  */
+/* the silent band 13 never fires, and a still anim.time never fires.    */
+/* The two reads wrap the playback advance exactly as func_800DEE90     */
+/* wraps its own playbackFunc call — the PREV read (this function's     */
+/* anm_incubus_sfx_prev) sits BEFORE sh1_chara_tick's playback exec,     */
+/* the FIRE (anm_incubus_sfx_fire below) AFTER it.  The controller is    */
+/* the Incubus row's own (charaUpdateFuncs[Chara_Incubus] =              */
+/* Incubus_Update, map7_s03/header.c:147-153) — LittleIncubus and the   */
+/* incubator twins run OTHER controllers with no D_800EC8FC read.       */
+/* ==================================================================== */
+
+/* the :954 read — the band at the CURRENT anim keyframe (pre-advance).
+ * Returns -1 when the keyframe is past the 340-row table (the engine's
+ * own D_800EC8FC[idx] read is unguarded, but BOS.ANM's keyframes span
+ * 0..338 — the port's reject-not-crash guard, never taken in practice). */
+static int anm_incubus_sfx_prev(const AnmCharaInst *inst) {
+    int32_t kf = inst->lower.anim.time >> 12;   /* FP_FROM(_, Q12_SHIFT) */
+    if (kf < 0 || kf >= K_INCUBUS_SFX_BANDS_N) return -1;
+    return k_incubusSfxBands[kf];
+}
+
+/* the :960-964 half — the post-advance read + the transition fire */
+static void anm_incubus_sfx_fire(AnmCharaInst *inst, const Sh1DmsPlayer *cut,
+                                int prevSfxIdx) {
+    if (prevSfxIdx < 0) return;
+    int32_t kf = inst->lower.anim.time >> 12;   /* FP_FROM(_, Q12_SHIFT) */
+    if (kf < 0 || kf >= K_INCUBUS_SFX_BANDS_N) return;
+    int sfxIdx = k_incubusSfxBands[kf];
+    if (sfxIdx == K_INCUBUS_SFX_SILENT || sfxIdx == prevSfxIdx)
+        return;                                     /* :961 */
+    const Sh1IncubusSfxRow *row = &k_incubusSfx[sfxIdx];
+    /* func_800DDB68 — Sfx_WithFlagsPlay(id, &pos, vol, SfxFlag_None):
+     * the source is the boss's CURRENT TRS sample, the volume the table's
+     * own val16 (q23_8), the flags word 0 */
+    int32_t pp[3], cp[3];
+    int32_t sx = inst->posQ12[0], sy = inst->posQ12[1], sz = inst->posQ12[2];
+    if (!cut || !sh1_dms_sfx_listeners(cut, pp, cp)) {
+        pp[0] = sx; pp[1] = sy; pp[2] = sz;
+        cp[0] = sx; cp[1] = sy; cp[2] = sz;
+    }
+    sh1_audio_sfx_play_at_world(
+        row->id, row->volQ8,
+        sx / 4096.0, sy / 4096.0, sz / 4096.0,
+        pp[0] / 4096.0, pp[1] / 4096.0, pp[2] / 4096.0,
+        cp[0] / 4096.0, cp[1] / 4096.0, cp[2] / 4096.0,
+        0);                                          /* SfxFlag_None */
+    if (getenv("FOGPOC_STEPTRACE"))
+        printf("[anm-incubus] t%03d Incubus func_800DEE90: sfx %d at kf "
+               "%d (band %d, prev band %d, vol Q8 %d)\n",
+               g_anmTick, row->id, kf, sfxIdx, prevSfxIdx, row->volQ8);
+}
+
+/* ==================================================================== */
+/* W197: THE PLAYER PER-KEYFRAME ANIMATION SFX GATE — func_80071620's    */
+/* runtime twin (player_control.c:817-878), consuming the generated law  */
+/* table (src/sh1_player_anim_sfx.h, tools/gen_player_anim_sfx.py).      */
+/*                                                                        */
+/* THE ENGINE LAW (verbatim, player_control.c:817-878):                   */
+/*   if (player->model.anim.status == animStatus)                    :819 */
+/*       if (player->model.anim.keyframeIdx >= keyframeIdx)          :824 */
+/*           if (!(PLAYER_PROPS().flags & PlayerFlag_SfxActive))     :826 */
+/*               switch (sfxId) { the volume arms }            :831-865 */
+/*               PLAYER_PROPS().flags |= PlayerFlag_SfxActive;       :867 */
+/*               return true;                                        :868 */
+/*       else PLAYER_PROPS().flags &= ~PlayerFlag_SfxActive;         :872 */
+/*                                                                        */
+/* PlayerFlag_SfxActive = 1 << 13 (include/bodyprog/player/player.h:47).  */
+/* The CUTSCENE CALLERS are the FROZEN player's own controller — every    */
+/* cutscene freezes control at its driver's case 0 (Player_ControlFreeze, */
+/* player.c:245-293: g_Player_DisableControl = true, :257), and the       */
+/* func_B8 branch of Player_Update (player_control.c:913-915) then runs   */
+/* the overlay's sharedFunc_800CDAA8_0_s02 (wired as .func_B8 by every    */
+/* map overlay header) EVERY tick (Player_Update itself runs from         */
+/* GameState_InGame_Update's common tail, game_sys_states.c:161).  Its    */
+/* per-state SFX switch (the SECOND switch, after Collision_SurfaceGet/   */
+/* Player_FootstepSfxGet, sharedFunc :1751-1754) calls func_80071620      */
+/* once per tick — the case's own if/else ladder picks the one arm — and  */
+/* runs BEFORE Player_AnimUpdate (Player_Update:927), so the gate reads   */
+/* the keyframeIdx the PREVIOUS tick advanced (the #943 lesson, the       */
+/* engine's own ControlUpdate-before-AnimUpdate order).                   */
+/*                                                                        */
+/* The port's twin order: sh1_cutscene_anim_script_tick (the walk's       */
+/* SetState -> p->semPlState + the status write) runs BEFORE              */
+/* sh1_chara_tick (sh1_main.c:686-688) — the gate here sits after the     */
+/* TRS sample and before anm_player_two_pass, the same slot the NPC gate  */
+/* occupies.  The fire is Sfx_WithFlagsPlay(sfxId, &player->position,     */
+/* vol, flags) — the sh1_audio_sfx_play_at_world twin (the source is the  */
+/* player's CURRENT TRS sample, the listeners the DMS HERO + camera —     */
+/* the engine's source IS PLAYER_CHARA().position, so the distance is 0   */
+/* and the volume law reduces to the arm's own Q8 value).                 */
+/* ==================================================================== */
+
+/* PLAYER_EXTRA().state as the walk sets it (the Sh1DmsPlayer's semPlState
+ * twin — sh1_dms.c's sem_player_state/sem_player_freeze_arm_fire) */
+extern int sh1_dms_player_state(const Sh1DmsPlayer *p);
+
+#define ANM_PL_SFX_LATCH (1u << 13)   /* PlayerFlag_SfxActive, player.h:47 */
+
+/* func_80071620's own volume switch (player_control.c:831-865): the arm
+ * for sfxId, the default arm Q8(0.25)/SfxFlag_NoDistAtten/field_10C=0
+ * (:859-864) for an id with no row */
+static void anm_player_sfx_vol(int sfxId, int *volQ8, int *flags) {
+    for (int i = 0; i < k_playerSfxVolCount; i++)
+        if (k_playerSfxVol[i].sfxId == sfxId) {
+            *volQ8 = k_playerSfxVol[i].volQ8;
+            *flags = k_playerSfxVol[i].flags;
+            return;
+        }
+    *volQ8 = K_PLAYER_SFX_VOL_DEFAULT_Q8;
+    *flags = K_PLAYER_SFX_VOL_DEFAULT_FLAGS;
+}
+
+static void anm_player_sfx_gate(AnmCharaInst *inst, const Sh1DmsPlayer *cut) {
+    if (!cut || !inst->c || !inst->c->isPlayer) return;
+    /* PLAYER_EXTRA().state — no cutscene state, no site (the rows are the
+     * per-map case labels themselves; a state with no row writes nothing,
+     * the engine's own no-case law) */
+    const int state = sh1_dms_player_state(cut);
+    if (state <= 0) return;
+    /* the ACTIVE overlay — the case's own #ifdef HAS_PlayerState guard
+     * (the shared function is compiled per map; the port's row set was
+     * preprocessed per overlay, so a row match IS the guard's truth) */
+    const char *overlay =
+        (g_anmHostScene && g_anmHostScene->sh1x.envOverlay[0])
+            ? g_anmHostScene->sh1x.envOverlay : NULL;
+    if (!overlay) return;
+    const int kf = (int)inst->lower.anim.keyframeIdx;
+    const int status = (int)inst->lower.anim.status;
+    for (int t = 0; t < k_playerAnimSfxCount; t++) {
+        const Sh1PlayerAnimSfxRow *r = &k_playerAnimSfx[t];
+        if (r->state != state || !overlay || strcmp(r->overlay, overlay))
+            continue;
+        /* the case's own ladder: the FULL condition path of this arm
+         * (the engine calls func_80071620 at most ONCE per tick — the
+         * first arm whose path holds is THE call of the tick) */
+        int hold = 1;
+        for (int k = 0; k < 3 && hold; k++) {
+            if (!r->condKind[k]) break;
+            int cond;
+            if (r->condKind[k] == 1)        /* `kf < base+arg` */
+                cond = kf < r->base + r->condArg[k];
+            else                            /* `base+arg >= kf` */
+                cond = r->base + r->condArg[k] >= kf;
+            if (r->condSense[k]) hold = cond;
+            else                hold = !cond;
+        }
+        if (!hold) continue;
+        /* the case's ANIM_STATUS_IS_ACTIVE wrap (status & 1, anim.h:66-67):
+         * the anim must be in its PLAYBACK phase (the blend's linkStatus
+         * landed), not the blend-in */
+        if (r->activeGate && !(status & 1)) continue;
+        /* THE GATE (player_control.c:819-877, verbatim structure; the
+         * sites pass player->model.anim.status as the animStatus arg, so
+         * the :819 status test is a tautology at every cutscene site) */
+        if (kf >= r->base + r->markOff) {                            /* :824 */
+            if (!(inst->plFlags & ANM_PL_SFX_LATCH)) {               /* :826 */
+                int volQ8, sfxFlags;
+                anm_player_sfx_vol(r->sfxId, &volQ8, &sfxFlags);
+                int32_t pp[3], cp[3];
+                int32_t sx = inst->posQ12[0], sy = inst->posQ12[1],
+                        sz = inst->posQ12[2];
+                if (!sh1_dms_sfx_listeners(cut, pp, cp)) {
+                    /* no listener feed: the source stands in (the engine
+                     * always has PLAYER_CHARA() — and here the source IS
+                     * the player, so the distances collapse either way) */
+                    pp[0] = sx; pp[1] = sy; pp[2] = sz;
+                    cp[0] = sx; cp[1] = sy; cp[2] = sz;
+                }
+                sh1_audio_sfx_play_at_world(
+                    r->sfxId, volQ8,
+                    sx / 4096.0, sy / 4096.0, sz / 4096.0,
+                    pp[0] / 4096.0, pp[1] / 4096.0, pp[2] / 4096.0,
+                    cp[0] / 4096.0, cp[1] / 4096.0, cp[2] / 4096.0,
+                    sfxFlags);
+                inst->plFlags |= ANM_PL_SFX_LATCH;                   /* :867 */
+                if (getenv("FOGPOC_STEPTRACE"))
+                    printf("[anm-sfx] t%03d PLAYER func_80071620: "
+                           "Sfx_Unk%d at kf %d (state %d, status %d, "
+                           "vol Q8 %d, flags %d) — %s\n",
+                           g_anmTick, r->sfxId, kf, state, status,
+                           volQ8, sfxFlags, r->cite);
+            }
+        } else {
+            inst->plFlags &= ~(uint32_t)ANM_PL_SFX_LATCH;            /* :872 */
+        }
+        return;   /* the one call of the tick */
+    }
+}
+
 /* W187-CULL2 (sh1_dms.c :9746): the DMS camera position sample — the
  * driver's vcUserCamTarget feed (map7_s03_3.c:5236-5238), the port's
  * vwGetViewPosition while a cutscene camera runs. */
@@ -3179,6 +3404,69 @@ static int sh_cull_npc_enemy(AnmCharaInst *inst, const Sh1DmsPlayer *cut,
     return 0;
 }
 
+/* ==================================================================== */
+/* W206 — THE CONTROL-STATE AUTO-ADVANCE ROWS (the fc48 family, anim      */
+/* audit #3/#4): the engine controllers' own control-state advances,      */
+/* driven by the live anim keyframe. Verbatim rows:                        */
+/*   lisa.c:158-161 — LisaControl_7: `if (lisa->model.anim.keyframeIdx == */
+/*   72) { lisaProps.controlState = LisaControl_20; lisa->model.stateStep */
+/*   = 0; }` (LisaAnim_4 PlayOnce 59..72, the lisa.h:73 row).             */
+/* The puppet-nurse twin is the INIT family (puppet_nurse.c:113-142, the  */
+/* ANM_SPAWN_SEEDS rows — the spawn seed at kf 459), not a kf advance.    */
+/* ==================================================================== */
+#include "sh1_npc_state_map.h"
+static const struct { const char *chara; int fromCtl, atKf, toCtl; }
+ANM_NPC_AUTOADV[] = {
+    { "Lisa", 7, 72, 20 },  /* lisa.c:158-161 (map3_s04_2.c:335 fires 7) */
+};
+
+/* W206: the new control state's one-shot anim write — the stateStep==0
+ * gate the engine re-arms at the advance (lisa.c:161), resolved through
+ * the state map's own seed/seedFrom (the fc48 split). */
+void sh1_anm_npc_state_apply(const char *charaName, int controlState) {
+    for (int t = 0; t < K_NPC_STATE_MAP_N; t++)
+        if (!strcmp(k_npcStateMap[t].chara, charaName) &&
+            k_npcStateMap[t].control == controlState) {
+            sh1_anm_npc_set_status_seed(charaName,
+                                        k_npcStateMap[t].status,
+                                        k_npcStateMap[t].seedFrom);
+            return;
+        }
+}
+
+/* W206: THE NPC ANIM LOCK/UNLOCK — Chara_AnimLock/Unlock (chara_util.c:
+ * 72-85: `flags &= ~AnimFlag_Unlocked` / `|= AnimFlag_Unlocked`). The
+ * effect is Anim_TimestepGet's zero (anim.c:22-28) — the POSE FREEZE
+ * (time stops; the bones keep updating at the frozen frame — the draw
+ * gate anim.c:267/332/387/451 passes on Visible). The corpus rows:
+ * map4_s04_2.c:498/:503 (HSPTL5, Lisa), map6_s04_2.c:2263/:2268 (the
+ * func_800E2950 driver — not in the port corpus), map7_s03_3.c:5753/:5761
+ * (the LAST12 prelude, EndingCybil). */
+void sh1_anm_npc_set_unlock(const char *charaName, int set) {
+    if (!charaName || !charaName[0]) return;
+    int row = -1;
+    AnmChara *c = sh1_anm_chara_find(charaName, &row);
+    if (!c) {
+        LOG_DBG("[anm-chara] %s: Chara_Anim%s — no staged instance\n",
+               charaName, set ? "Unlock" : "Lock");
+        return;
+    }
+    int written = 0;
+    for (int k = 0; k < g_anmInstCount; k++) {
+        if (g_anmInsts[k].c != c || g_anmInsts[k].idRow != row) continue;
+        if (set)
+            g_anmInsts[k].lower.flags |= AnmFlag_Unlocked;
+        else
+            g_anmInsts[k].lower.flags &= ~(uint32_t)AnmFlag_Unlocked;
+        written++;
+    }
+    if (written && sh1_dms_step_trace())
+        printf("[cutscene] %s: Chara_Anim%s — AnimFlag_Unlocked %s "
+               "(the timestep 0 pose freeze, anim.c:22-28)\n",
+               charaName, set ? "Unlock" : "Lock",
+               set ? "set" : "cleared");
+}
+
 static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
     if (g_anmInstCount == 0) return;
     if (getenv("FOGPOC_NPCULL_TRACE"))
@@ -3341,6 +3629,70 @@ static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
              * families' calls — cybil.c:403-404), so the gate runs
              * right after the SfxPlay twin with the same tick's kf. */
             anm_npc_footstep_gate(inst, cut);
+            /* W206: THE CONTROL-STATE AUTO-ADVANCE — the engine's
+             * controller reads the anim keyframe EVERY tick (the control
+             * switch runs before the AnimUpdate, lisa.c:34-36 — the
+             * PREVIOUS tick's kf, the same slot the SFX gates read) and
+             * advances the controlState: LisaControl_7's
+             * `if (lisa->model.anim.keyframeIdx == 72) { controlState =
+             * LisaControl_20; stateStep = 0; }` (lisa.c:158-161 —
+             * LisaAnim_4's PlayOnce end kf 72, the lisa.h:73 row). The
+             * port has no per-tick controller switch, so the rows fire
+             * here; the engine's stateStep=0 re-arm is the immediate
+             * one-shot anim write of the NEW state (sh1_anm_npc_state_
+             * apply, the state-map row's own seed/seedFrom law — for 20
+             * that is the status-only lisa.c:144 form). */
+            if (inst->npcControlState > 0) {
+                for (int t = 0; t < (int)(sizeof(ANM_NPC_AUTOADV) /
+                                         sizeof(ANM_NPC_AUTOADV[0])); t++) {
+                    if (inst->npcControlState != ANM_NPC_AUTOADV[t].fromCtl)
+                        continue;
+                    if (strcmp(c->name, ANM_NPC_AUTOADV[t].chara) != 0)
+                        continue;
+                    if (inst->lower.anim.keyframeIdx != ANM_NPC_AUTOADV[t].atKf)
+                        continue;
+                    sh1_anm_npc_set_control_state(
+                        ANM_NPC_AUTOADV[t].chara, ANM_NPC_AUTOADV[t].toCtl);
+                    sh1_anm_npc_state_apply(ANM_NPC_AUTOADV[t].chara,
+                                            ANM_NPC_AUTOADV[t].toCtl);
+                    break;
+                }
+            }
+        }
+        /* 1b-W197: THE PLAYER PER-KEYFRAME ANIMATION SFX GATE — the frozen
+         * player's func_B8 (sharedFunc_800CDAA8_0_s02) runs its per-state
+         * SFX switch in the SAME slot the NPC controller runs Npc_SfxPlay:
+         * after the TRS sample, BEFORE the AnimUpdate (Player_Update:915
+         * func_B8 -> :927 Player_AnimUpdate) — the gate reads the PREVIOUS
+         * tick's keyframeIdx (the #943 lesson's player twin). */
+        else
+            anm_player_sfx_gate(inst, cut);
+        /* 1c. W206: THE INCUBUS ANIM-SFX PREV READ — func_800DEE90's :954
+         * half (incubus.c): the D_800EC8FC band at the anim keyframe BEFORE
+         * this tick's playback advance.  The engine's Incubus_Update wraps
+         * its own playbackFunc inside func_800DEE90 between the two band
+         * reads (:954 prev, :960 cur) — the fire half (2b below) completes
+         * the same wrap around sh1_chara_tick's playback exec.  The
+         * controller is the Incubus row's own (charaUpdateFuncs
+         * [Chara_Incubus] = Incubus_Update, map7_s03/header.c:147-153);
+         * the gate runs in BOTH engine branches (:1048 live, :1056
+         * frozen) — the port's tick runs the playback at dt=0 too. */
+        int incPrevIdx = -1;
+        if (!c->isPlayer) {
+            const char *rowNm = sh1_anm_row_name(c, inst->idRow);
+            /* W207's liveness gate (credited from the #1071 variant):
+             * the tables are the MAP7_S03 OVERLAY's own .data — an
+             * Incubus-named row booted under a different overlay's
+             * compile would read a table the engine never loads there;
+             * no overlay known -> run (the row identity + the finale's
+             * own charaId binding still gate; the weather family's
+             * binding law, sh1_rain.c). */
+            int incOvOk = !(g_anmHostScene &&
+                           g_anmHostScene->sh1x.envOverlay[0]) ||
+                          !strcmp(g_anmHostScene->sh1x.envOverlay,
+                                  "MAP7_S03");
+            if (rowNm && strcmp(rowNm, "Incubus") == 0 && incOvOk)
+                incPrevIdx = anm_incubus_sfx_prev(inst);
         }
         /* 2. the ANM playback (Anim_CharaUpdate per tick — the anim runs
          * even at dt=0, the engine's own Creeper_Update discipline:
@@ -3430,6 +3782,13 @@ static void sh1_chara_tick(double dt, const Sh1DmsPlayer *cut) {
                 }
             }
         }
+        /* 2b. W206: THE INCUBUS ANIM-SFX FIRE — func_800DEE90's :960-964
+         * half: the post-advance band read + `if (sfxIdx != 13 && sfxIdx
+         * != prevSfxIdx) func_800DDB68(incubus, sfxIdx)` — the
+         * Sfx_WithFlagsPlay fire at the boss's position with the table's
+         * own id/volume (anm_incubus_sfx_fire, the func_800DDB68 twin). */
+        if (incPrevIdx >= 0)
+            anm_incubus_sfx_fire(inst, cut, incPrevIdx);
         /* 3. the skinned write */
         anm_inst_skin_write(inst);
         /* 3b. W97: the post-skin world-vertex audit rows */
@@ -4727,7 +5086,8 @@ void sh1_anm_player_follow(const char *charaName, int npcStartKf) {
  * set path alike — the primary rows, the alias rows, and the swapped
  * *_LAST sets (the row's table family is the same across the swap:
  * A3 Q-2). */
-void sh1_anm_npc_set_status(const char *charaName, int packedStatus) {
+void sh1_anm_npc_set_status_seed(const char *charaName, int packedStatus,
+                                  int seedFrom) {
     if (!charaName || !charaName[0] || packedStatus < 0) return;
     int row = -1;
     AnmChara *c = sh1_anm_chara_find(charaName, &row);
@@ -4761,11 +5121,21 @@ void sh1_anm_npc_set_status(const char *charaName, int packedStatus) {
                 "refused\n", charaName, packedStatus, infoCount);
         return;
     }
-    /* the fc48 time seed (Model_AnimStatusKeyframeSet, model.h:129-136) */
-    const AnmInfo *ai = &infos[packedStatus];
+    /* W206: THE fc48 SEED SPLIT — the seed applies ONLY at the
+     * controller's Model_AnimStatusKeyframeSet sites (model.h:129-136:
+     * status + anim.time = Q12(animInfos[status + offset].startKeyframeIdx)
+     * + anim.keyframeIdx); the plain Model_AnimStatusSet sites (model.h:
+     * 144-151) write the status ONLY — the anim continues from the live
+     * pose (lisa.c:140 [LisaControl_5, SEEDED] vs lisa.c:144
+     * [LisaControl_20, status-only] is THE split; the table's seed/seedFrom
+     * columns carry the form — seedFrom -1 = status-only, seedFrom =
+     * status + the animInfosOffset of the one offset site cybil.c:154).
+     * The old always-seed form mis-seeded every plain-Set control row. */
+    const AnmInfo *ai = (seedFrom >= 0 && seedFrom < infoCount)
+                        ? &infos[seedFrom] : NULL;
     int32_t seedTime = 0, seedKf = 0;
     int haveSeed = 0;
-    if (ai->startKeyframeIdx != ANM_NO_VALUE) {
+    if (ai && ai->startKeyframeIdx != ANM_NO_VALUE) {
         seedTime = ANM_Q12((float)ai->startKeyframeIdx);
         seedKf   = ai->startKeyframeIdx;
         haveSeed = 1;
@@ -4791,6 +5161,13 @@ void sh1_anm_npc_set_status(const char *charaName, int packedStatus) {
     LOG_DBG("[anm-chara] %s: driver SetState -> anim status %d "
            "(%d instance%s%s)\n", charaName, packedStatus,
            written, written == 1 ? "" : "s", seedNote);
+}
+
+/* the legacy form — the CHARA:STATUS debug override (sh1_main.c) keeps the
+ * row-own seed (the pre-W206 behavior); the sem walk uses the seed variant
+ * with the table's seed/seedFrom (the fc48 split). */
+void sh1_anm_npc_set_status(const char *charaName, int packedStatus) {
+    sh1_anm_npc_set_status_seed(charaName, packedStatus, packedStatus);
 }
 
 /* W187 (the #896 table's runtime hook, step 2 of #802): THE CONTROL-STATE
@@ -5505,6 +5882,15 @@ static const struct { const char *chara; int stateStep; int status;
     { "Bloodsucker",    17, ANIM_STATUS(7,  true), 81  }, /* bloodsucker.c:120-123 */
     { "Parasite",       -1, ANIM_STATUS(1,  true), 0   }, /* parasite.c:9-14 */
     { "MonsterCybil",   -1, ANIM_STATUS(9,  false), -1 }, /* monster_cybil.c:259-263 */
+    /* W206: PuppetNurse_Init (puppet_nurse.c:113-167) — the spawn-seed
+     * family: (stateStep-1)/3/3 = charaQuery -> PuppetNurseControl_11/10/9
+     * (the auto-advance rows :138-160, ALL with model.stateStep = 0), and
+     * the UNCONDITIONAL anim seed :143-144/:150-151/:157-158
+     * anim.time = Q12(459), keyframeIdx = 459 + the init status write
+     * :164-165 anim.status = ANIM_STATUS(PuppetNurseAnim_17, false).
+     * The doctor twin rides the same Init (:115, isDoctor). */
+    { "PuppetNurse",    -1, ANIM_STATUS(17, false), 459 }, /* puppet_nurse.c:143-144/:164-165 */
+    { "PuppetDoctor",   -1, ANIM_STATUS(17, false), 459 }, /* puppet_nurse.c:115+PuppetNurse_Init */
     { "Cat",            -1, ANIM_STATUS(3,  true), 7   }, /* cat.c:16-26 */
     { NULL, 0, 0, 0 }
 };

@@ -3182,7 +3182,17 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                            nQuadMax + SNOW_COUNT_MAX + 1);
     }
 
-    if (S && S->enabled && R->dbgItem < 0) {
+    /* W207 (ENDSNOW): the MAP7_S03 draw gate — the engine's weather draw
+     * IS WeatherParticle_Update (particle.c:625/:1405-1410, called only
+     * from the SystemUpdate default arm), and GameState_InGame_Update
+     * skips the per-tick call on MapIdx_MAP7_S03 entirely (game_sys_
+     * states.c:166-169): on the endings map NOTHING draws the seeded
+     * bank until the END drivers' own pre-switch pair arms the window
+     * (map7_s03_3.c:7258-7266/:7665-7673). sh1_weather_draw_on is that
+     * law (the sync's tick gate + this draw gate — the frozen boot bank
+     * must not render while the map is dormant). */
+    if (S && S->enabled && sh1_weather_draw_on(S) &&
+        R->dbgItem < 0) {
         for (int i = 0; i < S->addedCount && i < SNOW_COUNT_MAX; i++) {
             const SnowPart *p = &S->p[i];
             if (p->hide) continue;               /* engine: type_1F >= 240  */

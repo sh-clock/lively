@@ -574,7 +574,21 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
             /* tangent look: [tdir*-radiusX*sin, 0, tdir*radiusZ*cos] normalized */
             double tx = -(double)tr->radiusX * sin(rad), tz = (double)tr->radiusZ * cos(rad);
             double Ll = sqrt(tx * tx + tz * tz);
-            if (Ll < 1e-9) Ll = 1;
+            /* W198-F2 corrected (the PRV-Q verdict): the twin's guard is
+             * `Math.hypot(tx, tz) || 1` (camtrack.html:8018) — JS `||`
+             * fires on EVERY falsy number: 0, -0 and NaN (NaN || 1 -> 1,
+             * node-proven — NaN is falsy, not truthy as the first W198
+             * reading claimed). The exact C law: `Ll == 0.0 ||
+             * isnan(Ll)`. The old `< 1e-9` reset also caught every
+             * 0 < Ll < 1e-9, dividing out the tiny length where the JS
+             * divides by the tiny value (it substitutes nothing); on
+             * NaN the old form agreed only by accident (NaN < 1e-9 is
+             * false -> the NaN passed through). Dead-on-data both
+             * loaders: radiusX/radiusZ clamp >= 0.01 (sh1_camdat.c:404-
+             * 405; the JS Math.max(...,0.01), camtrack.html:8574-8575),
+             * so a live Ll >= 0.01 — the guard never fires on authored
+             * data. The sqrt form stays (the W132 <=1-ulp hypot idiom). */
+            if (Ll == 0.0 || isnan(Ll)) Ll = 1.0;
             /* W198: the sum rides the twin's f64 add3 (camtrack.html:8019
              * `add3(pos, [tdir * tx / L, 0, tdir * tz / L])`) — the line
              * branch's note; one cast at the lookAt store. */
@@ -586,7 +600,9 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
         } else if (tr->lookMode == LOOK_NORMAL) {
             double tx = -(double)tr->radiusX * sin(rad), tz = (double)tr->radiusZ * cos(rad);
             double Ll = sqrt(tx * tx + tz * tz);
-            if (Ll < 1e-9) Ll = 1;
+            /* W198-F2 corrected: the falsy || 1 law — the :548 note (the
+             * JS twin of this branch: camtrack.html:8022). */
+            if (Ll == 0.0 || isnan(Ll)) Ll = 1.0;
             v3 tan = { (float)(tdir * tx / Ll), 0, (float)(tdir * tz / Ll) };
             /* W198: the sum rides the f64 add3 with the f64 pos (the line
              * 'path' note); the normal operand stays the helper's f32 law. */
@@ -833,7 +849,12 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
             double tx = (double)tr->semiX * cos(rad);
             double tz = 2.0 * (double)tr->semiZ * cos(2.0 * rad);
             double Ll = sqrt(tx * tx + tz * tz);
-            if (Ll < 1e-9) Ll = 1;
+            /* W198-F2 corrected: the falsy || 1 law — the circle :548
+             * note (the JS twin: `Math.hypot(tx, tz) || 1`,
+             * camtrack.html:8119). Dead-on-data: semiX/semiZ clamp >= 0.02
+             * (sh1_camdat.c:537-540; the JS Math.max(...,0.02),
+             * camtrack.html:8685-8686). */
+            if (Ll == 0.0 || isnan(Ll)) Ll = 1.0;
             /* W198: the tangent quotients stay in double and the negation
              * rides the double (exact — the JS's `[-tan[0], …]`,
              * camtrack.html:8120-8122); the sum rides the f64 add3 with the
