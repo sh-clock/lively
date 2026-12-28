@@ -7188,7 +7188,8 @@ int main(int argc, char **argv) {
                         if (!envRead) {
                             int eidx = lp_json_value_int(txt, "envpair");
                             /* -1 = miss; 0 = "camdat" (revert-to-authored, skip);
-                             * 1..8 map to the authored pair strings            */
+                             * 1..7 map to the authored pair strings (8 items, indices 0-7;
+                             * the bound eidx > 0 && eidx < 8 takes 1..7) */
                             static const char *lp_env_items[] = {
                                 "camdat", "1,1", "2,2", "6,3", "7,4",
                                 "9,9", "13,13", "16,16"

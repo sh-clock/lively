@@ -167,8 +167,8 @@ void sh1_cutscene_anim_script_tick(Sh1DmsPlayer *cut) {
                         /* W203-A: the engine's map-anim table is armed
                          * at MAP BOOT from the overlay header
                          * (func_8007E8C0, player_control.c:8193-8205)
-                         * and the fb74/fc48 status write is
-                         * UNCONDITIONAL (:8800-8862) — only the RAW
+                         * and the func_8007FB94/func_8007FC48 status
+                         * write is UNCONDITIONAL (:8817-8886) — only the RAW
                          * keyframe bytes ride the Fs_QueueStartRead
                          * + the synchronous Fs_QueueWaitForEmpty at
                          * case 0 (map7_s01_2.c:235-237 — the walk
@@ -1586,7 +1586,7 @@ static void r2view_tick(R2View *V, const CamPose *body, int32_t dtQ12) {
         /* W194 (P2-1): the LIM_UP far-view clamp — the engine applies
          * vcAdjustWatchYLimitHighWhenFarView to the watch target AFTER the
          * effect-rate mix and BEFORE the view-angle extraction (vcExecCamera:
-         * vcAutoRenewalWatchTgtPosAndAngZ at vc_main.c:339, the clamp at
+         * vcAutoRenewalWatchTgtPosAndAngZ at vc_main.c:346, the clamp at
          * :348-352 inside the !VC_USER_WATCH_F block, then vcRenewalCamMatAng
          * at :355 — the WARP_WATCH entry snap reads the CLAMPED target too).
          * The gate's second disjunct (cur_cam_mv_type == VC_MV_SELF_VIEW,
@@ -1603,8 +1603,9 @@ static void r2view_tick(R2View *V, const CamPose *body, int32_t dtQ12) {
                                      V->mvAngY);
             if (V->roadWork.cur_near_road.road_p->flags & VC_RD_LIM_UP_FAR_VIEW_F) {
                 /* sy = the live projection carrier. The ENGINE's carrier
-                 * is ALWAYS >= 224 (vcInitVCSystem sets SCREEN_GEOM_DIST
-                 * at game boot, vc_main.c:67-88 — every mode); the PoC's
+                 * is ALWAYS >= 224 (vcStartCameraSystem sets SCREEN_GEOM_DIST
+                 * at game boot (vc_main.c:91-101; vcReturnPreAutoCamWork :269 the
+                 * twin write) — every mode); the PoC's
                  * vc_work.geom_screen_dist is zero until vcam_boot or a
                  * cutscene feed writes it, so a non-positive carrier is
                  * the PoC's own uninitialized state — fold it to the

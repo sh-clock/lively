@@ -5456,7 +5456,7 @@ static void sem_chain_row_fire(Sh1DmsPlayer *p, const Sh1SemCChainRow *r) {
             p->timerQ12 = -1;
             if (sh1_dms_step_trace()) printf("[cutscene] master state %d: g_Cutscene_Timer = "
                    "NO_VALUE (the DMS-off sentinel — the samplers freeze, "
-                   "map0_s00_2.c:226)\n", r->step);
+                   "map0_s00_2.c:227)\n", r->step);
         } else {
             p->semDmsOff = 0;
             p->timerQ12 = r->a;
@@ -7595,9 +7595,9 @@ static void sem_blood_tick(Sh1DmsPlayer *p, int step, double dt) {
  * UFO3's D_800F035D teleport latch — one driver per arm, never both).
  */
 /* W203-B: THE SAUCER-HUM FAMILY — Sd_SfxAttributesUpdate's first walk
- * caller: UFO2's hum (map4_s05.c func_800D6BC0, :323-390, VERBATIM —
- * the envelope + wobble block runs at the fn TOP each call, BEFORE the
- * switch):
+ * caller: UFO2's hum (map4_s05.c func_800D6BC0, :323-390 the fn span;
+ * the envelope + wobble block :324-351 runs at the fn TOP each call,
+ * BEFORE the switch at :353):
  *   tmp0 = D_800D7D6C (the wobble phase acc); tmp1 = tmp0 >> 1;
  *   sin0 = Sin(tmp1); cos0 = Cos(tmp0 >> 4);
  *   pitch = ((sin0*2) + cos0 + Cos(Cos(tmp1))) >> 9;
@@ -7629,7 +7629,8 @@ static void sem_hum_tick(Sh1DmsPlayer *p, int step, double dt) {
         if (step == 0) {
             /* case 0's own pair: the SD_Call fires via the walk's
              * k_semCSfx row; the MUTE call + both clears are here
-             * (map4_s05.c:360-366) */
+             * (map4_s05.c:366-370 — the SD_Call at :366, the MUTE at
+             * :367, the acc clears :369-370) */
             sh1_audio_sfx_attributes_update(1467, 0, 255, 0);
             s_humWobbleQ12 = 0;
             s_humAccQ12 = 0;
@@ -8007,7 +8008,7 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
      * walk left the timer at the prior row's cap, ~2 s of drift).
      * W134-W2a/2: the raw "NO_VALUE" rows (valueQ12 < 0 — the extractor
      * carries the literal) are the DMS-OFF SENTINEL (A1 §6 D-10: the
-     * per-tick body gates on g_Cutscene_Timer >= 0, map0_s00_2.c:226;
+     * per-tick body gates on g_Cutscene_Timer >= 0, map0_s00_2.c:227;
      * UFO1 case 0's write at map1_s03.c:1482, AMUSE2 case 43's at
      * map6_s04_2.c:3014): the samplers FREEZE (the consumer feeds hold
      * the last sample), the timer is NEVER floored to 0, and the next
@@ -10317,8 +10318,8 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
 
         /* (b1.45b) W203-B: THE SAUCER-HUM ENVELOPE — the UFO drivers'
          * fn-TOP Sd_SfxAttributesUpdate block (UFO2 first, the
-         * map4_s05.c:323-390 law; the fn-TOP block runs BEFORE the
-         * switch — placed before sem_ufo_tick's same-slot call). */
+         * map4_s05.c:324-351 law; the fn-TOP block runs BEFORE the
+         * switch (:353) — placed before sem_ufo_tick's same-slot call). */
         sem_hum_tick(p, step, dt);
 
         /* (b1.45b) W199: THE PER-FRAME SAUCER LOOP — the UFO drivers'
@@ -11006,7 +11007,7 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
          * W134-W2a/2: the negative clamp now keys on the NO_VALUE
          * sentinel — a RAW "NO_VALUE" timerSet (semDmsOff) leaves the
          * timer at -1 (the DMS-off window, A1 §6 D-10: the per-tick body
-         * gates on g_Cutscene_Timer >= 0, map0_s00_2.c:226 — the
+         * gates on g_Cutscene_Timer >= 0, map0_s00_2.c:227 — the
          * samplers freeze at the last sample, NEVER floored to 0); any
          * other negative (a hostile scrub) still floors. */
         if (p->timerQ12 < 0 && !p->semDmsOff) p->timerQ12 = 0;
@@ -11725,7 +11726,7 @@ int sh1_dms_cutscene_domain(const void *cutPtr)
  * the pre-cutscene standing value (the global's own definition
  * initializer is NO_VALUE — map2_s01_2.c:176 `q19_12 g_Cutscene_Timer =
  * NO_VALUE;` — and the feed gate `g_Cutscene_Timer >= Q12(0.0f)`
- * (map0_s00_2.c:225) stays closed until a write). The probe replays the
+ * (map0_s00_2.c:227) stays closed until a write). The probe replays the
  * walk's own step-0 timerSet law (the fnGroup-0 entry rows, the same
  * sem_guard_pass branch law, applied in table order — the last
  * guard-passing write wins, sh1_dms.c's sem step body):

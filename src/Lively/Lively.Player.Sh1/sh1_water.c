@@ -2747,7 +2747,7 @@ static int sh1_cutscene_npc_cleared(const DrawItem *it) {
  * multiple of 16 within one lattice step (15 counts) of the exact
  * floor(sqrt) on EITHER side. The #993 twin law (W194 P2-1:
  * r2_sqrt0 / r2_magnitude_shift_get / r2_ret_3d_length,
- * sh1_playback_selfview.c:1248-1272; the vc_* pair,
+ * sh1_playback_selfview.c:1266-1290; the vc_* pair,
  * sh1_vcam.c:176/240-255) ports these as statics LATER in the unity TU —
  * unreachable from here — so the same law is mirrored locally (the
  * TU-ordering twin discipline, cf. r2_ratan2 above). sh1_sh1x_ot.c's
@@ -3398,7 +3398,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                      * gated by the SAME W132-C1/#962 sewer flag as the
                      * gravity/density/spawn/movement laws (S->sewerRain =
                      * the boot's envOverlay MAP5_S00/MAP6_S03 pair,
-                     * sh1_main.c:7118-7120). Generic compiles: the raw
+                     * sh1_main.c:7151-7153 the definition + :7178 the write). Generic compiles: the raw
                      * channel, byte-identical to the pre-fix form.        */
                     const uint8_t *base = R->env ? sh_env_rain_base(R->env)
                                                  : /* field_25 default */ NULL;

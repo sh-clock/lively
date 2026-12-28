@@ -2064,7 +2064,7 @@ static int sfx_keyon_volume(const Sh1VabBankDb *bank, int prog,
  * record also latches the voice's key-on pitch — the engine's own base
  * capture (Sd_SfxPlay, sd_call.c:486-497: SpuGetVoiceAttr's attr.pitch
  * into g_Sd_AudioPlayingPitchList[voiceIdx] — Sd_SfxAttributesUpdate's
- * relative-pitch law reads it back, :548-549). */
+ * relative-pitch law reads it back, :550). */
 #define SH1_AUDIO_MAX_SFX_BIND 96
 static struct { int sfxId; int voiceIdx; int basePitch; } g_sfxBind[SH1_AUDIO_MAX_SFX_BIND];
 static int g_sfxBindN = 0;
@@ -2097,18 +2097,18 @@ static void sfx_bind_clear(int sfxId) {
 
 /* W203-B: Sd_SfxAttributesUpdate (sd_call.c:502-592, 0x800463C0) — the
  * LIVE-voice attribute write, VERBATIM:
- *   - sfxId == Sfx_Base (1280) -> the silent return (the guard :505-508);
+ *   - sfxId == Sfx_Base (1280) -> the silent return (the guard :511-514);
  *   - audioIdx = sfxId - Sfx_Base; volumeLeft = gSDVolConfig.volumeSe
- *     (=127) + g_Vab_InfoTable[audioIdx].volumeMin (:515);
- *   - the voice lookup: the g_Sd_AudioPlayingIdxList scan (:524-541) —
+ *     (=127) + g_Vab_InfoTable[audioIdx].volumeMin (:517);
+ *   - the voice lookup: the g_Sd_AudioPlayingIdxList scan (:531-538) —
  *     the engine's loop takes the LAST hit; ABSENT -> the no-op RETURN
- *     (the no-op-if-not-playing law; the radio loops' fixed 22/23 ride
- *     the bind table the same way — spu24_bind covers them);
- *   - audioPitch = the key-on-latched base pitch + pitch*2 (:548-549);
- *   - convertedVol = volumeLeft - (volumeLeft*vol)/255 (:550-553 — the
+ *     (:540-543; the no-op-if-not-playing law; the radio loops' fixed
+ *     22/23 ride the bind table the same way — spu24_bind covers them);
+ *   - audioPitch = the key-on-latched base pitch + pitch*2 (:550);
+ *   - convertedVol = volumeLeft - (volumeLeft*vol)/255 (:551-552 — the
  *     INVERTED attenuation: vol=255/Q8_CLAMPED(1.0) MUTE, vol=0 full);
- *   - Sd_SharedVolSet(L=R=convertedVol) + the stereo balance (:553-567)
- *     + the >=0 clamps (:570-577);
+ *   - Sd_SharedVolSet(L=R=convertedVol) (:554) + the stereo balance
+ *     (:556-567) + the >=0 clamps (:577-585);
  *   - attr.volume = Sd_SeVolumeGet(L<<7) = Q7_MULT(L<<7, globalVolumeSe
  *     =127) = L*127 (the SPU register domain) — the PoC's mono form:
  *     ((L+R)*127)>>1, v->gain = mono/16383.0f (the established domain);
@@ -2120,12 +2120,12 @@ static void sfx_bind_clear(int sfxId) {
 int sh1_audio_sfx_attributes_update(int sfxId, int balance, int vol,
                                      int pitch) {
     if (g_disabled) return 0;
-    if (sfxId == 1280) return 0;                    /* Sfx_Base :505-508 */
+    if (sfxId == 1280) return 0;                    /* Sfx_Base :511-514 */
     int idx = sfxId - 1280;
     if (idx < 0 || idx >= 420) return 0;
     const Sh1VabInfoRow *row = &SH1_VAB_INFO[idx];
     /* the playing-list scan — the LAST binding wins (the engine's own
-     * loop order); absent -> the no-op return (:524-541) */
+     * loop order); absent -> the no-op return (:531-538/:540-543) */
     int voiceIdx = -1, basePitch = 0x1000;
     for (int i = g_sfxBindN - 1; i >= 0; i--) {
         if (g_sfxBind[i].sfxId == sfxId && g_sfxBind[i].voiceIdx >= 0) {
@@ -2136,17 +2136,17 @@ int sh1_audio_sfx_attributes_update(int sfxId, int balance, int vol,
     }
     if (voiceIdx < 0 || voiceIdx >= g_voiceCount) return 0;
     Sh1AudioVoice *v = &g_voices[voiceIdx];
-    int volumeLeft = 127 + row->volMin;             /* :515 */
-    int audioPitch = basePitch + pitch * 2;          /* :548-549 */
+    int volumeLeft = 127 + row->volMin;             /* :517 */
+    int audioPitch = basePitch + pitch * 2;          /* :550 */
     if (audioPitch < 0) audioPitch = 0;
     if (audioPitch > 0x3FFF) audioPitch = 0x3FFF;
-    int convertedVol = volumeLeft - (volumeLeft * vol) / 255;   /* :550-553 */
+    int convertedVol = volumeLeft - (volumeLeft * vol) / 255;   /* :551-552 */
     int volL = convertedVol, volR = convertedVol;    /* Sd_SharedVolSet */
     if (balance < 0)
-        volR -= (convertedVol * (-balance)) >> 7;    /* :558-560 */
+        volR -= (convertedVol * (-balance)) >> 7;    /* :559-560 */
     else if (balance > 0)
-        volL -= (convertedVol * balance) >> 7;       /* :562-564 */
-    if (volL < 0) volL = 0;                          /* :570-577 */
+        volL -= (convertedVol * balance) >> 7;       /* :564-565 */
+    if (volL < 0) volL = 0;                          /* :577-585 */
     if (volR < 0) volR = 0;
     int mono = ((volL + volR) * 127) >> 1;           /* Sd_SeVolumeGet(L<<7) */
     if (mono > 0x3FFF) mono = 0x3FFF;
@@ -3498,7 +3498,7 @@ void sh1_audio_free(void) {
      * zeroed boot volume made every cutscene's FIRST line hold 3 ticks
      * SHORT of the engine (xa_stop_walk_ticks: 0 -> 4 ticks vs the
      * engine's 84 -> 7 — the port's own mapmsg law comment derives the
-     * fresh window at "S=7", sh1_mapmsg.c:672-673). volumeXaToSet
+     * fresh window at "S=7", sh1_mapmsg.c:695-699). volumeXaToSet
      * stays 0 — SD_InitStruct never writes it (the load walk's
      * Initialize does, sd_call.c:890-901). */
     g_xaStopping = 0;
@@ -3558,7 +3558,7 @@ void sh1_audio_free(void) {
  *     volume; Sd_XaAudioPlayTaskAdd queues its stop task FIRST from
  *     this value, sd_call.c:838-842, so the FIRST line's stop walk is
  *     xa_stop_walk_ticks(84) = 7 ticks — the port's own mapmsg law
- *     derives the fresh window at "S=7", sh1_mapmsg.c:672-673)
+ *     derives the fresh window at "S=7", sh1_mapmsg.c:695-699)
  *   - volumeXaToSet NOT written (the load walk's Initialize writes it,
  *     sd_call.c:890-901 — the bss 0 stands at boot)
  *   - the stream clock empty (no line — the port's g_dlgStreamLeft = -1;

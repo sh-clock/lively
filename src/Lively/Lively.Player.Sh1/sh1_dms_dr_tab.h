@@ -6256,8 +6256,8 @@ static const Sh1SemCFireKill k_semCFireKills[] = {
 static const Sh1SemCSmokeStage k_semCSmokeStages[] = {
     { 6, 0, 0, 0, "MSB", 0, -656, -336 },
     { 7, 0, 2, 1, "MSB", 0, -656, -336 },
-    { 8, 0, 1, 0, "ICU", 0, 224, 320 },
-    { 9, 0, 2, 1, "ICU", 0, 224, 320 },
+    { 8, 0, 1, 0, "ICU", 0, -224, 320 },
+    { 9, 0, 2, 1, "ICU", 0, -224, 320 },
     { 10, 0, 3, 0, "", 0, 0, 0 },
     { -1, 0, 3, 0, "", 0, 0, 0 },
 };

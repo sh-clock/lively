@@ -352,13 +352,16 @@ static const UfoEmitter kUfoEmitMap5S01Beam[1] = {
  *   D_800D4174[i].vy = FP_FROM(D_800D4114[i].vx * Math_Cos((i<<12)/5), 12) - Q12(1.0f)
  *   D_800D4174[i].vz = Q12(18.0f)
  * FP_TO(i,12) = i<<12 and /5 is INTEGER division — the angles
- * {0, 819, 1638, 2457, 3276} q12-turns = {0, 71.9, 143.8, 215.7,
- * 287.5} deg (the truncated pentagon); the radii |vx| are 0.44-0.68 m
+ * {0, 819, 1638, 2457, 3276} q12-turns = {0, 72.0, 144.0, 216.0,
+ * 287.9} deg (the Q3.12 LUT: 819/4096 of a full turn = 72.0 exactly) (the truncated pentagon); the radii |vx| are 0.44-0.68 m
  * (a TIGHT ring around (-23, -1, 18); the step-9 expansion
  * map6_s01_2.c:801-819 then scales the .vy speeds outward — the walk's
  * motion law). ufo_reset runs the engine's own law through the
- * verbatim LUT (sh_math_sin/cos), so the static rows below are the
- * COMPUTED ring (kept for the --no-cutscene room model + the census). */
+ * verbatim LUT (sh_math_sin/cos) and sh1_ufo_cutscene_arm OVERWRITES
+ * the emitters for the armed overlay — the static kUfoEmitMap6S01 rows
+ * below are the CENTER stand-in {-94208,-4096,73728} (the pre-W199
+ * form, kept for the --no-cutscene room model + the census), NOT the
+ * computed ring. */
 static const int16_t kUfoRingTabMap6S01[5][2] = {   /* D_800D4114 */
     { -2457, -4915 }, { -2293, -4259 }, { -2785, -3850 },
     { -1802, -6635 }, { -2129, -4628 },
