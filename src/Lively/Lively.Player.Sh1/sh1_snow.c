@@ -7,7 +7,10 @@
 /*   particle.h     : WEATHER_PARTICLE_COUNT_MAX=300, SNOW_COUNT_LIGHT_MAX=300 */
 /*   WeatherParticle_SnowInit: settingsState=1 -> types SnowType_Light,  */
 /*                    density=3 (field_2349=2), spawnMult=2 (Heavy),    */
-/*                    wind=0 (Heavy < LightWindy), warmup 150 ticks     */
+/*                    wind=1 (E0CAC=1 — case 2's var_s0,                */
+/*                    particle.c:3774-3778 + the :3826 write; 0 and 1   */
+/*                    are both wind-off: ramp needs >=2 (:892), rest    */
+/*                    drift needs 3 (:3371)), warmup 150 ticks          */
 /*   game_main.c    : g_IntervalVBlanks=2 -> 30Hz logic,                */
 /*                    g_DeltaTime = Q12(1/30) = 136 (TIMESTEP_30_FPS)   */
 /*   game_sys_states.c: WeatherParticle_SystemUpdate(0, mapIdx, 1) per tick */

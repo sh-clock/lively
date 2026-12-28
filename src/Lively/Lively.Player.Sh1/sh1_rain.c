@@ -126,11 +126,16 @@ static void rain_movement_update(Snow *S, SnowPart *p, uint16_t *randv,
         int32_t gh = snow_ground_engine(S, S->boxX + p->pos[0],
                                           S->boxZ + p->pos[2]);
         p->pos[1] = gh;
-        /* movement_18.vx = surface.groundType — the room rip carries NO
-         * collision material data, so groundType 11 (the puddle DRIP
-         * branch: type = SnowType_HeavyWindy, pos1C.vy = vy - 96) is not
-         * reachable; documented deviation (engine needs IPD collision
-         * materials absent from the GLB). mv[0] stays 0 (non-11 type).  */
+        /* movement_18.vx = surface.floorType — the engine stores the
+         * floor type UNCONDITIONALLY (particle.c:3330-3331:
+         * position0.vy = surface.floorHeight; movement.vx =
+         * surface.floorType; — the two stores back-to-back), and only
+         * the FloorType_11 puddle-DRIP conversion is conditional
+         * (particle.c:3333-3339: type = SnowType_HeavyWindy, pos1.vy =
+         * vy - 96). The room rip carries NO collision material data, so
+         * the floorType is unknowable here — the store is a documented
+         * stand-in gap (mv[0] stays 0), which also leaves the type-11
+         * branch unreachable. */
         p->mv[2] = 0;
         p->mv[1] = 0;
         p->state++;
@@ -567,6 +572,31 @@ static void snow_reset_seed(Snow *S, unsigned seed) {
  * the K_R restart, the B toggle) — identical to the pre-v41 form       */
 static void snow_reset(Snow *S) {
     snow_reset_seed(S, SNOW_SEED_DEFAULT);
+}
+
+/* The engine's RUNTIME weather switch (the map6_s00.c:184-186 event
+ * recipe: Particle_EnvironmentSet(2,127) + WeatherParticle_SystemUpdate(0,
+ * mapIdx, 0) + sharedFunc_800D0B18_0_s00(6)): the case-0 arm re-runs
+ * WeatherParticle_SnowInit on the LIVE state —
+ *   - the warm-up draws Rng_Rand16() from the CONTINUING kernel stream
+ *     (particle.c:745 — the engine never re-seeds; the fixed boot seed is
+ *     the fresh-session stand-in only, snow_reset's law above);
+ *   - the arm zeroes ONLY g_WeatherParticle_PrevPosition.vx/vz
+ *     (particle.c:406-407) — g_WeatherParticle_PrevRotationY is written
+ *     ONLY by the per-tick tail (particle.c:1424), so at the switch it
+ *     CARRIES the pre-switch yaw. The old shared snow_reset zeroed it, so
+ *     the first post-switch Particle_CameraMovedCheck compared the live
+ *     yaw against 0 — |yaw| > Q12_ANGLE(45) (particle.c:641-655) fired a
+ *     spurious camMoved, re-randomizing every out-of-box flake for one
+ *     tick (particle.c:3226-3236) where the engine mirrored + hid
+ *     (type += 240). The fresh-session sites (snow_init, the boot recipes,
+ *     the seek/backward re-sim, K_R, the B toggle) keep snow_reset — a
+ *     fresh process boot really does start the yaw at the BSS 0. */
+static void snow_reset_switch(Snow *S) {
+    unsigned liveSeed  = S->rngSeed;   /* the live stream (particle.c:745)  */
+    int32_t liveYaw    = S->prevYawQ12;/* the carried tail value (:1424)     */
+    snow_reset_seed(S, liveSeed);     /* warm-up FROM the live stream       */
+    S->prevYawQ12 = liveYaw;          /* the arm never touches it (:406-407)*/
 }
 
 /* g_WeatherParticle_Position x/z = viewPos + horizontal-forward*3m (Q12) — the

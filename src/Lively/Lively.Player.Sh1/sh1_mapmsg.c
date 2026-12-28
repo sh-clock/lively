@@ -50,7 +50,10 @@
  *                    a PoC path — see the walk's own case comment);
  *    every drawn glyph consumes 1 of displayLength; spaces/'_'/'\t' do
  *    NOT consume (text_draw.c:752-761 + :896). The walk reaching ~E or '\0'
- *    with the budget still >= the glyph count = the rollout complete;
+ *    with the budget STRICTLY GREATER than the glyph count = the rollout
+ *    complete — after each drawn glyph the walk early-returns when
+ *    displayLength <= 0 (text_draw.c:951-958), so at budget == glyph count
+ *    the walk returns None mid-string and map_msg.c:297 never latches;
  *    SelectionUpdate then reports menuSelection == NO_VALUE (the ~E form)
  *    or Terminate (the '\0' form, = 1) — EITHER sets rolloutState =
  *    NO_VALUE on the NEXT tick's curRolloutState read (map_msg.c:294-300
@@ -70,9 +73,15 @@
  *
  *  THE DRAW (map_msg.c:141-144+295 + text_draw.c): the driver messages draw
  *  WHITE (Gfx_StringColorSet(StringColorId_White)=7, map_msg.c:141) at
- *  Gfx_StringPositionSet(SCREEN_WIDTH/8, (SCREEN_HEIGHT/3)*2) = (40,160)
- *  (map_msg.c:144 — top-left pixels of the 320x224 raster, the glyph
- *  module's documented position law), ~N lines pitch 16px down
+ *  Gfx_MapMsg_StringDraw's (40,160) base (Gfx_StringPositionSet(
+ *  SCREEN_WIDTH/8, (SCREEN_HEIGHT/3)*2), map_msg.c:144 — top-left pixels
+ *  of the 320x224 raster, the glyph module's documented position law)
+ *  — a base that is OVERWRITTEN before any glyph is drawn (text_draw.c:
+ *  729 the vx re-center on the longest line; the anchor switch :697-718
+ *  the vy, keyed on g_MapMsg_ActiveLine.positionIdx — the full POSITION
+ *  LAW note at the draw itself, sh1_mapmsg_draw_fb's V47 (W10-E F-N3) +
+ *  W102 A7-F2 block),
+ *  ~N lines pitch 16px down
  *  (text_draw.c:793, the ~N case; a raw '\n' is a default-case glyph),
  *  glyphs via the FONT16 atlas (sh1_glyph.c —
  *  the text_draw.c:894-959 default branch port).
@@ -85,8 +94,14 @@
  *    (map_msg.c:170) — W141-V1b F6: neither touches the message law;
  *  - the NTSCJ width/JP glyph system (the corpus is VER_USA);
  *  - Gfx_MapMsg_WidthsCompute's multi-line layout table (the ~N walk
- *    here re-derives the line split from the same '\n'/'~N' boundaries
- *    the engine's parser consumes — same lines, same order).
+ *    here re-derives the line split following the engine's ~N
+ *    boundaries ONLY — lines advance solely at ~N (the widths pass's
+ *    j++, text_draw.c:530-533; the draw pass's lineIdx++/:793 pitch,
+ *    :772-794); the engine NEVER splits at a raw '\n': the widths pass
+ *    IGNORES '\t'/'\n'/' ' with no WidthIdx advance (text_draw.c:505-
+ *    511) and the draw pass has NO '\n' case — it falls to the default
+ *    glyph branch (:894-896, displayLength--) — the PoC's W119
+ *    placeholder unit; same lines, same order).
  *
  * W181-S2: THE XA-LOAD HOLD — the voice-stream branch of map_msg.c:122-
  * 139 IS PORTED NOW (the "not ported" note above is superseded): a voice
@@ -234,7 +249,9 @@ typedef struct Sh1MapMsg {
                                * map_msg.h:71); the CALLER consults it on
                                * both the tick path (sh1_dms.c's chainIdx
                                * observation) and the input path
-                               * (sh1_mapmsg_input_advance's return)        */
+                               * (sh1_mapmsg_input_advance's return 1 —
+                               * the CHAINED case; W200-F1's return 2
+                               * hold never reaches the chain handling)   */
     int         half;        /* W103-C: g_SysWork.enableHalfHeightGlyphs
                                * (text_draw.c:880-881) — a LATCH armed by
                                * ~H anywhere in the message (the engine's
@@ -275,13 +292,13 @@ static Sh1MapMsg *g_mapMsg = NULL;
  * (map_msg.c:248), whose ~J case sets g_MapMsg_AudioType =
  * MapMsgAudioType_VoiceStream when posIdx == 2 (text_draw.c:543-547)
  * — the widths-pass walk THROUGH the arg to the next ' '/'\t'
- * (:545-547), then the switch-tail mapMsg++ (:560). This scan mirrors
+ * (:550-553), then the switch-tail mapMsg++ (:562). This scan mirrors
  * that pass's ~-code arithmetic AND its terminations exactly: the
  * loop head's j < FONT_12X16_LINE_COUNT_MAX cap (nine ~N's exit the
- * walk, :533-534), ~E's j = LINE_COUNT_MAX (:552-554), marker+code+
- * arg+tail for the plain codes, and the walk-to-space/tab for ~J —
- * the drive-by test the engine performs before the :271 VoiceStream
- * branch. */
+ * walk — the ~N case's j++ at :531), ~E's j = LINE_COUNT_MAX
+ * (:535-537), marker+code+arg+tail for the plain codes, and the
+ * walk-to-space/tab for ~J — the drive-by test the engine performs
+ * before the :271 VoiceStream branch. */
 static int mapmsg_j2_scan(const char *p)
 {
     int lineCount = 0;                     /* the widths pass's j            */
@@ -410,12 +427,20 @@ static int mapmsg_walk(Sh1MapMsg *m, char linebuf[][MAPMSG_LINE_MAX],
                     /* W187-A F3: the arm tail eats TWO bytes past the ')'
                      * — mapMsg = mapMsg + 1 (:838) THEN the switch-tail
                      * mapMsg++ (:885). The byte after ')' is consumed
-                     * unconditionally: the 6-row "~Jd(d.d)\n\t" class
-                     * (map2_s00.c:43-44, map1_s02.c:61-63) never presents
-                     * that '\n' to the W119 unit case, and a bare glyph
-                     * there is EATEN (the engine's own quirk — no shipped
-                     * row has one: the 1484-form census is 1465 '\t' +
-                     * 13 ' ' + 6 '\n'). */
+                     * unconditionally: the '\n'-tail "~Jd(d.d)\n\t" class
+                     * — 5 VER_USA rows (map2_s00.c:43-44, map1_s02.c:61-63)
+                     * + the NTSCJ row map1_s02.c:102 — never presents that
+                     * '\n' to the W119 unit case, and a bare glyph there is
+                     * EATEN (the engine's own quirk — no shipped row has
+                     * one: the W200 machine census — every string literal
+                     * under silent-hill-decomp/src/maps (recursive, the
+                     * 223 .c files), classified by the byte after the ')'
+                     * — is 1462 forms = 1444
+                     * '\t' + 12 ' ' + 6 '\n'; the PoC's own data carries
+                     * the same 1462 — tools/driver_semantics.json
+                     * msgs[].pages 718 (716 '\t' + 2 ' ') + tools/
+                     * map_data_table.json mapMessages 744 (735 '\t' +
+                     * 5 '\n' + 4 ' ', the VER_USA five)). */
                     if (*s == ')') s++;
                     if (*s) s++;    /* the defensive NUL guard (the engine
                                     * walks the ROM string past its end) */
@@ -747,7 +772,12 @@ int sh1_mapmsg_tick(Sh1MapMsg *m, double dt)
      * displayLength <= 0 AFTER drawing a glyph (text_draw.c:950-959),
      * so the ~E/'\0' returnCode (-> rolloutState = NO_VALUE) fires only
      * when the budget survives the LAST glyph with a unit to spare.
-     * The old >= form latched one budget unit (1/15 s) early.           */
+     * The old >= form latched early by one budget unit — displayLength
+     * steps by 2 (ROLLOUT_ADVANCE, map_msg.c:46-47/:154), so one budget
+     * unit is HALF a tick = 1/60 s, and the worst-case early latch is
+     * ONE TICK = 1/30 s (reachable only for EVEN glyph counts:
+     * displayLength lands exactly on glyphCount; an odd count skips
+     * past it and both forms latch the same tick).           */
     /* W141-V1b F2/F3: the latch = the engine's `returnCode != None &&
      * returnCode < YesOrNo -> rolloutState = NO_VALUE` (map_msg.c:294-
      * 300). The cap form (endForm 2) returns None — NEVER latched. A ~D
@@ -766,9 +796,12 @@ int sh1_mapmsg_tick(Sh1MapMsg *m, double dt)
      * :230) — the decrement CLAMPs at 0 (:161-163, `CLAMP(mapMsgTimer,
      * Q12(0.0f), INT_MAX)` after the -= while > 0), so an ARMED timer
      * reaches exactly 0 and stays; the NO_VALUE (-1) a V54 chain leaves
-     * on a ~J-less successor NEVER satisfies == 0 — the engine displays
-     * it forever (its own quirk). The old <= 0 form treated NO_VALUE as
-     * expired and finished/chained after the rollout. */
+     * on a ~J-less successor NEVER satisfies == 0 — the engine's AUTO
+     * path displays it forever (its own quirk); the skip input still
+     * FINISHES a ~J-less page (map_msg.c:178-187 with skip, audioType
+     * == None — the input path, sh1_mapmsg_input_advance). The old
+     * <= 0 form treated NO_VALUE as expired and finished/chained after
+     * the rollout. */
     if (rolloutDonePrev && m->audioType != 0 && m->timerQ12 == 0) {
         /* V54: the '\0' (Terminate) CHAIN — map_msg.c:229-283. The walk's
          * end form discriminates: the ~E form (menuSelection NO_VALUE)
@@ -849,9 +882,9 @@ int sh1_mapmsg_tick(Sh1MapMsg *m, double dt)
     return 0;                                  /* MapMsgState_Idle (0)     */
 }
 
-/* W103-A: the INPUT-GATED page — the ~J-less form's only exits are the
- * controller paths. A page without MAP_MSG_CODE_JUMP never arms
- * mapMsgTimer (text_draw.c:802-841 arms it ONLY inside the ~J parse),
+/* W103-A + W200-F1: the INPUT-GATED page — the ~J-less form's only
+ * exits are the controller paths. A page without MAP_MSG_CODE_JUMP never
+ * arms mapMsgTimer (text_draw.c:802-841 arms it ONLY inside the ~J parse),
  * so the auto-finish law above (`audioType != None && mapMsgTimer == 0`,
  * map_msg.c:165-285) can NEVER fire for it: the engine's exits are the
  * skip/enter/cancel input paths (map_msg.c:178-187 `!skip` for an
@@ -859,20 +892,77 @@ int sh1_mapmsg_tick(Sh1MapMsg *m, double dt)
  * corpus's examples are GARAGE1's plain item texts — msg 54
  * "Used_the_ ~C2 Motorcycle_key ~C7 . ~E" (map5_s03_2.c:79), msg 24
  * "A_small_glass_vial,..." (:49), msg 26 (:51) — the bar-fight
- * driver's own steps 1/6/7. This entry point performs the SAME
- * transition the engine's skip takes, for the headless replay (no
- * controller): the '\0' (Terminate) form CHAINS to the successor page
- * (map_msg.c:239-283's skip branch — g_MapMsg_CurrentIdx++,
- * mapMsgTimer = maxIdx = NO_VALUE, displayLength = 0, rolloutState =
- * 0 — and the VoiceDialog SD_Call(19) + the Finish return that fires
- * the driver's next audioCmd happen at the CALLER, the walk), the
- * ~E/cap form FINISHES (map_msg.c:178-187's FINISH_MAP_MSG ->
- * :303-317's SelectEntry0). Returns 1 = the page CHAINED (the caller
- * stops the line + fires the next audioCmd), 0 = the message FINISHED
- * (SelectEntry0 — the caller advances the step). */
+ * driver's own steps 1/6/7. For the headless replay (no controller)
+ * this entry point takes the engine's skip input — under the engine's
+ * TWO-PHASE INPUT LAW (map_msg.c:165-300):
+ *   PHASE 1 — THE ROLLOUT GATE (:165-166 `curRolloutState =
+ *   rolloutState; if (curRolloutState == NO_VALUE)`): ALL input
+ *   transitions (finish/enter/cancel/chain) live INSIDE this gate —
+ *   it is open only on a tick whose PREVIOUS walk returned ~E/'\0'
+ *   with budget to spare (the latch at :294-300 — the PoC's
+ *   rolloutDone). While the latch is open the else (:286-292) lets a
+ *   skip input ONLY fast-forward: `if (skip) { displayLength =
+ *   MAP_MESSAGE_DISPLAY_ALL_LENGTH; }` — NO transition.
+ *   PHASE 2 — THE SKIP'S TRANSITION TEST, one law for the finish
+ *   (:178-179 `if (!((g_MapMsg_AudioType &
+ *   MAP_MSG_UNSKIPPABLE_AUDIO_TYPE_FLAG) || !skip) ||
+ *   (g_MapMsg_AudioType != MapMsgAudioType_None && g_SysWork.mapMsgTimer
+ *   == Q12(0.0f)))` -> FINISH) and the chain (:229-230 `if ((!
+ *   (g_MapMsg_AudioType & MAP_MSG_UNSKIPPABLE_AUDIO_TYPE_FLAG) && skip
+ *   && g_MapMsg_Select.maxIdx != 0) || (g_MapMsg_AudioType !=
+ *   MapMsgAudioType_None && g_SysWork.mapMsgTimer == Q12(0.0f)))`):
+ *   the unskippable flag is bit 0 of the audio type (map_msg.h:4,
+ *   :66-72 — ~J0 = 1 VoiceClipUnskippable and ~J2 = 3 VoiceStream
+ *   carry it): a skip input can NEVER transition them; only the timer
+ *   hitting 0 (the tick's auto path) ends them. AudioType 2 (~J1) and
+ *   plain pages (0) ARE skip-transitionable.
+ * The '\0' (Terminate) form CHAINS to the successor page (map_msg.c:
+ * 229-283's skip branch — g_MapMsg_CurrentIdx++, mapMsgTimer = maxIdx
+ * = NO_VALUE, displayLength = 0, rolloutState = 0 — and the
+ * VoiceDialog SD_Call(19) + the Finish return that fires the driver's
+ * next audioCmd happen at the CALLER, the walk), the ~E form FINISHES
+ * (map_msg.c:178-187's FINISH_MAP_MSG -> :303-317's SelectEntry0).
+ * THE 9-~N CAP DEAD END (W200-F1's consequence): the endForm-2 cap
+ * form never latches the rollout (its walk exits with returnCode
+ * None, text_draw.c:735 + the cap — W141-V1b F2), so phase 1
+ * fast-forwards it forever (return 2): the engine's TRUE dead end —
+ * the old PoC FINISHed it, an exit the engine doesn't have.
+ * UNREACHABLE in the corpus: max ~N per message is 2 in the driver
+ * pages (tools/driver_semantics.json), 8 in the map corpus
+ * (tools/map_data_table.json) — never 9.
+ * Returns 1 = the page CHAINED (the caller stops the line + fires
+ * the next audioCmd), 0 = the message FINISHED (SelectEntry0 — the
+ * caller advances the step), 2 = NO TRANSITION (phase 1
+ * fast-forwarded the rollout, or phase 2's unskippable flag holds
+ * the page — the caller holds; the hold continues, the next take
+ * re-tests). */
 int sh1_mapmsg_input_advance(Sh1MapMsg *m)
 {
     if (!m->active) return 0;
+    /* W200-F1 PHASE 1 (map_msg.c:165-166 the rolloutState gate +
+     * :286-292 the else): an input landing while the rollout latch is
+     * open (the walk has not yet returned ~E/'\0' with budget to
+     * spare — the PoC's rolloutDone, latched by the tick's walk the
+     * tick AFTER the budget STRICTLY exceeds the glyph count,
+     * text_draw.c:951-958's `if (displayLength <= 0) ... return
+     * returnCode;` after each drawn glyph) only FAST-FORWARDS:
+     * displayLength = MAP_MESSAGE_DISPLAY_ALL_LENGTH (400) — NO
+     * transition. The finish/chain transitions are reachable only on
+     * a tick whose previous walk latched the rollout complete (the
+     * engine's one-tick lag, map_msg.c:294-300 -> :165). The endForm-2
+     * cap form never latches — it fast-forwards forever (the engine's
+     * true dead end; see the banner above). */
+    if (!m->rolloutDone) {
+        m->displayLength = MAPMSG_DISPLAY_ALL_LENGTH;
+        return 2;   /* fast-forwarded — NO transition, the caller holds */
+    }
+    /* W200-F1 PHASE 2 — the skip's transition test (map_msg.c:178-179
+     * finish / :229-230 chain, the same law): the unskippable flag is
+     * bit 0 of the audio type (map_msg.h:4, :66-72): ~J0 (1) and ~J2
+     * (3, VoiceStream) carry it — a skip input can NEVER transition
+     * them; only the timer's zero (the tick's auto path) ends them. */
+    if ((m->audioType & 1) && !(m->audioType != 0 && m->timerQ12 == 0))
+        return 2;   /* the unskippable page holds — NO transition */
     if (m->endForm == 1 && m->chainIdx < m->chainN) {
         m->text         = m->chain[m->chainIdx++];
         m->timerQ12     = MAPMSG_NO_VALUE;

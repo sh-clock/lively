@@ -150,7 +150,8 @@ static void dms_entry_view_init(DmsEntryView *e, const uint8_t *buf, size_t size
  * The engine's own load path the embed replaces: Fs_QueueStartRead
  * (FILE_ANIM_<NAME>_DMS, FS_BUFFER_n) at the driver's boot site (e.g.
  * src/maps/map0_s00/map0_s00_2.c:109 Fs_QueueStartRead(FILE_ANIM_OPEN_
- * DMS, FS_BUFFER_16); include/main/file_enum.USA.inc:147 the file index)
+ * DMS, FS_BUFFER_16); include/main/file_enum.USA.inc:149 —
+ * FILE_ANIM_OPEN_DMS = 147, the file index)
  * then Dms_HeaderFixOffsets (src/bodyprog/chara/dms.c:16) — the PoC
  * ports the async queue as a synchronous read of the SAME bytes from
  * the embed (tools/glb_dms_embed.py; each node's .law note carries the
@@ -392,7 +393,7 @@ static int sh1_dms_parse_buf(Sh1Dms *d, uint8_t *buf, size_t sz,
         int32_t end = s + c;
         if (end > d->totalFrames) d->totalFrames = end;
     }
-    /* the camera entry is INLINE at 0x1C (dms.h:64 — a value member of the
+    /* the camera entry is INLINE at 0x1C (dms.h:63 — a value member of the
      * header, not a pointer); its own holdRanges/keyframes are REL offsets */
     dms_entry_view_init(&d->camera, b, d->size, 0x1C, 1);
     d->charaCount = chrN;
@@ -534,7 +535,8 @@ static void sh1_dms_free(Sh1Dms *d) {
     d->buf = NULL;
 }
 
-/* ---- the verbatim sampling pipeline (dms.c:256-323) ------------------- */
+/* ---- the verbatim sampling pipeline (dms.c:54-323: the transform
+ * getters :54-218 + the segment/interp/hold-range samplers :220-323) --- */
 
 /* dms.c:285-318 — walk the hold ranges: freeze inside, compress after. */
 static int32_t dms_keyframe_idx_get(int32_t frameIdx, const DmsEntryView *e,
@@ -858,6 +860,22 @@ extern void sh1_anm_player_set_visible(int set);
  * kill(): the all-slot clear (map4_s01_2.c:936-939/:1062-1065). */
 extern void sh1_fire_cutscene_start(int cfgOverlay, int mode);
 extern void sh1_fire_kill(void);
+/* W199 (the UFO spawn audit): the UFO family's armed-cutscene law —
+ * the hold (the room-level POST-event cadence stands down; the walk's
+ * rows own the spawn), the per-tick spawn request, the walk-side
+ * motion-law emitter writes, and the tail's per-saucer skip table
+ * (sh1_ufo.c's W199 block — the module's own law notes). */
+extern void sh1_ufo_cutscene_hold(void);
+extern void sh1_ufo_cutscene_arm(int overlayIdx);
+extern void sh1_ufo_cutscene_spawn(int sizeQ12, int jitterQ12,
+                                   int flagsMode, uint32_t mask);
+extern void sh1_ufo_cutscene_emitter_get(int idx, int32_t *x, int32_t *y,
+                                         int32_t *z);
+extern void sh1_ufo_cutscene_emitter_set(int idx, int32_t x, int32_t y,
+                                         int32_t z);
+extern int  sh1_ufo_cutscene_skip(int idx);
+extern int  sh1_ufo_cutscene_count(void);
+extern int32_t sh1_ufo_cutscene_ring_vy(int idx);
 extern void sh1_anm_npc_set_visible(const char *charaName, int set);
 /* W181 (blood audit): the blood family's walk hands (sh1_blood.c —
  * unity include order: sh1_dms.c precedes sh1_blood.c, the prototypes
@@ -876,6 +894,20 @@ extern void sh1_blood_cutscene_pool(int32_t px, int32_t py, int32_t pz,
                                      int32_t radius, int32_t colorArg,
                                      int32_t growthArg);
 extern void sh1_blood_cutscene_clear(int filtered);
+/* W197 (vfxwire audit): THE CUTSCENE SMOKE STAGES — the AMUSE1
+ * parasite-smoke family's own driver fn func_800E7944
+ * (map6_s04_2.c:3981-4066), fired through the module's pending-request
+ * carrier (the fire family's own W179 discipline): hold = the armed
+ * cutscene's boot-suppression in the smoke-lit room (the engine's
+ * MAP6_S04 never starts the family itself — the ONE
+ * sharedFunc_800CB7F4_1_s01 call is the stage-0 block, :4044), stage =
+ * the walk's row (0 the start, 1 the shrink + the follow switch,
+ * 2 the per-tick re-anchor, 3 the kill) + the re-anchored emitter
+ * origin (the DMS-track stand-in for the engine's bone probe, Q12
+ * decomp-frame). The overlay arg is the family binding (1 = MAP6_S04). */
+extern void sh1_smoke_cutscene_hold(void);
+extern void sh1_smoke_cutscene_stage(int overlay, int stage,
+                                     int32_t x, int32_t y, int32_t z);
 extern void sh1_blood_emitter_follow(int npcIdx, int32_t x, int32_t y,
                                       int32_t z);
 /* W155: the positional SFX (sh1_audio.c — Sfx_WithFlagsPlay, sfx.c:151-204:
@@ -1190,6 +1222,21 @@ typedef struct { int step, fnGroup, mode, cfg; } Sh1DmsSemFireStart;
 #define SH1_DMS_SEM_FIRESTARTS 4
 typedef struct { int step, fnGroup; } Sh1DmsSemFireKill;
 #define SH1_DMS_SEM_FIREKILLS 8
+/* W199 (the UFO spawn audit): THE PER-FRAME SAUCER ROWS — the five
+ * Channeling-Stone drivers' Particle_UfoSpawn sites (ufo.c:13-29;
+ * the draw is ONE-SHOT, ufo.c:65, so the case body re-spawns EVERY
+ * game frame the step holds — the per-tick family, the sem_blood_tick
+ * precedent). sizeQ12/jitterQ12 = the arg1/arg2 Q12 ints, flags = the
+ * arg3 form (0 none / 1 the full-screen beam / 2 the i == 0
+ * first-saucer beam, map6_s01_2.c:795), emitters = the loop's saucer
+ * count, tail = UFO5's POST-SWITCH block rows (map6_s02_2.c:578-592,
+ * under steps 10/12/13 — the walk's own D_800D3C8C accumulator + the
+ * per-saucer D_800D3C2C[i] skip gate ride them). The corpus max is 6
+ * rows on one driver (UFO5: steps 6/8/9 + the tail fan-out); 8 is the
+ * loud-reject bound. */
+typedef struct { int step, fnGroup, sizeQ12, jitterQ12, flags, emitters,
+                 tail; } Sh1DmsSemUfoSpawn;
+#define SH1_DMS_SEM_UFOSPAWNS 8
 /* W181 (blood audit): THE CUTSCENE BLOOD FAMILY — the case bodies'
  * func_8005F6B0 splash / func_800625F4 pool / func_8005E70C clear
  * rows (env_effects.c:782-1089/:1861-1882/:311-344). The corpus sites:
@@ -1225,6 +1272,17 @@ typedef struct { int step, fnGroup, radius, colorArg, growthArg;
 #define SH1_DMS_SEM_BLOODPOOLS 8
 typedef struct { int step, fnGroup, filtered; } Sh1DmsSemBloodClear;
 #define SH1_DMS_SEM_BLOODCLEARS 4
+/* W197 (vfxwire): the smoke stage rows (the func_800E7944 family —
+ * AMUSE1's parasite smoke). stage 0/1/2/3, repeat 0 = the step-entry
+ * one-shot / 1 = per-tick (the stage-2 re-anchor of the case-7/9
+ * timer-advance steps); dmsChara = the emitter's DMS track (MSB =
+ * Cybil, ICU = the parasite, map6_s04_2.c:2703-2704) + the bone offset
+ * in world space at Q12 (the engine's Q8 SVECTOR * 16, :3998-4007).
+ * The corpus max is 6 rows on one driver; 8 is the loud-reject bound. */
+typedef struct { int step, fnGroup, stage, repeat;
+                 char dmsChara[8]; int32_t offXQ12, offYQ12, offZQ12; }
+    Sh1DmsSemSmokeStage;
+#define SH1_DMS_SEM_SMOKESTAGES 8
 typedef struct { int step, fnGroup, kind, slot, guard;
                  char swapStem[24]; char chara[24]; } Sh1DmsSemSpawn2;
 /* the hostile-chunk count bound for the malloc'd A7 rows (the corpus
@@ -1351,6 +1409,23 @@ typedef struct Sh1DmsPlayer {
     int                semFireStartsN;
     Sh1DmsSemFireKill  semFireKills[SH1_DMS_SEM_FIREKILLS];
     int                semFireKillsN;
+    /* W199: the case bodies' per-frame saucer rows (the five
+     * Channeling-Stone drivers' Particle_UfoSpawn sites) + the
+     * walk-side motion-law state — semUfoStepDataQ12 = the engine's
+     * sysStateStepData[0] twin of the drift laws (zeroed at every step
+     * change, the StateStepIncrement/Reset law, game.h:448-513),
+     * semUfoTailAccQ12 = the UFO5 tail's OWN D_800D3C8C accumulator
+     * (map6_s02_2.c:437 case-0 init, :576 the post-switch advance on
+     * steps 10/12/13 ONLY — never reset between steps, unlike the
+     * counter rows' own twin), semUfoBobDir = UFO2's D_800D7D95 vy-bob
+     * direction latch (map4_s05.c:397/:429-447) */
+    Sh1DmsSemUfoSpawn semUfoSpawns[SH1_DMS_SEM_UFOSPAWNS];
+    int               semUfoSpawnsN;
+    int               semUfoOverlay;  /* -1 none / 0 MAP1_S03 .. 4 MAP6_S02 */
+    int32_t           semUfoStepDataQ12;
+    int32_t           semUfoTailAccQ12;
+    int               semUfoBobDir;
+    int               semUfoLastStep;
     /* W181: the case bodies' blood rows (the splash/pool/clear of the
      * func_8005F6B0/func_800625F4/func_8005E70C family) + the LAST3
      * re-fire accumulator (the engine's sysStateStepData[0] twin,
@@ -1367,6 +1442,11 @@ typedef struct Sh1DmsPlayer {
     int                   semBloodClearsN;
     int32_t               semBloodAccQ12;
     uint32_t              semBloodRng;
+    /* W197 (vfxwire): the smoke stage rows (the func_800E7944 family —
+     * AMUSE1's parasite smoke: the start/re-anchor/shrink/kill stages
+     * the engine's driver fires at its own case steps) */
+    Sh1DmsSemSmokeStage   semSmokeStages[SH1_DMS_SEM_SMOKESTAGES];
+    int                   semSmokeStagesN;
     /* W148: the timer_C6 ramp rows + the per-slot fade state (the
      * SubCharacter's own timer_C6 values — the draw consumes them) */
     Sh1DmsSemTimerC6  semTimerC6[SH1_DMS_SEM_TIMERS];
@@ -1421,6 +1501,12 @@ typedef struct Sh1DmsPlayer {
     unsigned char   semS2AGateFired[SH1_DMS_SEM_A7ROWS];
     int             semMsgIdx;
     int             semAudioIdx;
+    /* W197-1: the split-second-half boot's audio-cursor seed latch —
+     * consumed ONCE at the walk's first tick (never re-armed by a
+     * sh1_dms_sem_reset: the E-SPLIT re-arm and the scrub-back keep
+     * their own cursor laws; only sh1_dms_player_init clears it, so a
+     * K_R restart re-seeds exactly like a fresh boot) */
+    int             semAudioSeedDone;
     double          semWaitAcc, semFadeAcc, semCrossAcc, semHoldAcc;
     /* W156-D: the counter-jump stage's own accumulator — the bespoke
      * static the guard tests accrues g_DeltaTime inside the case body;
@@ -1446,7 +1532,7 @@ typedef struct Sh1DmsPlayer {
      * never re-arms past it); semDmsOff = the NO_VALUE sentinel latch
      * (a timerSets row with raw "NO_VALUE" — the DMS-off window,
      * A1 §6 D-10: the per-tick body gates on g_Cutscene_Timer >= 0,
-     * map0_s00_2.c:226 — the samplers FREEZE, the timer is never
+     * map0_s00_2.c:227 — the samplers FREEZE, the timer is never
      * floored to 0; the next >= 0 write ends the window). */
     const Sh1SemCDriver *semC;
     const Sh1SemCChain  *semChain;
@@ -1558,6 +1644,7 @@ static void sh1_dms_player_init(Sh1DmsPlayer *p, double rate) {
     memset(p->semS2AGateFired, 0, sizeof(p->semS2AGateFired));
     p->semMsgIdx = -1;
     p->semAudioIdx = 0;
+    p->semAudioSeedDone = 0;   /* W197-1: the boot seed runs at the first walk tick */
     p->semWaitAcc = p->semFadeAcc = p->semCrossAcc = p->semHoldAcc = 0.0;
     p->semPlState = p->semPlStatus = p->semPlNew = 0;   /* W137: Harry's state (PlayerState_None) */
     p->semPlReset = p->semPlNext = 0;
@@ -2178,12 +2265,21 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                                           * the rest — the prior arm's lit/
                                           * kill rows must not leak */
                 p->semFireKillsN = 0;
+                p->semUfoSpawnsN = 0;     /* W199: the saucer rows re-arm
+                                          * with the rest */
+                p->semUfoOverlay = -1;
+                p->semUfoStepDataQ12 = 0;
+                p->semUfoTailAccQ12 = 0;
+                p->semUfoBobDir = 0;
+                p->semUfoLastStep = -99;
                 p->semBloodSplashN = 0;  /* W181: the blood rows re-arm
                                           * with the rest */
                 p->semBloodPoolsN = 0;
                 p->semBloodClearsN = 0;
                 p->semBloodAccQ12 = 0;
                 p->semBloodRng = 1u;
+                p->semSmokeStagesN = 0;  /* W197: the smoke rows re-arm
+                                          * with the rest */
                 /* W148: the timer_C6 ramp state */
                 p->semTimerC6N = 0;
                 memset(p->semNpcC6, 0, sizeof(p->semNpcC6));
@@ -3071,6 +3167,51 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                         r->step = step;
                         r->fnGroup = fg;
                     }
+                    /* W199 (the UFO spawn audit): the per-frame saucer
+                     * rows — same embed-first law (the full-row-identity
+                     * dedupe mirrors the generator's _rowkey: the twin
+                     * sites at one step differ on the args, (fnGroup,
+                     * step) alone is WRONG — the W189 hazard at the
+                     * blood loader). */
+                    {
+                        const JValue *uj = jarr(drv, "ufoSpawns");
+                        for (int i = 0; i < jcount(uj); i++) {
+                            const JValue *rv = jat(uj, i);
+                            if (!rv || rv->type != JV_OBJ) continue;
+                            if (p->semUfoSpawnsN >=
+                                SH1_DMS_SEM_UFOSPAWNS) break;
+                            int step = jint(rv, "step", 0);
+                            int fg = jint(rv, "fnGroup", 0);
+                            int sizeQ12 = jint(rv, "sizeQ12", 0);
+                            int jitterQ12 = jint(rv, "jitterQ12", 0);
+                            int flags = jint(rv, "flags", 0);
+                            int emitters = jint(rv, "emitters", 1);
+                            int tail = jint(rv, "tail", 0);
+                            int dup = 0;
+                            for (int e = 0; e < p->semUfoSpawnsN && !dup;
+                                 e++)
+                                if (p->semUfoSpawns[e].fnGroup == fg &&
+                                    p->semUfoSpawns[e].step == step &&
+                                    p->semUfoSpawns[e].sizeQ12 == sizeQ12 &&
+                                    p->semUfoSpawns[e].jitterQ12 ==
+                                        jitterQ12 &&
+                                    p->semUfoSpawns[e].flags == flags &&
+                                    p->semUfoSpawns[e].emitters ==
+                                        emitters &&
+                                    p->semUfoSpawns[e].tail == tail)
+                                    dup = 1;
+                            if (dup) continue;
+                            Sh1DmsSemUfoSpawn *r =
+                                &p->semUfoSpawns[p->semUfoSpawnsN++];
+                            r->step = step;
+                            r->fnGroup = fg;
+                            r->sizeQ12 = sizeQ12;
+                            r->jitterQ12 = jitterQ12;
+                            r->flags = flags;
+                            r->emitters = emitters;
+                            r->tail = tail;
+                        }
+                    }
                 }
                 /* W181 (blood audit): THE CUTSCENE BLOOD FAMILY — the
                  * splash/pool/clear rows (func_8005F6B0/func_800625F4/
@@ -3220,6 +3361,64 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                         r->step = step;
                         r->fnGroup = fg;
                         r->filtered = filt;
+                    }
+                    /* W197 (vfxwire): THE CUTSCENE SMOKE STAGE ROWS —
+                     * the func_800E7944 family (AMUSE1's parasite
+                     * smoke). Same embed-first law as every family: the
+                     * GLB's own rows serve, the compiled k_semCSmokeStages
+                     * twins are the no-embed fallback. repeat is the
+                     * extractor's own string ("entry"/"tick"); the
+                     * offsets ride as Q12 ints. */
+                    {
+                        const JValue *smJ = jarr(drv, "smokeStages");
+                        for (int i = 0; i < jcount(smJ); i++) {
+                            const JValue *rv = jat(smJ, i);
+                            if (!rv || rv->type != JV_OBJ) continue;
+                            if (p->semSmokeStagesN >=
+                                SH1_DMS_SEM_SMOKESTAGES)
+                                break;
+                            int step = jint(rv, "step", 0);
+                            int fg = jint(rv, "fnGroup", 0);
+                            Sh1DmsSemSmokeStage cand;
+                            memset(&cand, 0, sizeof(cand));
+                            cand.step = step;
+                            cand.fnGroup = fg;
+                            cand.stage = jint(rv, "stage", 0);
+                            cand.repeat = strcmp(jstr(rv, "repeat",
+                                                      "entry"),
+                                                 "tick") ? 0 : 1;
+                            snprintf(cand.dmsChara,
+                                     sizeof(cand.dmsChara), "%s",
+                                     jstr(rv, "dmsChara", ""));
+                            const JValue *of = jarr(rv, "offQ12");
+                            cand.offXQ12 = (jcount(of) > 0 &&
+                                          jat(of, 0) &&
+                                          jat(of, 0)->type == JV_NUM) ?
+                                         jd2i(jat(of, 0)->num) : 0;
+                            cand.offYQ12 = (jcount(of) > 1 &&
+                                          jat(of, 1) &&
+                                          jat(of, 1)->type == JV_NUM) ?
+                                         jd2i(jat(of, 1)->num) : 0;
+                            cand.offZQ12 = (jcount(of) > 2 &&
+                                          jat(of, 2) &&
+                                          jat(of, 2)->type == JV_NUM) ?
+                                         jd2i(jat(of, 2)->num) : 0;
+                            /* the dup key = the GENERATOR's own row
+                             * identity (fnGroup/step/stage) */
+                            int dup = 0;
+                            for (int e = 0;
+                                 e < p->semSmokeStagesN && !dup; e++) {
+                                const Sh1DmsSemSmokeStage *q =
+                                    &p->semSmokeStages[e];
+                                if (q->step == cand.step &&
+                                    q->fnGroup == cand.fnGroup &&
+                                    q->stage == cand.stage)
+                                    dup = 1;
+                            }
+                            if (dup) continue;
+                            p->semSmokeStages[p->semSmokeStagesN++] =
+                                cand;
+                        }
                     }
                 }
                 /* W136-T4: THE A7 ROW FAMILIES — the ten the W127-era
@@ -3706,6 +3905,26 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                             p->semFireKills[i].step)
                             mx[p->semFireKills[i].fnGroup] =
                                 p->semFireKills[i].step;
+
+                    /* W197: the smoke rows bound the walk the same way */
+                    for (int i = 0; i < p->semSmokeStagesN; i++)
+                        if (FGOK(p->semSmokeStages[i].fnGroup) &&
+                            mx[p->semSmokeStages[i].fnGroup] <
+                            p->semSmokeStages[i].step)
+                            mx[p->semSmokeStages[i].fnGroup] =
+                                p->semSmokeStages[i].step;
+
+                    /* W199: the saucer rows bound the walk the same way
+                     * (the UFO5 tail rows at steps 10/12/13 — under
+                     * flags-false only 10 is walked, but the bound keeps
+                     * the whole tail domain in the walk's max) */
+                    for (int i = 0; i < p->semUfoSpawnsN; i++)
+                        if (FGOK(p->semUfoSpawns[i].fnGroup) &&
+                            mx[p->semUfoSpawns[i].fnGroup] <
+                            p->semUfoSpawns[i].step)
+                            mx[p->semUfoSpawns[i].fnGroup] =
+                                p->semUfoSpawns[i].step;
+
                     for (int i = 0; i < p->semStepResetN; i++)
                         if (FGOK(p->semStepReset[i].fnGroup) && mx[p->semStepReset[i].fnGroup] <
                             p->semStepReset[i].step)
@@ -3957,6 +4176,122 @@ static int sh1_dms_sem_has_step(const Sh1SemCDriver *d, int step) {
     return 0;
 }
 
+/* ==================================================================== */
+/* W197-1: THE SPLIT-SECOND-HALF AUDIO-CURSOR SEED                        */
+/* ==================================================================== */
+/* The standalone boot of a container-swap successor (AMUSE2B.DMS — the
+ * corpus's ONE member: the engine's func_800E3EF4 (map6_s04_2.c:2719) is
+ * ONE state machine over FS_BUFFER_14 and the extractor splits its
+ * schedule at the case-43 swap (:3018), so the second half's own
+ * compiled entry starts at its case-45 stepInc — the walk boots
+ * mid-machine and fast-forwards to it). THE ENGINE LAW: the ONE
+ * driver's audioIdx D_800ED5AC resets ONLY at case 0 (`D_800ED5AC = 0`,
+ * map6_s04_2.c:2752 — the AMUSE2 half's boot case; NOTHING resets it at
+ * the swap: case 43 (:3011-3024) only re-points the container), so at
+ * the AMUSE2B half's first message row (case 47, :3051) the cursor has
+ * already consumed the AMUSE2 half's 13 fires (idx 0-12: msg42@4's 5
+ * pages + the six 1-page rows + msg52@42's 2) — the first AMUSE2B-phase
+ * fire is audioCmds[13] = 4656, NOT [0] = 4633. The CONTINUATION walk
+ * already carries this (sh1_dms_split_enter preserves semAudioIdx — the
+ * hand-off's own law); the STANDALONE boot armed at cursor 0 and fired
+ * the WRONG 22 lines (idx 0-21, values 4633..4632 — the W188 census's
+ * "AMUSE2B 22/34 fired, 12 missing (idx 22-33)" row: the array values
+ * past idx 21 never played in that walk).
+ *
+ * THE SEED (the walk's first tick, once per boot): if the armed entry
+ * is a continuation-split successor (its own first step PAST the
+ * predecessor's dmsLoads row — sh1_dms_swap_handoff's own rule) whose
+ * message rows stage the SAME audioCmds array as the predecessor's
+ * (the ONE machine's own &D_800EBA64 at every site, map6_s04_2.c:2795/
+ * :3051 — the OTHER swap families' per-fn cursors never qualify: the
+ * finale's LAST12 rows pass g_Cutscene_MapMsgAudioIdx + D_800ED768
+ * while LAST5's own pass D_800ED88C/D_800ED898, different variables, a
+ * fresh 0 each), seed the cursor with the predecessor's fire count:
+ * per message row nPages minus the ~J2 (VoiceStream) successors whose
+ * chain advance returns Idle BEFORE the fire (map_msg.c:271-275 — the
+ * mapmsg_j2_scan test the walk's own advance carries, sh1_mapmsg.c).
+ * The AMUSE2 half: 5+1+1+1+1+1+1+2 = 13 (BOTH msg47 rows are FRESH
+ * instances — the 1-page ~J0(1.0) message finishes ~1.7 s in, before
+ * the case-7 timer's 1.0->39.0 at 10 DMS-frames/s auto-advance at
+ * 3.8 s (Event_CutsceneTimerAdvance.h:28-42), so case 9's call
+ * re-INITs and fires again — the activeMapMsgIdx equal + isMsgStringSet
+ * false path, map_msg.c:74-77/:79-120).
+ *
+ * DOCUMENTED BOUND (the honest limit): the static seed counts every
+ * predecessor row as a fresh INIT. A predecessor whose LATER
+ * same-msgIdx row is a live-instance CONTINUATION (the AMUSE2B half's
+ * own msg54@49/msg71@57 class — a row whose case runs while the prior
+ * instance is still mid-page: the case-47 timer's 0->10 at 10/s = 1 s
+ * beats the 2-page message's ~5.5 s, map_msg.c:74-77 leaves the
+ * instance live, NO re-INIT fire) would overcount. No such pair exists
+ * in any predecessor half of the corpus (AMUSE2B is the ONLY
+ * continuation-split successor), and the gate
+ * (tools/tests/w197_amuse2_chain_test.py) pins the derived sequence
+ * against BOTH the decomp law and the continuation walk's own measured
+ * fires. */
+static int sem_split_same_audio(const Sh1SemCDriver *a,
+                                const Sh1SemCDriver *b) {
+    /* the same audioCmds array: the same u16 values over the same
+     * count (the compiled pool spans differ per entry — the VALUES are
+     * the machine's own &D_800EBA64 both halves stage) */
+    if (a->nMsgs <= 0 || b->nMsgs <= 0) return 0;
+    const Sh1SemCMsg *ma = &a->msgs[0], *mb = &b->msgs[0];
+    if (ma->nAudio <= 0 || ma->nAudio != mb->nAudio) return 0;
+    for (int c = 0; c < ma->nAudio; c++)
+        if (k_semCmdPool[ma->cmdsFirst + c] !=
+            k_semCmdPool[mb->cmdsFirst + c])
+            return 0;
+    return 1;
+}
+
+/* the entry's own audioCmd fire count: one INIT fire per message row
+ * (events_util.c:575-579 + map_msg.c:118-120) + one fire per chain
+ * advance into a NON-~J2 successor (map_msg.c:277-283; the ~J2
+ * successor's advance returns Idle BEFORE the stop and the fire,
+ * map_msg.c:271-275) = nPages minus the ~J2 successors */
+static int sem_entry_msg_fires(const Sh1SemCDriver *d) {
+    int fires = 0;
+    for (int i = 0; i < d->nMsgs; i++) {
+        const Sh1SemCMsg *m = &d->msgs[i];
+        fires += m->nPages;
+        for (int g = 1; g < m->nPages; g++)
+            if (mapmsg_j2_scan(k_semPagePool[m->pagesFirst + g]))
+                fires--;   /* map_msg.c:271-275 — the Idle-class advance */
+    }
+    return fires;
+}
+
+/* the boot seed itself — the walk's first tick, once per player init */
+static void sem_boot_audio_seed(Sh1DmsPlayer *p) {
+    const Sh1SemCDriver *succ = sem_cdrv(p);
+    if (!succ || p->semChain) return;
+    if (sh1_dms_sem_min_step(succ) <= 0) return;   /* not a split 2nd half */
+    for (int k = 0; k_semCDrivers[k].name; k++) {
+        const Sh1SemCDriver *pre = &k_semCDrivers[k];
+        if (pre == succ) continue;
+        for (int i = 0; i < pre->nDmsLoads; i++) {
+            const Sh1SemCDmsLoad *r = &pre->dmsLoads[i];
+            if (r->step <= 0) continue;
+            if (sh1_dms_semc_find(r->file) != succ) continue;
+            /* sh1_dms_swap_handoff's own continuation rule: the
+             * successor's own schedule starts PAST the swap row */
+            if (sh1_dms_sem_min_step(succ) <= r->step) continue;
+            /* the ONE machine's own array (the per-fn cursor families
+             * never qualify — see the block banner) */
+            if (!sem_split_same_audio(pre, succ)) continue;
+            int seed = sem_entry_msg_fires(pre);
+            p->semAudioIdx = seed;
+            LOG_INFO("[cutscene] the split-second-half boot: the "
+                   "audioCmds cursor seeded at %d (the %s half's %d "
+                   "fires carry — the engine's ONE D_800ED5AC never "
+                   "resets at the swap, map6_s04_2.c:2752; the first "
+                   "fire is audioCmds[%d])\n",
+                   seed, pre->name, seed, seed);
+            return;
+        }
+    }
+}
+
 /* the state the ONE machine carries from one half of a split schedule into
  * the other: the timer (with its NO_VALUE sentinel — AMUSE2's case-43
  * write), the NPC slot table + its seeded latch, the audioIdx cursor (the
@@ -4137,6 +4472,13 @@ static void sh1_dms_sem_reset(Sh1DmsPlayer *p) {
     p->semFireStartsN = 0;   /* W179: same reset law — the fire rows
                               * re-arm from zero */
     p->semFireKillsN = 0;
+    p->semUfoSpawnsN = 0;   /* W199: same reset law — the saucer rows
+                            * re-arm from zero */
+    p->semUfoOverlay = -1;
+    p->semUfoStepDataQ12 = 0;
+    p->semUfoTailAccQ12 = 0;
+    p->semUfoBobDir = 0;
+    p->semUfoLastStep = -99;
     p->semBloodSplashN = 0;   /* W181: same reset law — the blood rows
                               * re-arm from zero */
     p->semBloodPoolsN = 0;
@@ -4222,6 +4564,14 @@ static void sh1_dms_sem_load_compiled(Sh1DmsPlayer *p,
                                       const Sh1SemCDriver *d) {
     if (!d) return;
     sh1_dms_sem_reset(p);
+    /* W203-B: the ACTIVE-DMS name arms at EVERY compiled load — the
+     * standalone walks previously left semSegDms EMPTY (only the chain
+     * hand-off, the fn-group switch and the container swap re-pointed
+     * it AFTER a load had cleared it), so the per-driver hooks gated
+     * on it (the W183 ln hooks for a standalone LAST5 boot, the W203-B
+     * hum) never matched. The chain/container paths re-point it per
+     * segment after their own loads. */
+    snprintf(p->semSegDms, sizeof(p->semSegDms), "%s", d->name);
     p->semC = d;
     p->semFnGroups = d->nGroups < SH1_DMS_SEM_FNS ?
                      d->nGroups : SH1_DMS_SEM_FNS;
@@ -4469,6 +4819,19 @@ static void sh1_dms_sem_load_compiled(Sh1DmsPlayer *p,
         t->step = d->fireKills[i].step;
         t->fnGroup = d->fireKills[i].fnGroup;
     }
+    /* W199 (the UFO spawn audit): the per-frame saucer rows (the
+     * compiled k_semCUfoSpawns twin of the embed's ufoSpawns[]) */
+    for (int i = 0; i < d->nUfoSpawns &&
+         p->semUfoSpawnsN < SH1_DMS_SEM_UFOSPAWNS; i++) {
+        Sh1DmsSemUfoSpawn *t = &p->semUfoSpawns[p->semUfoSpawnsN++];
+        t->step = d->ufoSpawns[i].step;
+        t->fnGroup = d->ufoSpawns[i].fnGroup;
+        t->sizeQ12 = d->ufoSpawns[i].sizeQ12;
+        t->jitterQ12 = d->ufoSpawns[i].jitterQ12;
+        t->flags = d->ufoSpawns[i].flags;
+        t->emitters = d->ufoSpawns[i].emitters;
+        t->tail = d->ufoSpawns[i].tail;
+    }
     /* W181 (blood audit): the cutscene blood rows (k_semCBloodSplashes/
      * k_semCBloodPools/k_semCBloodClears — the compiled twins of the
      * embed's bloodSplashes[]/bloodPools[]/bloodClears[]) */
@@ -4511,6 +4874,23 @@ static void sh1_dms_sem_load_compiled(Sh1DmsPlayer *p,
         t->step = d->bloodClears[i].step;
         t->fnGroup = d->bloodClears[i].fnGroup;
         t->filtered = d->bloodClears[i].filtered;
+    }
+    /* W197 (vfxwire): the smoke stage rows (k_semCSmokeStages — the
+     * compiled twins of the embed's smokeStages[]) */
+    for (int i = 0; i < d->nSmokeStages &&
+         p->semSmokeStagesN < SH1_DMS_SEM_SMOKESTAGES; i++) {
+        Sh1DmsSemSmokeStage *t =
+            &p->semSmokeStages[p->semSmokeStagesN++];
+        memset(t, 0, sizeof(*t));
+        t->step = d->smokeStages[i].step;
+        t->fnGroup = d->smokeStages[i].fnGroup;
+        t->stage = d->smokeStages[i].stage;
+        t->repeat = d->smokeStages[i].repeat;
+        snprintf(t->dmsChara, sizeof(t->dmsChara), "%s",
+                 d->smokeStages[i].dmsChara);
+        t->offXQ12 = d->smokeStages[i].offXQ12;
+        t->offYQ12 = d->smokeStages[i].offYQ12;
+        t->offZQ12 = d->smokeStages[i].offZQ12;
     }
     /* W148: THE timer_C6 RAMP ROWS — the SubCharacter fade factor the
      * chara draw consumes (WorldGfx_CharaDraw's `timer` arg, draw.c:
@@ -4615,6 +4995,19 @@ static void sh1_dms_sem_load_compiled(Sh1DmsPlayer *p,
             if (FGOK(p->semFireKills[i].fnGroup) &&
                 mx[p->semFireKills[i].fnGroup] < p->semFireKills[i].step)
                 mx[p->semFireKills[i].fnGroup] = p->semFireKills[i].step;
+
+        /* W197: the smoke rows bound the walk the same way */
+        for (int i = 0; i < p->semSmokeStagesN; i++)
+            if (FGOK(p->semSmokeStages[i].fnGroup) &&
+                mx[p->semSmokeStages[i].fnGroup] < p->semSmokeStages[i].step)
+                mx[p->semSmokeStages[i].fnGroup] = p->semSmokeStages[i].step;
+
+        /* W199: the saucer rows bound the walk the same way */
+        for (int i = 0; i < p->semUfoSpawnsN; i++)
+            if (FGOK(p->semUfoSpawns[i].fnGroup) &&
+                mx[p->semUfoSpawns[i].fnGroup] < p->semUfoSpawns[i].step)
+                mx[p->semUfoSpawns[i].fnGroup] = p->semUfoSpawns[i].step;
+
         for (int i = 0; i < p->semStepResetN; i++)
             if (FGOK(p->semStepReset[i].fnGroup) && mx[p->semStepReset[i].fnGroup] < p->semStepReset[i].step)
                 mx[p->semStepReset[i].fnGroup] = p->semStepReset[i].step;
@@ -5063,7 +5456,7 @@ static void sem_chain_row_fire(Sh1DmsPlayer *p, const Sh1SemCChainRow *r) {
             p->timerQ12 = -1;
             if (sh1_dms_step_trace()) printf("[cutscene] master state %d: g_Cutscene_Timer = "
                    "NO_VALUE (the DMS-off sentinel — the samplers freeze, "
-                   "map0_s00_2.c:226)\n", r->step);
+                   "map0_s00_2.c:227)\n", r->step);
         } else {
             p->semDmsOff = 0;
             p->timerQ12 = r->a;
@@ -5206,6 +5599,29 @@ void sh1_dms_driver_attach(Sh1DmsPlayer *p) {
     if (!p->dms.path[0]) return;
     char base[64];
     dms_base_name(p->dms.path, base, sizeof(base));
+    /* W199 (the UFO spawn audit): THE FIVE CHANNELING-STONE DRIVERS' OWN
+     * ARM — the DMS base IS the overlay identity (each driver's case 0
+     * reads its own FILE_ANIM_UFOX_DMS: UFO1 map1_s03.c:1480, UFO2
+     * map4_s05.c:361, UFO3 map5_s01.c:831, UFO4 map6_s01_2.c:725,
+     * UFO5 map6_s02_2.c:424). The arm seeds the walk's own emitter
+     * state exactly as the engine holds it at cutscene entry (the
+     * .data initial values recovered from the disc BINs / UFO2's case-3
+     * code init / UFO4's case-0 ring computation — sh1_ufo.c's W199
+     * block) + engages the armed-cutscene hold. */
+    {
+        static const struct { const char *base; int ov; }
+            kUfoDmsOverlay[] = {
+                { "UFO1", 0 }, { "UFO2", 1 }, { "UFO3", 2 },
+                { "UFO4", 3 }, { "UFO5", 4 },
+            };
+        p->semUfoOverlay = -1;
+        for (int i = 0; i < 5; i++)
+            if (!strcmp(kUfoDmsOverlay[i].base, base)) {
+                p->semUfoOverlay = kUfoDmsOverlay[i].ov;
+                sh1_ufo_cutscene_arm(kUfoDmsOverlay[i].ov);
+                break;
+            }
+    }
     /* W181-S7: THE ARM-TIME FREEZE FIRE — the case-0 law for EVERY
      * driver, armed or not (fired before the OPEN branch: OPEN is the
      * port's one driver family with no compiled semantics entry, and
@@ -6523,6 +6939,35 @@ static void sem_leave_step(Sh1DmsPlayer *p) {
             if (sh1_dms_step_trace()) printf("[cutscene] step %d left: SysWork_StateStepReset()\n",
                    from);
             p->semStep = -1;      /* NO_VALUE: the default clause is next */
+        } else if (x->kind == 3) {
+            /* W201: THE FLAGWRITE EXIT — the case's own
+             * `if (g_SysWork.sysStateSteps[0] != N) { Set(flag); }`
+             * tail. The engine law (re-derived live): the tail's hold
+             * call is what ADVANCES the step on its expiry/completion
+             * tick (Event_WaitTimer's `delay < stepData[1]` ->
+             * Event_SysStateStepIncrement, events_util.c:88-95 — UFO5's
+             * case 9 after the Q12(2.5) hold, map6_s02_2.c:501-506;
+             * Event_DisplayMapMsg's `mapMsgState > Idle` completion ->
+             * the same increment, events_util.c:185-198 — PARK fn2's
+             * case 7 behind msg 41, map6_s04_2.c:2370-2378), so the
+             * `!= N` test is TRUE exactly on that tick and the write
+             * lands on the tick the step is LEFT, AFTER the counter
+             * already moved — never at the case's entry. The walk fires
+             * it here (the leave — the same W137/W190 crossing law every
+             * exit row rides: whatever moved the step IS the crossing),
+             * and the entry fire skips the row (sem_exit_call). The op
+             * rides the target slot ("set"/"clear"); id = the flag. */
+            if (!strcmp(x->target, "clear"))
+                sh1x_event_flag_clear(x->id);
+            else
+                sh1x_event_flag_set(x->id);
+            if (sh1_dms_step_trace())
+                printf("[cutscene] step %d left: "
+                       "Savegame_EventFlag%s(EventFlag_%d) — the "
+                       "`steps != %d` tail's own write (the compiled "
+                       "kind-3 row)\n", from,
+                       strcmp(x->target, "clear") ? "Set" : "Clear",
+                       x->id, from);
         } else {
             sem_setstate_apply(p, from, x->target, x->id);
         }
@@ -6777,6 +7222,104 @@ static void sem_fire_group(Sh1DmsPlayer *p, int step) {
             const Sh1SemCFireKill *r = &cd->fireKills[i];
             if (r->fnGroup != fn || r->step != step) continue;
             sem_fire_kill_apply(step, "the compiled row");
+        }
+    }
+}
+
+/* W197 (vfxwire audit): THE CUTSCENE SMOKE STAGE FIRE — the row's
+ * emitter origin + the family binding. The engine's func_800E7944
+ * re-anchors the emitter through the FOLLOW BONE's world matrix (the
+ * npcBoneCoordBuffer ring buffer — bone [1] = Cybil's back under
+ * D_800EBB7C == 0, bone [0x1F] = the parasite under 1,
+ * map6_s04_2.c:3996-4007); the walk has NO bone pipeline (the blood
+ * family's own documented deviation, sem_blood_pos), so the origin
+ * rides in WORLD space on the row's DMS track sample (MSB = Cybil,
+ * ICU = the parasite — the driver's own Dms_CharacterTransformGet
+ * reads, map6_s04_2.c:2703-2704) + the bone offset (the engine's Q8
+ * SVECTOR * 16 = Q12). overlay 1 = the port's smoke MAP6_S04 binding
+ * (the module's own family assertion, the fire's cfg law). */
+static void sem_smoke_stage_apply(Sh1DmsPlayer *p, int step,
+                                  const char *dmsChara,
+                                  int32_t ox, int32_t oy, int32_t oz,
+                                  int stage, const char *src) {
+    int32_t pos[3] = { 0, 0, 0 }, rot[3];
+    if (dmsChara[0]) {
+        int32_t pp[3];
+        if (!dms_character_transform_get(pp, rot, dmsChara, p->timerQ12,
+                                         &p->dms)) {
+            /* no track: the world origin stands in (the row still fires) */
+            pp[0] = pp[1] = pp[2] = 0;
+        }
+        pos[0] = pp[0] + ox;
+        pos[1] = pp[1] + oy;
+        pos[2] = pp[2] + oz;
+    }
+    sh1_smoke_cutscene_stage(1 /* the MAP6_S04 smoke binding */, stage,
+                             pos[0], pos[1], pos[2]);
+    if (sh1_dms_step_trace())
+        printf("[cutscene] step %d: func_800E7944(%d) — the smoke %s "
+               "(the emitter re-anchored to %s + Q12(%d, %d, %d); %s)\n",
+               step, stage,
+               stage == 0 ? "start — the verbatim config + the 28-slot "
+                            "seeded emitter start" :
+               stage == 1 ? "shrink + the parasite follow switch" :
+               stage == 2 ? "re-anchor (the per-tick bone follow)" :
+                            "kill — every 13/14 slot freed",
+               dmsChara[0] ? dmsChara : "-", ox, oy, oz, src);
+}
+
+/* the ONE-SHOT smoke rows — the stages 0/1/3 at their step entry (the
+ * engine's once-per-visit case law: those case bodies increment the
+ * same tick, map6_s04_2.c:2507-2544) */
+static void sem_smoke_group(Sh1DmsPlayer *p, int step) {
+    const int fn = p->semFnIdx;
+    if (p->semSmokeStagesN > 0) {
+        for (int i = 0; i < p->semSmokeStagesN; i++) {
+            const Sh1DmsSemSmokeStage *r = &p->semSmokeStages[i];
+            if (r->fnGroup != fn || r->step != step) continue;
+            if (r->repeat) continue;      /* the per-tick rows ride the tick */
+            sem_smoke_stage_apply(p, step, r->dmsChara,
+                                  r->offXQ12, r->offYQ12, r->offZQ12,
+                                  r->stage, "the embed's row");
+        }
+    } else {
+        const Sh1SemCDriver *cd = sem_cdrv(p);
+        for (int i = 0; cd && i < cd->nSmokeStages; i++) {
+            const Sh1SemCSmokeStage *r = &cd->smokeStages[i];
+            if (r->fnGroup != fn || r->step != step) continue;
+            if (r->repeat) continue;
+            sem_smoke_stage_apply(p, step, r->dmsChara,
+                                  r->offXQ12, r->offYQ12, r->offZQ12,
+                                  r->stage, "the compiled row");
+        }
+    }
+}
+
+/* the PER-TICK smoke re-anchor — the stage-2 rows of the case-7/9
+ * timer-advance steps (the engine's case body runs EVERY tick the step
+ * holds: Event_CutsceneTimerAdvance + func_800E7944(2) + break,
+ * map6_s04_2.c:2519-2522/:2531-2535 — the emitter follows the chara
+ * every tick, the live puffs get the vy half-follow inside the module) */
+static void sem_smoke_tick(Sh1DmsPlayer *p, int step) {
+    const int fn = p->semFnIdx;
+    if (p->semSmokeStagesN > 0) {
+        for (int i = 0; i < p->semSmokeStagesN; i++) {
+            const Sh1DmsSemSmokeStage *r = &p->semSmokeStages[i];
+            if (r->fnGroup != fn || r->step != step) continue;
+            if (!r->repeat) continue;     /* the one-shots ride the entry */
+            sem_smoke_stage_apply(p, step, r->dmsChara,
+                                  r->offXQ12, r->offYQ12, r->offZQ12,
+                                  r->stage, "the embed's row");
+        }
+    } else {
+        const Sh1SemCDriver *cd = sem_cdrv(p);
+        for (int i = 0; cd && i < cd->nSmokeStages; i++) {
+            const Sh1SemCSmokeStage *r = &cd->smokeStages[i];
+            if (r->fnGroup != fn || r->step != step) continue;
+            if (!r->repeat) continue;
+            sem_smoke_stage_apply(p, step, r->dmsChara,
+                                  r->offXQ12, r->offYQ12, r->offZQ12,
+                                  r->stage, "the compiled row");
         }
     }
 }
@@ -7037,6 +7580,305 @@ static void sem_blood_tick(Sh1DmsPlayer *p, int step, double dt) {
     }
 }
 
+/* W199 (the UFO spawn audit): THE PER-TICK SAUCER FAMILY — the engine's
+ * case body re-runs Particle_UfoSpawn EVERY game frame the step holds
+ * (the particle is ONE-SHOT, ufo.c:65), and the loop-form sites also
+ * advance their own emitter motion EVERY tick (the drift/bob/flight/
+ * ring/expansion/ascent laws are the case bodies' OWN statements — each
+ * driver's law below replicates its fn's exact statement order, the
+ * cites on every block). The stepData twin (semUfoStepDataQ12) resets at
+ * every step CHANGE (the engine's SysWork_StateStepIncrement/Set both
+ * clear sysStateStepData[0], game.h:448-488); the UFO5 tail accumulator
+ * (semUfoTailAccQ12 = D_800D3C8C) does NOT (case-0 init, the post-
+ * switch advance only, map6_s02_2.c:437/:576); semUfoBobDir carries the
+ * per-driver latch twins (UFO2's D_800D7D95 vy-bob direction,
+ * UFO3's D_800F035D teleport latch — one driver per arm, never both).
+ */
+/* W203-B: THE SAUCER-HUM FAMILY — Sd_SfxAttributesUpdate's first walk
+ * caller: UFO2's hum (map4_s05.c func_800D6BC0, :323-390 the fn span;
+ * the envelope + wobble block :324-351 runs at the fn TOP each call,
+ * BEFORE the switch at :353):
+ *   tmp0 = D_800D7D6C (the wobble phase acc); tmp1 = tmp0 >> 1;
+ *   sin0 = Sin(tmp1); cos0 = Cos(tmp0 >> 4);
+ *   pitch = ((sin0*2) + cos0 + Cos(Cos(tmp1))) >> 9;
+ *   D_800D7D6C += g_DeltaTime;
+ *   steps >= 10: acc -= Q12_MULT_PRECISE(dt, Q12(0.5f)), floor 0,
+ *                update(1467, 0, ~(acc>>4), pitch);
+ *   steps > 0:    acc += Q12_MULT_PRECISE(dt, Q12(0.25f)), cap Q12(0.9961f)
+ *                = 4080, update(1467, 0, ~(acc>>4), pitch);
+ *   case 0 (the entry): SD_Call(1467) [the walk's own k_semCSfx row
+ *            fires it] + update(1467, 0, Q8_CLAMPED(1.0f) = 255 = MUTE,
+ *            0) + BOTH accs = 0.
+ *   NO stop site — the engine leaves the hum LOOPING but MUTED (the
+ *   fade-out's floor: acc=0 -> vol=~0=255 -> convertedVol=0).
+ *   The VOLUME law: volMin -110 -> volumeLeft = 17; the vol arg is the
+ *   u8 INVERTED form ~(acc>>4) — acc=0 -> 255 (MUTE) growing to acc=
+ *   4080 -> 0 (full): the fade-IN, and the >=10 ramp back to MUTE
+ *   (the engine's own muted-forever after the sighting). The pitch
+ *   wobble rides the update's relative law (base + pitch*2).
+ *   The remaining four drivers (UFO1/3/4/5) follow the same twin —
+ *   the next wave's rows (the W203 record's remains list). */
+static int32_t s_humWobbleQ12 = 0;   /* D_800D7D6C — the wobble phase */
+static int32_t s_humAccQ12 = 0;     /* D_800D7D70 — the envelope acc  */
+static int s_humLastStep = -1;
+static void sem_hum_tick(Sh1DmsPlayer *p, int step, double dt) {
+    if (!p->semSegDms[0] || strcmp(p->semSegDms, "UFO2") != 0) return;
+    const int32_t dtQ12 = DMS_DT_Q12(dt);
+    if (step != s_humLastStep) {
+        s_humLastStep = step;
+        if (step == 0) {
+            /* case 0's own pair: the SD_Call fires via the walk's
+             * k_semCSfx row; the MUTE call + both clears are here
+             * (map4_s05.c:366-370 — the SD_Call at :366, the MUTE at
+             * :367, the acc clears :369-370) */
+            sh1_audio_sfx_attributes_update(1467, 0, 255, 0);
+            s_humWobbleQ12 = 0;
+            s_humAccQ12 = 0;
+        }
+    }
+    /* the fn-TOP wobble block (every call — the phase advances before
+     * the envelope's update reads it, map4_s05.c:323-329) */
+    int32_t tmp0 = s_humWobbleQ12;
+    int32_t tmp1 = tmp0 >> 1;
+    int32_t sin0 = sh_math_sin(tmp1);
+    int32_t cos0 = sh_math_cos(tmp0 >> 4);
+    int32_t pitch = ((sin0 * 2) + cos0 +
+                     sh_math_cos(sh_math_cos(tmp1))) >> 9;
+    s_humWobbleQ12 += dtQ12;
+    if (step >= 10) {
+        s_humAccQ12 -= (int32_t)(((int64_t)dtQ12 * 2048) >> 12);  /* Q12(0.5) */
+        if (s_humAccQ12 < 0) s_humAccQ12 = 0;
+        sh1_audio_sfx_attributes_update(
+            1467, 0, (~(s_humAccQ12 >> 4)) & 0xFF, pitch);
+    } else if (step > 0) {
+        s_humAccQ12 += (int32_t)(((int64_t)dtQ12 * 1024) >> 12); /* Q12(0.25) */
+        if (s_humAccQ12 > 4080) s_humAccQ12 = 4080;  /* Q12(0.9961f) */
+        sh1_audio_sfx_attributes_update(
+            1467, 0, (~(s_humAccQ12 >> 4)) & 0xFF, pitch);
+    }
+}
+
+static void sem_ufo_tick(Sh1DmsPlayer *p, int step, double dt) {
+    const int fn = p->semFnIdx;
+    if (p->semUfoSpawnsN == 0) return;
+    if (step != p->semUfoLastStep) {
+        p->semUfoLastStep = step;
+        p->semUfoStepDataQ12 = 0;   /* the StateStep* clear law */
+    }
+    const int32_t dtQ12 = DMS_DT_Q12(dt);
+    const int ov = p->semUfoOverlay;
+    uint32_t tmask = 0;        /* the tail print's live-mask trace */
+    /* the row lookup: embed-first, the compiled twin the fallback (the
+     * fire family's law) */
+    for (int pass = 0; pass < 2; pass++) {
+        int n = pass == 0 ? p->semUfoSpawnsN : 0;
+        const Sh1DmsSemUfoSpawn *rows = p->semUfoSpawns;
+        if (pass == 1) {
+            const Sh1SemCDriver *cd = sem_cdrv(p);
+            if (!cd || !cd->nUfoSpawns || p->semUfoSpawnsN > 0) break;
+            n = cd->nUfoSpawns;
+        }
+        for (int i = 0; i < n; i++) {
+            const Sh1DmsSemUfoSpawn *r = pass == 0 ?
+                &rows[i] : NULL;
+            Sh1DmsSemUfoSpawn tmp;
+            if (pass == 1) {
+                const Sh1SemCUfoSpawn *cr = &sem_cdrv(p)->ufoSpawns[i];
+                tmp.step = cr->step; tmp.fnGroup = cr->fnGroup;
+                tmp.sizeQ12 = cr->sizeQ12; tmp.jitterQ12 = cr->jitterQ12;
+                tmp.flags = cr->flags; tmp.emitters = cr->emitters;
+                tmp.tail = cr->tail;
+                r = &tmp;
+            }
+            if (r->fnGroup != fn || r->step != step) continue;
+            if (!r->tail) {
+                /* ---- the IN-SWITCH rows: the case body's own order ----
+                 * UFO1 case 9 (map1_s03.c:1539-1546): spawn FIRST, then
+                 * stepData += dt, then the drift gates.
+                 * UFO2 case 9 (map4_s05.c:426-452): spawn, then += dt,
+                 * then the bob (after 1.5 s) + the vx drift (after 0.5 s).
+                 * UFO3 case 9 (map5_s01.c:894-1015): stepData += dt FIRST,
+                 * the 63-bucket flight switch, the vy/vz drift, then spawn.
+                 * UFO4 case 9 (map6_s01_2.c:801-826): the ring expansion
+                 * (reads the PREVIOUS tick's stepData), the spawn loop,
+                 * then stepData += dt. */
+                if (ov == 0 && step == 9) {
+                    sh1_ufo_cutscene_spawn(r->sizeQ12, r->jitterQ12,
+                                           r->flags, ~0u);
+                    int32_t x, y, z;
+                    sh1_ufo_cutscene_emitter_get(0, &x, &y, &z);
+                    p->semUfoStepDataQ12 += dtQ12;
+                    if (p->semUfoStepDataQ12 > 16384) {   /* Q12(4.0f) */
+                        x += (int32_t)(((int64_t)dtQ12 * -4915) >> 12);
+                        y += (int32_t)(((int64_t)dtQ12 * -1638) >> 12);
+                        sh1_ufo_cutscene_emitter_set(0, x, y, z);
+                    }
+                } else if (ov == 1 && step == 9) {
+                    sh1_ufo_cutscene_spawn(r->sizeQ12, r->jitterQ12,
+                                           r->flags, ~0u);
+                    int32_t x, y, z;
+                    sh1_ufo_cutscene_emitter_get(0, &x, &y, &z);
+                    p->semUfoStepDataQ12 += dtQ12;
+                    if (p->semUfoStepDataQ12 > 6144) {    /* Q12(1.5f) */
+                        if (p->semUfoBobDir) {
+                            y -= (int32_t)(((int64_t)dtQ12 * 14336) >> 12);
+                            if (y < -71680) {             /* Q12(-17.5f) */
+                                p->semUfoBobDir = 0;
+                            }
+                        } else {
+                            y += (int32_t)(((int64_t)dtQ12 * 14336) >> 12);
+                            if (y > -59392) {             /* Q12(-14.5f) */
+                                p->semUfoBobDir = 1;
+                            }
+                        }
+                    }
+                    if (p->semUfoStepDataQ12 > 2048) {    /* Q12(0.5f) */
+                        x -= (int32_t)(((int64_t)dtQ12 * 10240) >> 12);
+                    }
+                    sh1_ufo_cutscene_emitter_set(0, x, y, z);
+                } else if (ov == 2 && step == 9) {
+                    p->semUfoStepDataQ12 += dtQ12;
+                    int32_t x, y, z;
+                    sh1_ufo_cutscene_emitter_get(0, &x, &y, &z);
+                    /* the 63-bucket flight switch (stepData / Q12(0.1f)
+                     * = / 409, INTEGER division, map5_s01.c:897-1010).
+                     * mulX drives vy, mulZ drives vz (the decomp's own
+                     * axis naming — verified); vx never moves. */
+                    int32_t mulX = 0, mulZ = 0;
+                    const int32_t bkt = p->semUfoStepDataQ12 / 409;
+                    switch (bkt) {
+                        case 0: case 1: case 2: case 3:
+                            mulX = 0; mulZ = 0; break;
+                        case 4: case 5: case 6: case 11: case 12:
+                        case 13: case 18: case 19: case 20:
+                            mulX = -3686; mulZ = 4096; break;
+                        case 7: case 8: case 9: case 10: case 14:
+                        case 15: case 16: case 17: case 21: case 22:
+                        case 23: case 24:
+                            mulX = 4915; mulZ = 4096; break;
+                        case 25:
+                            if (p->semUfoBobDir == 0) {
+                                y = -53248; z = 10240;   /* (:939-940) */
+                                p->semUfoBobDir++;
+                            }
+                            /* fall through */
+                        case 26: case 27: case 31: case 32: case 33:
+                        case 37: case 38: case 39: case 43: case 44:
+                        case 45:
+                            mulX = -4915; mulZ = -4915; break;
+                        case 28: case 29: case 30: case 34: case 35:
+                        case 36: case 40: case 41: case 42:
+                            mulX = 4915; mulZ = -4915; break;
+                        case 46:
+                            if (p->semUfoBobDir == 1) {
+                                y = -64512; z = -50176;  /* (:975-977) */
+                                p->semUfoBobDir++;
+                            }
+                            /* fall through */
+                        case 59:
+                            mulX = 0; mulZ = -6553; break;
+                        case 47: case 48: case 49: case 56: case 57:
+                        case 58:
+                            mulX = 2457; mulZ = -6553; break;
+                        case 50: case 51: case 52: case 53: case 54:
+                        case 55:
+                            mulX = -2457; mulZ = -6553; break;
+                    }
+                    if (bkt >= 60) {                      /* the default */
+                        mulX = 0; mulZ = 0;
+                    }
+                    y += (int32_t)(((int64_t)dtQ12 * (mulX * 4)) >> 12);
+                    z += (int32_t)(((int64_t)dtQ12 * (mulZ * 4)) >> 12);
+                    sh1_ufo_cutscene_emitter_set(0, x, y, z);
+                    sh1_ufo_cutscene_spawn(r->sizeQ12, r->jitterQ12,
+                                           r->flags, ~0u);
+                } else if (ov == 3 && step == 9) {
+                    /* the ring expansion (map6_s01_2.c:801-819, reading
+                     * the PREVIOUS tick's stepData — this tick's += dt
+                     * comes AFTER the spawn at :826) */
+                    int32_t vs4 = 0;
+                    if (p->semUfoStepDataQ12 > 3276) {    /* Q12(0.8f) */
+                        vs4 = (p->semUfoStepDataQ12 - 3276) >> 2;
+                        if (vs4 > 1024) vs4 = 1024;       /* Q12(0.25f) */
+                        vs4 = 4096 - sh_math_cos(vs4);
+                    }
+                    for (int i = 0; i < r->emitters && i < 5; i++) {
+                        int32_t x, y, z;
+                        sh1_ufo_cutscene_emitter_get(i, &x, &y, &z);
+                        if (vs4 > 0 || p->semUfoStepDataQ12 > 3276) {
+                            const int32_t rv =
+                                sh1_ufo_cutscene_ring_vy(i);
+                            int64_t t = ((vs4 * (int64_t)rv) >> 12) + rv;
+                            t = (t * 4915) >> 12;    /* * 1.2f, TO_FIXED */
+                            const int32_t ang = (i << 12) / 5;
+                            x += (int32_t)(((int64_t)dtQ12 *
+                                (int32_t)(((int64_t)t *
+                                sh_math_sin(ang)) >> 12)) >> 12);
+                            y += (int32_t)(((int64_t)dtQ12 *
+                                (int32_t)(((int64_t)t *
+                                sh_math_cos(ang)) >> 12)) >> 12);
+                            sh1_ufo_cutscene_emitter_set(i, x, y, z);
+                        }
+                    }
+                    sh1_ufo_cutscene_spawn(r->sizeQ12, r->jitterQ12,
+                                           r->flags, ~0u);
+                    p->semUfoStepDataQ12 += dtQ12;
+                } else {
+                    /* steps 6/7/8 (all drivers) + the drivers without a
+                     * motion law at this step: the plain per-frame loop */
+                    sh1_ufo_cutscene_spawn(r->sizeQ12, r->jitterQ12,
+                                           r->flags, ~0u);
+                }
+            } else {
+                /* ---- the UFO5 POST-SWITCH TAIL (map6_s02_2.c:572-592):
+                 * D_800D3C8C += dt; per saucer: the skip gate
+                 * (EventFlag_469 || acc < D_800D3C2C[i]) -> spawn, then
+                 * (inside the SAME gate) the ascent drift after > 1.5 s:
+                 * vx += dt*3.5, vy += dt*1.2, vz += dt*(-0.2)
+                 * (Q12_MULT_FLOAT_PRECISE; TO_FIXED: 14336/4915/-819).
+                 * Under the headless flags-false law EventFlag_469 stays
+                 * FALSE, so the staggered table kills each saucer's
+                 * spawn at its own 7.0-7.9 s mark. */
+                p->semUfoTailAccQ12 += dtQ12;
+                uint32_t mask = 0;
+                tmask = 0;
+                const int f469 = sh1x_event_flag_get(469);
+                const int cnt = sh1_ufo_cutscene_count();
+                for (int i = 0; i < cnt && i < 15; i++) {
+                    const int skip = sh1_ufo_cutscene_skip(i);
+                    if (f469 || (skip >= 0 &&
+                                 p->semUfoTailAccQ12 < skip)) {
+                        mask |= 1u << i;
+                        tmask |= 1u << i;
+                        if (p->semUfoTailAccQ12 > 6144) {
+                            int32_t x, y, z;
+                            sh1_ufo_cutscene_emitter_get(i, &x, &y, &z);
+                            x += (int32_t)(((int64_t)dtQ12 * 14336) >> 12);
+                            y += (int32_t)(((int64_t)dtQ12 * 4915) >> 12);
+                            z += (int32_t)(((int64_t)dtQ12 * -819) >> 12);
+                            sh1_ufo_cutscene_emitter_set(i, x, y, z);
+                        }
+                    }
+                }
+                sh1_ufo_cutscene_spawn(r->sizeQ12, r->jitterQ12,
+                                       r->flags, mask);
+            }
+            if (sh1_dms_step_trace())
+                printf("[cutscene] step %d: Particle_UfoSpawn x%d "
+                       "(Q12(%d), Q12(%d), arg3 %s) — the per-frame "
+                       "saucer loop (%s%s%s %04x)\n", step, r->emitters,
+                       r->sizeQ12, r->jitterQ12,
+                       r->flags == 2 ? "i == 0" :
+                       r->flags == 1 ? "1" : "0",
+                       r->tail ? "the post-switch tail, "
+                         "map6_s02_2.c:578-592" : "the case body's own "
+                         "loop",
+                       r->tail ? ", acc " : "",
+                       r->tail ? " mask " : "", r->tail ? tmask : 0);
+        }
+    }
+}
+
 /* the step's one-shot rows — fired ONCE per step visit (the entered
  * latch); the scrub-back re-arms (a replay re-fires, the PoC's viewer
  * semantics — the engine is linear) */
@@ -7083,6 +7925,32 @@ static void sem_flagwrite_fire_group(Sh1DmsPlayer *p, int step) {
     for (int i = 0; cd && i < cd->nFlagWrites; i++) {
         const Sh1SemCFlagWrite *r = &cd->flagWrites[i];
         if (r->fnGroup != p->semFnIdx || r->step != step) continue;
+        /* W201: the `steps != N` STEP-EXIT TAIL — the row belongs to the
+         * k_semCExits kind-3 family (the extractor's at_exit law): the
+         * engine fires it on the tick the step is LEFT (sem_leave_step's
+         * kind-3 fire — the tail's hold call advanced the counter first),
+         * so the entry fire must NEVER take it. The op-derived target
+         * string is the same key sem_exit_call matches kind 3 on. */
+        if (sem_exit_call(p, step, 3, r->flagIdx,
+                          r->op == 1 ? "clear" : "set"))
+            continue;
+        /* W199b: the row's own guard — the W183-E1b compile dropped it,
+         * so the guarded writes fired unconditionally (UFO5 case 0's
+         * EventFlag_469 under the four-stone conjunction,
+         * map6_s02_2.c:416-420: the engine NEVER sets 469 without all
+         * four stone flags; the headless walk holds them FALSE — class
+         * 1, the loud reject, the same branch law every other guarded
+         * family rides). */
+        if (!sem_guard_pass(r->guard)) {
+            if (sh1_dms_step_trace())
+                printf("[cutscene] step %d: Savegame_EventFlag%s"
+                       "(EventFlag_%d) — the guard branch not taken"
+                       " (class %d, the headless flags-FALSE default)"
+                       " — skipped\n", step,
+                       r->op == 1 ? "Clear" : "Set", r->flagIdx,
+                       r->guard);
+            continue;
+        }
         if (r->op == 1)
             sh1x_event_flag_clear(r->flagIdx);
         else
@@ -7125,6 +7993,10 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
      * start) / kill (the all-slot clear) — the engine's ONLY MAP4_S01
      * fire path */
     sem_fire_group(p, step);
+    /* W197 (vfxwire): the case body's own smoke stage (the AMUSE1
+     * parasite smoke's start/re-anchor/shrink/kill — the engine's own
+     * func_800E7944 case calls) */
+    sem_smoke_group(p, step);
     /* W183-E1b: the case body's own Savegame_EventFlagSet/Clear sites
      * (the E-SPLIT chain's own writes — AQRM fn1's EventFlag_312 at its
      * case 0, PARK fn1's EventFlag_461 at its case 0) */
@@ -7136,7 +8008,7 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
      * walk left the timer at the prior row's cap, ~2 s of drift).
      * W134-W2a/2: the raw "NO_VALUE" rows (valueQ12 < 0 — the extractor
      * carries the literal) are the DMS-OFF SENTINEL (A1 §6 D-10: the
-     * per-tick body gates on g_Cutscene_Timer >= 0, map0_s00_2.c:226;
+     * per-tick body gates on g_Cutscene_Timer >= 0, map0_s00_2.c:227;
      * UFO1 case 0's write at map1_s03.c:1482, AMUSE2 case 43's at
      * map6_s04_2.c:3014): the samplers FREEZE (the consumer feeds hold
      * the last sample), the timer is NEVER floored to 0, and the next
@@ -7839,6 +8711,112 @@ static void sem_default_crossfade_rows(Sh1DmsPlayer *p) {
     }
 }
 
+/* W195/W197 (the RC-2 census class): THE DRIVER'S OWN DEFAULT-CLAUSE
+ * Event_ScreenFadeCmd ROWS — the semFades rows with step == -1 of the
+ * ACTIVE fn group, fired in row order (the W175 "the driver's own -1
+ * rows are the whole player-write law of the END" law — the same form
+ * sem_default_sfx_rows / sem_default_crossfade_rows /
+ * sem_default_spawn_rows and the envPair / fireKill / lensFlare /
+ * lightInt / flagWrite loops already apply). The corpus census, every
+ * cite re-read against the decomp @ae9ba34f3 (W197-FADE): 13 walked
+ * driver-fns carry a type-0 (Black) fade-in NEXT TO the type-2 border
+ * retract in their OWN default clause — CAFE map0_s01_events.c:457-458
+ * (2 then 0), SQSU map4_s01_2.c:1261-1262 (2 then 0), AQRM fn0
+ * map4_s01_2.c:770-771 (0 then 2) + fn1 :1067/:1070 (2 then 0), CHRC
+ * map2_s01_2.c:462-464 (0 then 2), DRIVR map7_s01_2.c:1744-1745 (0
+ * then 2; the MAP7_S02 twin func_800E0CB4 map7_s02_2.c:2830-2831 the
+ * same), HP1F03 map3_s00_2.c:441-442 (0 then 2), HSPTL2
+ * map3_s06_2.c:375-376 (2 then 0), HSPTL5 map4_s04_2.c:639-640 (2
+ * then 0), HSPTL6 map7_s00_2.c:307-308 (2 then 0), LOCKER map1_s01.c:
+ * 984-985 (2 then 0), NURSE2 map7_s01_2.c:538+:548 (2 then the
+ * Q12(1.0f) black fade-in; the MAP7_S02 twin func_800DAA4C
+ * map7_s02_2.c:673/:683 the same), SIP map6_s01_2.c:563-564 (0 then
+ * 2) — the type-0 row is the engine's Screen_FadeStart(0, true,
+ * false) un-black (events_util.c:249-253 -> fade.h:66-69:
+ * Event_ScreenFadeCmd's fadeOut==false + Black leg); without it the
+ * screen stays BLACK at the gameplay resume. The single-row drivers
+ * (the type-2 retract alone: GARAGE1 map5_s03_2.c:575, HALLWAY
+ * map7_s02_2.c:2218, HIDDEN1 :2053, POOL1 map5_s02_2.c:820, ENDC
+ * map7_s03_3.c:7981, KITCHEN1 map7_s02_2.c:1569, RSU map6_s00.c:291,
+ * LAST5 fn1 map7_s03_3.c:7192, UFO5 fn0 map6_s02_2.c:561 — the
+ * EventFlag_469-FALSE else branch, the headless flags-FALSE default,
+ * the W155 guard law) fire their own row through the same loop. Wait
+ * rows never fire (their branch only polls, events_util.c:272-291).
+ * The rows are content-deduped at BOTH loads (the embed loader's fade
+ * parse dedupes; the compiled tables' generator dedupes) — the
+ * twin-overlay drivers (NURSE2/DRIVR: the same fn in MAP7_S01 +
+ * MAP7_S02) fire each distinct row ONCE, exactly the one fn the boot
+ * ran. Returns the fire count. */
+static int sem_default_fade_rows(Sh1DmsPlayer *p) {
+    int fired = 0;
+    for (int i = 0; i < p->semFadesN; i++) {
+        const Sh1DmsSemFade *f = &p->semFades[i];
+        if (f->step != -1 || f->fnGroup != p->semFnIdx) continue;
+        if (f->cmd == 1 /*ScreenFadeCmd_Wait: a poll, never a fire*/)
+            continue;
+        sh1_cutscene_event_fade_cmd(1, f->fadeOut, f->fadeType,
+                                    f->timestepQ12);
+        LOG_INFO("[cutscene] the END: Event_ScreenFadeCmd(%s, %s, %d, "
+               "Q12(%.4f), false) — the driver's own default-clause fade "
+               "row (fadeType %s; the border retract at 2, the black "
+               "fade-in at 0)\n",
+               f->cmd == 2 ? "ScreenFadeCmd_Auto" :
+                             "ScreenFadeCmd_Start",
+               f->fadeOut ? "true" : "false", f->fadeType,
+               f->timestepF,
+               f->fadeType == 0 ? "Black" :
+               f->fadeType == 1 ? "White" :
+               f->fadeType == 2 ? "ScreenBorders" : "CutsceneBorders");
+        fired++;
+    }
+    return fired;
+}
+
+/* W203: THE DEFAULT-CLAUSE spawns2 ROWS — the ending family's own
+ * `default:` hides (func_800E9490 — `chara->model.charaId =
+ * Chara_None;` and nothing else, map7_s03_3.c:8087-8090). The 8
+ * corpus sites: LAST5 fn0 :7066 (Dahlia — the god-birth phase's own
+ * end, the chain boundary before the farewell), LAST3 fn0
+ * :6574-6575 (Kaufmann + Dahlia), LAST4 fn0 :6925 (Kaufmann),
+ * LAST12 fn0 :5832 (Sibyl), ENDAA/ENDAB fn0 :7601, ENDC fn0 :7985.
+ * The rows were compiled all along (k_semCSpawns2's step==-1 pool —
+ * the generator extracts them, gen_driver_semantics.py:3646-3658)
+ * but NO call site could ever fire one: sem_enter_step's loop
+ * matches `s->step == step` against the WALKED step (>= 0 — the
+ * terminal step<0 check intercepts before the dispatch), and sem_end
+ * fired every OTHER -1 family (sfx/fades/animFlags/Chara_Spawn/
+ * flags/clears) but never spawns2 — the walk's Dahlia stayed on
+ * screen through the whole "Thank you daddy" epilogue (the owner's
+ * "characters that are supposed to be visible only at a specific
+ * time never disappear"). The fire law (the sem_enter_step form):
+ * the fnGroup filter (the ENDING fn's own clause), the guard==3
+ * audio-gate rows stay with the per-tick poll, the guard law, then
+ * sem_spawn2_fire — kind 2's despawn (the W159 slot-despawn +
+ * name-clear law). */
+static void sem_default_spawns2_rows(Sh1DmsPlayer *p) {
+    if (p->semSpawn2sN > 0) {
+        for (int i = 0; i < p->semSpawn2sN; i++) {
+            const Sh1DmsSemSpawn2 *s = &p->semSpawn2s[i];
+            if (s->fnGroup != p->semFnIdx || s->step != -1) continue;
+            if (s->guard == 3) continue;   /* the per-tick poll owns
+                                             * the audio-gate rows */
+            if (!sem_guard_pass(s->guard)) continue;
+            sem_spawn2_fire(p, -1, s->kind, s->slot, s->chara,
+                            s->swapStem[0] ? s->swapStem : NULL);
+        }
+    } else {
+        const Sh1SemCDriver *cd = sem_cdrv(p);
+        for (int i = 0; cd && i < cd->nSpawns2; i++) {
+            const Sh1SemCSpawn2 *s = &cd->spawns2[i];
+            if (s->fnGroup != p->semFnIdx || s->step != -1) continue;
+            if (s->guard == 3) continue;   /* the per-tick poll owns
+                                             * the audio-gate rows */
+            if (!sem_guard_pass(s->guard)) continue;
+            sem_spawn2_fire(p, -1, s->kind, s->slot, s->chara, s->swapStem);
+        }
+    }
+}
+
 static void sem_end(Sh1DmsPlayer *p) {
     /* W134-W2b: the cutscene's end clears the fx family (the engine's
      * map-exit reset family — func_800E16FC's own reset law) */
@@ -7928,6 +8906,11 @@ static void sem_end(Sh1DmsPlayer *p) {
      *     engine's `default:` body spawns before its flag writes (the
      *     PARK :1995 -> :1997 order this placement mirrors). */
     sem_default_spawn_rows(p);
+    /* 2c. W203: the ending fn's own `default:` func_800E9490 hides —
+     *     the chain's LAST segment, the standalone, and the concat-
+     *     final walks END here (the middle chain segments and the
+     *     concat boundaries fired theirs at their own hand-offs). */
+    sem_default_spawns2_rows(p);
     /* 3. the savegame flag sets — :5508 (the class list's #5: AMUSE2's
      *     EventFlag_451 at map6_s04_2.c:3155; NURSE1's EventFlag_482 at
      *     map7_s01_2.c). W183-E1b: the headless replay now WRITES them
@@ -7947,6 +8930,8 @@ static void sem_end(Sh1DmsPlayer *p) {
         for (int i = 0; cd && i < cd->nFlagWrites; i++) {
             const Sh1SemCFlagWrite *r = &cd->flagWrites[i];
             if (r->fnGroup != p->semFnIdx || r->step != -1) continue;
+            if (!sem_guard_pass(r->guard))   /* W199b: the same law */
+                continue;
             if (r->op == 1)
                 sh1x_event_flag_clear(r->flagIdx);
             else
@@ -7964,14 +8949,31 @@ static void sem_end(Sh1DmsPlayer *p) {
                    "no-row form; map7_s03_3.c:5508's own EventFlag_577 "
                    "row class)\n");
     }
-    /* 4. the border retract — Event_ScreenFadeCmd(Start, false, 2,
-     *     Q12(0.0f), false) :5511 (the letterbox's FadeOutStart; the
-     *     ended edge's consumer keeps its own state-stabilized guard) */
-    sh1_cutscene_event_fade_cmd(1, 0, 2 /*ScreenBorders*/, 0);
-    LOG_INFO("[cutscene] the END: Event_ScreenFadeCmd(ScreenFadeCmd_Start, "
-           "false, 2, Q12(0.0f), false) — the border retract "
-           "(map7_s03_3.c:5511; the type-0 :5510 black fade is the "
-           "ending's own extra)\n");
+    /* 4. the default clause's OWN Event_ScreenFadeCmd rows (W195/W197,
+     *     the RC-2 class — the sem_default_fade_rows law above): every
+     *     fade row of the armed driver's default clause, in verbatim
+     *     row order. A driver with NO default-clause fade row keeps
+     *     the single generic retract (the W134 presentation law: the
+     *     engine runs no fade code in those defaults — NURSE1
+     *     map7_s01_2.c:378-384, PARK map6_s04_2.c:1987-1997, LAST12's
+     *     func_800E4714 map7_s03_3.c:6099-6102, AMUSE1 map6_s04_2.c:
+     *     2655-2686, the AMUSE2/AMUSE2B one-fn default map6_s04_2.c:
+     *     3147-3175 (its Screen_FadeTimestepReset :3149 is the
+     *     held-black fade-OUT epilogue, NOT a fade row — the screen
+     *     stays black into the gameplay resume by the engine's own
+     *     design), UFO5 fn2 (no default at all, map6_s02_2.c:1783) —
+     *     and the ended edge's consumer keeps its own state-stabilized
+     *     guard). */
+    if (!sem_default_fade_rows(p)) {
+        /* the generic border retract — Event_ScreenFadeCmd(Start,
+         * false, 2, Q12(0.0f), false) :5511 (the letterbox's
+         * FadeOutStart) */
+        sh1_cutscene_event_fade_cmd(1, 0, 2 /*ScreenBorders*/, 0);
+        LOG_INFO("[cutscene] the END: Event_ScreenFadeCmd("
+               "ScreenFadeCmd_Start, false, 2, Q12(0.0f), false) — the "
+               "border retract (map7_s03_3.c:5511; no default-clause "
+               "fade row in this driver — the W134 presentation law)\n");
+    }
     /* 5. g_Cutscene_Timer = NO_VALUE — :5513 (the DMS-off sentinel: the
      *     samplers freeze; the AMUSE2 form map6_s04_2.c:2385/:3148+) */
     p->semDmsOff = 1;
@@ -8087,6 +9089,41 @@ static void sem_end(Sh1DmsPlayer *p) {
         if (fired)
             LOG_INFO("[cutscene] the END: the default clause's fire-kill "
                    "row fired (map4_s01_2.c:1062-1065)\n");
+    }
+
+    /* 7d. W197 (vfxwire): THE DRIVER'S DEFAULT-CLAUSE SMOKE KILL — the
+     *     AMUSE1 default clause's func_800E7944(3) (map6_s04_2.c:2657:
+     *     D_800C4414 &= ~(1 << 1) + every 13/14 slot freed — the case-10
+     *     kill's own form, run again on the cutscene's end/skip path).
+     *     Fire the driver's own step==-1 smokeStage rows; a driver with
+     *     none leaves the family as its last case set it. */
+    {
+        int fired = 0;
+        if (p->semSmokeStagesN > 0) {
+            for (int i = 0; i < p->semSmokeStagesN; i++) {
+                const Sh1DmsSemSmokeStage *r = &p->semSmokeStages[i];
+                if (r->step != -1) continue;
+                sem_smoke_stage_apply(p, -1, r->dmsChara,
+                                      r->offXQ12, r->offYQ12, r->offZQ12,
+                                      r->stage,
+                                      "the driver's own default clause");
+                fired = 1;
+            }
+        } else {
+            const Sh1SemCDriver *cd = sem_cdrv(p);
+            for (int i = 0; cd && i < cd->nSmokeStages; i++) {
+                const Sh1SemCSmokeStage *r = &cd->smokeStages[i];
+                if (r->step != -1) continue;
+                sem_smoke_stage_apply(p, -1, r->dmsChara,
+                                      r->offXQ12, r->offYQ12, r->offZQ12,
+                                      r->stage,
+                                      "the driver's own default clause");
+                fired = 1;
+            }
+        }
+        if (fired)
+            LOG_INFO("[cutscene] the END: the default clause's smoke-kill "
+                   "row fired (map6_s04_2.c:2657)\n");
     }
 
     /* 8. LensFlare_LensFlareEnable() — lens_flare.c:41-44 — as the
@@ -8480,6 +9517,15 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
      * ended) both re-arm the walk through the SAME flag, so a replay
      * re-enters exactly as before. */
     if (p->ended) return;
+    /* W197-1: the split-second-half boot's audio-cursor seed — ONCE per
+     * player init (the latch lives HERE, not in sh1_dms_sem_reset: the
+     * E-SPLIT re-arm and the scrub-back keep their own cursor laws).
+     * Runs before any step dispatch, so the seed is in place before the
+     * walk's first fire. */
+    if (!p->semAudioSeedDone) {
+        p->semAudioSeedDone = 1;
+        sem_boot_audio_seed(p);
+    }
     /* W187: THE SPAWN-PENDING PASS — every kind-0 row's chara starts
      * despawned: the engine's NPC slot is Chara_None until the driver's
      * own Chara_Spawn writes it (spawn.c:95 — Game_NpcUpdate skips the
@@ -8654,6 +9700,26 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                 }
                 /* W135-A7 (PR #580): the sub-driver's default-clause SD_Call rows */
                 sem_default_sfx_rows(p);
+                /* W203: the sub-driver's own `default:` HIDE rows —
+                 * func_800E9490 fires in the sub-fn's default body
+                 * BEFORE the master advances (LAST5 fn0's Dahlia hide
+                 * at map7_s03_3.c:7066 — she is gone before the farewell
+                 * segment arms; the engine's own `D_800F4805++;
+                 * func_800E9490(...)` order this placement mirrors) */
+                sem_default_spawns2_rows(p);
+                /* W195/W197 (RC-2): the sub-driver's own default-clause
+                 * FADE rows fire at the segment boundary too — the engine
+                 * runs the sub-fn's REAL switch default before the master
+                 * advances (UFO5 fn0's else-branch retract,
+                 * map6_s02_2.c:561: EventFlag_469 FALSE is the headless
+                 * flags-FALSE default, the W155 guard law). No generic
+                 * fallback at the boundary: a segment with no -1 fade
+                 * row runs no fade code in the engine. The LAST segment
+                 * does NOT fire here — its own default rows ride sem_end
+                 * below (the master's restore stack + the cutscene END),
+                 * exactly like sem_default_sfx_rows' single fire. */
+                if (p->semSeg + 1 < p->semChain->nSegs)
+                    sem_default_fade_rows(p);
                 p->semSeg++;
                 if (p->semSeg < p->semChain->nSegs) {
                     const Sh1SemCChainSeg *seg =
@@ -8727,6 +9793,22 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                 return;
             }
             if (p->semFnIdx + 1 < p->semFnGroups) {
+                /* W195/W197 (RC-2): the ending fn's OWN default clause fires
+                 * at the group boundary too — the sequential sub-drivers
+                 * are the engine's own per-fn map events (UFO5's three
+                 * MAP_EVENTS[8] chain fns), each ending in its own
+                 * `default:` body before the next event arms (UFO5 fn0
+                 * func_800CFC34's else-branch retract, map6_s02_2.c:561
+                 * — EventFlag_469 FALSE is the headless flags-FALSE
+                 * default, the W155 guard law). No generic fallback at
+                 * the boundary: a fn with no -1 fade row runs no fade
+                 * code in the engine. */
+                sem_default_fade_rows(p);
+                /* W203: the ending fn's own default-clause HIDE rows —
+                 * the same law the chain hand-off fires (the sequential
+                 * sub-drivers are separate map events, each ending in
+                 * its own `default:` body before the next arms) */
+                sem_default_spawns2_rows(p);
                 if (getenv("FOGPOC_CUTTRACE"))
                     fprintf(stderr, "[cuttrace] fn group %d END — the "
                             "sequential hand-off to group %d step 0\n",
@@ -8982,11 +10064,15 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                  * can never fire: the page waits for the CONTROLLER (the
                  * skip/enter paths, map_msg.c:178-227). The headless replay
                  * has no controller — the walk's own never-stall law (the
-                 * (b2)/(f) nominal-hold class): after 1.0 s of display take
-                 * the SAME transition the engine's skip takes (the '\0'
+                 * (b2)/(f) nominal-hold class): after 1.0 s of display
+                 * take the ENGINE'S SKIP INPUT (W200-F1: under the
+                 * engine's TWO-PHASE input law, map_msg.c:165-300 — a
+                 * pre-latch take only fast-forwards the rollout
+                 * (:286-292) and the unskippable flag gates the
+                 * transition (:178-179); see the take body): the '\0'
                  * form chains — map_msg.c:229-236 — with the SD_Call(19)+
                  * next-audioCmd the Finish return fires; the ~E form
-                 * finishes — :178-187 -> SelectEntry0). Without this,
+                 * finishes — :178-187 -> SelectEntry0. Without this,
                  * GARAGE1's plain item texts (msg 54 @step 1, msg 24 @6,
                  * msg 26 @7 — map5_s03_2.c:348/:374/:385) froze the walk
                  * at step 1 forever (the E2E: 30 s of steptrace stuck at
@@ -9001,7 +10087,19 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                     p->semHoldAcc += dt;
                     if (p->semHoldAcc >= 1.0) {
                         p->semHoldAcc = 0.0;
-                        if (sh1_mapmsg_input_advance(&p->msg)) {
+                        /* W200-F1: the engine's TWO-PHASE input law
+                         * (map_msg.c:165-300) — the take IS the skip
+                         * input: pre-latch (the rolloutState gate,
+                         * :165-166) it only fast-forwards the rollout
+                         * (:286-292 — return 2, the hold continues;
+                         * semHoldAcc was already reset so the next
+                         * 1.0 s window re-takes), and the unskippable
+                         * flag (map_msg.h:4 — ~J0/~J2) gates the
+                         * transition OFF (:178-179/:229-230 — return 2
+                         * again; only the timer's zero, the tick's
+                         * auto path above, ends those). */
+                        int r = sh1_mapmsg_input_advance(&p->msg);
+                        if (r == 1) {
                             /* the chained form — the Finish return: stop the
                              * line + fire the NEXT audioCmd (the plain rows
                              * carry none — nAudio 0 — the guards hold);
@@ -9014,7 +10112,7 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                                 sh1_audio_dialogue_xa_stop();
                                 sem_fire_next(p, m);
                             }
-                        } else {
+                        } else if (r == 0) {
                             /* SelectEntry0 — the message ENDS             */
                             if (!m->plain)
                                 sh1_audio_dialogue_xa_stop();  /* map_msg.c:183-186 (the
@@ -9034,6 +10132,10 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                              * 571-573 + the NURSE1 case-4 body order,
                              * map7_s01_2.c:273-277) */
                         }
+                        /* r == 2: NO action — the hold continues (phase 1
+                         * fast-forwarded the rollout / phase 2's
+                         * unskippable flag); semHoldAcc was already reset,
+                         * so the next 1.0 s window re-takes */
                     }
                 }
             } /* else: the per-tick TRUE case */
@@ -9207,6 +10309,28 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
          * re-reads the claimed NPC's position every tick,
          * env_effects.c:526-534). */
         sem_blood_tick(p, step, dt);
+
+        /* (b1.45b) W197 (vfxwire): THE PER-TICK SMOKE RE-ANCHOR — the
+         * stage-2 rows of the case-7/9 timer-advance steps re-run every
+         * tick the step holds (the engine's own case body order,
+         * map6_s04_2.c:2519-2522/:2531-2535). */
+        sem_smoke_tick(p, step);
+
+        /* (b1.45b) W203-B: THE SAUCER-HUM ENVELOPE — the UFO drivers'
+         * fn-TOP Sd_SfxAttributesUpdate block (UFO2 first, the
+         * map4_s05.c:324-351 law; the fn-TOP block runs BEFORE the
+         * switch (:353) — placed before sem_ufo_tick's same-slot call). */
+        sem_hum_tick(p, step, dt);
+
+        /* (b1.45b) W199: THE PER-FRAME SAUCER LOOP — the UFO drivers'
+         * case bodies call Particle_UfoSpawn EVERY game frame the step
+         * holds (steps 6/7/8/9 + UFO5's post-switch tail), placed in
+         * the same per-iteration slot as the blood family (after the
+         * timer advance, matching the engine's statement order — the
+         * spawn follows Event_CutsceneTimerAdvance at map1_s03.c:1522-
+         * 1523, the msg call at :1527-1528). */
+        sem_ufo_tick(p, step, dt);
+
         /* (b1.46) W189: THE AUDIO-GATE SPAWNS2 POLL — the class-3 rows
          * (LAST3 case 36's EndingDahlia load, ENDAA case 13's
          * BloodyIncubator slotSpawn) sit inside `if
@@ -9883,7 +11007,7 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
          * W134-W2a/2: the negative clamp now keys on the NO_VALUE
          * sentinel — a RAW "NO_VALUE" timerSet (semDmsOff) leaves the
          * timer at -1 (the DMS-off window, A1 §6 D-10: the per-tick body
-         * gates on g_Cutscene_Timer >= 0, map0_s00_2.c:226 — the
+         * gates on g_Cutscene_Timer >= 0, map0_s00_2.c:227 — the
          * samplers freeze at the last sample, NEVER floored to 0); any
          * other negative (a hostile scrub) still floors. */
         if (p->timerQ12 < 0 && !p->semDmsOff) p->timerQ12 = 0;
@@ -10602,18 +11726,21 @@ int sh1_dms_cutscene_domain(const void *cutPtr)
  * the pre-cutscene standing value (the global's own definition
  * initializer is NO_VALUE — map2_s01_2.c:176 `q19_12 g_Cutscene_Timer =
  * NO_VALUE;` — and the feed gate `g_Cutscene_Timer >= Q12(0.0f)`
- * (map0_s00_2.c:225) stays closed until a write). The probe replays the
+ * (map0_s00_2.c:227) stays closed until a write). The probe replays the
  * walk's own step-0 timerSet law (the fnGroup-0 entry rows, the same
  * sem_guard_pass branch law, applied in table order — the last
  * guard-passing write wins, sh1_dms.c's sem step body):
  *   return 1 + *outQ12 = the effective >= 0 value (sample the DMS there
- *                       — 0 for 26/34 entry-ON drivers, Q12(26.0) for
- *                       CAFE2's map0_s01_events.c:599);
+ *                       — 0 for 27/44 entry-ON drivers, Q12(26.0) for
+ *                       CAFE2's map0_s01_events.c:599; W201: HSPTL3's
+ *                       case-0 bare `g_Cutscene_Timer = 0;` write,
+ *                       map3_s04_2.c:304, is the 27th — the raw q19_12
+ *                       the extractor's timerSetBare form carries);
  *   return 0          = the DMS-off entry (a NO_VALUE write — GARAGE1
  *                       map5_s03_2.c:332, KITCHEN1 map7_s02_2.c:1458,
  *                       LOOKAR map6_s04_2.c:3298, UFO1-5 — or NO step-0
  *                       row at all: the global's NO_VALUE init holds, the
- *                       10 no-row drivers' load-wait window).
+ *                       9 no-row drivers' load-wait window).
  * The step-0 timerSteps advance family is empty at fnGroup 0 across the
  * whole 44-driver corpus (the generator census: the earliest advance row
  * is OPEN's case 4, map0_s00_2.c:142) — a hypothetical step-0 advance

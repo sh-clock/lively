@@ -163,29 +163,50 @@ void sh1_cutscene_anim_script_tick(Sh1DmsPlayer *cut) {
                     if (ok)
                         snprintf(s_cutMapAnm, sizeof(s_cutMapAnm),
                                  "%s", mn);
-                    if (!ok)
-                        LOG_WARN("[cutscene] map ANM %s not found — "
-                               "the map-status write is SKIPPED "
-                               "(the player keeps the previous "
-                               "row's anim; the row is latched, "
-                               "not retried)\n", mn);
+                    if (!ok) {
+                        /* W203-A: the engine's map-anim table is armed
+                         * at MAP BOOT from the overlay header
+                         * (func_8007E8C0, player_control.c:8193-8205)
+                         * and the func_8007FB94/func_8007FC48 status
+                         * write is UNCONDITIONAL (:8817-8886) — only the RAW
+                         * keyframe bytes ride the Fs_QueueStartRead
+                         * + the synchronous Fs_QueueWaitForEmpty at
+                         * case 0 (map7_s01_2.c:235-237 — the walk
+                         * WAITS, the write never depends on them).
+                         * The table-only arm keeps the write's row
+                         * resolvable; the playback skips the keyframe
+                         * decode (the frozen-pose degradation — the
+                         * engine's own wait made the bytes always
+                         * present). The OLD skip+latch gate produced
+                         * the owner's "default animations playing"
+                         * symptom: a chara GLB without the map-ANM
+                         * payload left the player on the base row for
+                         * the WHOLE cutscene. */
+                        sh1_anm_player_map_table_arm_only(mn);
+                        LOG_WARN("[cutscene] map ANM %s payload not "
+                               "found — the table armed from the "
+                               "compiled overlay rows; the status "
+                               "write LANDS (the engine's own "
+                               "unconditional fb74/fc48 law); the "
+                               "keyframe decode degrades to the "
+                               "frozen pose\n", mn);
+                    }
                 }
             }
-            if (status < 76 || s_cutMapAnmLoaded) {
-                sh1_anm_player_set_status(status);
-                if (pose) sh1_anm_player_idle_pose();
-                s_cutAnimState = st;
-                /* W127: the fired map status's clip — resolved from
-                 * the CHARA GLB's OWN animations[] field (GLB-first,
-                 * the owner's dedicated-field law; the armed C
-                 * table + the raw payload remain the runtime decode,
-                 * the W110-C dual law) */
-                if (status >= 76 && s_cutMapAnm[0])
-                    sh1_anm_player_map_clip_served(s_cutMapAnm,
-                                                   status);
-            } else {
-                s_cutAnimState = st;   /* the row is skipped, not retried */
-            }
+            /* W203-A: the status write ALWAYS lands (the engine's
+             * unconditional fb74/fc48 write; the payload gates only
+             * the clip-served trace below) */
+            sh1_anm_player_set_status(status);
+            if (pose) sh1_anm_player_idle_pose();
+            s_cutAnimState = st;
+            /* W127: the fired map status's clip — resolved from
+             * the CHARA GLB's OWN animations[] field (GLB-first,
+             * the owner's dedicated-field law; the armed C
+             * table + the raw payload remain the runtime decode,
+             * the W110-C dual law) */
+            if (status >= 76 && s_cutMapAnm[0])
+                sh1_anm_player_map_clip_served(s_cutMapAnm,
+                                               status);
         }
         if (bySteps && cut->semPlState == 134)
             sh1_anm_player_follow(sem_slot_chara(cut, 0), 261);
@@ -1565,7 +1586,7 @@ static void r2view_tick(R2View *V, const CamPose *body, int32_t dtQ12) {
         /* W194 (P2-1): the LIM_UP far-view clamp — the engine applies
          * vcAdjustWatchYLimitHighWhenFarView to the watch target AFTER the
          * effect-rate mix and BEFORE the view-angle extraction (vcExecCamera:
-         * vcAutoRenewalWatchTgtPosAndAngZ at vc_main.c:339, the clamp at
+         * vcAutoRenewalWatchTgtPosAndAngZ at vc_main.c:346, the clamp at
          * :348-352 inside the !VC_USER_WATCH_F block, then vcRenewalCamMatAng
          * at :355 — the WARP_WATCH entry snap reads the CLAMPED target too).
          * The gate's second disjunct (cur_cam_mv_type == VC_MV_SELF_VIEW,
@@ -1582,8 +1603,9 @@ static void r2view_tick(R2View *V, const CamPose *body, int32_t dtQ12) {
                                      V->mvAngY);
             if (V->roadWork.cur_near_road.road_p->flags & VC_RD_LIM_UP_FAR_VIEW_F) {
                 /* sy = the live projection carrier. The ENGINE's carrier
-                 * is ALWAYS >= 224 (vcInitVCSystem sets SCREEN_GEOM_DIST
-                 * at game boot, vc_main.c:67-88 — every mode); the PoC's
+                 * is ALWAYS >= 224 (vcStartCameraSystem sets SCREEN_GEOM_DIST
+                 * at game boot (vc_main.c:91-101; vcReturnPreAutoCamWork :269 the
+                 * twin write) — every mode); the PoC's
                  * vc_work.geom_screen_dist is zero until vcam_boot or a
                  * cutscene feed writes it, so a non-positive carrier is
                  * the PoC's own uninitialized state — fold it to the

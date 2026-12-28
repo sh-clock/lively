@@ -2535,8 +2535,20 @@ void sh1_lightning_tick(float dt, void *renderctx) {
     if (g_lnEpilogueStatic) {                     /* func_800E9874's block */
         ln_interference_tick();                   /* func_800D5E78 */
         /* func_800D7D08 — the noise-grid paint: the open item */
-        ln_world_walk();                          /* func_800D917C */
-        ln_dolly_walk();                          /* the E7380 tail */
+        /* W198/F1 — the ENGINE FRAME ORDER: the E7380 dolly tail runs
+         * BEFORE D917C, not after. The map-event state fn dispatch
+         * (game_sys_states.c:119 -> SysState_EventCallback_Update:813
+         * mapEventFuncs -> func_800E3D18:5612 -> func_800E7380, whose
+         * tail :7196-7220 arms the pendings via DA774 -> DA550 ->
+         * D905C's field_6 = 1) runs BEFORE func_44 (game_sys_states.c:
+         * 153-156 -> func_800E9874:8245 -> func_800D917C, whose second
+         * loop :1921-1941 promotes exactly those same-frame pendings,
+         * field_44/field_48 update+draw included) — arm, promote and
+         * first draw all land in ONE engine frame. The old order (the
+         * world walk first) promoted every epilogue dolly spawn one
+         * tick late. */
+        ln_dolly_walk();                          /* the E7380 tail (:119) */
+        ln_world_walk();                          /* func_800D917C (:155) */
     }
 }
 

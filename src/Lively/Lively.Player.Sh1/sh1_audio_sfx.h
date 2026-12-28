@@ -89,6 +89,21 @@ int sh1_audio_sfx_play_at_world(int sfxId, int volQ8,
                                 double cx, double cy, double cz,
                                 int flags);
 
+/* W197/FOOTSTEP: Sfx_WithPitchPlay(sfxId, &pos, vol, pitch) (sfx.c:206-238)
+ * — the Npc_FootstepSoundPlay family's fire.  The engine chain:
+ * Sfx_WithPitchPlay -> Sd_SfxWithPitchPlay (sd_call.c:594-651 — the
+ * DIRECT-tone SdUtKeyOn dispatch: note += (s8)((pitch*5)/127), the
+ * pitch>0 ? ABS(pitch*5)%127 : 127-(ABS(pitch*5)%127) fine form) ->
+ * SdUtKeyOn (smf_snd.c:1539-1581, the 2-pass voice allocation) ->
+ * SdUtKeyOnV (the direct index + the VAG address law + Note2Pitch).
+ * The attenuation/pan laws are Sfx_DistanceAttenuatedVolumeGet +
+ * Vc_StereoBalanceGet exactly as the WithFlags twin above. */
+int sh1_audio_sfx_pitch_play_at_world(int sfxId, int volQ8,
+                                      double sx, double sy, double sz,
+                                      double px, double py, double pz,
+                                      double cx, double cy, double cz,
+                                      int pitch);
+
 /* W136-T3: the pan law's listener basis — the view matrix's FIRST
  * COLUMN (the camera right axis; Vc_StereoBalanceGet's own input,
  * vc_util.c:384-385). The audio module's fire sites carry the
@@ -183,11 +198,28 @@ enum {
 };
 int sh1_audio_dialogue_xa_check(void);
 
+/* W197-XABOOT: the dialogue XA drive's standing BOOT form — SD_Init's
+ * own XA block (sd_call.c:306-380; volumeXa = 84 at :374). Called at
+ * every fresh-session re-entry (cutscene_rewind: the K_R restart's W137
+ * contract + the multi-shot loop's V47 contract) so the replay's walk
+ * equals the fresh boot's — the first dialogue fire's stop walk queues
+ * from the STANDING volumeXa (sd_call.c:838-842). */
+void sh1_audio_dialogue_xa_boot_form(void);
+
 /* ---- THE W155 LAZY-VOICE SCAN CONTROL ---------------------------------
  * --scan-all: force the UNFILTERED chara-GLB corpus sweep (the pre-W155
  * behavior on demand — the targeted scan is the default; the sweep stays
  * the automatic fallback whenever a needed id is not in the voice index
  * or is still missing after the targeted pass). */
 void sh1_audio_scan_all_set(int on);
+
+
+/* W203-B: Sd_SfxAttributesUpdate (sd_call.c:502-592) — the LIVE-voice
+ * attribute write: the bind-table voice lookup (the no-op-if-not-playing
+ * law), the key-on-latched base pitch + pitch*2, the inverted-attenuation
+ * volume (vol=255 MUTE, vol=0 full), the stereo balance, the SPU-domain
+ * mono gain + the pitch/rate writes. The UFO hum family's core. */
+int sh1_audio_sfx_attributes_update(int sfxId, int balance, int vol,
+                                     int pitch);
 
 #endif /* SH1_AUDIO_SFX_H */

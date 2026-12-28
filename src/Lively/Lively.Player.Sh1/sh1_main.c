@@ -913,7 +913,10 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
      * whole DMS-off window at the DMS row-0 fov where the engine holds
      * the standing SCREEN_GEOM_DIST 224). CAFE2's entry turns the timer
      * on at Q12(26.0) (map0_s01_events.c:599) — the boot frame samples
-     * THERE, exactly the engine's first feed tick. */
+     * THERE, exactly the engine's first feed tick. W201: HSPTL3's entry
+     * is ON at 0 too (the case-0 bare `g_Cutscene_Timer = 0;` write,
+     * map3_s04_2.c:304 — the raw q19_12 the extractor's timerSetBare
+     * form carries; previously mis-classed as a no-row entry). */
     {
         int32_t bootTimerQ12 = 0;
         int entryOn = sh1_dms_entry_timer_probe(&g_cutPlayer, &bootTimerQ12);
@@ -1012,6 +1015,19 @@ static void cutscene_rewind(void) {
                         ? (double)g_cutPlayer.rateQ12 / 4096.0 : 1.0);
     g_cutPlayer.rateScaleQ12 = scale;
     sh1_dms_driver_attach(&g_cutPlayer);
+    /* W197-XABOOT: the dialogue XA drive returns to its STANDING BOOT
+     * form with the walk — every caller of cutscene_rewind is a
+     * fresh-session re-entry (the K_R restart's W137 "restart ==
+     * fresh-session" contract; the multi-shot loop's V47 "shot i must
+     * match a fresh --shot run"), and the walk's msg holds ride the
+     * drive state: a replay that carries the previous run's last-line
+     * serial volume (the load walk's Initialize write, sd_call.c:900-
+     * 901) or its still-streaming clock holds its first pages LONGER
+     * than the fresh boot (measured: HSPTL2's replay +4 ticks at step
+     * 4's msg-15 page — the carried-84 stop walk vs the zeroed boot's;
+     * cutscene_restart_test's HSPTL2 row, first=71). SD_Init's own XA
+     * block (sd_call.c:306-380) is the form — volumeXa = 84 (:374). */
+    sh1_audio_dialogue_xa_boot_form();
 }
 
 /* the runtime arm (the Z key / the browser rows): load the file into the
@@ -1054,6 +1070,23 @@ static int live_cutscene_arm(LiveApp *A, const char *path, const char *name) {
         sh1_fire_cutscene_hold();
         fire_reset(&A->fire);
     }
+    /* W197 (vfxwire): the runtime re-arm's smoke hold — the same
+     * MAP6_S04 law the boot arm applies (sh1_main.c's smoke-init
+     * block): the room has no smoke outside the AMUSE1 driver's own
+     * lit, so the standing column the live session booted is re-booted
+     * OFF (every slot FREE) for the armed session; the walk's
+     * smokeStage rows own it from here. A disarm leaves the family as
+     * the walk killed it (the engine's post-cutscene state: the
+     * D_800C4414 bit stays clear, nothing smokes). */
+    if (A->sc && A->sc->sh1x.smokeOverlay == 1) {
+        sh1_smoke_cutscene_hold();
+        smoke_reset(&A->smoke);
+    }
+    /* W199: the UFO family's re-arm hold — the same law the boot arm
+     * applies (any armed cutscene in a UFO room stands the room-level
+     * cadence down). */
+    if (A->sc && A->sc->sh1x.ufoOverlay >= 0)
+        sh1_ufo_cutscene_hold();
     return 1;
 }
 
@@ -1813,7 +1846,7 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         A->snow.weatherSettings = (uint16_t)(A->snow.weatherBits >> 12); /* E0CB8 */
         A->snow.weatherCurrent = A->snow.weatherBits;   /* E0CB6 = E0CB0  */
         A->snow.weatherTarget = A->snow.weatherBits;    /* E0CB4 = E0CB0  */
-        snow_reset(&A->snow);          /* PrevPosition=0 + SnowInit (406-418) */
+        snow_reset_switch(&A->snow);   /* the LIVE-stream switch arm (406-418): PrevPosition=0 only — the RNG stream and PrevRotationY carry (particle.c:745/:1424) */
         if (sh_particle_weather_target_set(&A->snow, A->snow.nextWeather)) {
             static const char *WNAMES[9] = {
                 "NONE", "SNOW (wind 0)", "SNOW (wind 1)", "SNOW (wind 2)",
@@ -7155,7 +7188,8 @@ int main(int argc, char **argv) {
                         if (!envRead) {
                             int eidx = lp_json_value_int(txt, "envpair");
                             /* -1 = miss; 0 = "camdat" (revert-to-authored, skip);
-                             * 1..8 map to the authored pair strings            */
+                             * 1..7 map to the authored pair strings (8 items, indices 0-7;
+                             * the bound eidx > 0 && eidx < 8 takes 1..7) */
                             static const char *lp_env_items[] = {
                                 "camdat", "1,1", "2,2", "6,3", "7,4",
                                 "9,9", "13,13", "16,16"
@@ -9192,6 +9226,15 @@ int main(int argc, char **argv) {
      * documented approximation, sh1_fire.c's boot note). */
     if (ovr.cut && sc.sh1x.fireOverlay == 2)
         sh1_fire_cutscene_hold();
+    /* W199: the UFO family's own armed-cutscene hold — ANY cutscene armed
+     * in a Channeling-Stone room stands the room-level POST-event
+     * cadence down (the engine NEVER spawns the family outside the five
+     * drivers' spawn steps, ufo.c:10-11; the non-UFO cutscenes in these
+     * rooms have no saucers either — the engine's own law). The five UFO
+     * drivers' own arm (the emitter seeding) rides the walk's
+     * sh1_dms_driver_attach; this is the room-level gate alone. */
+    if (ovr.cut && sc.sh1x.ufoOverlay >= 0)
+        sh1_ufo_cutscene_hold();
     g_fireSeed = fireSeed;
     fire_init(&A.fire, sc.sh1x.fireOverlay);
     A.fire.enabled = sc.sh1x.hasEnvEffects && sc.sh1x.envFlagIsFire &&
@@ -9308,7 +9351,20 @@ int main(int argc, char **argv) {
     /* ---- W83: the SMOKE particle family (smoke.c — the MAP1_S01 hand
      * statue / the MAP6_S04 parasite cutscene). --smoke/--no-smoke force.
      * W87-k (F2): --smoke-seed / --smoke-at wire the same way (the
-     * emitter's verbatim origin stands unless --smoke-at overrides). */
+     * emitter's verbatim origin stands unless --smoke-at overrides).
+     * W197 (vfxwire): the armed cutscene's smoke HOLD. The engine's
+     * MAP6_S04 room has NO smoke outside the AMUSE1 driver's own lit —
+     * the room never sets D_800C4414 bit 1 (set only by
+     * sharedFunc_800CB7F4_1_s01, smoke.c:43, whose one map6_s04 call is
+     * func_800E7944's stage-0 block, map6_s04_2.c:4044). While ANY
+     * cutscene is armed in this room (AMUSE1/AMUSE2/AMUSE2B/LOOKAR/PARK
+     * share the overlay — only AMUSE1 lights it), the boot emitter is
+     * held OFF (every slot FREE) until the walk's smokeStage rows fire
+     * the driver's own stages. The plain no-cutscene room render keeps
+     * the standing boot column (the documented approximation, the fire
+     * family's own W179 law). */
+    if (ovr.cut && sc.sh1x.smokeOverlay == 1)
+        sh1_smoke_cutscene_hold();
     g_smokeSeed = smokeSeed;
     g_smokeAtSet = smokeAtSet;
     for (int c = 0; c < 3; c++) g_smokeAt[c] = smokeAt[c];
@@ -9400,7 +9456,7 @@ int main(int argc, char **argv) {
            A.ufo.beam ? "on (the close-up arg3&1 variant)" : "off",
            A.ufo.atSet ? "(debug --ufo-at origin)" :
            A.ufo.nEmitters > 0 && A.ufo.em[0].binOnly ?
-           "(BINARY-ONLY .data origin — the documented (0,0,0) stand-in)" :
+           "(.data origin recovered from the disc BIN — W199)" :
            "(the verbatim decomp emitter origin)");
     else
     LOG_INFO("[ufo] disabled (overlay=%s)\n",

@@ -187,6 +187,9 @@
 /* family.                                                                */
 /* ==================================================================== */
 
+#include "sh_sine_table.h"   /* W199: Math_Sin/Cos — the verbatim
+ * g_SineTable LUT (the MAP6_S01 ring init law, map6_s01_2.c:735-740) */
+
 #define UFO_COUNT_MAX       300   /* MAP_PARTICLE_COUNT_MAX (map1_s03.h:23) */
 #define UFO_TS30            136   /* TIMESTEP_30_FPS = g_DeltaTime Q12(1/30) */
 #define UFO_OT_SIZE         2048  /* ORDERING_TABLE_SIZE (data.h:56)         */
@@ -308,11 +311,16 @@ static void ufo_spawn(Ufo *U, int32_t posQ12X, int32_t posQ12Y, int32_t posQ12Z,
 /* Q12(0.1f)=409, Q12(155.0f)=634880, Q12(-16.0f)=-65536,                 */
 /* Q12(28.0f)=114688, Q12(-23.0f)=-94208, Q12(-1.0f)=-4096,               */
 /* Q12(18.0f)=73728) ------------------------------------------------------ */
-/* MAP1_S03: steps 6/7/8/9 (Q12(0.5), Q12(0.05), 0); the emitter           */
-/* D_800E200C is BINARY-ONLY .data (map1_s03.h:42 extern; no init in the  */
-/* repo) — the documented (0,0,0) stand-in, --ufo-at overrides.            */
+/* MAP1_S03: steps 6/7/8/9 (Q12(0.5), Q12(0.05), 0); the emitter
+ * D_800E200C is .data NOT in the decomp repo (map1_s03.h:42 extern) —
+ * W199 recovered it from the disc overlay MAP1_S03.BIN @ VA 0x800E200C
+ * (base 0x800C9578 → file 0x18A94): (-57344, -47104, 98304) =
+ * Q12(-14.0, -11.5, 24.0) m — the value sits right beside the case-8
+ * bone-cam eye (-13.91, -11.5, 22.11), map1_s03.c:1532 (the saucer the
+ * close-up aims at). binOnly marks the .data origin (still outside the
+ * decomp sources); --ufo-at overrides. */
 static const UfoEmitter kUfoEmitMap1S03[1] = {
-    { 0, 0, 0, 2048, 204, 0, 1 },
+    { -57344, -47104, 98304, 2048, 204, 0, 1 },
 };
 /* MAP4_S05: steps 6/7/9 (Q12(0.6), Q12(0.15), 0); step 8 the close-up     */
 /* (Q12(1.0), Q12(0.2), 1) — the origin VERBATIM from code (the cutscene   */
@@ -323,19 +331,41 @@ static const UfoEmitter kUfoEmitMap4S05[1] = {
 static const UfoEmitter kUfoEmitMap4S05Beam[1] = {
     { 634880, -65536, 114688, 4096, 819, 1, 0 },
 };
-/* MAP5_S01: steps 6/7/9 (Q12(0.5), Q12(0.05), 0); step 8 the close-up     */
-/* (Q12(1.0), Q12(0.1), 1); D_800F0180 BINARY-ONLY (stand-in).             */
+/* MAP5_S01: steps 6/7/9 (Q12(0.5), Q12(0.05), 0); step 8 the close-up
+ * (Q12(1.0), Q12(0.1), 1). W199: D_800F0180 recovered from MAP5_S01.BIN
+ * @ 0x26C08: (-812032, -58368, -38912) = Q12(-198.25, -14.25, -9.5) m
+ * (the step-9 flight path re-points vy/vz at 2.5 s/4.6 s,
+ * map5_s01.c:939-940/:975-977; vx never moves after the init). */
 static const UfoEmitter kUfoEmitMap5S01[1] = {
-    { 0, 0, 0, 2048, 204, 0, 1 },
+    { -812032, -58368, -38912, 2048, 204, 0, 1 },
 };
 static const UfoEmitter kUfoEmitMap5S01Beam[1] = {
-    { 0, 0, 0, 4096, 409, 1, 1 },
+    { -812032, -58368, -38912, 4096, 409, 1, 1 },
 };
-/* MAP6_S01: the 5-saucer loop (Q12(0.5), Q12(0.05), 0; the close-up       */
-/* beams ONLY saucer 0) — the ring init map6_s01_2.c:735-739 is            */
-/* FP_FROM(D_800D4114[i].vx * Sin(i/5)) - Q12(23.0), ... - Q12(1.0),       */
-/* vz = Q12(18.0): the radius table is BINARY-ONLY, so the 5 emitters      */
-/* degenerate to the code's ring CENTER (-23, -1, 18) — documented.        */
+/* MAP6_S01: the 5-saucer loop (Q12(0.5), Q12(0.05), 0; the close-up
+ * beams ONLY saucer 0, map6_s01_2.c:795). W199: the case-0 ring init
+ * (:735-740) computes the emitters from the .data radius table
+ * D_800D4114[5] (map6_s01.h:35 — NOT in the decomp sources; recovered
+ * from MAP6_S01.BIN @ 0xAB9C, the DVECTOR s16 pairs in
+ * kUfoRingTabMap6S01 below):
+ *   D_800D4174[i].vx = FP_FROM(D_800D4114[i].vx * Math_Sin((i<<12)/5), 12) - Q12(23.0f)
+ *   D_800D4174[i].vy = FP_FROM(D_800D4114[i].vx * Math_Cos((i<<12)/5), 12) - Q12(1.0f)
+ *   D_800D4174[i].vz = Q12(18.0f)
+ * FP_TO(i,12) = i<<12 and /5 is INTEGER division — the angles
+ * {0, 819, 1638, 2457, 3276} q12-turns = {0, 72.0, 144.0, 216.0,
+ * 287.9} deg (the Q3.12 LUT: 819/4096 of a full turn = 72.0 exactly) (the truncated pentagon); the radii |vx| are 0.44-0.68 m
+ * (a TIGHT ring around (-23, -1, 18); the step-9 expansion
+ * map6_s01_2.c:801-819 then scales the .vy speeds outward — the walk's
+ * motion law). ufo_reset runs the engine's own law through the
+ * verbatim LUT (sh_math_sin/cos) and sh1_ufo_cutscene_arm OVERWRITES
+ * the emitters for the armed overlay — the static kUfoEmitMap6S01 rows
+ * below are the CENTER stand-in {-94208,-4096,73728} (the pre-W199
+ * form, kept for the --no-cutscene room model + the census), NOT the
+ * computed ring. */
+static const int16_t kUfoRingTabMap6S01[5][2] = {   /* D_800D4114 */
+    { -2457, -4915 }, { -2293, -4259 }, { -2785, -3850 },
+    { -1802, -6635 }, { -2129, -4628 },
+};
 static const UfoEmitter kUfoEmitMap6S01[5] = {
     { -94208, -4096, 73728, 2048, 204, 0, 0 },
     { -94208, -4096, 73728, 2048, 204, 0, 0 },
@@ -350,31 +380,166 @@ static const UfoEmitter kUfoEmitMap6S01Beam[5] = {
     { -94208, -4096, 73728, 2048, 204, 0, 0 },
     { -94208, -4096, 73728, 2048, 204, 0, 0 },
 };
-/* MAP6_S02: the 15-saucer loop steps 6/8 (Q12(0.5), Q12(0.05), 0), step  */
-/* 9 the far variant (Q12(0.5), Q12(0.15), 0); the 15 positions are        */
-/* BINARY-ONLY (the array is overlay .data; no init loop in the repo).     */
+/* MAP6_S02: the 15-saucer loop steps 6/8 (Q12(0.5), Q12(0.05), 0), step
+ * 9 the far variant (Q12(0.5), Q12(0.15), 0). W199: the 15 positions
+ * recovered from MAP6_S02.BIN @ 0xA600 (15 VECTOR3 s32 Q12; y uniform
+ * -19.0 m — the formation hugs the case-9 bone-cam eye (5.39, -19.0,
+ * -16.34), map6_s02_2.c:494). */
 static const UfoEmitter kUfoEmitMap6S02[15] = {
-    { 0, 0, 0, 2048, 204, 0, 1 },
-    { 0, 0, 0, 2048, 204, 0, 1 },
-    { 0, 0, 0, 2048, 204, 0, 1 },
-    { 0, 0, 0, 2048, 204, 0, 1 },
-    { 0, 0, 0, 2048, 204, 0, 1 },
-    { 0, 0, 0, 2048, 204, 0, 1 },
-    { 0, 0, 0, 2048, 204, 0, 1 },
-    { 0, 0, 0, 2048, 204, 0, 1 },
-    { 0, 0, 0, 2048, 204, 0, 1 },
-    { 0, 0, 0, 2048, 204, 0, 1 },
-    { 0, 0, 0, 2048, 204, 0, 1 },
-    { 0, 0, 0, 2048, 204, 0, 1 },
-    { 0, 0, 0, 2048, 204, 0, 1 },
-    { 0, 0, 0, 2048, 204, 0, 1 },
-    { 0, 0, 0, 2048, 204, 0, 1 },
+    { 17203,  -77824, -66355, 2048, 204, 0, 1 },
+    { 15564,  -77824, -57344, 2048, 204, 0, 1 },
+    { 16793,  -77824, -74137, 2048, 204, 0, 1 },
+    { 12288,  -77824, -65126, 2048, 204, 0, 1 },
+    { 11468,  -77824, -57753, 2048, 204, 0, 1 },
+    { 11878,  -77824, -74137, 2048, 204, 0, 1 },
+    {  8601,  -77824, -65945, 2048, 204, 0, 1 },
+    {  9011,  -77824, -58572, 2048, 204, 0, 1 },
+    {  7782,  -77824, -71270, 2048, 204, 0, 1 },
+    {  4096,  -77824, -64716, 2048, 204, 0, 1 },
+    {  4505,  -77824, -59392, 2048, 204, 0, 1 },
+    {  4096,  -77824, -71680, 2048, 204, 0, 1 },
+    {   409,  -77824, -65536, 2048, 204, 0, 1 },
+    {  1228,  -77824, -59392, 2048, 204, 0, 1 },
+    {     0,  -77824, -69632, 2048, 204, 0, 1 },
+};
+/* W199: the D_800D3C2C[15] twin (u16 Q12 seconds, MAP6_S02.BIN @
+ * 0xA6B4) — the per-saucer spawn-stop times of the post-switch skip
+ * gate `EventFlag_469 || D_800D3C8C < D_800D3C2C[i]` (map6_s02_2.c:580):
+ * every entry is 7.0-7.9 s, all BELOW the 8.0 s step-advance gate
+ * (:510) — under flags-false the formation stops spawning one by one
+ * (7.0 → 7.9 s) just before the step-10 hold ends. */
+static const uint16_t kUfoSkipMap6S02[15] = {
+    28672, 29081, 29491, 29900, 29081, 30310, 30720, 29900,
+    30310, 31129, 31539, 31129, 31948, 32358, 31539,
 };
 
 /* ---- boot / reset / sync (the fire's 30 Hz grid discipline) ------------- */
 static unsigned g_ufoSeed = UFO_SEED_DEFAULT;
 static int      g_ufoAtSet = 0;
 static float    g_ufoAt[3] = { 0.0f, 0.0f, 0.0f };
+
+/* ---- W199: THE ARMED-CUTSCENE LAW (the g_fireCsHold precedent) --------
+ * The engine NEVER spawns the UFO family outside the five cutscene
+ * drivers' spawn steps (the fresh-boot room has no saucers; the
+ * POST-event room has none either — the family is drawn only during
+ * the Channeling-Stone cutscenes, ufo.c:10-11). The W149 room model
+ * kept a sustained per-frame cadence as the documented approximation
+ * for the no-cutscene room viewer; under an ARMED cutscene walk that
+ * approximation is a law violation, so the hold stands it down and
+ * the walk's ufoSpawn rows own the spawn. The request/emitter state
+ * rides module globals (the blood-follow discipline: consumed by
+ * whichever instance ticks — during a walk that is the App's walk
+ * copy Us). */
+static int      g_ufoCsHold = 0;     /* the armed-cutscene hold */
+static int      g_ufoCsReq = 0;     /* this tick's spawn request */
+static int      g_ufoCsReqSize = 0;      /* arg1 (Q12) */
+static int      g_ufoCsReqJitter = 0;    /* arg2 (Q12) */
+static int      g_ufoCsReqFlagsMode = 0; /* 0 none / 1 all / 2 first-only */
+static uint32_t g_ufoCsReqMask = 0;     /* the per-saucer spawn mask */
+static int32_t  g_ufoCsEm[15][3];    /* the live emitter positions (Q12) */
+static int      g_ufoCsN = 0;        /* the overlay's saucer count */
+static int      g_ufoCsOverlay = -1; /* 0 MAP1_S03 .. 4 MAP6_S02 */
+
+void sh1_ufo_cutscene_hold(void) {
+    g_ufoCsHold = 1;
+}
+
+/* the arm: the hold + the walk's own emitter state, seeded exactly as
+ * the engine holds it at cutscene entry — the .data initial values
+ * (recovered from the disc BINs, the tables above) for MAP1_S03 /
+ * MAP5_S01 / MAP6_S02, UFO2's case-3 code init (155, -16, 28) for
+ * MAP4_S05, and the case-0 ring computation for MAP6_S01 (the same
+ * law ufo_reset runs). */
+void sh1_ufo_cutscene_arm(int overlayIdx) {
+    g_ufoCsHold = 1;
+    g_ufoCsOverlay = overlayIdx;
+    g_ufoCsReq = 0;
+    switch (overlayIdx) {
+        case 1:  g_ufoCsN = 1;
+                 g_ufoCsEm[0][0] = 634880;   /* map4_s05.c:394-396 */
+                 g_ufoCsEm[0][1] = -65536;
+                 g_ufoCsEm[0][2] = 114688; break;
+        case 2:  g_ufoCsN = 1;
+                 g_ufoCsEm[0][0] = kUfoEmitMap5S01[0].vx;
+                 g_ufoCsEm[0][1] = kUfoEmitMap5S01[0].vy;
+                 g_ufoCsEm[0][2] = kUfoEmitMap5S01[0].vz; break;
+        case 3:  g_ufoCsN = 5;
+                 for (int i = 0; i < 5; i++) {   /* map6_s01_2.c:735-740 */
+                     const int32_t ang = (i << 12) / 5;
+                     const int32_t rad = kUfoRingTabMap6S01[i][0];
+                     g_ufoCsEm[i][0] =
+                         ((rad * sh_math_sin(ang)) >> 12) - 94208;
+                     g_ufoCsEm[i][1] =
+                         ((rad * sh_math_cos(ang)) >> 12) - 4096;
+                     g_ufoCsEm[i][2] = 73728;
+                 } break;
+        case 4:  g_ufoCsN = 15;
+                 for (int i = 0; i < 15; i++) {  /* .data, BIN @ 0xA600 */
+                     g_ufoCsEm[i][0] = kUfoEmitMap6S02[i].vx;
+                     g_ufoCsEm[i][1] = kUfoEmitMap6S02[i].vy;
+                     g_ufoCsEm[i][2] = kUfoEmitMap6S02[i].vz;
+                 } break;
+        default: g_ufoCsN = 1;                  /* .data, BIN @ 0x18A94 */
+                 g_ufoCsEm[0][0] = kUfoEmitMap1S03[0].vx;
+                 g_ufoCsEm[0][1] = kUfoEmitMap1S03[0].vy;
+                 g_ufoCsEm[0][2] = kUfoEmitMap1S03[0].vz; break;
+    }
+}
+
+/* the walk's per-tick spawn request — the step's own Particle_UfoSpawn
+ * loop (one call per saucer per game frame, the arg3 form per row).
+ * The mask is per-saucer: the in-switch rows pass ~0u (every saucer
+ * spawns); the UFO5 tail's skip gate passes the per-saucer survivors
+ * (EventFlag_469 || D_800D3C8C < D_800D3C2C[i], map6_s02_2.c:580 — the
+ * staggered stop at 7.0-7.9 s of the step-10 hold). */
+void sh1_ufo_cutscene_spawn(int sizeQ12, int jitterQ12, int flagsMode,
+                            uint32_t mask) {
+    g_ufoCsReq = 1;
+    g_ufoCsReqSize = sizeQ12;
+    g_ufoCsReqJitter = jitterQ12;
+    g_ufoCsReqFlagsMode = flagsMode;
+    g_ufoCsReqMask = mask;
+}
+
+/* the walk-side motion laws' emitter read/write (the drivers' own
+ * drift/bob/flight/ring/expansion/ascent writes — the map event code,
+ * carried by the walk's per-driver law functions). */
+void sh1_ufo_cutscene_emitter_get(int idx, int32_t *x, int32_t *y,
+                                  int32_t *z) {
+    if (idx < 0 || idx >= g_ufoCsN || idx >= 15) {
+        *x = *y = *z = 0;      /* the safe default (always-writes) */
+        return;
+    }
+    *x = g_ufoCsEm[idx][0];
+    *y = g_ufoCsEm[idx][1];
+    *z = g_ufoCsEm[idx][2];
+}
+void sh1_ufo_cutscene_emitter_set(int idx, int32_t x, int32_t y,
+                                  int32_t z) {
+    if (idx < 0 || idx >= g_ufoCsN || idx >= 15) return;
+    g_ufoCsEm[idx][0] = x;
+    g_ufoCsEm[idx][1] = y;
+    g_ufoCsEm[idx][2] = z;
+}
+
+/* the post-switch skip table (D_800D3C2C[i], u16 Q12 seconds) — the
+ * UFO5 tail gate `EventFlag_469 || D_800D3C8C < D_800D3C2C[i]`. */
+int sh1_ufo_cutscene_skip(int idx) {
+    if (g_ufoCsOverlay != 4 || idx < 0 || idx >= 15) return -1;
+    return kUfoSkipMap6S02[idx];
+}
+int sh1_ufo_cutscene_count(void) {
+    return g_ufoCsN;
+}
+
+/* the ring table's radial-speed field (D_800D4114[i].vy — the step-9
+ * expansion's speed scalar, map6_s01_2.c:814; the radius field .vx
+ * armed the ring at case 0) */
+int32_t sh1_ufo_cutscene_ring_vy(int idx) {
+    if (g_ufoCsOverlay != 3 || idx < 0 || idx >= 5) return 0;
+    return kUfoRingTabMap6S01[idx][1];
+}
+
 
 static void ufo_reset(Ufo *U) {
     memset(U->p, 0, sizeof(U->p));
@@ -401,6 +566,22 @@ static void ufo_reset(Ufo *U) {
     }
     for (int e = 0; e < U->nEmitters; e++)
         U->em[e] = tab[e];
+    /* W199: MAP6_S01's ring — the engine's OWN case-0 init (map6_s01_2.c
+     * :735-740) computes the five emitters from the recovered D_800D4114
+     * radius table through the verbatim sine LUT; the static rows above
+     * are only the seed, the computation is the law (FP_FROM(vx * Sin,
+     * 12) = (vx * sin) >> 12, the angle (i << 12) / 5 in INTEGER
+     * division — the truncated pentagon). */
+    if (U->overlay == 3) {
+        for (int i = 0; i < 5; i++) {
+            const int32_t ang = (i << 12) / 5;   /* FP_TO(i,12)/5, int div */
+            const int32_t rad = kUfoRingTabMap6S01[i][0];
+            U->em[i].vx = ((rad * sh_math_sin(ang)) >> 12) - 94208;
+            U->em[i].vy = ((rad * sh_math_cos(ang)) >> 12) - 4096;
+            U->em[i].vz = 73728;                     /* Q12(18.0f) */
+            U->em[i].binOnly = 0;   /* the ring is code-computed */
+        }
+    }
     if (g_ufoAtSet) {
         /* --ufo-at X,Y,Z (glTF metres) — the engine Q12 emitter origin    */
         for (int e = 0; e < U->nEmitters; e++) {
@@ -419,6 +600,13 @@ static void ufo_init(Ufo *U, int overlay) {
     memset(U, 0, sizeof(*U));
     U->overlay = overlay;
     U->enabled = 1;
+    /* W199: a fresh room boot clears the armed-cutscene hold — the
+     * hold is the cutscene session's own law (a room booted with no
+     * cutscene keeps the W149 room model, the documented deviation) */
+    g_ufoCsHold = 0;
+    g_ufoCsOverlay = -1;
+    g_ufoCsN = 0;
+    g_ufoCsReq = 0;
     ufo_reset(U);
 }
 
@@ -435,10 +623,32 @@ static void ufo_tick(Ufo *U, int32_t dt) {
     (void)dt;    /* the spawn carries no dt term (ufo.c:13-29)            */
     for (int i = 0; i < U->count; i++)
         if (U->p[i].type == UFO_TYPE) U->p[i].type = 0;  /* ufo.c:65 */
-    for (int e = 0; e < U->nEmitters; e++) {
-        const UfoEmitter *em = &U->em[e];
-        ufo_spawn(U, em->vx, em->vy, em->vz, em->sizeQ12, em->jitterQ12,
-                  em->flags);
+    if (g_ufoCsHold) {
+        /* W199: the armed-cutscene law — the room-level cadence (the
+         * POST-event approximation, the module's own header) stands
+         * DOWN; the walk's per-tick request owns the spawn. The
+         * head-free above still runs: the engine's particles are
+         * ONE-SHOT (the draw's field_A = 0, ufo.c:65), so a tick with
+         * no request models the steady state where the last generation
+         * died at its draw and nothing re-spawns. */
+        if (g_ufoCsReq) {
+            for (int i = 0; i < g_ufoCsN; i++) {
+                if (!(g_ufoCsReqMask >> i & 1u)) continue;
+                const uint8_t fl =
+                    g_ufoCsReqFlagsMode == 1 ? 1 :
+                    (g_ufoCsReqFlagsMode == 2 && i == 0) ? 1 : 0;
+                ufo_spawn(U, g_ufoCsEm[i][0], g_ufoCsEm[i][1],
+                          g_ufoCsEm[i][2], g_ufoCsReqSize,
+                          g_ufoCsReqJitter, fl);
+            }
+            g_ufoCsReq = 0;
+        }
+    } else {
+        for (int e = 0; e < U->nEmitters; e++) {
+            const UfoEmitter *em = &U->em[e];
+            ufo_spawn(U, em->vx, em->vy, em->vz, em->sizeQ12,
+                      em->jitterQ12, em->flags);
+        }
     }
     int live = 0;
     for (int i = 0; i < U->count; i++)
@@ -447,6 +657,20 @@ static void ufo_tick(Ufo *U, int32_t dt) {
 }
 
 static void ufo_sync_live(Ufo *U, double t) {
+    if (g_ufoCsHold) {
+        /* W199: under the armed-cutscene hold ONE CALL = ONE ENGINE GAME
+         * FRAME — the walk's own cadence (the per-step vblank rung),
+         * NOT the 30 Hz wall grid: a 1-vb walk tick must still spawn
+         * (the wall grid would run 0 ticks and drop the frame), and a
+         * 3-vb rung must NOT triple-spawn. The request set by this
+         * frame's walk tick (sem_ufo_tick fired it earlier in the same
+         * frame-loop iteration, playback_step BEFORE the fx sync) is
+         * consumed here. */
+        ufo_tick(U, 0);
+        U->ticksDone++;
+        U->lastTickT = t;
+        return;
+    }
     int target = (int)floor(t * 30.0 + 1e-9);
     if (target < 0) target = 0;
     if (target < U->ticksDone || t < U->lastTickT - 1e-9) {

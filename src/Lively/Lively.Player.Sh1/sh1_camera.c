@@ -453,12 +453,15 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
          * 52.570064544677734 -> Q12 215326 — one 4096-grid step). Same
          * class as the W132 circle/figure-8 fix (the double-then-cast
          * law; the anchors stay the loader's float32 stores). */
-        ev.pos.x = (float)((double)tr->start.x +
-                           ((double)tr->end.x - (double)tr->start.x) * s);
-        ev.pos.y = (float)((double)tr->start.y +
-                           ((double)tr->end.y - (double)tr->start.y) * s);
-        ev.pos.z = (float)((double)tr->start.z +
-                           ((double)tr->end.z - (double)tr->start.z) * s);
+        double px = (double)tr->start.x +
+                    ((double)tr->end.x - (double)tr->start.x) * s;
+        double py = (double)tr->start.y +
+                    ((double)tr->end.y - (double)tr->start.y) * s;
+        double pz = (double)tr->start.z +
+                    ((double)tr->end.z - (double)tr->start.z) * s;
+        ev.pos.x = (float)px;
+        ev.pos.y = (float)py;
+        ev.pos.z = (float)pz;
         if (tr->lookMode == LOOK_PATH || tr->lookMode == LOOK_LAZY) {
             double u = T > 0 ? time / T : 0;
             int returning = tr->loopMode == LOOP_PINGPONG &&
@@ -474,10 +477,25 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
             double tdz = returning ? (double)tr->start.z - (double)tr->end.z
                                    : (double)tr->end.z - (double)tr->start.z;
             double tL = sqrt(tdx * tdx + tdy * tdy + tdz * tdz);
-            v3 tan = tL > 1e-9
-                ? (v3){ (float)(tdx / tL), (float)(tdy / tL), (float)(tdz / tL) }
-                : (v3){ 0.0f, 0.0f, -1.0f };   /* normSafe default */
-            ev.lookAt = v3_add(ev.pos, tan);
+            /* W198: the lookAt sum rides the twin's f64 add3 (camtrack.html
+             * :7985 `add3(pos, normSafe(...))`; add3 :7466) — the JS sums the
+             * float64 pos and tangent and rounds ONCE, at the engine gate's
+             * Math.fround (sh1LookQ12(f32(lookAt[0])), :9285); it never
+             * materializes a float32 tangent or a float32 sum. The old
+             * `ev.lookAt = v3_add(ev.pos, tan)` ran the float32 add of the
+             * two float32 stores: the operand pre-rounding (f32 pos + f32
+             * tangent vs the JS's float64 operands) flips the stored sum on
+             * ~25.7% of (pos,tan) samples (1 ulp32; the pos operand carries
+             * ~24 of the ~25.7 points), ~0.25% flip a Q12 unit and ~3e-4 a
+             * dQ8 (>>4) — one 0.088 deg ratan2 grid step. The W132/W139
+             * double-then-cast-once law now reaches the 14 lookAt sites:
+             * the lerp value and the tangent quotients stay in double
+             * through the add, ONE cast at the lookAt store. */
+            double tnx = 0.0, tny = 0.0, tnz = -1.0;   /* normSafe default */
+            if (tL > 1e-9) { tnx = tdx / tL; tny = tdy / tL; tnz = tdz / tL; }
+            ev.lookAt.x = (float)(px + tnx);
+            ev.lookAt.y = (float)(py + tny);
+            ev.lookAt.z = (float)(pz + tnz);
             ev.hasLookAt = 1;
         } else if (tr->lookMode == LOOK_NORMAL) {
             double u = T > 0 ? time / T : 0;
@@ -493,7 +511,14 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
             v3 tan = tL > 1e-9
                 ? (v3){ (float)(tdx / tL), (float)(tdy / tL), (float)(tdz / tL) }
                 : (v3){ 0.0f, 0.0f, -1.0f };   /* normSafe default */
-            ev.lookAt = v3_add(ev.pos, cam_normal_from_tangent(tan, tr->normalDirection));
+            /* W198: the sum rides the f64 add3 with the f64 pos (the 'path'
+             * note above); the normal operand stays the helper's float32
+             * store law (cam_normal_from_tangent casts once at its return —
+             * the surviving operand class, disclosed in the W198 PR). */
+            v3 nrm = cam_normal_from_tangent(tan, tr->normalDirection);
+            ev.lookAt.x = (float)(px + (double)nrm.x);
+            ev.lookAt.y = (float)(py + (double)nrm.y);
+            ev.lookAt.z = (float)(pz + (double)nrm.z);
             ev.hasLookAt = 1;
         } else if (tr->lookMode == LOOK_POINT) {
             ev.lookAt = tr->lookAt;
@@ -517,9 +542,12 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
          * already keeps this rule). On the editor grid this flips a Q12
          * yaw step: circle r=13.75, start 19 deg, t=0 -> JS rot.vy -808,
          * the old C -807. */
-        ev.pos.x = (float)((double)tr->center.x + (double)tr->radiusX * cos(rad));
-        ev.pos.y = tr->center.y;
-        ev.pos.z = (float)((double)tr->center.z + (double)tr->radiusZ * sin(rad));
+        double px = (double)tr->center.x + (double)tr->radiusX * cos(rad);
+        double py = (double)tr->center.y;
+        double pz = (double)tr->center.z + (double)tr->radiusZ * sin(rad);
+        ev.pos.x = (float)px;
+        ev.pos.y = (float)py;
+        ev.pos.z = (float)pz;
         /* W117: the bounded pingPong RETURN leg — cam_angle_at reflects
          * the sweep on odd k (max->min), so the travel direction flips
          * and the tangent must flip with it (the same `returning` law
@@ -547,15 +575,25 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
             double tx = -(double)tr->radiusX * sin(rad), tz = (double)tr->radiusZ * cos(rad);
             double Ll = sqrt(tx * tx + tz * tz);
             if (Ll < 1e-9) Ll = 1;
-            v3 tan = { (float)(tdir * tx / Ll), 0, (float)(tdir * tz / Ll) };
-            ev.lookAt = v3_add(ev.pos, tan);
+            /* W198: the sum rides the twin's f64 add3 (camtrack.html:8019
+             * `add3(pos, [tdir * tx / L, 0, tdir * tz / L])`) — the line
+             * branch's note; one cast at the lookAt store. */
+            double tnx = tdir * tx / Ll, tny = 0.0, tnz = tdir * tz / Ll;
+            ev.lookAt.x = (float)(px + tnx);
+            ev.lookAt.y = (float)(py + tny);
+            ev.lookAt.z = (float)(pz + tnz);
             ev.hasLookAt = 1;
         } else if (tr->lookMode == LOOK_NORMAL) {
             double tx = -(double)tr->radiusX * sin(rad), tz = (double)tr->radiusZ * cos(rad);
             double Ll = sqrt(tx * tx + tz * tz);
             if (Ll < 1e-9) Ll = 1;
             v3 tan = { (float)(tdir * tx / Ll), 0, (float)(tdir * tz / Ll) };
-            ev.lookAt = v3_add(ev.pos, cam_normal_from_tangent(tan, tr->normalDirection));
+            /* W198: the sum rides the f64 add3 with the f64 pos (the line
+             * 'path' note); the normal operand stays the helper's f32 law. */
+            v3 nrm = cam_normal_from_tangent(tan, tr->normalDirection);
+            ev.lookAt.x = (float)(px + (double)nrm.x);
+            ev.lookAt.y = (float)(py + (double)nrm.y);
+            ev.lookAt.z = (float)(pz + (double)nrm.z);
             ev.hasLookAt = 1;
         } else {
             ev.yaw = tr->yawDeg;
@@ -574,7 +612,17 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
                             fmod(fmod(u, 2.0) + 2.0, 2.0) >= 1.0;
             v3 tan = curve_tangent_at(tr, &lut, d);
             if (returning) tan = v3_scale(tan, -1.0f);
-            ev.lookAt = v3_add(ev.pos, tan);
+            /* W198: the sum takes the twin's add3 form (camtrack.html:8035
+             * `add3(pos, returning ? [-t[0],…] : tan)`) — but both operands
+             * here are the helpers' float32 stores (curve_pos_at /
+             * curve_tangent_at cast once inside, the W139 storage law), so
+             * the operand pre-rounding class SURVIVES at this site; only the
+             * SUM's own rounding is law-exact (the double add, one cast at
+             * the store — numerically identical to the old v3_add here).
+             * Disclosed in the W198 PR body. */
+            ev.lookAt.x = (float)((double)ev.pos.x + (double)tan.x);
+            ev.lookAt.y = (float)((double)ev.pos.y + (double)tan.y);
+            ev.lookAt.z = (float)((double)ev.pos.z + (double)tan.z);
             ev.hasLookAt = 1;
         } else if (tr->lookMode == LOOK_NORMAL) {
             double u = T > 0 ? time / T : 0;
@@ -582,7 +630,12 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
                             fmod(fmod(u, 2.0) + 2.0, 2.0) >= 1.0;
             v3 tan = curve_tangent_at(tr, &lut, d);
             if (returning) tan = v3_scale(tan, -1.0f);
-            ev.lookAt = v3_add(ev.pos, cam_normal_from_tangent(tan, tr->normalDirection));
+            /* W198: the add3 form on the helpers' float32 stores — the
+             * curve 'path' note above (the operand class survives). */
+            v3 nrm = cam_normal_from_tangent(tan, tr->normalDirection);
+            ev.lookAt.x = (float)((double)ev.pos.x + (double)nrm.x);
+            ev.lookAt.y = (float)((double)ev.pos.y + (double)nrm.y);
+            ev.lookAt.z = (float)((double)ev.pos.z + (double)nrm.z);
             ev.hasLookAt = 1;
         } else if (tr->lookMode == LOOK_POINT) {
             ev.lookAt = tr->lookAt;
@@ -605,11 +658,18 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
                             fmod(fmod(u, 2.0) + 2.0, 2.0) >= 1.0;
             v3 tan = poly_tangent_at(&lut, d);
             v3 tanT = returning ? v3_scale(tan, -1.0f) : tan;
+            /* W198: the add3 form (camtrack.html:8055/:8056) on the helpers'
+             * float32 stores — the curve 'path' note (the operand class
+             * survives; the sum's own rounding is law-exact). */
             if (tr->lookMode == LOOK_PATH || tr->lookMode == LOOK_LAZY) {
-                ev.lookAt = v3_add(ev.pos, tanT);
+                ev.lookAt.x = (float)((double)ev.pos.x + (double)tanT.x);
+                ev.lookAt.y = (float)((double)ev.pos.y + (double)tanT.y);
+                ev.lookAt.z = (float)((double)ev.pos.z + (double)tanT.z);
             } else {
-                ev.lookAt = v3_add(ev.pos,
-                    cam_normal_from_tangent(tanT, tr->normalDirection));
+                v3 nrm = cam_normal_from_tangent(tanT, tr->normalDirection);
+                ev.lookAt.x = (float)((double)ev.pos.x + (double)nrm.x);
+                ev.lookAt.y = (float)((double)ev.pos.y + (double)nrm.y);
+                ev.lookAt.z = (float)((double)ev.pos.z + (double)nrm.z);
             }
             ev.hasLookAt = 1;
         } else if (tr->lookMode == LOOK_POINT) {
@@ -671,15 +731,28 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
             double tty = dy;
             double ttz = dr * sin(th) + r * cos(th) * dth;
             double ttL = sqrt(ttx * ttx + tty * tty + ttz * ttz);
-            v3 tan = ttL > 1e-9
-                ? (v3){ (float)(ttx / ttL), (float)(tty / ttL), (float)(ttz / ttL) }
-                : (v3){ 0.0f, 0.0f, -1.0f };   /* normSafe default */
-            if (returning) tan = v3_scale(tan, -1.0f);
+            /* W198: the tangent quotients stay in double (the JS never
+             * materializes a float32 tangent, camtrack.html:8077-8080) and
+             * the negation rides the double too (exact — the JS's
+             * `[-t[0], -t[1], -t[2]]`); the sum rides the f64 add3 with the
+             * px/py/pz locals (the line 'path' note), one cast at the
+             * store. The normal branch keeps a float32 tangent store only
+             * as the helper's input law (cam_normal_from_tangent's f32
+             * argument — the surviving operand class, disclosed in the W198
+             * PR). */
+            double tnx = 0.0, tny = 0.0, tnz = -1.0;   /* normSafe default */
+            if (ttL > 1e-9) { tnx = ttx / ttL; tny = tty / ttL; tnz = ttz / ttL; }
+            if (returning) { tnx = -tnx; tny = -tny; tnz = -tnz; }
             if (tr->lookMode == LOOK_PATH || tr->lookMode == LOOK_LAZY) {
-                ev.lookAt = v3_add(ev.pos, tan);
+                ev.lookAt.x = (float)(px + tnx);
+                ev.lookAt.y = (float)(py + tny);
+                ev.lookAt.z = (float)(pz + tnz);
             } else {
-                ev.lookAt = v3_add(ev.pos,
-                    cam_normal_from_tangent(tan, tr->normalDirection));
+                v3 tan = { (float)tnx, (float)tny, (float)tnz };
+                v3 nrm = cam_normal_from_tangent(tan, tr->normalDirection);
+                ev.lookAt.x = (float)(px + (double)nrm.x);
+                ev.lookAt.y = (float)(py + (double)nrm.y);
+                ev.lookAt.z = (float)(pz + (double)nrm.z);
             }
             ev.hasLookAt = 1;
         } else {
@@ -706,11 +779,18 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
                             fmod(fmod(u, 2.0) + 2.0, 2.0) >= 1.0;
             v3 tan = poly_tangent_at(&lut, d);
             v3 tanT = returning ? v3_scale(tan, -1.0f) : tan;
+            /* W198: the add3 form (camtrack.html:8096/:8097) on the helpers'
+             * float32 stores — the curve 'path' note (the operand class
+             * survives; the sum's own rounding is law-exact). */
             if (tr->lookMode == LOOK_PATH || tr->lookMode == LOOK_LAZY) {
-                ev.lookAt = v3_add(ev.pos, tanT);
+                ev.lookAt.x = (float)((double)ev.pos.x + (double)tanT.x);
+                ev.lookAt.y = (float)((double)ev.pos.y + (double)tanT.y);
+                ev.lookAt.z = (float)((double)ev.pos.z + (double)tanT.z);
             } else {
-                ev.lookAt = v3_add(ev.pos,
-                    cam_normal_from_tangent(tanT, tr->normalDirection));
+                v3 nrm = cam_normal_from_tangent(tanT, tr->normalDirection);
+                ev.lookAt.x = (float)((double)ev.pos.x + (double)nrm.x);
+                ev.lookAt.y = (float)((double)ev.pos.y + (double)nrm.y);
+                ev.lookAt.z = (float)((double)ev.pos.z + (double)nrm.z);
             }
             ev.hasLookAt = 1;
         } else {
@@ -731,9 +811,12 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
         /* W132: the same double-then-cast rule as the circle/spiral (the
          * JS's Math.sin is double; the old (float)sin pre-rounding added
          * a second rounding the reference never performs). */
-        ev.pos.x = (float)((double)tr->center.x + (double)tr->semiX * sin(rad));
-        ev.pos.y = tr->center.y;
-        ev.pos.z = (float)((double)tr->center.z + (double)tr->semiZ * sin(2.0 * rad));
+        double px = (double)tr->center.x + (double)tr->semiX * sin(rad);
+        double py = (double)tr->center.y;
+        double pz = (double)tr->center.z + (double)tr->semiZ * sin(2.0 * rad);
+        ev.pos.x = (float)px;
+        ev.pos.y = (float)py;
+        ev.pos.z = (float)pz;
         if (tr->lookMode == LOOK_CENTER) {
             ev.lookAt = tr->center;
             ev.hasLookAt = 1;
@@ -751,13 +834,24 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
             double tz = 2.0 * (double)tr->semiZ * cos(2.0 * rad);
             double Ll = sqrt(tx * tx + tz * tz);
             if (Ll < 1e-9) Ll = 1;
-            v3 tan = { (float)(dir * tx / Ll), 0, (float)(dir * tz / Ll) };
-            if (returning) tan = v3_scale(tan, -1.0f);
+            /* W198: the tangent quotients stay in double and the negation
+             * rides the double (exact — the JS's `[-tan[0], …]`,
+             * camtrack.html:8120-8122); the sum rides the f64 add3 with the
+             * px/py/pz locals (the line 'path' note), one cast at the
+             * store. The normal branch keeps a float32 tangent store only
+             * as the helper's input law (the surviving operand class). */
+            double tnx = dir * tx / Ll, tny = 0.0, tnz = dir * tz / Ll;
+            if (returning) { tnx = -tnx; tnz = -tnz; }
             if (tr->lookMode == LOOK_PATH || tr->lookMode == LOOK_LAZY) {
-                ev.lookAt = v3_add(ev.pos, tan);
+                ev.lookAt.x = (float)(px + tnx);
+                ev.lookAt.y = (float)(py + tny);
+                ev.lookAt.z = (float)(pz + tnz);
             } else {
-                ev.lookAt = v3_add(ev.pos,
-                    cam_normal_from_tangent(tan, tr->normalDirection));
+                v3 tan = { (float)tnx, 0.0f, (float)tnz };
+                v3 nrm = cam_normal_from_tangent(tan, tr->normalDirection);
+                ev.lookAt.x = (float)(px + (double)nrm.x);
+                ev.lookAt.y = (float)(py + (double)nrm.y);
+                ev.lookAt.z = (float)(pz + (double)nrm.z);
             }
             ev.hasLookAt = 1;
         } else {
@@ -913,7 +1007,16 @@ static double camtrack_cycle_duration(const CamTrack *tr) {
 /* is identical by construction; the quat differs only by this side's    */
 /* float32 quat_from_basis/quat_norm store class vs the JS's float64     */
 /* form — LAW-ONLY parity 1.165e-7 over 10,426 samples (W108,            */
-/* WORKLOG:11187).                                                       */
+/* WORKLOG:11187; W198 re-measured 7.313e-8 — the law-only pass feeds    */
+/* the C's own pos/lookAt stores to BOTH laws, so it cannot see the      */
+/* eval-side feeds). The eval-side differences that pass hides: the      */
+/* W139 float32 param/pos stores vs the JS's float64 JSON (declared      */
+/* throughout) and — until W198 — the lookAt SUM itself, which ran the   */
+/* float32 v3_add of the two float32 stores while the JS sums in         */
+/* float64 (add3, camtrack.html:7466) and rounds once at the Q12 gate's  */
+/* Math.fround (:9285); W198 made the 14 lookAt sites ride the twin's    */
+/* f64 add3 (one cast at the store — see the evalTrack line-branch       */
+/* note), eliminating that double-rounding class.                        */
 /* ==================================================================== */
 
 /* Q12_ANGLE_NORM_S (fixed_point.h:489) — the signed 12-bit wrap; the
