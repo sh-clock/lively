@@ -258,6 +258,64 @@ void sh1_cutscene_light_restore(void) {
     sh1_lens_flare_bone_arm(s_cutLightBoot.boneArmed);
 }
 
+/* W206 (lightcon): THE FIXED-POSE / ORBIT LIGHT WRITER — the case-body's
+ * own Math_Vector3Set(&g_SysWork.lightPosition, ...) + Math_SetSVectorFast
+ * (&g_SysWork.lightRotation, ...) writes (the 8 fixed rows) and the
+ * AMUSE1 finale orbit block (map6_s04_2.c:2682-2698) drive the SAME
+ * userLight carrier the LIGH/L_IN stream drives above (mode 1, the
+ * engine y-down Q12 -> glTF (x,-y,-z)/4096 map, the q3_12 angles as
+ * degrees). The arm/restore discipline is the s_cutLightBoot one: the
+ * first scripted write snapshots the boot resolution, the cutscene end
+ * (sh1_cutscene_light_restore) puts it back. The AQRM interplay is the
+ * engine's own: the fixed rows own steps < 21, the Timer3-gated LIGH
+ * window (217..259) owns >= 21 — the window exit below restores, the
+ * row fire re-takes. The orbit window (AMUSE1 steps 22..27) rides the
+ * NO_VALUE timer: the `g_Cutscene_Timer > 0` LIGH block never runs
+ * there (map6_s04_2.c:2617 sets NO_VALUE at case 21), so the orbit's
+ * per-tick writes are the ONLY light writers — exactly the engine's
+ * finale. Called from sh1_dms.c's row fire (one-shot) and the walk's
+ * orbit tick (per-frame). */
+void sh1_cutscene_light_fixed_pose(const int32_t posQ12[3],
+                                   const int32_t rotQ12[3], int hasRot)
+{
+    if (!posQ12) return;
+    if (!s_cutLightBoot.armed) {
+        s_cutLightBoot.armed  = 1;
+        s_cutLightBoot.mode    = g_userLightMode;
+        s_cutLightBoot.hasRot  = g_userLightHasRot;
+        s_cutLightBoot.line    = g_userLightLine;
+        for (int i = 0; i < 3; i++) {
+            s_cutLightBoot.world[i] = g_userLightWorld[i];
+            s_cutLightBoot.rot[i]   = g_userLightRot[i];
+        }
+        /* W149: the scripted NULL arm — the engine's cutscene arms NULL
+         * the bone pair before the free light drives the position (the
+         * map7_s02_2.c:1841-1842 class; every scripted light arm that
+         * takes the light carries it — AQRM's case-0 arm included,
+         * map4_s01_2.c:853-855). */
+        s_cutLightBoot.boneArmed = g_lensFlareBoneArmed;
+        sh1_lens_flare_bone_arm(0);
+    }
+    /* the engine's NULL-bone-coord path (Gfx_FlashlightPositionUpdate
+     * coord1==NULL, bodyprog_80055028.c:244-275): the raw world pose */
+    g_userLightMode = 1;
+    g_userLightLine = 0;
+    g_userLightWorld[0] = (float)posQ12[0] / 4096.0f;
+    g_userLightWorld[1] = (float)-posQ12[1] / 4096.0f;
+    g_userLightWorld[2] = (float)-posQ12[2] / 4096.0f;
+    if (hasRot && rotQ12) {
+        g_userLightHasRot = 1;
+        /* W113: the scripted rot is an AUTHORED aim (the driver writes
+         * lightRotation, effects.c:211-219) — clear the GLB-default
+         * flag or the beam falls back to the fixed constant. */
+        sh1_user_light_rot_glb_default_set(0);
+        g_userLightRot[0] = (float)rotQ12[0] * 360.0f / 4096.0f;
+        g_userLightRot[1] = (float)rotQ12[1] * 360.0f / 4096.0f;
+        g_userLightRot[2] = (float)rotQ12[2] * 360.0f / 4096.0f;
+    }
+}
+
+
 /** One cutscene frame's light: sample the DMS LIGH/L_IN pair and drive the
  *  6-DOF user light exactly like the map drivers (map7_s01_2.c:450-454):
  *  position <- the LIGH entry (the NULL-bone world-light mode, the engine

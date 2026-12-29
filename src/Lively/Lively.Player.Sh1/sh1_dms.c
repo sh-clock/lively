@@ -833,6 +833,11 @@ typedef struct {
 /* sh1_anm.c NPC twins (unity include order: sh1_dms.c precedes sh1_anm.c - hoisted
  * above the first use at the sem-slot walk; W127 seam fix) */
 extern void sh1_anm_npc_set_status(const char *charaName, int packedStatus);
+/* W206: the seed variant — the fc48 split (seed only at the
+ * Model_AnimStatusKeyframeSet sites; seedFrom from k_npcStateMap). */
+extern void sh1_anm_npc_set_status_seed(const char *charaName,
+                                        int packedStatus, int seedFrom);
+extern void sh1_anm_npc_set_unlock(const char *charaName, int set);
 extern void sh1_anm_npc_set_control_state(const char *charaName, int controlState);
 extern void sh1_anm_npc_status_increment(const char *charaName);
 extern const char *sh1_anm_dms_chara_name(const char *dmsName);
@@ -908,6 +913,19 @@ extern void sh1_blood_cutscene_clear(int filtered);
 extern void sh1_smoke_cutscene_hold(void);
 extern void sh1_smoke_cutscene_stage(int overlay, int stage,
                                      int32_t x, int32_t y, int32_t z);
+/* W207 (ENDSNOW): the walk's weather fire-hold (sh1_rain.c — the pending
+ * slots the module consumes at its per-frame sync; the family binding is
+ * the overlay string: the engine's driver fn runs only on its own map).
+ * env_set = Particle_EnvironmentSet (particle.c:3733); sys_update = the
+ * WeatherParticle_SystemUpdate arm (arg3 0 the case-0 re-init, 1 the
+ * per-tick default case that ARMs the MAP7_S03 draw window, game_sys_
+ * states.c:166-169); target = sharedFunc_800D0B18_0_s00 (particle.c:3881,
+ * the snow->rain cross-fade). */
+extern void sh1_weather_cutscene_env_set(const char *overlay, int arg0,
+                                        unsigned arg1);
+extern void sh1_weather_cutscene_sys_update(const char *overlay, int arg3);
+extern void sh1_weather_cutscene_target(const char *overlay, int arg0);
+extern void sh1_weather_cutscene_reset(void);
 extern void sh1_blood_emitter_follow(int npcIdx, int32_t x, int32_t y,
                                       int32_t z);
 /* W155: the positional SFX (sh1_audio.c — Sfx_WithFlagsPlay, sfx.c:151-204:
@@ -1237,6 +1255,50 @@ typedef struct { int step, fnGroup; } Sh1DmsSemFireKill;
 typedef struct { int step, fnGroup, sizeQ12, jitterQ12, flags, emitters,
                  tail; } Sh1DmsSemUfoSpawn;
 #define SH1_DMS_SEM_UFOSPAWNS 8
+/* W201 (hum): THE SAUCER-HUM ENVELOPE ROWS — the five Channeling-
+ * Stone drivers' looping Sfx_Unk1467 drone, driven per-tick by
+ * Sd_SfxAttributesUpdate (sd_call.c:502-583; ONE row per driver fn —
+ * the extractor's strict-composite law, tools/gen_driver_semantics.py
+ * sweep_hum_loop). fadeForm: 0 = the fade at steps >= 10 (UFO1-4) /
+ * 1 = the fade at steps == 11 || == 13 (UFO5, map6_s02_2.c:391);
+ * wobble: 0 UFO1 / 1 UFO2 / 2 UFO3 / 3 UFO4 (the dead-code form —
+ * pitch 0) / 4 UFO5 (the double timer advance); timerPhase: 1 = the
+ * wobble timer's += at the FN END (map1_s03.c:1577) / 0 = before the
+ * if-chain; keyOff: 1 = the default clause keys the hum off / 0 = NO
+ * stop (UFO2 — the engine fades it to register 0 and the voice leaks
+ * SILENTLY, map4_s05.c:475-489 — the owner's "full volume forever"
+ * was the port artifact of the missing envelope family). The corpus
+ * max is 1 row per driver; 4 is the loud-reject bound. */
+typedef struct { int step, fnGroup, sfxId, initAtt, rampUpRateQ12,
+                 rampUpCapQ12, rampDownRateQ12, fadeForm, wobble,
+                 timerPhase, doubleDt, keyOff; } Sh1DmsSemHumLoop;
+#define SH1_DMS_SEM_HUMLOOPS 4
+/* W206 (lightcon): THE LIGHTSETS POSE FAMILY — the case bodies' FIXED
+ * light writes (Math_Vector3Set(&g_SysWork.lightPosition, ...) +
+ * Math_SetSVectorFast(&g_SysWork.lightRotation, ...), the 8 corpus rows:
+ * HSPTL6 map7_s00_2.c:149-150/:251-253, AQRM fn2 map4_s01_2.c:839-852/
+ * :949-950/:1009-1010, HSPTL4 map4_s04_2.c:322-324, HSPTL3
+ * map3_s04_2.c:296-298, SQSU map4_s01_2.c:1176-1182) + the AMUSE1
+ * finale orbit's state writes (D_800ED5B6/D_800EBA30/D_800ED5B4 —
+ * PARK map6_s04_2.c:2309-2310, AMUSE1 :2453-2454/:2612) + the one
+ * orbit-pose row (map6_s04_2.c:2682-2698: pos = (sin(a-896)*19660>>12)
+ * +81920, -4096, (cos(a-896)*19660>>12)+409600; rot = (-448, a+2080, 0)
+ * — the per-tick steps-22..27 window; the LIGH block is NO_VALUE-dead
+ * there, case 21 sets g_Cutscene_Timer = NO_VALUE :2617, so the orbit
+ * is the ONLY light writer of the finale). var: 0 = the angle
+ * D_800ED5B6, 1 = the base rate D_800EBA30, 2 = the extra rate
+ * D_800ED5B4. The corpus max is 8/5/1 rows; the bounds are the loud
+ * rejects. */
+typedef struct { int step, fnGroup; int32_t posQ12[3], rotQ12[3];
+                 int hasRot; } Sh1DmsSemLightSet;
+typedef struct { int step, fnGroup, var; int32_t valueQ12;
+                 } Sh1DmsSemLightOrbitParam;
+typedef struct { int fnGroup, stepLo, stepHi; int32_t phaseQ12,
+                 radiusQ12, cxQ12, cyQ12, czQ12, rotXQ12, rotYOffQ12,
+                 rotZQ12; } Sh1DmsSemLightOrbit;
+#define SH1_DMS_SEM_LIGHTSETS 16
+#define SH1_DMS_SEM_LIGHTORBITPARAMS 16
+#define SH1_DMS_SEM_LIGHTORBITS 4
 /* W181 (blood audit): THE CUTSCENE BLOOD FAMILY — the case bodies'
  * func_8005F6B0 splash / func_800625F4 pool / func_8005E70C clear
  * rows (env_effects.c:782-1089/:1861-1882/:311-344). The corpus sites:
@@ -1283,6 +1345,20 @@ typedef struct { int step, fnGroup, stage, repeat;
                  char dmsChara[8]; int32_t offXQ12, offYQ12, offZQ12; }
     Sh1DmsSemSmokeStage;
 #define SH1_DMS_SEM_SMOKESTAGES 8
+/* W207 (ENDSNOW): the cutscene weather rows -- the END family's pre-switch
+ * Particle_EnvironmentSet(2,127) + the per-tick WeatherParticle_SystemUpdate
+ * (0, mapIdx, steps != N) window (map7_s03_3.c:7258-7266 ENDAA step 31 /
+ * :7665-7673 ENDBA step 8) + RSU's recipe switches (map6_s00.c:184-186
+ * case 0 incl. the D0B18(6) cross-fade, :236-237 case 10, :303-304 the
+ * default). form: 0 envSet(arg0,arg1) / 1 sysUpdate / 2 target(arg0 the
+ * D0B18); repeat 0 = the step-entry one-shot, 1 = the per-tick window
+ * (stepGe: fires every tick while step >= stepGe, arg3 = step != stepGe);
+ * overlay = the driver fn's compile overlay (the family binding -- the
+ * engine's driver runs only on its map). The corpus max is 7 rows on one
+ * driver; 8 is the loud-reject bound. */
+typedef struct { int step, fnGroup, form, arg0, arg1, stepGe, repeat;
+                 char overlay[12]; } Sh1DmsSemWeather;
+#define SH1_DMS_SEM_WEATHERS 8
 typedef struct { int step, fnGroup, kind, slot, guard;
                  char swapStem[24]; char chara[24]; } Sh1DmsSemSpawn2;
 /* the hostile-chunk count bound for the malloc'd A7 rows (the corpus
@@ -1426,6 +1502,42 @@ typedef struct Sh1DmsPlayer {
     int32_t           semUfoTailAccQ12;
     int               semUfoBobDir;
     int               semUfoLastStep;
+    /* W201 (hum): the saucer-hum envelope rows + the walk-side law state
+     * — semHumVolQ12 = the driver's own D_800xxxxx envelope accumulator
+     * (map1_s03.c:1488/:1463-1468, map4_s05.c:369/:332-352, map5_s01.c
+     * :839/:805-824, map6_s01_2.c:732/:699-716, map6_s02_2.c:433/:391-
+     * 408 — zeroed at the case-0 entry, held across the steps),
+     * semHumTQ12 = the wobble timer (D_800E201C/D_800D7D6C/D_800F0360/
+     * D_800D41B4/D_800D3C90 — reset at case 0, advanced per the row's
+     * timerPhase/doubleDt law), semHumKeyed = the case-0 key-on latch
+     * (the initial attenuation 255 fires ONCE at the step-0 entry,
+     * after the sfxCalls row's SD_Call) */
+    Sh1DmsSemHumLoop  semHumLoops[SH1_DMS_SEM_HUMLOOPS];
+    int               semHumLoopsN;
+    int32_t           semHumVolQ12;
+    int32_t           semHumTQ12;
+    int               semHumKeyed;
+    int               semHumLastStep;
+    /* W206 (lightcon): the lightsets pose family's rows + the orbit
+     * state — semLightOrbitAngleQ12 = the engine's D_800ED5B6 (the
+     * q3_12 orbit angle, reset at the AMUSE1/PARK case-0 rows),
+     * semLightOrbitBaseQ12 = D_800EBA30 (the base rate; the +50/CLAMP
+     * ramp of func_800E636C:3554-3569 never moves it off 0 during the
+     * cutscenes — NPC health is NO_VALUE there, the +=50 arm clamps
+     * at 0), semLightOrbitExtraQ12 = D_800ED5B4 (the -122 finale rate,
+     * AMUSE1 case 21). The advance itself is the func_800E636C twin
+     * (map6_s04_2.c:3531-3551): angle += (s64)dt*base >> 12; angle =
+     * (((s64)dt*extra >> 12) + angle) & 4095 — per game tick. */
+    Sh1DmsSemLightSet semLightSets[SH1_DMS_SEM_LIGHTSETS];
+    int               semLightSetsN;
+    Sh1DmsSemLightOrbitParam semLightOrbitParams[
+                                    SH1_DMS_SEM_LIGHTORBITPARAMS];
+    int               semLightOrbitParamsN;
+    Sh1DmsSemLightOrbit semLightOrbits[SH1_DMS_SEM_LIGHTORBITS];
+    int               semLightOrbitsN;
+    int32_t           semLightOrbitAngleQ12;
+    int32_t           semLightOrbitBaseQ12;
+    int32_t           semLightOrbitExtraQ12;
     /* W181: the case bodies' blood rows (the splash/pool/clear of the
      * func_8005F6B0/func_800625F4/func_8005E70C family) + the LAST3
      * re-fire accumulator (the engine's sysStateStepData[0] twin,
@@ -1447,6 +1559,8 @@ typedef struct Sh1DmsPlayer {
      * the engine's driver fires at its own case steps) */
     Sh1DmsSemSmokeStage   semSmokeStages[SH1_DMS_SEM_SMOKESTAGES];
     int                   semSmokeStagesN;
+    Sh1DmsSemWeather      semWeathers[SH1_DMS_SEM_WEATHERS];
+    int                   semWeathersN;
     /* W148: the timer_C6 ramp rows + the per-slot fade state (the
      * SubCharacter's own timer_C6 values — the draw consumes them) */
     Sh1DmsSemTimerC6  semTimerC6[SH1_DMS_SEM_TIMERS];
@@ -2272,6 +2386,19 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                 p->semUfoTailAccQ12 = 0;
                 p->semUfoBobDir = 0;
                 p->semUfoLastStep = -99;
+                p->semHumLoopsN = 0;      /* W201: the hum rows + the
+                                          * envelope state re-arm too */
+                p->semHumVolQ12 = 0;
+                p->semHumTQ12 = 0;
+                p->semHumKeyed = 0;
+                p->semHumLastStep = -99;
+                p->semLightSetsN = 0;     /* W206: the lightset rows +
+                                          * the orbit state re-arm too */
+                p->semLightOrbitParamsN = 0;
+                p->semLightOrbitsN = 0;
+                p->semLightOrbitAngleQ12 = 0;
+                p->semLightOrbitBaseQ12 = 0;
+                p->semLightOrbitExtraQ12 = 0;
                 p->semBloodSplashN = 0;  /* W181: the blood rows re-arm
                                           * with the rest */
                 p->semBloodPoolsN = 0;
@@ -2279,6 +2406,8 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                 p->semBloodAccQ12 = 0;
                 p->semBloodRng = 1u;
                 p->semSmokeStagesN = 0;  /* W197: the smoke rows re-arm
+                                          * with the rest */
+                p->semWeathersN = 0;     /* W207: the weather rows re-arm
                                           * with the rest */
                 /* W148: the timer_C6 ramp state */
                 p->semTimerC6N = 0;
@@ -3038,6 +3167,91 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                     r->fnGroup = fg;
                     r->valueQ12 = v;
                 }
+                /* W206 (lightcon): THE LIGHTSETS POSE ROWS — the case
+                 * bodies' fixed lightPosition/lightRotation writes +
+                 * the AMUSE1 orbit family. Same embed-first law as
+                 * every other family: the GLB's own rows serve, the
+                 * compiled k_semCLightSets/k_semCLightOrbitParams/
+                 * k_semCLightOrbits twins are the no-embed fallback. */
+                {
+                    const JValue *lsJ = jarr(drv, "lightSets");
+                    for (int i = 0; i < jcount(lsJ); i++) {
+                        const JValue *rv = jat(lsJ, i);
+                        if (!rv || rv->type != JV_OBJ) continue;
+                        if (p->semLightSetsN >=
+                            SH1_DMS_SEM_LIGHTSETS) break;
+                        int step = jint(rv, "step", 0);
+                        int fg = jint(rv, "fnGroup", 0);
+                        int dup = 0;
+                        for (int e = 0; e < p->semLightSetsN; e++)
+                            if (p->semLightSets[e].fnGroup == fg &&
+                                p->semLightSets[e].step == step) dup = 1;
+                        if (dup) continue;
+                        Sh1DmsSemLightSet *r =
+                            &p->semLightSets[p->semLightSetsN++];
+                        memset(r, 0, sizeof(*r));
+                        r->step = step;
+                        r->fnGroup = fg;
+                        r->hasRot = jint(rv, "hasRot", 0);
+                        const JValue *pj = jarr(rv, "posQ12");
+                        const JValue *rj = jarr(rv, "rotQ12");
+                        for (int e = 0; e < 3 && e < jcount(pj); e++) {
+                            const JValue *ev = jat(pj, e);
+                            r->posQ12[e] = (ev && ev->type == JV_NUM)
+                                          ? jd2i(ev->num) : 0;
+                        }
+                        for (int e = 0; e < 3 && e < jcount(rj); e++) {
+                            const JValue *ev = jat(rj, e);
+                            r->rotQ12[e] = (ev && ev->type == JV_NUM)
+                                          ? jd2i(ev->num) : 0;
+                        }
+                    }
+                    const JValue *lpJ = jarr(drv, "lightOrbitParams");
+                    for (int i = 0; i < jcount(lpJ); i++) {
+                        const JValue *rv = jat(lpJ, i);
+                        if (!rv || rv->type != JV_OBJ) continue;
+                        if (p->semLightOrbitParamsN >=
+                            SH1_DMS_SEM_LIGHTORBITPARAMS) break;
+                        int step = jint(rv, "step", 0);
+                        int fg = jint(rv, "fnGroup", 0);
+                        int var = jint(rv, "var", 0);
+                        int dup = 0;
+                        for (int e = 0; e < p->semLightOrbitParamsN; e++)
+                            if (p->semLightOrbitParams[e].fnGroup == fg &&
+                                p->semLightOrbitParams[e].step == step &&
+                                p->semLightOrbitParams[e].var == var)
+                                dup = 1;
+                        if (dup) continue;
+                        Sh1DmsSemLightOrbitParam *r =
+                            &p->semLightOrbitParams[
+                                      p->semLightOrbitParamsN++];
+                        r->step = step;
+                        r->fnGroup = fg;
+                        r->var = var;
+                        r->valueQ12 = (int32_t)jint(rv, "valueQ12", 0);
+                    }
+                    const JValue *loJ = jarr(drv, "lightOrbits");
+                    for (int i = 0; i < jcount(loJ); i++) {
+                        const JValue *rv = jat(loJ, i);
+                        if (!rv || rv->type != JV_OBJ) continue;
+                        if (p->semLightOrbitsN >=
+                            SH1_DMS_SEM_LIGHTORBITS) break;
+                        Sh1DmsSemLightOrbit *r =
+                            &p->semLightOrbits[p->semLightOrbitsN++];
+                        memset(r, 0, sizeof(*r));
+                        r->fnGroup = jint(rv, "fnGroup", 0);
+                        r->stepLo = jint(rv, "stepLo", 0);
+                        r->stepHi = jint(rv, "stepHi", 0);
+                        r->phaseQ12 = (int32_t)jint(rv, "phaseQ12", 0);
+                        r->radiusQ12 = (int32_t)jint(rv, "radiusQ12", 0);
+                        r->cxQ12 = (int32_t)jint(rv, "cxQ12", 0);
+                        r->cyQ12 = (int32_t)jint(rv, "cyQ12", 0);
+                        r->czQ12 = (int32_t)jint(rv, "czQ12", 0);
+                        r->rotXQ12 = (int32_t)jint(rv, "rotXQ12", 0);
+                        r->rotYOffQ12 = (int32_t)jint(rv, "rotYOffQ12", 0);
+                        r->rotZQ12 = (int32_t)jint(rv, "rotZQ12", 0);
+                    }
+                }
                 /* W172: THE INSTANT ENV-PRESET ROWS — the case bodies'
                  * WorldEnv_PresetsSet(idx0, idx1) (world/effects.c:301).
                  * Same embed-first law as every other family: the GLB's
@@ -3210,6 +3424,53 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                             r->flags = flags;
                             r->emitters = emitters;
                             r->tail = tail;
+                        }
+                    }
+                    /* W201 (hum): the saucer-hum envelope rows — same
+                     * embed-first law (ONE row per driver fn; the
+                     * dedupe key mirrors the generator's: (fnGroup,
+                     * sfxId)). The fadeForm/wobble strings are the
+                     * extractor's own; the Q12 constants ride as ints. */
+                    {
+                        const JValue *hj = jarr(drv, "humLoops");
+                        for (int i = 0; i < jcount(hj); i++) {
+                            const JValue *rv = jat(hj, i);
+                            if (!rv || rv->type != JV_OBJ) continue;
+                            if (p->semHumLoopsN >=
+                                SH1_DMS_SEM_HUMLOOPS) break;
+                            int step = jint(rv, "step", 0);
+                            int fg = jint(rv, "fnGroup", 0);
+                            int sfxId = jint(rv, "sfxId", 1467);
+                            int dup = 0;
+                            for (int e = 0; e < p->semHumLoopsN && !dup; e++)
+                                if (p->semHumLoops[e].fnGroup == fg &&
+                                    p->semHumLoops[e].sfxId == sfxId)
+                                    dup = 1;
+                            if (dup) continue;
+                            Sh1DmsSemHumLoop *r =
+                                &p->semHumLoops[p->semHumLoopsN++];
+                            memset(r, 0, sizeof(*r));
+                            r->step = step;
+                            r->fnGroup = fg;
+                            r->sfxId = sfxId;
+                            r->initAtt = jint(rv, "initAtt", 255);
+                            r->rampUpRateQ12 =
+                                jint(rv, "rampUpRateQ12", 1024);
+                            r->rampUpCapQ12 =
+                                jint(rv, "rampUpCapQ12", 4080);
+                            r->rampDownRateQ12 =
+                                jint(rv, "rampDownRateQ12", 2048);
+                            r->fadeForm = strcmp(jstr(rv, "fadeForm",
+                                                      "ge10"),
+                                                 "eq11eq13") ? 0 : 1;
+                            const char *wb = jstr(rv, "wobble", "ufo1");
+                            r->wobble = !strcmp(wb, "ufo2") ? 1 :
+                                        !strcmp(wb, "ufo3") ? 2 :
+                                        !strcmp(wb, "ufo4") ? 3 :
+                                        !strcmp(wb, "ufo5") ? 4 : 0;
+                            r->timerPhase = jint(rv, "timerPhase", 0);
+                            r->doubleDt = jint(rv, "doubleDt", 0);
+                            r->keyOff = jint(rv, "keyOff", 0);
                         }
                     }
                 }
@@ -3418,6 +3679,55 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                             if (dup) continue;
                             p->semSmokeStages[p->semSmokeStagesN++] =
                                 cand;
+                        }
+                    }
+                    /* W207 (ENDSNOW): THE CUTSCENE WEATHER ROWS — the
+                     * END family's pre-switch pair + RSU's recipe
+                     * switches. Same embed-first law as every family: the
+                     * GLB's own rows serve, the compiled k_semCWeathers
+                     * twins are the no-embed fallback. form is the
+                     * extractor's own string; stepGe -1 = none (the entry
+                     * forms); overlay = the family binding. */
+                    {
+                        const JValue *wJ = jarr(drv, "weathers");
+                        for (int i = 0; i < jcount(wJ); i++) {
+                            const JValue *rv = jat(wJ, i);
+                            if (!rv || rv->type != JV_OBJ) continue;
+                            if (p->semWeathersN >= SH1_DMS_SEM_WEATHERS)
+                                break;
+                            Sh1DmsSemWeather cand;
+                            memset(&cand, 0, sizeof(cand));
+                            cand.step = jint(rv, "step", 0);
+                            cand.fnGroup = jint(rv, "fnGroup", 0);
+                            const char *fm = jstr(rv, "form", "envSet");
+                            cand.form = !strcmp(fm, "sysUpdate") ? 1 :
+                                        (!strcmp(fm, "target") ? 2 : 0);
+                            cand.arg0 = jint(rv, "arg0", 0);
+                            cand.arg1 = jint(rv, "arg1", 0);
+                            cand.stepGe = jint(rv, "stepGe", -1);
+                            cand.repeat = strcmp(jstr(rv, "repeat",
+                                                      "entry"),
+                                                 "tick") ? 0 : 1;
+                            snprintf(cand.overlay,
+                                     sizeof(cand.overlay), "%s",
+                                     jstr(rv, "overlay", ""));
+                            /* the dup key = the GENERATOR's own row
+                             * identity (fnGroup/step/form/args) */
+                            int dup = 0;
+                            for (int e = 0;
+                                 e < p->semWeathersN && !dup; e++) {
+                                const Sh1DmsSemWeather *q =
+                                    &p->semWeathers[e];
+                                if (q->step == cand.step &&
+                                    q->fnGroup == cand.fnGroup &&
+                                    q->form == cand.form &&
+                                    q->arg0 == cand.arg0 &&
+                                    q->arg1 == cand.arg1 &&
+                                    q->stepGe == cand.stepGe)
+                                    dup = 1;
+                            }
+                            if (dup) continue;
+                            p->semWeathers[p->semWeathersN++] = cand;
                         }
                     }
                 }
@@ -3913,6 +4223,15 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                             p->semSmokeStages[i].step)
                             mx[p->semSmokeStages[i].fnGroup] =
                                 p->semSmokeStages[i].step;
+
+                    /* W207 (ENDSNOW): the weather rows bound the walk the
+                     * same way (the ENDAA/ENDBA window rows at 31/8) */
+                    for (int i = 0; i < p->semWeathersN; i++)
+                        if (FGOK(p->semWeathers[i].fnGroup) &&
+                            mx[p->semWeathers[i].fnGroup] <
+                            p->semWeathers[i].step)
+                            mx[p->semWeathers[i].fnGroup] =
+                                p->semWeathers[i].step;
 
                     /* W199: the saucer rows bound the walk the same way
                      * (the UFO5 tail rows at steps 10/12/13 — under
@@ -4429,6 +4748,9 @@ static void sh1_dms_sem_reset(Sh1DmsPlayer *p) {
     p->semMsgsN = p->semStatesN = p->semSpawnsN = 0;
     p->semWaitsN = p->semSfxN = p->semTimersN = p->semFadesN = 0;
     p->semAnimTimersN = 0;
+    /* W207 (ENDSNOW): drop any queued weather call at the re-arm (a
+     * stale queue would fire a dead driver's row into the fresh walk) */
+    sh1_weather_cutscene_reset();
     /* W187: the arm re-arms the spawn-pending pass (the walk's top
      * consumes it once the boot's instances exist) */
     p->semSpawnPending = 1;
@@ -4479,12 +4801,32 @@ static void sh1_dms_sem_reset(Sh1DmsPlayer *p) {
     p->semUfoTailAccQ12 = 0;
     p->semUfoBobDir = 0;
     p->semUfoLastStep = -99;
+    p->semHumLoopsN = 0;   /* W201: same reset law — the hum rows */
+    p->semHumVolQ12 = 0;
+    p->semHumTQ12 = 0;
+    p->semHumKeyed = 0;
+    p->semHumLastStep = -99;
+    p->semLightSetsN = 0;  /* W206: same reset law — the lightset rows */
+    p->semLightOrbitParamsN = 0;
+    p->semLightOrbitsN = 0;
+    p->semLightOrbitAngleQ12 = 0;
+    p->semLightOrbitBaseQ12 = 0;
+    p->semLightOrbitExtraQ12 = 0;
     p->semBloodSplashN = 0;   /* W181: same reset law — the blood rows
                               * re-arm from zero */
     p->semBloodPoolsN = 0;
     p->semBloodClearsN = 0;
     p->semBloodAccQ12 = 0;
     p->semBloodRng = 1u;
+    p->semSmokeStagesN = 0;  /* W197: same reset law — the smoke rows
+                              * re-arm from zero (the omission was latent:
+                              * AMUSE1 loads once; the W207 ENDAA/ENDBA
+                              * drivers RE-LOAD per container swap and
+                              * exposed the accumulate-on-reload class) */
+    p->semWeathersN = 0;     /* W207: same reset law — the weather rows
+                              * re-arm from zero (ENDAA's three compiled
+                              * loads would else triple-fire the step-31
+                              * one-shot) */
     p->semLightIntBootQ12 = sh1_scene_light_intensity_q12_get();
     /* W136-T4: the embed's malloc'd A7 rows — the compiled loader's
      * reset frees them so the compiled route serves under the chain (a
@@ -4832,6 +5174,63 @@ static void sh1_dms_sem_load_compiled(Sh1DmsPlayer *p,
         t->emitters = d->ufoSpawns[i].emitters;
         t->tail = d->ufoSpawns[i].tail;
     }
+    /* W201 (hum): the saucer-hum envelope rows (the compiled k_semCHumLoops
+     * twin of the embed's humLoops[] — the embed-first fallback) */
+    for (int i = 0; i < d->nHumLoops &&
+         p->semHumLoopsN < SH1_DMS_SEM_HUMLOOPS; i++) {
+        Sh1DmsSemHumLoop *t = &p->semHumLoops[p->semHumLoopsN++];
+        t->step = d->humLoops[i].step;
+        t->fnGroup = d->humLoops[i].fnGroup;
+        t->sfxId = d->humLoops[i].sfxId;
+        t->initAtt = d->humLoops[i].initAtt;
+        t->rampUpRateQ12 = d->humLoops[i].rampUpRateQ12;
+        t->rampUpCapQ12 = d->humLoops[i].rampUpCapQ12;
+        t->rampDownRateQ12 = d->humLoops[i].rampDownRateQ12;
+        t->fadeForm = d->humLoops[i].fadeForm;
+        t->wobble = d->humLoops[i].wobble;
+        t->timerPhase = d->humLoops[i].timerPhase;
+        t->doubleDt = d->humLoops[i].doubleDt;
+        t->keyOff = d->humLoops[i].keyOff;
+    }
+    /* W206 (lightcon): the lightsets pose rows (k_semCLightSets/
+     * k_semCLightOrbitParams/k_semCLightOrbits — the compiled twins of
+     * the embed's lightSets[]/lightOrbitParams[]/lightOrbits[]) */
+    for (int i = 0; i < d->nLightSets &&
+         p->semLightSetsN < SH1_DMS_SEM_LIGHTSETS; i++) {
+        Sh1DmsSemLightSet *t = &p->semLightSets[p->semLightSetsN++];
+        t->step = d->lightSets[i].step;
+        t->fnGroup = d->lightSets[i].fnGroup;
+        for (int e = 0; e < 3; e++) {
+            t->posQ12[e] = d->lightSets[i].posQ12[e];
+            t->rotQ12[e] = d->lightSets[i].rotQ12[e];
+        }
+        t->hasRot = d->lightSets[i].hasRot;
+    }
+    for (int i = 0; i < d->nLightOrbitParams &&
+         p->semLightOrbitParamsN < SH1_DMS_SEM_LIGHTORBITPARAMS; i++) {
+        Sh1DmsSemLightOrbitParam *t =
+            &p->semLightOrbitParams[p->semLightOrbitParamsN++];
+        t->step = d->lightOrbitParams[i].step;
+        t->fnGroup = d->lightOrbitParams[i].fnGroup;
+        t->var = d->lightOrbitParams[i].var;
+        t->valueQ12 = d->lightOrbitParams[i].value;
+    }
+    for (int i = 0; i < d->nLightOrbits &&
+         p->semLightOrbitsN < SH1_DMS_SEM_LIGHTORBITS; i++) {
+        Sh1DmsSemLightOrbit *t =
+            &p->semLightOrbits[p->semLightOrbitsN++];
+        t->fnGroup = d->lightOrbits[i].fnGroup;
+        t->stepLo = d->lightOrbits[i].stepLo;
+        t->stepHi = d->lightOrbits[i].stepHi;
+        t->phaseQ12 = d->lightOrbits[i].phaseQ12;
+        t->radiusQ12 = d->lightOrbits[i].radiusQ12;
+        t->cxQ12 = d->lightOrbits[i].cxQ12;
+        t->cyQ12 = d->lightOrbits[i].cyQ12;
+        t->czQ12 = d->lightOrbits[i].czQ12;
+        t->rotXQ12 = d->lightOrbits[i].rotXQ12;
+        t->rotYOffQ12 = d->lightOrbits[i].rotYOffQ12;
+        t->rotZQ12 = d->lightOrbits[i].rotZQ12;
+    }
     /* W181 (blood audit): the cutscene blood rows (k_semCBloodSplashes/
      * k_semCBloodPools/k_semCBloodClears — the compiled twins of the
      * embed's bloodSplashes[]/bloodPools[]/bloodClears[]) */
@@ -4891,6 +5290,22 @@ static void sh1_dms_sem_load_compiled(Sh1DmsPlayer *p,
         t->offXQ12 = d->smokeStages[i].offXQ12;
         t->offYQ12 = d->smokeStages[i].offYQ12;
         t->offZQ12 = d->smokeStages[i].offZQ12;
+    }
+    /* W207 (ENDSNOW): the cutscene weather rows (k_semCWeathers — the
+     * compiled twins of the embed's weathers[]) */
+    for (int i = 0; i < d->nWeathers &&
+         p->semWeathersN < SH1_DMS_SEM_WEATHERS; i++) {
+        Sh1DmsSemWeather *t = &p->semWeathers[p->semWeathersN++];
+        memset(t, 0, sizeof(*t));
+        t->step = d->weathers[i].step;
+        t->fnGroup = d->weathers[i].fnGroup;
+        t->form = d->weathers[i].form;
+        t->arg0 = d->weathers[i].arg0;
+        t->arg1 = d->weathers[i].arg1;
+        t->stepGe = d->weathers[i].stepGe;
+        t->repeat = d->weathers[i].repeat;
+        snprintf(t->overlay, sizeof(t->overlay), "%s",
+                 d->weathers[i].overlay);
     }
     /* W148: THE timer_C6 RAMP ROWS — the SubCharacter fade factor the
      * chara draw consumes (WorldGfx_CharaDraw's `timer` arg, draw.c:
@@ -5001,6 +5416,15 @@ static void sh1_dms_sem_load_compiled(Sh1DmsPlayer *p,
             if (FGOK(p->semSmokeStages[i].fnGroup) &&
                 mx[p->semSmokeStages[i].fnGroup] < p->semSmokeStages[i].step)
                 mx[p->semSmokeStages[i].fnGroup] = p->semSmokeStages[i].step;
+
+        /* W207 (ENDSNOW): the weather rows bound the walk the same way
+         * (the ENDAA/ENDBA window rows sit at steps 31/8 — a driver whose
+         * ONLY high-step evidence is the weather pair must still walk
+         * into the window, not END at the last timer cap) */
+        for (int i = 0; i < p->semWeathersN; i++)
+            if (FGOK(p->semWeathers[i].fnGroup) &&
+                mx[p->semWeathers[i].fnGroup] < p->semWeathers[i].step)
+                mx[p->semWeathers[i].fnGroup] = p->semWeathers[i].step;
 
         /* W199: the saucer rows bound the walk the same way */
         for (int i = 0; i < p->semUfoSpawnsN; i++)
@@ -5168,6 +5592,37 @@ static void sh1_dms_sem_load_animtimers(Sh1DmsPlayer *p,
         tt->step = t->step; tt->fnGroup = t->fnGroup;
         tt->activeGate = t->activeGate; tt->capQ12 = t->capQ12;
         tt->clampToEnd = t->clampToEnd; tt->sfxId = t->sfxId;
+    }
+}
+
+/* W207 (ENDSNOW): the same patch class for the WEATHER rows — every
+ * embed made before W207 carries no weathers[] (the family is new:
+ * the END family's pre-switch EnvironmentSet/SystemUpdate pair +
+ * RSU's recipe switches), and the compiled rows must back-fill them
+ * or the endings' weather never wires (the published corpus GLBs all
+ * predate the family). The rows also re-bind the walk's step bound —
+ * the patch runs AFTER the embed loader's own mx pass, and a driver
+ * whose ONLY high-step evidence is the weather pair must still walk
+ * into the window (the W199 saucer-row precedent). */
+static void sh1_dms_sem_load_weathers(Sh1DmsPlayer *p,
+                                      const Sh1SemCDriver *d) {
+    if (!d || p->semWeathersN > 0)
+        return;   /* the embed's own rows own the fire — nothing to do */
+    for (int i = 0; i < d->nWeathers &&
+                    p->semWeathersN < SH1_DMS_SEM_WEATHERS; i++) {
+        Sh1DmsSemWeather *t = &p->semWeathers[p->semWeathersN++];
+        memset(t, 0, sizeof(*t));
+        t->step = d->weathers[i].step;
+        t->fnGroup = d->weathers[i].fnGroup;
+        t->form = d->weathers[i].form;
+        t->arg0 = d->weathers[i].arg0;
+        t->arg1 = d->weathers[i].arg1;
+        t->stepGe = d->weathers[i].stepGe;
+        t->repeat = d->weathers[i].repeat;
+        snprintf(t->overlay, sizeof(t->overlay), "%s",
+                 d->weathers[i].overlay);
+        if (FGOK(t->fnGroup) && t->step > p->semMaxStep[t->fnGroup])
+            p->semMaxStep[t->fnGroup] = t->step;
     }
 }
 
@@ -5768,6 +6223,10 @@ void sh1_dms_driver_attach(Sh1DmsPlayer *p) {
                 /* W187: the anim-clock rows — every published embed
                  * predates the family */
                 sh1_dms_sem_load_animtimers(p, semc);
+                /* W207 (ENDSNOW): the weather rows — every published
+                 * embed predates the family (the END family's pre-switch
+                 * pair + RSU's recipe switches) */
+                sh1_dms_sem_load_weathers(p, semc);
             }
             return;
         }
@@ -6674,6 +7133,67 @@ int sh1_dms_player_step_status(Sh1DmsPlayer *p, int keyframeIdx, int *steps, int
  * spawn timeline + the dmsReads seeds) — the DMS roster order stays the
  * documented FALLBACK only (the old law). The chara's OWN controller maps
  * the control state to the anim (k_npcStateMap). */
+/* W206: the state-map row's seedFrom for a fired SetState (the fc48
+ * split — Model_AnimStatusKeyframeSet sites seed, plain Set sites do
+ * not; -1 = the status-only write). */
+static int npc_state_map_seed_from(const char *charaName, int state) {
+    for (int t = 0; t < K_NPC_STATE_MAP_N; t++)
+        if (!strcmp(k_npcStateMap[t].chara, charaName) &&
+            k_npcStateMap[t].control == state)
+            return k_npcStateMap[t].seedFrom;
+    return -1;
+}
+
+/* W206: THE NPC ANIM LOCK/UNLOCK ROWS — the corpus's 6 NPC-targeted
+ * CharaAnimCmd_AnimLock/Unlock rows (Event_CharaAnimCmdExecute,
+ * events_util.c:135-155 -> Chara_AnimLock/Unlock, chara_util.c:72-85).
+ * The map6_s04_2.c:2263/:2268 rows (the func_800E2950 driver) have NO
+ * port cutscene (not in the corpus tables) — a REMAIN. lock=1 clears
+ * AnimFlag_Unlocked (the timestep-0 pose freeze), lock=0 restores. */
+typedef struct { const char *cut; int16_t step, fnGroup; uint8_t lock; } Sh1SemCNpcAnimLock;
+static const Sh1SemCNpcAnimLock k_semCNpcAnimLocks[] = {
+    { "HSPTL5",  2, 0, 1 },  /* map4_s04_2.c:498  (Lisa, NPC0) */
+    { "HSPTL5",  3, 0, 0 },  /* map4_s04_2.c:503 */
+    { "LAST12",  2, 0, 1 },  /* map7_s03_3.c:5753 (EndingCybil, NPC0, the prelude fn) */
+    { "LAST12",  4, 0, 0 },  /* map7_s03_3.c:5761 */
+};
+
+static void sem_npcanimlock_fire(Sh1DmsPlayer *p, int step) {
+    const Sh1SemCDriver *cd = sem_cdrv(p);
+    if (!cd) return;
+    for (int i = 0; i < (int)(sizeof(k_semCNpcAnimLocks) /
+                             sizeof(k_semCNpcAnimLocks[0])); i++) {
+        const Sh1SemCNpcAnimLock *r = &k_semCNpcAnimLocks[i];
+        if (strcmp(r->cut, cd->name) != 0 || r->step != step) continue;
+        if (r->fnGroup != p->semFnIdx) continue;
+        /* the NPC0 slot -> the roster chara (the sem_animflag_fire law) */
+        char roster[17][5];
+        int n = sh1_dms_chara_roster(p, roster, 16);
+        const char *charaName = sem_slot_chara(p, 0);
+        if (!charaName) {
+            int npcSeen = -1;
+            for (int q = 0; q < n && npcSeen < 0; q++) {
+                const char *c = sh1_anm_dms_chara_name(roster[q]);
+                if (!c || strcmp(c, "Harry") == 0) continue;
+                npcSeen++;
+                if (npcSeen == 0) charaName = c;
+            }
+        }
+        if (!charaName) {
+            fprintf(stderr, "[cutscene] %s step %d: NPC0 "
+                    "Chara_Anim%s — the slot has no attributed chara\n",
+                    r->cut, step, r->lock ? "Lock" : "Unlock");
+            continue;
+        }
+        sh1_anm_npc_set_unlock(charaName, !r->lock);
+        if (sh1_dms_step_trace())
+            printf("[cutscene] %s step %d: %s Chara_Anim%s — the NPC "
+                    "AnimFlag_Unlocked write (the pose freeze, "
+                    "anim.c:22-28)\n", r->cut, step, charaName,
+                    r->lock ? "Lock" : "Unlock");
+    }
+}
+
 static void sem_setstate_apply(Sh1DmsPlayer *p, int step, const char *target,
                                int state) {
     if (strncmp(target, "NPC", 3) == 0) {
@@ -6736,7 +7256,7 @@ static void sem_setstate_apply(Sh1DmsPlayer *p, int step, const char *target,
                 "state: the engine's own runtime owns it)" : ""),
                mapped >= 0 ? (cite ? cite : "") : "");
         if (mapped >= 0)
-            sh1_anm_npc_set_status(charaName, mapped);
+            sh1_anm_npc_set_status_seed(charaName, mapped, npc_state_map_seed_from(charaName, state));
         else if (charaName)
             LOG_WARN("[cutscene] step %d: %s (%s) SetState %d: "
                     "no controller-map row (k_npcStateMap + the W130 "
@@ -6851,6 +7371,17 @@ int sh1_dms_sfx_listeners(const Sh1DmsPlayer *p,
         camQ12[2] = playerQ12[2];
     }
     return 1;
+}
+
+/* W197 (the player-half anim SFX): PLAYER_EXTRA().state as the walk holds
+ * it — the sem walk's SetState rows (sem_setstate_apply -> sem_player_
+ * state), the freeze fire (sem_player_freeze_arm_fire, the state-52 law)
+ * and the unfreeze (-> 0) are its writers.  The func_B8 twin
+ * (sharedFunc_800CDAA8_0_s02) switches on this word; the player anim-SFX
+ * gate (sh1_anm.c's anm_player_sfx_gate) reads it through this accessor
+ * to pick its row.  0 = PlayerState_None (no cutscene state armed). */
+int sh1_dms_player_state(const Sh1DmsPlayer *p) {
+    return p ? p->semPlState : 0;
 }
 
 static void sem_sfxpos_fire(Sh1DmsPlayer *p, int step) {
@@ -7052,6 +7583,183 @@ static void sem_lightint_fire_group(Sh1DmsPlayer *p, int step) {
                        "frame's light is scaled by (effects.c:476-478)\n",
                        step, (double)r->valueQ12 / 4096.0, r->valueQ12);
         }
+    }
+}
+
+/* W206 (lightcon): THE FIXED-POSE LIGHT FIRE — the case body's own
+ * Math_Vector3Set(&g_SysWork.lightPosition, ...) + Math_SetSVectorFast
+ * (&g_SysWork.lightRotation, ...) writes (the 8 corpus rows). The
+ * engine's switch runs the case ONCE per entry (game.h:506-514), so
+ * the pose is a one-shot per step visit; the DMS LIGH/L_IN stream (the
+ * W114 windows) may then overwrite it per tick where the driver samples
+ * — AQRM's >= 21 Timer3 window, the engine's own precedence. The
+ * carrier is sh1_playback_selfview.c's userLight takeover (the same
+ * globals the LIGH stream drives; the arm/restore discipline rides
+ * s_cutLightBoot). Embed-first, compiled fallback. */
+void sh1_cutscene_light_fixed_pose(const int32_t posQ12[3],
+                                   const int32_t rotQ12[3], int hasRot);
+
+static void sem_lightset_fire_group(Sh1DmsPlayer *p, int step) {
+    const int fn = p->semFnIdx;
+    if (p->semLightSetsN > 0) {
+        for (int i = 0; i < p->semLightSetsN; i++) {
+            const Sh1DmsSemLightSet *r = &p->semLightSets[i];
+            if (r->fnGroup != fn || r->step != step) continue;
+            sh1_cutscene_light_fixed_pose(r->posQ12, r->rotQ12,
+                                           r->hasRot);
+            if (sh1_dms_step_trace())
+                printf("[cutscene] step %d: lightPosition = (%.2f, %.2f, "
+                       "%.2f) m, lightRotation = (%.2f, %.2f, %.2f) deg — "
+                       "the FIXED pose write (the %s row)\n",
+                       step,
+                       (double)r->posQ12[0] / 4096.0,
+                       (double)r->posQ12[1] / 4096.0,
+                       (double)r->posQ12[2] / 4096.0,
+                       (double)r->rotQ12[0] * 360.0 / 4096.0,
+                       (double)r->rotQ12[1] * 360.0 / 4096.0,
+                       (double)r->rotQ12[2] * 360.0 / 4096.0,
+                       "embed");
+        }
+    } else {
+        const Sh1SemCDriver *cd = sem_cdrv(p);
+        for (int i = 0; cd && i < cd->nLightSets; i++) {
+            const Sh1SemCLightSet *r = &cd->lightSets[i];
+            if (r->fnGroup != fn || r->step != step) continue;
+            sh1_cutscene_light_fixed_pose(r->posQ12, r->rotQ12,
+                                         r->hasRot);
+            if (sh1_dms_step_trace())
+                printf("[cutscene] step %d: lightPosition = (%.2f, %.2f, "
+                       "%.2f) m, lightRotation = (%.2f, %.2f, %.2f) deg — "
+                       "the FIXED pose write (the %s row)\n",
+                       step,
+                       (double)r->posQ12[0] / 4096.0,
+                       (double)r->posQ12[1] / 4096.0,
+                       (double)r->posQ12[2] / 4096.0,
+                       (double)r->rotQ12[0] * 360.0 / 4096.0,
+                       (double)r->rotQ12[1] * 360.0 / 4096.0,
+                       (double)r->rotQ12[2] * 360.0 / 4096.0,
+                       "compiled");
+        }
+    }
+}
+
+/* W206 (lightcon): THE ORBIT STATE FIRE — the AMUSE1/PARK case-0 resets
+ * (D_800ED5B6 = 0, D_800EBA30 = 0) + AMUSE1 case 21's extra rate
+ * (D_800ED5B4 = -122 q3_12/s, map6_s04_2.c:2612). One-shot per step
+ * visit, the same switch law. */
+static void sem_lightorbitparam_fire_group(Sh1DmsPlayer *p, int step) {
+    const int fn = p->semFnIdx;
+    int n = p->semLightOrbitParamsN;
+    if (n > 0) {
+        for (int i = 0; i < n; i++) {
+            const Sh1DmsSemLightOrbitParam *r =
+                &p->semLightOrbitParams[i];
+            if (r->fnGroup != fn || r->step != step) continue;
+            if (r->var == 0)      p->semLightOrbitAngleQ12 = r->valueQ12;
+            else if (r->var == 1) p->semLightOrbitBaseQ12  = r->valueQ12;
+            else if (r->var == 2) p->semLightOrbitExtraQ12 = r->valueQ12;
+            if (sh1_dms_step_trace())
+                printf("[cutscene] step %d: the orbit %s = %d — the "
+                       "state write (map6_s04_2.c)\n",
+                       step, r->var == 0 ? "angle" :
+                              r->var == 1 ? "base rate" : "extra rate",
+                       r->valueQ12);
+        }
+    } else {
+        const Sh1SemCDriver *cd = sem_cdrv(p);
+        for (int i = 0; cd && i < cd->nLightOrbitParams; i++) {
+            const Sh1SemCLightOrbitParam *r = &cd->lightOrbitParams[i];
+            if (r->fnGroup != fn || r->step != step) continue;
+            if (r->var == 0)      p->semLightOrbitAngleQ12 = r->value;
+            else if (r->var == 1) p->semLightOrbitBaseQ12  = r->value;
+            else if (r->var == 2) p->semLightOrbitExtraQ12 = r->value;
+            if (sh1_dms_step_trace())
+                printf("[cutscene] step %d: the orbit %s = %d — the "
+                       "state write (map6_s04_2.c)\n",
+                       step, r->var == 0 ? "angle" :
+                              r->var == 1 ? "base rate" : "extra rate",
+                       r->value);
+        }
+    }
+}
+
+/* W206 (lightcon): THE ORBIT TICK — the func_800E636C advance twin
+ * (map6_s04_2.c:3531-3551, VERBATIM):
+ *   angle += Q12_MULT_PRECISE(dt, base);        ((s64)a*b >> 12)
+ *   angle  = Q12_ANGLE_NORM_U(Q12_MULT_PRECISE(dt, extra) + angle);
+ *                                               (the & 4095 wrap)
+ * — per game tick, gated `!Flag443 || Flag467` (both true during
+ * AMUSE1/PARK: 443 is set by func_800E219C's END — AFTER AMUSE1's own
+ * event 6; 467 at its :2114) — the cutscene families here always pass.
+ * The base-rate ramp (:3554-3569) never moves the base off 0 during
+ * the cutscenes (NPC health NO_VALUE -> the +=50 arm clamps at 0),
+ * so the finale rate is the extra term alone. Then the pose block
+ * (map6_s04_2.c:2682-2698, VERBATIM — the steps-22..27 window): the
+ * light pos/rot write through the same fixed-pose carrier.
+ *   posX = FP_FROM(Math_Sin(angle - phase) * radius, Q12_SHIFT) + cx
+ *   pos  = (posX, cy, FP_FROM(Math_Cos(angle - phase) * radius) + cz)
+ *   rot  = (rotX, angle + rotYOff, rotZ)
+ * FP_FROM(x, Q12_SHIFT) = x >> 12 (fixed_point.h:39-41); the sin/cos
+ * are the 12-bit LUT twins (sh_math_sin/sh_math_cos). */
+static void sem_lightorbit_tick(Sh1DmsPlayer *p, int step, double dt) {
+    const int fn = p->semFnIdx;
+    const Sh1DmsSemLightOrbit *r = NULL;
+    if (p->semLightOrbitsN > 0) {
+        for (int i = 0; i < p->semLightOrbitsN; i++)
+            if (p->semLightOrbits[i].fnGroup == fn) {
+                r = &p->semLightOrbits[i];
+                break;
+            }
+    } else {
+        const Sh1SemCDriver *cd = sem_cdrv(p);
+        for (int i = 0; cd && i < cd->nLightOrbits; i++)
+            if (cd->lightOrbits[i].fnGroup == fn) {
+                const Sh1SemCLightOrbit *s = &cd->lightOrbits[i];
+                Sh1DmsSemLightOrbit tmp;
+                tmp.fnGroup = s->fnGroup;  tmp.stepLo = s->stepLo;
+                tmp.stepHi = s->stepHi;    tmp.phaseQ12 = s->phaseQ12;
+                tmp.radiusQ12 = s->radiusQ12;  tmp.cxQ12 = s->cxQ12;
+                tmp.cyQ12 = s->cyQ12;  tmp.czQ12 = s->czQ12;
+                tmp.rotXQ12 = s->rotXQ12;  tmp.rotYOffQ12 = s->rotYOffQ12;
+                tmp.rotZQ12 = s->rotZQ12;
+                p->semLightOrbits[p->semLightOrbitsN++] = tmp;
+                r = &p->semLightOrbits[p->semLightOrbitsN - 1];
+                break;
+            }
+    }
+    if (!r) return;
+    /* the advance (func_800E636C :3540-3541) */
+    const int32_t dtQ12 = DMS_DT_Q12(dt);
+    p->semLightOrbitAngleQ12 += (int32_t)(
+        ((int64_t)dtQ12 * (int64_t)p->semLightOrbitBaseQ12) >> 12);
+    p->semLightOrbitAngleQ12 = (int32_t)(
+        (((int64_t)dtQ12 * (int64_t)p->semLightOrbitExtraQ12) >> 12) +
+        p->semLightOrbitAngleQ12) & 4095;
+    /* the pose block (:2682-2698) — the steps window, EVERY tick */
+    if (step >= r->stepLo && step <= r->stepHi) {
+        const int32_t a = p->semLightOrbitAngleQ12;
+        const int32_t ph = (a - r->phaseQ12) & 4095;
+        int32_t pos[3], rot[3];
+        pos[0] = (int32_t)(((int64_t)sh_math_sin(ph) *
+                           (int64_t)r->radiusQ12) >> 12) + r->cxQ12;
+        pos[1] = r->cyQ12;
+        pos[2] = (int32_t)(((int64_t)sh_math_cos(ph) *
+                           (int64_t)r->radiusQ12) >> 12) + r->czQ12;
+        rot[0] = r->rotXQ12;
+        rot[1] = a + r->rotYOffQ12;   /* the RAW sum — Math_SetSVectorFast
+                                       * writes it unwrapped (:2696) */
+        rot[2] = r->rotZQ12;
+        sh1_cutscene_light_fixed_pose(pos, rot, 1);
+        if (sh1_dms_step_trace())
+            printf("[cutscene] step %d: the ORBIT pose — angle %d, pos "
+                   "(%.2f, %.2f, %.2f) m, rot (%.2f, %.2f, %.2f) deg "
+                   "(map6_s04_2.c:2682-2698)\n",
+                   step, a,
+                   (double)pos[0] / 4096.0, (double)pos[1] / 4096.0,
+                   (double)pos[2] / 4096.0,
+                   (double)rot[0] * 360.0 / 4096.0,
+                   (double)rot[1] * 360.0 / 4096.0,
+                   (double)rot[2] * 360.0 / 4096.0);
     }
 }
 
@@ -7320,6 +8028,174 @@ static void sem_smoke_tick(Sh1DmsPlayer *p, int step) {
             sem_smoke_stage_apply(p, step, r->dmsChara,
                                   r->offXQ12, r->offYQ12, r->offZQ12,
                                   r->stage, "the compiled row");
+        }
+    }
+}
+
+/* W207 (ENDSNOW): THE CUTSCENE WEATHER FIRE — the END family's
+ * pre-switch pair + RSU's recipe switches into sh1_rain.c's pending
+ * fire-hold slots (the module consumes them at its per-frame sync,
+ * the engine's own driver-body-before-render order).
+ *
+ * THE ENGINE LAWS (every cite re-derived @ae9ba34f3):
+ *   Particle_EnvironmentSet(2, 127) — particle.c:3733+: the recipe
+ *     re-pack (arg1 127 = keep the draw case; arg0 2 = snow + the
+ *     wind flag; the E0CB0 packing + the sharedFunc_800D0A60 merge).
+ *   WeatherParticle_SystemUpdate(0, mapIdx, 0) — the case-0 re-init
+ *     arm (particle.c:186-423): DD598 = 0, PrevPosition = 0, the
+ *     transition lock re-armed, E0CB8/E0CB6/E0CB4 = E0CB0, then
+ *     WeatherParticle_SnowInit re-runs — NO Update/draw that tick.
+ *   WeatherParticle_SystemUpdate(0, mapIdx, 1) — the default case
+ *     (particle.c:425-635): the transition driver +
+ *     WeatherParticle_Update (:625 — the draw) + the beyond-banks
+ *     zero; on the endings map this arm is the ONLY per-tick weather
+ *     source (GameState_InGame_Update skips the automatic call for
+ *     MapIdx_MAP7_S03, game_sys_states.c:166-169).
+ *   sharedFunc_800D0B18_0_s00(N) — particle.c:3881+: the snow->rain
+ *     TARGET cross-fade (the 512-tick sine ramp; RSU's case-0 site is
+ *     the corpus's ONLY DMS-driver D0B18, map6_s00.c:186).
+ *
+ * THE ROW FORMS: envSet(arg0, arg1) / sysUpdate (repeat entry = the
+ * arg3-0 re-init at the case entry; repeat tick + stepGe = the
+ * per-tick `>= stepGe` window with arg3 = step != stepGe) / target
+ * (arg0). The overlay string is the family binding: the engine's
+ * driver fn is compiled only on its own map (the smoke family's own
+ * law, sh1_smoke.c:616-619) — sh1_rain.c's consume refuses a
+ * cross-map row. */
+static void sem_weather_fire(Sh1DmsPlayer *p, int step,
+                             const Sh1DmsSemWeather *r, int arg3,
+                             const char *src) {
+    switch (r->form) {
+    case 1:
+        sh1_weather_cutscene_sys_update(r->overlay, arg3);
+        if (sh1_dms_step_trace())
+            printf("[cutscene] step %d: WeatherParticle_SystemUpdate"
+                   "(0, mapIdx, %d) — the %s (arg3 %s; %s)\n",
+                   step, arg3,
+                   arg3 == 0 ? "case-0 re-init — the recipe sync, the "
+                                "lock re-arm, SnowInit; NO draw this "
+                                "tick (particle.c:186-423)"
+                             : "per-tick default case — the transition "
+                                "driver + WeatherParticle_Update (the "
+                                "draw) + the beyond-banks zero "
+                                "(particle.c:425-635)",
+                   arg3 == 0 ? "0 (the literal)" :
+                              "steps[0] != the gate step",
+                   src);
+        break;
+    case 2:
+        sh1_weather_cutscene_target(r->overlay, r->arg0);
+        if (sh1_dms_step_trace())
+            printf("[cutscene] step %d: sharedFunc_800D0B18_0_s00(%d) — "
+                   "the snow->rain TARGET cross-fade (the 512-tick sine "
+                   "ramp, particle.c:3881+; %s)\n", step, r->arg0, src);
+        break;
+    default:
+        sh1_weather_cutscene_env_set(r->overlay, r->arg0,
+                                     (unsigned)r->arg1);
+        if (sh1_dms_step_trace())
+            printf("[cutscene] step %d: Particle_EnvironmentSet(%d, %d) "
+                   "— the recipe re-pack (arg1 127 keeps the draw case; "
+                   "arg0 2 = snow + wind; E0CB0 + the D0A60 merge, "
+                   "particle.c:3733+; %s)\n",
+                   step, r->arg0, r->arg1, src);
+        break;
+    }
+}
+
+/* the ONE-SHOT weather rows — the envSet/target/arg3-0 forms at their
+ * step entry. The engine's `== N` pre-switch guard is a step-entry
+ * ONE-SHOT because the case-N body increments the SAME tick (ENDAA
+ * case 31, map7_s03_3.c:7560; ENDBA case 8, :7722), and RSU's
+ * in-switch forms are the case bodies' own one-shots (map6_s00.c:184-
+ * 186 case 0, :236-237 case 10 — both bodies increment the same tick,
+ * :190/:245) */
+static void sem_weather_group(Sh1DmsPlayer *p, int step) {
+    const int fn = p->semFnIdx;
+    if (p->semWeathersN > 0) {
+        for (int i = 0; i < p->semWeathersN; i++) {
+            const Sh1DmsSemWeather *r = &p->semWeathers[i];
+            if (r->fnGroup != fn || r->step != step) continue;
+            if (r->repeat) continue;   /* the window rows ride the tick */
+            sem_weather_fire(p, step, r, 0, "the embed's row");
+        }
+    } else {
+        const Sh1SemCDriver *cd = sem_cdrv(p);
+        for (int i = 0; cd && i < cd->nWeathers; i++) {
+            const Sh1SemCWeather *cr = &cd->weathers[i];
+            if (cr->fnGroup != fn || cr->step != step) continue;
+            if (cr->repeat) continue;
+            Sh1DmsSemWeather tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            tmp.step = cr->step; tmp.fnGroup = cr->fnGroup;
+            tmp.form = cr->form; tmp.arg0 = cr->arg0;
+            tmp.arg1 = cr->arg1; tmp.stepGe = cr->stepGe;
+            tmp.repeat = cr->repeat;
+            snprintf(tmp.overlay, sizeof(tmp.overlay), "%s", cr->overlay);
+            sem_weather_fire(p, step, &tmp, 0, "the compiled row");
+        }
+    }
+}
+
+/* the PER-TICK weather window — the pre-switch `>= N` SystemUpdate
+ * arm (ENDAA's `if (steps[0] >= 31)`, map7_s03_3.c:7263-7266; ENDBA's
+ * `>= 8`, :7670-7673): fires EVERY walk tick from the gate step on,
+ * arg3 = (step != gate) — 0 at the entry tick (the re-init), 1 every
+ * later tick (the draw arm). The row is repeat "tick" with stepGe. */
+static void sem_weather_tick(Sh1DmsPlayer *p, int step) {
+    const int fn = p->semFnIdx;
+    if (p->semWeathersN > 0) {
+        for (int i = 0; i < p->semWeathersN; i++) {
+            const Sh1DmsSemWeather *r = &p->semWeathers[i];
+            if (r->fnGroup != fn || !r->repeat) continue;
+            if (r->stepGe < 0 || step < r->stepGe) continue;
+            sem_weather_fire(p, step, r, step != r->stepGe,
+                             "the embed's row");
+        }
+    } else {
+        const Sh1SemCDriver *cd = sem_cdrv(p);
+        for (int i = 0; cd && i < cd->nWeathers; i++) {
+            const Sh1SemCWeather *cr = &cd->weathers[i];
+            if (cr->fnGroup != fn || !cr->repeat) continue;
+            if (cr->stepGe < 0 || step < cr->stepGe) continue;
+            Sh1DmsSemWeather tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            tmp.step = cr->step; tmp.fnGroup = cr->fnGroup;
+            tmp.form = cr->form; tmp.arg0 = cr->arg0;
+            tmp.arg1 = cr->arg1; tmp.stepGe = cr->stepGe;
+            tmp.repeat = cr->repeat;
+            snprintf(tmp.overlay, sizeof(tmp.overlay), "%s", cr->overlay);
+            sem_weather_fire(p, step, &tmp, step != cr->stepGe,
+                             "the compiled row");
+        }
+    }
+}
+
+/* W207: the DEFAULT-CLAUSE weather rows — the step==-1 sentinel (RSU's
+ * terminal `default:` instant-rain pair, map6_s00.c:303-304), fired at
+ * the walk's END paths exactly like the default-clause sfx/spawn rows
+ * (the same -1 form, sem_default_sfx_rows' law). */
+static void sem_weather_default_rows(Sh1DmsPlayer *p) {
+    const int fn = p->semFnIdx;
+    if (p->semWeathersN > 0) {
+        for (int i = 0; i < p->semWeathersN; i++) {
+            const Sh1DmsSemWeather *r = &p->semWeathers[i];
+            if (r->fnGroup != fn || r->step != -1) continue;
+            sem_weather_fire(p, -1, r, 0, "the default-clause row");
+        }
+    } else {
+        const Sh1SemCDriver *cd = sem_cdrv(p);
+        for (int i = 0; cd && i < cd->nWeathers; i++) {
+            const Sh1SemCWeather *cr = &cd->weathers[i];
+            if (cr->fnGroup != fn || cr->step != -1) continue;
+            Sh1DmsSemWeather tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            tmp.step = cr->step; tmp.fnGroup = cr->fnGroup;
+            tmp.form = cr->form; tmp.arg0 = cr->arg0;
+            tmp.arg1 = cr->arg1; tmp.stepGe = cr->stepGe;
+            tmp.repeat = cr->repeat;
+            snprintf(tmp.overlay, sizeof(tmp.overlay), "%s", cr->overlay);
+            sem_weather_fire(p, -1, &tmp, 0, "the default-clause row");
         }
     }
 }
@@ -7594,70 +8470,6 @@ static void sem_blood_tick(Sh1DmsPlayer *p, int step, double dt) {
  * per-driver latch twins (UFO2's D_800D7D95 vy-bob direction,
  * UFO3's D_800F035D teleport latch — one driver per arm, never both).
  */
-/* W203-B: THE SAUCER-HUM FAMILY — Sd_SfxAttributesUpdate's first walk
- * caller: UFO2's hum (map4_s05.c func_800D6BC0, :323-390 the fn span;
- * the envelope + wobble block :324-351 runs at the fn TOP each call,
- * BEFORE the switch at :353):
- *   tmp0 = D_800D7D6C (the wobble phase acc); tmp1 = tmp0 >> 1;
- *   sin0 = Sin(tmp1); cos0 = Cos(tmp0 >> 4);
- *   pitch = ((sin0*2) + cos0 + Cos(Cos(tmp1))) >> 9;
- *   D_800D7D6C += g_DeltaTime;
- *   steps >= 10: acc -= Q12_MULT_PRECISE(dt, Q12(0.5f)), floor 0,
- *                update(1467, 0, ~(acc>>4), pitch);
- *   steps > 0:    acc += Q12_MULT_PRECISE(dt, Q12(0.25f)), cap Q12(0.9961f)
- *                = 4080, update(1467, 0, ~(acc>>4), pitch);
- *   case 0 (the entry): SD_Call(1467) [the walk's own k_semCSfx row
- *            fires it] + update(1467, 0, Q8_CLAMPED(1.0f) = 255 = MUTE,
- *            0) + BOTH accs = 0.
- *   NO stop site — the engine leaves the hum LOOPING but MUTED (the
- *   fade-out's floor: acc=0 -> vol=~0=255 -> convertedVol=0).
- *   The VOLUME law: volMin -110 -> volumeLeft = 17; the vol arg is the
- *   u8 INVERTED form ~(acc>>4) — acc=0 -> 255 (MUTE) growing to acc=
- *   4080 -> 0 (full): the fade-IN, and the >=10 ramp back to MUTE
- *   (the engine's own muted-forever after the sighting). The pitch
- *   wobble rides the update's relative law (base + pitch*2).
- *   The remaining four drivers (UFO1/3/4/5) follow the same twin —
- *   the next wave's rows (the W203 record's remains list). */
-static int32_t s_humWobbleQ12 = 0;   /* D_800D7D6C — the wobble phase */
-static int32_t s_humAccQ12 = 0;     /* D_800D7D70 — the envelope acc  */
-static int s_humLastStep = -1;
-static void sem_hum_tick(Sh1DmsPlayer *p, int step, double dt) {
-    if (!p->semSegDms[0] || strcmp(p->semSegDms, "UFO2") != 0) return;
-    const int32_t dtQ12 = DMS_DT_Q12(dt);
-    if (step != s_humLastStep) {
-        s_humLastStep = step;
-        if (step == 0) {
-            /* case 0's own pair: the SD_Call fires via the walk's
-             * k_semCSfx row; the MUTE call + both clears are here
-             * (map4_s05.c:366-370 — the SD_Call at :366, the MUTE at
-             * :367, the acc clears :369-370) */
-            sh1_audio_sfx_attributes_update(1467, 0, 255, 0);
-            s_humWobbleQ12 = 0;
-            s_humAccQ12 = 0;
-        }
-    }
-    /* the fn-TOP wobble block (every call — the phase advances before
-     * the envelope's update reads it, map4_s05.c:323-329) */
-    int32_t tmp0 = s_humWobbleQ12;
-    int32_t tmp1 = tmp0 >> 1;
-    int32_t sin0 = sh_math_sin(tmp1);
-    int32_t cos0 = sh_math_cos(tmp0 >> 4);
-    int32_t pitch = ((sin0 * 2) + cos0 +
-                     sh_math_cos(sh_math_cos(tmp1))) >> 9;
-    s_humWobbleQ12 += dtQ12;
-    if (step >= 10) {
-        s_humAccQ12 -= (int32_t)(((int64_t)dtQ12 * 2048) >> 12);  /* Q12(0.5) */
-        if (s_humAccQ12 < 0) s_humAccQ12 = 0;
-        sh1_audio_sfx_attributes_update(
-            1467, 0, (~(s_humAccQ12 >> 4)) & 0xFF, pitch);
-    } else if (step > 0) {
-        s_humAccQ12 += (int32_t)(((int64_t)dtQ12 * 1024) >> 12); /* Q12(0.25) */
-        if (s_humAccQ12 > 4080) s_humAccQ12 = 4080;  /* Q12(0.9961f) */
-        sh1_audio_sfx_attributes_update(
-            1467, 0, (~(s_humAccQ12 >> 4)) & 0xFF, pitch);
-    }
-}
-
 static void sem_ufo_tick(Sh1DmsPlayer *p, int step, double dt) {
     const int fn = p->semFnIdx;
     if (p->semUfoSpawnsN == 0) return;
@@ -7879,6 +8691,202 @@ static void sem_ufo_tick(Sh1DmsPlayer *p, int step, double dt) {
     }
 }
 
+/* ==================================================================== */
+/* W201 (hum): THE SAUCER-HUM ENVELOPE — the five Channeling-Stone      */
+/* drivers' looping Sfx_Unk1467 drone, driven per game tick through     */
+/* sh1_audio_sfx_attributes_update (the Sd_SfxAttributesUpdate twin,     */
+/* sd_call.c:502-583). ONE row per driver (embed-first, the compiled     */
+/* k_semCHumLoops twin the fallback); the per-tick law:                 */
+/*                                                                      */
+/*   case 0      the entry one-shots fired the sfxCalls row's SD_Call     */
+/*              (the KEY-ON, at FULL volume — SD_Call's vol 0 form,      */
+/*              sd_call.c:121-125) EARLIER THIS TICK; the hum tick then  */
+/*              fires the INITIAL attenuation r->initAtt (255 = SILENT, */
+/*              the fade-in start) ONCE and clears the envelope + the   */
+/*              wobble timer (the case-0 resets: map1_s03.c:1487-1489,   */
+/*              map4_s05.c:368-370, map5_s01.c:838-840, map6_s01_2.c:    */
+/*              731-733, map6_s02_2.c:432-434).                          */
+/*   steps > 0  vol += dt*Q12(0.25f) capped Q12(0.9961f) = 4080 (the      */
+/*              ramp-in — SILENT -> FULL over ~4.0 s); the fade branch   */
+/*              (fadeForm 0: steps >= 10, map1_s03.c:1452 / map4_s05.c:  */
+/*              :332 / map5_s01.c:805 / map6_s01_2.c:699; fadeForm 1:    */
+/*              steps == 11 || == 13, map6_s02_2.c:391) vol -= dt*       */
+/*              Q12(0.5f) floored 0 (the fade-out, ~2.0 s to silence).   */
+/*              The update passes ~(vol >> 4) as the u8 attenuation     */
+/*              (att 0 = FULL, 255 = SILENT).                            */
+/*   wobble     the per-driver pitch composition (the row's wobble form, */
+/*              all through the verbatim 12-bit sine LUT — sh_sine_     */
+/*              table.h, Math_Sin/Cos, libkmath.s:19-50):               */
+/*                0 UFO1  ((Sin(t>>2)*2) + Cos(t>>4) +                    */
+/*                        Cos(Sin((t>>2)*2))) >> 9 (map1_s03.c:1446-     */
+/*                        1452; the timer += dt at the FN END :1577 —    */
+/*                        timerPhase 1)                                  */
+/*                1 UFO2  ((Sin(t>>1)*2) + Cos(t>>4) +                    */
+/*                        Cos(Cos(t>>1))) >> 9 (map4_s05.c:318-330)      */
+/*                2 UFO3  (((Sin(t>>2)*2) + Sin(t>>3)) +                  */
+/*                        Sin(Cos(t>>4))) >> 8 (map5_s01.c:796-804)     */
+/*                3 UFO4  pitch 0 ALWAYS (map6_s01_2.c:686-695: the      */
+/*                        wobble math is dead code — the results are     */
+/*                        discarded)                                    */
+/*                4 UFO5  ((Sin(t>>3)*2) + Cos(t>>4) +                    */
+/*                        Sin(Cos(t>>4))) >> 9 with the DOUBLE timer     */
+/*                        advance (map6_s02_2.c:375-385, t += dt twice  */
+/*                        :386-387)                                     */
+/*   key-off    the sfxCalls stop rows own it (UFO1 map1_s03.c:1573,    */
+/*              UFO3 map5_s01.c:1036, UFO4 map6_s01_2.c:849, UFO5's     */
+/*              non-469 default map6_s02_2.c:567); UFO2 has NO stop      */
+/*              (map4_s05.c:475-489) — the hum fades to register 0 and  */
+/*              the voice leaks SILENTLY, the engine's own law. THIS    */
+/*              IS THE UFO2 VERDICT'S FIX: the owner's "full volume     */
+/*              forever" was the port artifact of the key-on row firing  */
+/*              at FULL volume with the whole envelope family absent —  */
+/*              with this law the hum fades in, wobbles, and fades to   */
+/*              silence; only the inaudible keyed-on voice remains.     */
+/*                                                                      */
+/* W205 (the union note): this general form REPLACED the W203-B era's   */
+/* UFO2-only tick — the earlier law gated the whole tick on the ACTIVE- */
+/* DMS segment name (`if (!p->semSegDms[0] ||                            */
+/* strcmp(p->semSegDms, "UFO2") != 0) return;`) and hardcoded the row     */
+/* values (1467/255/1024/4080/2048/ge10/ufo2/timerPhase 0/no-stop); the */
+/* rows now carry the same five constants per driver and the row        */
+/* lookup (fnGroup) replaces the name gate — UFO2's E2E law is the      */
+/* SAME (the row's fields are the old literals verbatim).              */
+/* ==================================================================== */
+static int sem_hum_wobble(const Sh1DmsSemHumLoop *r, int32_t t) {
+    switch (r->wobble) {
+    case 0:  {   /* UFO1 — map1_s03.c:1446-1452 */
+        const int32_t tmp1 = t >> 2;
+        const int32_t sin0 = sh_math_sin(tmp1);
+        const int32_t cos0 = sh_math_cos(t >> 4);
+        return ((sin0 * 2) + cos0 +
+                sh_math_cos(sh_math_sin(tmp1 * 2))) >> 9;
+    }
+    case 1:  {   /* UFO2 — map4_s05.c:318-330 */
+        const int32_t tmp1 = t >> 1;
+        const int32_t sin0 = sh_math_sin(tmp1);
+        const int32_t cos0 = sh_math_cos(t >> 4);
+        const int32_t pitch = ((sin0 * 2) + cos0 +
+                 sh_math_cos(sh_math_cos(tmp1))) >> 9;
+        return pitch;
+    }
+    case 2:  {   /* UFO3 — map5_s01.c:796-804 */
+        const int32_t sin0 = sh_math_sin(t >> 2);
+        const int32_t sin1 = sh_math_sin(t >> 3);
+        return (((sin0 * 2) + sin1) +
+                sh_math_sin(sh_math_cos(t >> 4))) >> 8;
+    }
+    case 4:  {   /* UFO5 — map6_s02_2.c:375-385 */
+        return ((sh_math_sin(t >> 3) * 2) + sh_math_cos(t >> 4) +
+                sh_math_sin(sh_math_cos(t >> 4))) >> 9;
+    }
+    default:     /* 3 = UFO4 — the dead-code form, pitch 0 always */
+        return 0;
+    }
+}
+
+static void sem_hum_tick(Sh1DmsPlayer *p, int step, double dt) {
+    const int fn = p->semFnIdx;
+    /* the row lookup: embed-first, the compiled twin the fallback (the
+     * fire family's law — the GLB embeds that predate W201 carry no
+     * humLoops, so the compiled table serves them) */
+    const Sh1DmsSemHumLoop *r = NULL;
+    for (int i = 0; i < p->semHumLoopsN; i++)
+        if (p->semHumLoops[i].fnGroup == fn) {
+            r = &p->semHumLoops[i];
+            break;
+        }
+    if (!r) {
+        const Sh1SemCDriver *cd = sem_cdrv(p);
+        if (!cd || !cd->nHumLoops) return;
+        for (int i = 0; i < cd->nHumLoops; i++)
+            if (cd->humLoops[i].fnGroup == fn) {
+                static Sh1DmsSemHumLoop tmp;
+                const Sh1SemCHumLoop *s = &cd->humLoops[i];
+                tmp.step = s->step;  tmp.fnGroup = s->fnGroup;
+                tmp.sfxId = s->sfxId;  tmp.initAtt = s->initAtt;
+                tmp.rampUpRateQ12 = s->rampUpRateQ12;
+                tmp.rampUpCapQ12 = s->rampUpCapQ12;
+                tmp.rampDownRateQ12 = s->rampDownRateQ12;
+                tmp.fadeForm = s->fadeForm;  tmp.wobble = s->wobble;
+                tmp.timerPhase = s->timerPhase;
+                tmp.doubleDt = s->doubleDt;  tmp.keyOff = s->keyOff;
+                r = &tmp;
+                break;
+            }
+        if (!r) return;
+    }
+    if (step != r->step) {
+        if (step < 0) return;   /* the default: the engine's driver has
+                                * already left (SysWork_StateSetNext,
+                                * map1_s03.c:1561) — no update fires; the
+                                * stop rows own the key-off */
+    }
+    const int32_t dtQ12 = DMS_DT_Q12(dt);
+    p->semHumLastStep = step;
+    if (step == r->step) {
+        /* the case-0 tick: the key-on already fired (the sfxCalls
+         * row's SD_Call, the entry one-shots earlier this tick); the
+         * INITIAL attenuation + the case-0 resets fire ONCE — the
+         * engine's literal form (Q8_CLAMPED(1.0f) = 255 = MUTE,
+         * map4_s05.c:366-367; the rows carry it as initAtt):
+         * sh1_audio_sfx_attributes_update(1467, 0, 255, 0) */
+        if (!p->semHumKeyed) {
+            p->semHumKeyed = 1;
+            sh1_audio_sfx_attributes_update(r->sfxId, 0, r->initAtt, 0);
+            p->semHumVolQ12 = 0;
+            p->semHumTQ12 = 0;
+            if (sh1_dms_step_trace())
+                printf("[cutscene] step 0: the saucer hum keyed + the "
+                       "initial attenuation %d (Sd_SfxAttributesUpdate, "
+                       "sd_call.c:502-583)\n", r->initAtt);
+        }
+    } else if (step > 0 || (r->fadeForm == 1 &&
+                           (step == 11 || step == 13))) {
+        /* the envelope branches — EVERY tick the driver holds (the
+         * engine's own if-chain, run before the switch). The row
+         * rates in their UFO2 literal form (the fields carry the
+         * same Q12 constants the engine spells inline): rampUpRateQ12
+         * = 1024 -> vol += (dtQ12 * 1024) >> 12 (Q12(0.25f)/s);
+         * rampDownRateQ12 = 2048 -> vol -= (dtQ12 * 2048) >> 12
+         * (Q12(0.5f)/s); the cap rampUpCapQ12 = 4080
+         * (Q12(0.9961f)) — DMS_Q12_MULT_PRECISE is the same
+         * (int64) product >> 12 the old inline spellings wrote. */
+        const int isFade =
+            r->fadeForm == 0 ? step >= 10 : (step == 11 || step == 13);
+        if (isFade) {
+            p->semHumVolQ12 -= DMS_Q12_MULT_PRECISE(dtQ12,
+                                                   r->rampDownRateQ12);
+            if (p->semHumVolQ12 < 0) p->semHumVolQ12 = 0;
+        } else {
+            p->semHumVolQ12 += DMS_Q12_MULT_PRECISE(dtQ12,
+                                                   r->rampUpRateQ12);
+            if (p->semHumVolQ12 > r->rampUpCapQ12)
+                p->semHumVolQ12 = r->rampUpCapQ12;
+        }
+        const int pitch = sem_hum_wobble(r, p->semHumTQ12);
+        /* timerPhase 0: the engine advances the timer BETWEEN the pitch
+         * calc and the if-chain (map4_s05.c:330, map5_s01.c:803,
+         * map6_s01_2.c:697, map6_s02_2.c:386-387 — twice for UFO5) */
+        if (r->timerPhase == 0) {
+            p->semHumTQ12 += dtQ12;
+            if (r->doubleDt) p->semHumTQ12 += dtQ12;
+        }
+        /* ~(vol >> 4) as u8: the one's complement of the natural Q8
+         * volume (att 0 = FULL, 255 = SILENT) */
+        const int att =
+            (255 - (p->semHumVolQ12 >> 4)) & 0xFF;
+        sh1_audio_sfx_attributes_update(r->sfxId, 0, att, pitch);
+        if (sh1_dms_step_trace())
+            printf("[cutscene] step %d: the saucer hum envelope vol "
+                   "%d/4080 (att %d), wobble pitch %d\n",
+                   step, p->semHumVolQ12, att, pitch);
+        /* timerPhase 1: the engine advances the timer at the FN END
+         * (map1_s03.c:1577 — every tick, the case-0 reset above has
+         * already run) */
+        if (r->timerPhase == 1) p->semHumTQ12 += dtQ12;
+    }
+}
+
 /* the step's one-shot rows — fired ONCE per step visit (the entered
  * latch); the scrub-back re-arms (a replay re-fires, the PoC's viewer
  * semantics — the engine is linear) */
@@ -7967,6 +8975,7 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
     p->semAtStep = step;   /* W137: this case's body runs now */
     sem_player_calls(p, step, 1);
     sem_animflag_fire(p, step);   /* W155: the AnimFlag_Visible draw gate */
+    sem_npcanimlock_fire(p, step);  /* W206: the NPC Chara_AnimLock/Unlock pose freeze */
     sem_sfxpos_fire(p, step);     /* W155: the Sfx_WithFlagsPlay rows */
     /* W171: the case body's LensFlare_LensFlareDisable/Enable write */
     sem_lensflare_fire_group(p, step);
@@ -7989,6 +8998,12 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
     sem_blood_group(p, step);
     /* W170: the case body's g_SysWork.lightIntensity = Q12(x) write */
     sem_lightint_fire_group(p, step);
+    /* W206 (lightcon): the case body's FIXED light pose write + the
+     * orbit state writes (the 8 rows + the AMUSE1/PARK resets + the
+     * case-21 extra rate) — the engine's switch order: the literals
+     * land with the rest of the case's one-shots */
+    sem_lightset_fire_group(p, step);
+    sem_lightorbitparam_fire_group(p, step);
     /* W179: the case body's own fire lit (the config write + the emitter
      * start) / kill (the all-slot clear) — the engine's ONLY MAP4_S01
      * fire path */
@@ -7997,6 +9012,12 @@ static void sem_enter_step(Sh1DmsPlayer *p) {
      * parasite smoke's start/re-anchor/shrink/kill — the engine's own
      * func_800E7944 case calls) */
     sem_smoke_group(p, step);
+    /* W207 (ENDSNOW): the step's own weather one-shots (the END
+     * family's pre-switch EnvironmentSet(2,127) — a step-entry ONE-SHOT
+     * because the case body increments the same tick — + RSU's case
+     * recipe switches; the per-tick `>= N` window rows ride the tick
+     * block below) */
+    sem_weather_group(p, step);
     /* W183-E1b: the case body's own Savegame_EventFlagSet/Clear sites
      * (the E-SPLIT chain's own writes — AQRM fn1's EventFlag_312 at its
      * case 0, PARK fn1's EventFlag_461 at its case 0) */
@@ -9700,6 +10721,9 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                 }
                 /* W135-A7 (PR #580): the sub-driver's default-clause SD_Call rows */
                 sem_default_sfx_rows(p);
+                /* W207 (ENDSNOW): the sub-driver's default-clause weather
+                 * rows (RSU's terminal instant-rain pair) */
+                sem_weather_default_rows(p);
                 /* W203: the sub-driver's own `default:` HIDE rows —
                  * func_800E9490 fires in the sub-fn's default body
                  * BEFORE the master advances (LAST5 fn0's Dahlia hide
@@ -9779,6 +10803,10 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
              * of the ending fn; the swap hand-off above is NOT (the
              * ONE-fn continuation has no default between its segments) */
             sem_default_sfx_rows(p);
+            /* W207 (ENDSNOW): the default-clause weather rows — RSU's
+             * terminal instant-rain pair (map6_s00.c:303-304), the same
+             * -1 sentinel class as the sfx rows above */
+            sem_weather_default_rows(p);
             /* W134-W2a/3: the event-dispatched groups are NOT
              * concatenated — the loud print + the END here */
             if (p->semC && p->semFnIdx < p->semC->nGroups &&
@@ -10316,11 +11344,30 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
          * map6_s04_2.c:2519-2522/:2531-2535). */
         sem_smoke_tick(p, step);
 
-        /* (b1.45b) W203-B: THE SAUCER-HUM ENVELOPE — the UFO drivers'
-         * fn-TOP Sd_SfxAttributesUpdate block (UFO2 first, the
-         * map4_s05.c:324-351 law; the fn-TOP block runs BEFORE the
-         * switch (:353) — placed before sem_ufo_tick's same-slot call). */
+        /* (b1.45b) W207 (ENDSNOW): THE PER-TICK WEATHER WINDOW — the
+         * END drivers' pre-switch `>= N` SystemUpdate arm re-fires
+         * every tick from the gate step (map7_s03_3.c:7263-7266 ENDAA
+         * `>= 31` / :7670-7673 ENDBA `>= 8`), arg3 = (step != gate):
+         * the re-init at the entry tick, the draw arm every later tick
+         * — on the endings map this row is the weather's ONLY tick
+         * source (game_sys_states.c:166-169 skips the automatic call
+         * on MapIdx_MAP7_S03). */
+        sem_weather_tick(p, step);
+
+        /* (b1.45b) W203-B/W201: THE SAUCER-HUM ENVELOPE — the UFO
+         * drivers' fn-TOP Sd_SfxAttributesUpdate block (the five-driver
+         * rows: the map4_s05.c:323-390 UFO2 law verbatim + the four
+         * siblings; the fn-TOP block runs BEFORE the switch — placed
+         * before sem_ufo_tick's same-slot call). */
         sem_hum_tick(p, step, dt);
+
+        /* (b1.45b) W206 (lightcon): THE ORBIT ADVANCE + POSE — the
+         * func_800E636C per-tick twin + the AMUSE1 post-switch steps
+         * 22..27 pose block (map6_s04_2.c:2682-2698); the LIGH block
+         * is NO_VALUE-dead there (case 21 sets g_Cutscene_Timer =
+         * NO_VALUE :2617), so the orbit is the ONLY light writer of
+         * the finale. */
+        sem_lightorbit_tick(p, step, dt);
 
         /* (b1.45b) W199: THE PER-FRAME SAUCER LOOP — the UFO drivers'
          * case bodies call Particle_UfoSpawn EVERY game frame the step
@@ -11188,7 +12235,7 @@ static void sh1_dms_player_step(Sh1DmsPlayer *p, double dt) {
                         "no-map)" : ""),
                        mapped >= 0 ? (cite ? cite : "") : "");
                 if (mapped >= 0 && chara)
-                    sh1_anm_npc_set_status(chara, mapped);
+                    sh1_anm_npc_set_status_seed(chara, mapped, npc_state_map_seed_from(chara, npcRows[row].state));
                 else if (chara)
                     LOG_WARN("[cutscene] NPC%d (%s) SetState %d: no "
                             "controller-map row (k_npcStateMap + the W130 "

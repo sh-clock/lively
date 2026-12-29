@@ -87,7 +87,7 @@ static int fd_depth_ge_z(float depth, const Frame *fb, int px, int py) {
  * draws ever carries a screen coordinate beyond that range — geometry
  * projecting past the screen edge is pinned to it (the PS1 near-edge
  * warp). The light-path emulations below already implement the clamp
- * (sh1_env.c:1246-1247, sh1_billboard.c:250-251); this extends it to
+ * (sh1_env.c:1288-1289, sh1_billboard.c:250-251); this extends it to
  * the whole transform pipeline (transform_item2 + every particle
  * projection). The
  * clamp runs in ENGINE-pixel space (after the floor, before the rescale)
@@ -100,13 +100,15 @@ static int fd_depth_ge_z(float depth, const Frame *fb, int px, int py) {
  * w77: the window itself is shared with the behind-camera stretch in
  * transform_item2 (GTE_SAT_* below) — the same PushSXY saturation, one
  * definition.                                                             */
-/* NOTE (W191): the swanstation cites in this file use the upstream C++
- * layout (gte.cpp / gpu_sw_backend.cpp / gte_types.h line numbers);
- * the checkout the tree builds against ships the C port (src/core/
+/* NOTE (W191, corrected W206): the swanstation cites in this file use
+ * the upstream C++ layout (gte.cpp / gpu_sw_backend.cpp / gte_types.h
+ * line numbers) — exactly the pinned checkout this tree audits against
+ * (c79458a). The original W191 note claimed a C-port checkout (src/core/
  * gte.c :312-335 saturate_sxy, :699 push_sxy, :302-310 saturate_color,
  * :365-369 the UNR rhs*2<=lhs; gpu_sw_backend.c :30-49 dither LUT,
- * :124-126 the 5-bit expand) — every law was verified against the C
- * port; the anchors map 1:1.
+ * :124-126 the 5-bit expand) — that checkout no longer exists in any
+ * workspace (verified: no gte.c / gpu_sw_backend.c anywhere); the C++
+ * anchors the file cites are the live ones.
  *
  * The GTE PushSXY saturation window (swanstation gte.cpp:353-380: Sx/Sy
  * saturate to [-1024, 1023] CENTER-relative) as ABSOLUTE engine pixels:
@@ -372,7 +374,7 @@ static void gte_rtps_vertex(int32_t *sx2Out, int32_t *sy2Out, int32_t *sz3Out,
  *           draw.c:35, vc_main.c:314) — ENGINE pixels, the console's own
  *           320x224 raster. THE --res DECISION (W80-c): the engine does NOT
  *           scale H with the framebuffer — enginePixScale = fb_w/320 +
- *           enginePixScaleY = fb_h/224 (sh1_main.c:7127/:7146, the one
+ *           enginePixScaleY = fb_h/224 (sh1_main.c:7718/:7737, the one
  *           setter pair) map the GTE's
  *           OWN 320x224 SXY lattice onto the --res framebuffer AFTER the
  *           transform, so H stays on that lattice regardless of --res
@@ -680,7 +682,10 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
      * law). v4-v6 additionally gated this on the renderer's debug fog
      * flag, which diverged from the engine (--nofog / camdat fogon=false
      * suppressed the flashlight). The debug flag now only affects the fog
-     * ramp/veil/clear (fogOn below), never the light mode. */
+     * ramp/veil/clear (fogOn below), never the light mode. W206 completes
+     * the same law for the MASK-cluster color PATH: the isBillboard gate
+     * below no longer tests R->fogEnabled either (the cluster billboard
+     * colors are computed for every fog state, like the engine's). */
     const int lightMode = env ? env->field_0 : SHENUM_0;
     /* engine STP-prim flag: glTF alphaMode MASK/BLEND materials are the
      * engine's per-texel-STP prims. v11: the fog veil no longer keys on
@@ -720,8 +725,10 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
      * by every quad of the cluster, corner j <- colors[j]. This replaces
      * the func_80057658 mesh light (whose light<8 cliff caused the bush
      * color flicker) for alphaMode==MASK items with the converter's leaf
-     * cluster layout (48 verts = canopy, 20 = bush; quads in D_800AE204
-     * table order, corners [top,right,left,bottom]).                       */
+     * cluster layout (48 verts = canopy, 20 = bush; quads in the
+     * g_BillboardInfos table order (billboard.c:15-42; the legacy
+     * D_800AE204 address-name, the pre-rename vintage), corners
+     * [top,right,left,bottom]).                       */
     uint8_t bbColors[4][3];
     uint8_t bbVeil[16][3];               /* per-quad flat fog veil color  */
     /* the converter's leaf cluster layout (48 verts = canopy, 20 = bush) on
@@ -746,11 +753,28 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
                           sc->mat[it->matIdx].alphaMode == 1 &&
                           (it->vcount == 48 || it->vcount == 20);
     int isBillboard = 0;
-    if (env && R->fogEnabled && bbCluster) {
+    /* W206: the cluster gate is env+layout ALONE. The engine computes the
+     * billboard colors for EVERY fog state — billboard.c:141-152: fogAlpha
+     * is Q12(1.0f) when isFogEnabled is clear and the color law runs on
+     * (only the *fogAlpha multiply* is skipped); the VEIL alone is
+     * fog-gated (billboard.c:303). The old R->fogEnabled term here dropped
+     * every fog-off boot (--nofog, a camdat with nighton=false,
+     * --worldstage — sh1_main.c:7118) onto the func_80057658 mesh light,
+     * re-introducing the light<8 cliff flicker this path exists to
+     * replace, while the w77 diamond rebuild below (bbCluster-gated, NOT
+     * fog-gated) kept billboard geometry — colors and geometry diverged.
+     * The fog-off COLOR law rides fogOn (fogAlpha = 1) into
+     * sh_billboard_colors; the veil stays fogOn-gated below. */
+    if (env && bbCluster) {
         isBillboard = 1;
-        /* the cluster ANCHOR, recovered verbatim: quad 0's bottom vertex
+        /* the cluster ANCHOR, reconstructed (W206 precision: the engine's
+         * ring offsets are the Q12_MULT(offsetDistance, Math_Sin/Cos(
+         * offsetAngle)) INTEGER lattice, billboard.c:81-84 — the float
+         * form below (102.0f*sin) differs by <= ~1 Q8 per axis; the
+         * anchor steers only the light-color evaluation point, visual
+         * impact nil): quad 0's bottom vertex
          * (= anchor + slot-0 ring offset; the converter loops the
-         * D_800AE204 table in order, SCALE = 1/256, glTF axes:
+         * g_BillboardInfos table in order, SCALE = 1/256, glTF axes:
          * (x, -y, -z) of the source Q8 ring offset)                    */
         const float *b0 = V + (size_t)(it->vbase + 3) * 8;
         float rs, rc, py;
@@ -895,7 +919,7 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
          * experiment in the W80-a banner: every baked item's tin wraps and
          * the frame degenerates to far=23623/23709). The
          * PoC's own far cull (the SAME field_1C expression
-         * render_frame uses, sh1_water.c:2954-2956) drops every quad
+         * render_frame uses, sh1_water.c:3066-3069) drops every quad
          * whose max-vertex SZ exceeds it, so the item is invisible in the
          * float path too — the pre-cull just marks the whole item far
          * BEFORE the wrap poisons sz3, reproducing the console's own
@@ -907,7 +931,15 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
          * test mirrors the float path's own z semantics bit-exactly: cw =
          * -vz here (so cw <= 1e-6 <=> -vz <= 1e-6 -> z = 0, never near) and
          * the quad cull reads floorf(z*256) (so near iff 1 <= -vz*256 <
-         * farCullQ8+1 — the boundaries flip no quads either side).        */
+         * farCullQ8+1 — the boundaries flip no quads either side). W206
+         * scope note: bit-exact for the FLOAT path; the DEFAULT GTE
+         * path's per-quad depth is o->z = sz3/256 (below) — the GTE's own
+         * Q8-quantized SZ, which differs from floor(-vz*256) by the
+         * fixed-point quantization (<= ~6 Q8 at the 60.875 m far cull),
+         * so a vertex inside that thin band past farCull can flip the
+         * ITEM-level far verdict where the per-quad cull would keep a
+         * quad (and the 1-Q8 near boundary likewise) — the same wording
+         * in WORKLOG W130 inherits this scoping.        */
         {
             int farCullQ8 = 0x79C << 3;      /* Gfx_MeshDraw field_1C  */
             if (R->fogEnabled && R->fog->isFogEnabled &&
@@ -1221,14 +1253,23 @@ static void transform_item2(const Renderer *R, const DrawItem *it,
              *                         0 — swanstation gte.cpp:382-399/659)
              *   UNR  = 0x1FFFF      (UNRDivide(H, 0): rhs*2 <= lhs saturates
              *                         the reciprocal — gte.cpp:416-420)
-             *   Sx/Sy = UNR*IR1/IR2 + OFX/OFY  (gte.cpp:679-700)
-             * so the screen coordinate blows past the screen FIFO and
-             * PushSXY SATURATES it to [-1024,1023] around the screen center
-             * (gte.cpp:353-380) — in the direction of the VIEW-SPACE x/y
-             * sign (IR1/IR2; the z sign never enters Sx/Sy). The vertex
-             * lands ON the screen edge and every polygon touching it
-             * STRETCHES out to that edge instead of vanishing (the PS1
-             * near-plane warp). The old sentinel (sx = sy = z = -1e9, "the
+             *   Sx/Sy = (UNR*IR1/IR2 + OFX/OFY) >> 16  (gte.cpp:679-700)
+             * so Sx = (0x1FFFF*IR1 + OFX)>>16 = ~2*IR1 + OFX (0x1FFFF is
+             * ~2.0 in Q16) — INSIDE the PushSXY window [-1024,1023] around
+             * the screen center (gte.cpp:353-380) for |IR1| below ~512
+             * (the ~±2 m lateral band); ONLY outside that band does the
+             * window saturate to its edges. (W206 precision: the old text
+             * claimed the coordinate always "blows past" into saturation —
+             * it does only for the out-band vertices; an in-band
+             * behind-camera vertex lands MID-WINDOW at ~2x its lateral
+             * offset. This float path approximates by pinning to the
+             * window EDGE in the direction of the VIEW-SPACE x/y sign
+             * (IR1/IR2; the z sign never enters Sx/Sy) — exact at the
+             * edges, approximate inside the band; the DEFAULT GTE path
+             * (sh1_gte_rtps) carries the exact 2*IR1 law. LEDGERED as a
+             * documented --modern-path approximation.) Every polygon
+             * touching an EDGE-pinned vertex STRETCHES out to that edge
+             * instead of vanishing (the PS1 near-plane warp). The old sentinel (sx = sy = z = -1e9, "the
              * pipeline skips tris touching it") was a near-plane CLIP the
              * hardware never performs — a wall crossing the near plane
              * showed a hole. The saturation window is the SAME absolute
@@ -1686,9 +1727,13 @@ typedef struct {
 /* the falling/drip STREAK: a 1-px-wide quad from the tail (x0,y0) to the
  * head (x1,y1) sampling the 3x16 streak sprite (kRainStreak) — the GPU
  * raster of the degenerate quad walks the major axis one pixel per step,
- * interpolating v (sprite rows 0..15) along it (u centers on the middle
- * texel column of the 3-wide sprite, matching the hardware's pixel-center
- * UV of a 1-px-wide quad). The 1-ENGINE-px width (x0+1 edge) paints a
+ * interpolating v (sprite rows 0..15) along it (u samples the LEFT texel
+ * column of the 3-wide sprite: DrawSpan evaluates the UV plane at the
+ * INTEGER pixel position with only the constant +2048 Q12 half-texel
+ * bias — gpu_sw_backend.cpp:491-492 the ig init, :389-393 the truncating
+ * readout — so the 1-px-wide quad's single pixel x0 samples
+ * floor(10 + 3*0 + 0.5) = 10; output-neutral: the 3 columns are
+ * identical, rain_tim_data.h). The 1-ENGINE-px width (x0+1 edge) paints a
  * scale-px-wide horizontal brush per step (v43 E-11-4).                        */
 static void rain_blit_streak(Frame *fb, const RainFlakeDraw *rd,
                             int quantize, int dither) {
@@ -1697,6 +1742,13 @@ static void rain_blit_streak(Frame *fb, const RainFlakeDraw *rd,
     int dx = rd->x1 - rd->x0, dy = rd->y1 - rd->y0;
     int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
     int len = adx > ady ? adx : ady;
+    /* W206 note: len==0 (both endpoints on ONE pixel) is the engine's
+     * zero-pixel degenerate quad — DrawPolygon's two halves both hit the
+     * v0->y == v2->y return (gpu_sw_backend.cpp:449-450). The len=1
+     * clamp below is an OUTPUT-NEUTRAL div-guard: its single s=0
+     * iteration samples v=0 = the TRANSPARENT tail row (kRainClut[*][15]
+     * = 0x0000 for all 8 rows, rain_tim_data.h) and paints nothing —
+     * zero pixels either way, engine-true. */
     if (len <= 0) len = 1;
     for (int s = 0; s < len; s++) {
         int px = rd->x0 + (dx * s) / len;
@@ -1721,7 +1773,9 @@ static void rain_blit_streak(Frame *fb, const RainFlakeDraw *rd,
         if (v < 0) v = 0;
         if (v > 15) v = 15;
         if (py < 0 || py >= fb->h) continue;
-        int idx = kRainStreak[v][1];   /* middle column of the 3-wide sprite */
+        int idx = kRainStreak[v][1];   /* left column (u=10) of the 3-wide
+                                          sprite — the columns are identical
+                                          (rain_tim_data.h), output-neutral */
         if (rd->clutRow < 104 || rd->clutRow > 111) continue;
         uint16_t entry = kRainClut[rd->clutRow - 104][idx];
         if (entry == 0x0000) continue;
@@ -1947,7 +2001,9 @@ static void rain_blit_splash(Frame *fb, const RainFlakeDraw *rd,
  * splits the quad as (v0,v1,v2)+(v2,v1,v3) (the rain splash convention).
  * The prim modulates the texel (F = min(31, texel5*prim>>7), flat FT4) and
  * the blend is the VERBATIM tpage ABR of each sprite: 3 = B + F/4 (flames,
- * tpage 0x6D/0x6E), 2 = B - F (puff/ember, 0x4D), 0 = B/2 + F/2 (smoke,
+ * tpage 0x6D — fire.c:179's two v1 variants 0x6D8000/0x6DC000 BOTH carry
+ * tpage 0x6D; no 0x6E tpage exists in the decomp), 2 = B - F (puff/ember,
+ * 0x4D), 0 = B/2 + F/2 (smoke,
  * 0x0D) — 5-bit channels, 5->8 replication; CLUT entry 0x0000 = transparent.
  * (The task brief expected an additive blend; the decomp's tpages above are
  * what ships — ported verbatim.)                                      */
@@ -2581,7 +2637,7 @@ static void sh1x_anim_pose(const Sh1x *sx, const Sh1xPropAnim *a, int inst,
     *posReplaceMask = 0;
     /* v36: the per-instance authored rot0 (the carousel horses'
      * D_800EBAFC yaws — the STATIC pose the engine's WorldObjects_Add
-     * feeds from the table, map6_s04_2.c:3636) */
+     * feeds from the table, map6_s04_2.c:3637) */
     if (a->rot0PerInstN > inst && inst >= 0) {
         rotDeg[0] = a->rot0PerInst[inst][0];
         rotDeg[1] = a->rot0PerInst[inst][1];
@@ -2591,7 +2647,9 @@ static void sh1x_anim_pose(const Sh1x *sx, const Sh1xPropAnim *a, int inst,
     if (a->sharedLeader >= 0 && a->sharedLeader < sx->nAnims) {
         /* follower: the engine adds this object with the LEADER's live
          * rotation vector (e.g. WHEEL2_H rides WHEEL1_H's spin,
-         * map0_s00_2.c:1259-1267); its own pos stands. */
+         * map0_s00_2.c:1188-1189 the WHEEL1_H/WHEEL2_H name pair, :1239-1240
+         * both added on the SAME live rot &D_800E3AAC); its own pos
+         * stands. */
         const Sh1xPropAnim *L = &sx->anims[a->sharedLeader];
         sh1x_anim_pose(sx, L, 0, rotDeg, posEng, posReplaceMask);
         posEng[0] = a->pos[0]; posEng[1] = a->pos[1]; posEng[2] = a->pos[2];
@@ -2604,7 +2662,8 @@ static void sh1x_anim_pose(const Sh1x *sx, const Sh1xPropAnim *a, int inst,
                * deg->raw round-trip in sh1x_anim_apply is exact) */
         rotDeg[a->axis] = a->cur[a->axis] * R2D;
         break;
-    case 1: { /* fanArray — map4_s02.c:140-155 VERBATIM: rot.vx = the
+    case 1: { /* fanArray — map4_s02.c:113-165 VERBATIM (the loop head
+               * :113, the core rot.vx write :156): rot.vx = the
                * PER-FAN raw angle D_800ED8B0[i]; rot.vy = 180 for the
                * case-7-and-later fans (the switch's sticky y). */
         int i = inst > 0 ? inst : 0;
@@ -2681,7 +2740,7 @@ static void sh1x_anim_pose(const Sh1x *sx, const Sh1xPropAnim *a, int inst,
                     a->rotStepDeg * (float)((inst > 0 ? inst : 0) + a->instBase) +
                     (float)a->mvMaster * R2D;
         break;
-    case 14: { /* ferrisWheel — map6_s04_2.c:3814-3845 VERBATIM:
+    case 14: { /* ferrisWheel — map6_s04_2.c:3814-3842 VERBATIM:
                  * arm angle a = (master >> 12) + (-739 + i*307) Q12_ANGLE
                  * counts; the WHEEL models ride (a,0,0) at radius 10.0,
                  * the CABINS (isCabin) ride (D_800EBB10[i]>>12,0,0) at
@@ -2716,7 +2775,9 @@ static void sh1x_anim_pose(const Sh1x *sx, const Sh1xPropAnim *a, int inst,
         *posReplaceMask = 7;
         break;
     }
-    case 15: { /* lissajousOrbit: balloon i pos/rot (map6_s04_2.c:3856-3874) */
+    case 15: { /* lissajousOrbit: the carnival-ride capsule i pos/rot
+               * (map6_s04_2.c:3856-3874 — the ripper's relabel: the old
+               * "balloon" label was wrong, ipd2gltf.py:1919-1924) */
         int i = inst > 0 ? inst : 0;
         int aq = sh_sin_q12(a->mvMaster + (i << 10)) / 30;
         int ryCnt = (int)((i << 12) / 12);
@@ -2758,13 +2819,13 @@ static void sh1x_anim_pose(const Sh1x *sx, const Sh1xPropAnim *a, int inst,
         *posReplaceMask = 4;
         break;
     case 18:  /* fallOnce: rot.vx tilts to 90deg + pos.vy falls (engine
-               * y-down; the apply side maps to glTF) — map4_s03.c:1708-1718 */
+               * y-down; the apply side maps to glTF) — map4_s03.c:1701-1712 */
         rotDeg[0] = a->cur[0];
         posEng[1] = a->cur[1];
         *posReplaceMask = 2;
         break;
     case 10:  /* stoneChoreo: rotZ cur[0] + y cur[1] + z cur[2] (the
-               * levitating stone; map7_s01_2.c:1545-1596) */
+               * levitating stone; map7_s01_2.c:1538-1554) */
         rotDeg[2] = a->cur[0];
         posEng[1] = a->cur[1];
         posEng[2] = a->cur[2];
@@ -3027,10 +3088,13 @@ static void sh1x_anims_draw_apply(Scene *sc) {
      * the per-frame WorldObjects_Add (draw.c:463-537, submitted at the
      * driver's own chunk cell — map7_s01_2.c:2441-2442) feeds that pose to
      * WorldObjects_Draw (draw.c:557-580: the Q8/Q10-quantized pos/rot +
-     * Math_RotMatrixZxyNeg at :577). The engine order per tick is
-     * updateWorldObjects FIRST (game_sys_states.c:136-140) then the state
-     * func's DMS query — the DMS write WINS over the prop-anim driver; the
-     * same order here (the loop above, then this override). The gate is the
+     * Math_RotMatrixZxyNeg at :577). The engine order per tick (W206
+     * corrected): the STATE FUNC runs FIRST (game_sys_states.c:119 —
+     * g_SysStateFuncs[g_SysWork.sysState](), which carries the ADOOR DMS
+     * query) and updateWorldObjects AFTER (:137-140) — the DMS write
+     * WINS because the add at map7_s01_2.c:2441-2442 reads
+     * g_WorldObject_Door's pose AFTER the write; the
+     * same net order here (the loop above, then this override). The gate is the
      * driver's own D_800E1671 latch (sh1_dms_worldobj_sample — live from
      * the timer's 77.0 clamp-up tick); before it the door holds the
      * WorldObject_Init pose (map7_s01_2.c:2155), which the authored item
@@ -3118,10 +3182,14 @@ static void sh1x_anims_draw_apply(Scene *sc) {
  *     per 1/30s of elapsed time exactly like the 30Hz game frames.
  * Gates: chunkGate (the engine's PLAYER_IN_MAP_CHUNK — for a single-room
  * consumer the viewed room's cell) and eventGate WITH the engine's own
- * per-site polarity (v27.2, audit D1: map0_s00_2.c:1259 !Get(24) and
- * map1_s01.c:1233 !Get(76) are DRIVE-WHILE-CLEAR — the wheelchair wheel
- * and the reception rattle are LIVE at engine-fresh; 129/168/320/324/452/
- * 453 stay drive-when-SET). Cutscene/gated drivers idle at their
+ * per-site polarity (v27.2, audit D1, cites refreshed W206:
+ * map0_s00_2.c:1232 !Get(24) and map1_s01.c:1209 !Get(76) are
+ * DRIVE-WHILE-CLEAR — the wheelchair wheel and the reception rattle are
+ * LIVE at engine-fresh; the SET-polarity set is 129/168/320
+ * (map1_s05.c:336, map2_s00.c:2082, map4_s03.c:1686); 324/452/453 are
+ * ALSO drive-while-CLEAR (map4_s03.c:1631, map6_s04_2.c:3493/:3499) —
+ * the old "129/168/320/324/452/453 stay drive-when-SET" list was wrong
+ * for those three). Cutscene/gated drivers idle at their
  * authored rot0 pose (engine-true). --anims-demo forces every gate open
  * (the cutscene state) exactly like the v27 behavior. */
 static int anim_gate_on(const Sh1x *sx, const Sh1xPropAnim *a) {
@@ -3131,7 +3199,7 @@ static int anim_gate_on(const Sh1x *sx, const Sh1xPropAnim *a) {
      * "consumers render the driver effects regardless of room cell —
      * the engine updates them per overlay, not per room"). The engine's
      * own gate for the TVs is the PLAYER-position PLAYER_IN_MAP_CHUNK
-     * (3|4, 1) test (func_800DA3E0:1783-1786) — a spatial gate the
+     * (3|4, 1) test (func_800DA3E0, map4_s03.c:1779-1780) — a spatial gate the
      * single-room viewer cannot express; the event gate (324, CLEAR
      * polarity) still applies below. Numeric-pos entries (SITAI_NE in
      * its own cell, fanArray, ...) keep the room-cell gate. */

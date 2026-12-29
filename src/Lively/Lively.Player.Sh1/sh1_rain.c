@@ -868,6 +868,180 @@ static void snow_tick(Snow *S, v3 camPos, v3 camFwd, int dtQ12) {
     S->prevViewZ = curViewZ;
 }
 
+/* ==================================================================== */
+/* W207 (ENDSNOW): THE CUTSCENE WEATHER ROWS — the walk's fire-hold      */
+/* twin of the END-family drivers' own calls (the W197 smoke family's    */
+/* pending-slot precedent: the walk has no Snow pointer, the module      */
+/* consumes the queued calls at its own per-frame sync, which runs       */
+/* right after playback_step in every session loop).                     */
+/*                                                                       */
+/* THE ENGINE LAWS (silent-hill-decomp @ ae9ba34f3):                     */
+/*  Particle_EnvironmentSet(arg0, arg1) — particle.c:3733+: the runtime  */
+/*    recipe re-pack (E0CB0 via sharedFunc_800D0A60; arg1 127 = keep the */
+/*    draw case) — the port's particle_environment_set twin (1:1).       */
+/*  WeatherParticle_SystemUpdate(0, mapIdx, 0) — the case-0 re-init arm  */
+/*    (particle.c:186-423): E32D4 (the RAIN-compile gravity — inert on   */
+/*    the snow-only MAP7_S03 compile), DD592 = 1, DD598 = 0, PrevPosition */
+/*    = 0, field_234A = true (an in-flight cross-fade is ABORTED —       */
+/*    E0CB6 = E0CB4 = E0CB0), then WeatherParticle_SnowInit re-runs (the */
+/*    warm-up). NO WeatherParticle_Update that tick — nothing draws.     */
+/*    The port: the K_W case-0 arm body verbatim (sh1_main.c:1836-1849)  */
+/*    minus the D0B18 leg.                                               */
+/*  WeatherParticle_SystemUpdate(0, mapIdx, 1) — the default case        */
+/*    (particle.c:425-635): the transition driver + WeatherParticle_     */
+/*    Update (the UPDATE *IS* THE DRAW) + the beyond-banks zero — the    */
+/*    port's per-frame snow_tick already runs exactly this, so the row   */
+/*    fires as the ARM of the MAP7_S03 draw window (game_sys_states.c:   */
+/*    166-169: the automatic per-tick call is disabled on that map; the  */
+/*    driver's own call is the ONLY tick source) + the trace.            */
+/*  sharedFunc_800D0B18_0_s00(6) — particle.c:3881+: the snow->rain      */
+/*    TARGET cross-fade (the 512-tick sine ramp) — the port's            */
+/*    sh_particle_weather_target_set twin (RSU case 0, map6_s00.c:186).  */
+/* ==================================================================== */
+
+/* the pending fire-hold slots (one per form; the walk queues at most one
+ * of each per tick — the engine's own per-tick call order) */
+static int      g_weatherCsEnvSet;      /* 1 = queued */
+static int      g_weatherCsEnvArg0;
+static unsigned g_weatherCsEnvArg1;
+static char     g_weatherCsEnvOverlay[12];
+static int      g_weatherCsSysUpdate;   /* 1 = queued */
+static int      g_weatherCsSysArg3;     /* the engine's arg3 */
+static char     g_weatherCsSysOverlay[12];
+static int      g_weatherCsTarget;      /* 1 = queued */
+static int      g_weatherCsTgtArg0;
+static char     g_weatherCsTgtOverlay[12];
+
+/* the family binding check: the engine's driver fn runs only on ITS OWN
+ * overlay (the ENDAA/ENDBA pair is compiled in map7_s03, RSU's recipe in
+ * map6_s00); a row whose overlay does not match the booted room's
+ * SH1X.env.overlay is an engine-impossible cross-map fire — the honest
+ * no-op (the smoke family's own binding law, sh1_smoke.c:616-619). */
+static int weather_cs_binding_ok(const Snow *S, const char *overlay) {
+    return overlay[0] == '\0' ||
+           (S->sc && S->sc->sh1x.envOverlay[0] &&
+            !strcmp(S->sc->sh1x.envOverlay, overlay));
+}
+
+void sh1_weather_cutscene_env_set(const char *overlay, int arg0,
+                                  unsigned arg1) {
+    g_weatherCsEnvSet = 1;
+    g_weatherCsEnvArg0 = arg0;
+    g_weatherCsEnvArg1 = arg1;
+    snprintf(g_weatherCsEnvOverlay, sizeof(g_weatherCsEnvOverlay), "%s",
+             overlay);
+}
+
+void sh1_weather_cutscene_sys_update(const char *overlay, int arg3) {
+    g_weatherCsSysUpdate = 1;
+    g_weatherCsSysArg3 = arg3;
+    snprintf(g_weatherCsSysOverlay, sizeof(g_weatherCsSysOverlay), "%s",
+             overlay);
+}
+
+void sh1_weather_cutscene_target(const char *overlay, int arg0) {
+    g_weatherCsTarget = 1;
+    g_weatherCsTgtArg0 = arg0;
+    snprintf(g_weatherCsTgtOverlay, sizeof(g_weatherCsTgtOverlay), "%s",
+             overlay);
+}
+
+/* W207-salvage: the walk's re-arm (the K_R restart / the scrub-back /
+ * the E-SPLIT re-boot) drops any queued call and lapses the draw
+ * window — the engine has no restart, but a stale queue would fire a
+ * dead driver's row into the re-armed walk's first frame. */
+void sh1_weather_cutscene_reset(void) {
+    g_weatherCsEnvSet = 0;
+    g_weatherCsSysUpdate = 0;
+    g_weatherCsTarget = 0;
+}
+
+/* the W207 draw gate: is the per-tick weather call-site ACTIVE on this
+ * map right now? (game_sys_states.c:166-169 — every map but MAP7_S03
+ * runs the automatic per-tick; MAP7_S03 needs the driver's own arm). */
+int sh1_weather_draw_on(const Snow *S) {
+    return !S->mapIdxGate || S->cutsceneArmedTicks > 0;
+}
+
+/* consume the walk's queued calls at the sync head (the engine's own
+ * call order: the EnvironmentSet re-pack FIRST, then the same tick's
+ * SystemUpdate arm — map7_s03_3.c:7258-7266 / map6_s00.c:184-186) */
+static void weather_cutscene_consume(Snow *S) {
+    if (g_weatherCsEnvSet) {
+        g_weatherCsEnvSet = 0;
+        if (weather_cs_binding_ok(S, g_weatherCsEnvOverlay)) {
+            particle_environment_set(S, g_weatherCsEnvArg0,
+                                     g_weatherCsEnvArg1);
+        } else {
+            LOG_INFO("[weather] cutscene EnvironmentSet(%d, %u) refused — "
+                   "the family binding (the row's overlay %s vs the booted "
+                   "%s; the engine's driver never runs cross-map)\n",
+                   g_weatherCsEnvArg0, g_weatherCsEnvArg1,
+                   g_weatherCsEnvOverlay,
+                   S->sc ? S->sc->sh1x.envOverlay : "?");
+        }
+    }
+    if (g_weatherCsSysUpdate) {
+        int arg3 = g_weatherCsSysArg3;
+        g_weatherCsSysUpdate = 0;
+        if (weather_cs_binding_ok(S, g_weatherCsSysOverlay)) {
+            if (arg3 == 0) {
+                /* the case-0 re-init arm — the K_W body verbatim minus
+                 * the D0B18 leg (E32D4 is the rain-compile constant; the
+                 * snow-only MAP7_S03 compile skips the engine's write).
+                 * W207-salvage: the grid bookkeeping rides AROUND the
+                 * re-init — the engine's SystemUpdate(0) re-warms the
+                 * bank (SnowInit, particle.c:418) but never rewinds the
+                 * session clock, so the port's ticksDone/lastTickT (the
+                 * 30Hz grid the sync advances against) must survive it
+                 * too (snow_reset_seed zeroes them; without this the
+                 * next sync would replay EVERY tick since boot in one
+                 * frame and the fresh warm-up bank would arrive already
+                 * thousands of ticks old). */
+                int    gridTicks = S->ticksDone;
+                double gridT     = S->lastTickT;
+                S->rainGravity = S->sewerRain ? 3 : 30;
+                S->snowTypeEnable = 1;   /* DD592 (particle.c:393)      */
+                S->weatherTick = 0;      /* DD598 = 0 (particle.c:402)  */
+                S->transitionLock = 1;   /* field_234A (particle.c:409) */
+                S->weatherSettings = (uint16_t)(S->weatherBits >> 12);
+                S->weatherCurrent = S->weatherBits;  /* E0CB6 = E0CB0  */
+                S->weatherTarget = S->weatherBits;   /* E0CB4 = E0CB0  */
+                snow_reset_switch(S);    /* SnowInit (particle.c:418)   */
+                S->ticksDone = gridTicks;
+                S->lastTickT = gridT;
+            } else {
+                /* arg3 != 0: the per-tick default case — the port's
+                 * per-frame snow_tick already runs the transition driver
+                 * + WeatherParticle_Update + the tail zero; the row's
+                 * unique work is the ARM of the MAP7_S03 draw window */
+                if (S->cutsceneArmedTicks < 3)
+                    S->cutsceneArmedTicks = 3;
+            }
+        } else {
+            LOG_INFO("[weather] cutscene SystemUpdate(0, mapIdx, %d) "
+                   "refused — the family binding (the row's overlay %s vs "
+                   "the booted %s)\n", arg3, g_weatherCsSysOverlay,
+                   S->sc ? S->sc->sh1x.envOverlay : "?");
+        }
+    }
+    if (g_weatherCsTarget) {
+        int arg0 = g_weatherCsTgtArg0;
+        g_weatherCsTarget = 0;
+        if (weather_cs_binding_ok(S, g_weatherCsTgtOverlay)) {
+            if (!sh_particle_weather_target_set(S, arg0))
+                LOG_WARN("[weather] cutscene D0B18(%d) REFUSED — the "
+                       "transition lock (a 512-tick cross-fade is in "
+                       "flight, particle.c:3870)\n", arg0);
+        } else {
+            LOG_INFO("[weather] cutscene D0B18(%d) refused — the family "
+                   "binding (the row's overlay %s vs the booted %s)\n",
+                   arg0, g_weatherCsTgtOverlay,
+                   S->sc ? S->sc->sh1x.envOverlay : "?");
+        }
+    }
+}
+
 /* fixed debug camera override (--cam x y z tx ty tz [fov]) */
 typedef struct {
     int useFixed;
@@ -897,11 +1071,33 @@ static void snow_sync_exact(Snow *S, double t, const CamTrack *track,
 
 /* advance the 30Hz simulation with the LIVE (turn-filter) camera: called
  * per rendered frame; ticks 30Hz boundaries using the current smoothed
- * camera exactly like the engine ticks against its real view             */
+ * camera exactly like the engine ticks against its real view.
+ * W207 (ENDSNOW): the frame's head consumes the walk's queued weather
+ * calls (the engine's own driver body runs BEFORE the render), then the
+ * MAP7_S03 call-site gate stands (game_sys_states.c:166-169 — that map's
+ * per-tick update exists ONLY while an END driver's SystemUpdate(0,
+ * mapIdx, 1) keeps the window armed); each executed tick spends one arm
+ * unit, so the window lapses ~3 ticks after the driver stops calling —
+ * the engine's own Gameplay-return leaves the map weatherless again.
+ * The DORMANT branch (the gate closed) still advances the 30Hz grid
+ * bookkeeping to the session clock — the engine simply runs no weather
+ * update on that map, so no tick debt may pile up (the arm's case-0
+ * re-init re-warms the bank at the window entry; a debt would replay
+ * every dormant tick in one frame and age that fresh bank instantly). */
 static void snow_sync_live(Snow *S, double t, v3 camPos, v3 camFwd,
                            const CamTrack *track, const CamOverrideFixed *ovr) {
+    weather_cutscene_consume(S);
     int target = (int)floor(t * 30.0 + 1e-9);
     if (target < 0) target = 0;
+    if (!sh1_weather_draw_on(S)) {
+        /* the MAP7_S03 dormancy: the bank stays as the last re-init left
+         * it (the engine seeds at boot, particle.c:186-423 via game_boot.
+         * c:291, and never updates it on this map); the grid follows the
+         * session clock so the next armed frame ticks from NOW */
+        S->ticksDone = target;
+        S->lastTickT = t;
+        return;
+    }
     if (target < S->ticksDone || t < S->lastTickT - 1e-9) {
         /* backward jump (scrub/restart): seek semantics — re-simulate
          * deterministically from the fixed seed with the exact track cam */
@@ -912,6 +1108,7 @@ static void snow_sync_live(Snow *S, double t, v3 camPos, v3 camFwd,
     while (S->ticksDone < target) {
         snow_tick(S, camPos, camFwd, SNOW_TS30);   /* live camera at the boundary */
         S->ticksDone++;
+        if (S->cutsceneArmedTicks > 0) S->cutsceneArmedTicks--;
         S->lastTickT = (double)S->ticksDone / 30.0;
     }
     S->lastTickT = t;
@@ -934,8 +1131,16 @@ static void snow_sync_live(Snow *S, double t, v3 camPos, v3 camFwd,
  * frame spanning 1..2 tick-times runs one 136 tick vs the engine's ONE
  * dt=204 update: ~68 Q12 under-advance per such frame, RNG 1/frame.  */
 static void snow_sync_live_stall(Snow *S, double t, v3 camPos, v3 camFwd) {
+    weather_cutscene_consume(S);   /* W207: the stall frame's own consume */
+    if (!sh1_weather_draw_on(S)) {  /* the MAP7_S03 dormancy: the grid still
+         * advances 2 (the stall frame's own law) — no tick debt */
+        S->ticksDone += 2;
+        S->lastTickT  = t;
+        return;
+    }
     snow_tick(S, camPos, camFwd, 273);
     S->ticksDone += 2;
+    if (S->cutsceneArmedTicks > 1) S->cutsceneArmedTicks -= 2;  /* W207 */
     S->lastTickT  = t;
 }
 
@@ -977,6 +1182,7 @@ static void snow_sync_exact(Snow *S, double t, const CamTrack *track,
         }
         snow_tick(S, pos, fwd, SNOW_TS30);
         S->ticksDone++;
+        if (S->cutsceneArmedTicks > 0) S->cutsceneArmedTicks--;  /* W207 */
     }
     S->lastTickT = t;
 }
@@ -1016,6 +1222,21 @@ static void snow_init(Snow *S, const Scene *sc, const CamTrack *trk) {
     S->snowDensitySel = 2;      /* g_SysWork.field_2349 = map header field_17
                                  * (the boot's NO_VALUE call, game_boot.c:291) */
     S->prevPosY = 0;            /* g_WeatherParticle_PrevPosition.vy (BSS 0) */
+    /* W207 (ENDSNOW): THE MAP7_S03 CALL-SITE GATE — GameState_InGame_
+     * Update runs the per-tick weatherParticleSystemUpdate(0, mapIdx, 1)
+     * for EVERY map EXCEPT MapIdx_MAP7_S03 (game_sys_states.c:166-169):
+     * on the endings map the boot's case-0/NO_VALUE arm (game_boot.c:291)
+     * seeds the bank but NOTHING updates or draws it (WeatherParticle_
+     * Update IS the draw, particle.c:625) until the END drivers' own
+     * pre-switch calls take over (map7_s03_3.c:7258-7266 func_800E787C
+     * ENDAA step 31 / :7665-7673 func_800E86BC ENDBA step 8). The gate
+     * stands in sh1_weather_draw_on (the sync + the renderer); the
+     * drivers' per-tick SystemUpdate(0, mapIdx, 1) rows keep the window
+     * armed (cutsceneArmedTicks). The room's overlay is the GLB's
+     * SH1X.env.overlay (sc->sh1x.envOverlay — the endings rooms boot
+     * "MAP7_S03"). */
+    S->mapIdxGate = sc && sc->sh1x.envOverlay[0] &&
+                    !strcmp(sc->sh1x.envOverlay, "MAP7_S03");
     snow_reset(S);
 }
 

@@ -553,3 +553,49 @@ wave proved 3 concrete breaks from it: the link break, the data mismatch, and
 the seam deletion).
 
 **THE COMMANDMENTS (embedded): PRIORITIZE ACCURACY ABOVE ALL ELSE; TEST ALL WORK PRIOR TO SHIPPING; NO FALSE POSITIVES; ONE PR PER ISSUE; CITE THE DECOMP LINES; NEVER FORCE PUSH; ACCURACY OVER MODERNITY; VERBATIM-GROUNDED FIXES; COORDINATE VIA WORKLOG.MD; RE-FETCH origin/main BEFORE OPENING ANY PR; ENGLISH ONLY.**
+
+## SESSION W207 RECORD (2026-12-29) — THE W207 TWIN CARRY (PoC main acbe8fef, v33.379 — the W206/W207 wave)
+
+THE DELTA: the twin's last carry was W205 (PoC-main 1e0cdf21 + the
+#1066/#1067 follow-up = PoC state 6a6ec705 for every engine TU — verified:
+all 11 drifted TUs were byte-identical to 6a6ec705 before this carry, seam
+count unchanged). The PoC landed W206/W207 since (PRs #1073-#1075,
+#1076-#1081, #1085).
+
+CARRIED: 13 engine TUs into src/Lively/Lively.Player.Sh1/ — 11
+byte-copies (sh1_dms.c: the lightcon + weather + seedadv families;
+sh1_dms_dr_tab.h regenerated; sh1_anm.c: the incubus dispatch + the fc48
+seed split + the NPC AnimLock family + the overlay-binding liveness gate;
+sh1_audio.c: the XA key-on EnableAudio anchor; sh1_rain.c/sh1_snow.c/
+sh1_water.c: the END-family + RSU weather wiring; sh1_camera.c: the
+tangent-length falsy-||1 guard; sh1_render.c: the nofog-cluster
+MASK-billboard law; sh1_playback_selfview.c: the SPU-rate floor fallback;
+sh1_npc_state_map.h regenerated) + the NEW sh1_incubus_anim_sfx.h /
+sh1_player_anim_sfx.h (TU-internal includes of sh1_anm.c — no build-file
+change; the unity TU compiles fog_poc.c only).
+
+THE SEAM PRESERVED: sh1_main.c's LIVELY_PLAYER 11-region IPC seam +
+fog_poc.c's D5-1 printf silencer prelude are UNTOUCHED (the delta changes
+neither file); this twin carries NO PoC tools (its tools/ are all
+twin-own — no tools tranche).
+
+PROOFS: THE TWIN MD5 LAW VERIFIED — the plain gcc build
+(gcc -O2 -std=c99 -Wall -Wextra -Wno-unused-parameter, no
+-DLIVELY_PLAYER) is md5-IDENTICAL to the PoC HEAD build at acbe8fef
+(43a9469db7e21f96a1f088015a4a1016 both sides; rc=0; 0 warnings; the PoC
+side rebuilt both with cc and gcc — same md5); the unity-TU check
+cc -fsyntax-only -std=c99 -I src/Lively/Lively.Player.Sh1 fog_poc.c rc=0
+zero diagnostics. The seam's own build path is unchanged from the
+verified W205 state (neither seam file was touched).
+
+CORPUS: NOT rebuilt — the CI factory feed (tools/sh1_factory_feed.py)
+pulls the newest PoC glbc- release at build time; the PoC-side corpus
+re-rip is in flight and lands here through the feed, not the engine
+carry.
+
+REMAINS: the W201-W207 PoC test gates (w201_hum/w201_playersfx/w206_*/
+w207_*) are PoC-side only (this twin's runnable local gates are the plain
+build + md5 parity + the audio-carry gate against a staged corpus); the
+audio-carry gate re-run defers to the fresh corpus (the 8 honest engine
+FAILs of the LAST5 class close as corpus-side per the W197-era
+analysis); the ipc16/type16 CI legs ride the sh1-app.yml zig matrix.
