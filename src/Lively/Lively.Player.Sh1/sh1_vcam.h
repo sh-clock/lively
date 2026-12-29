@@ -292,7 +292,7 @@ void sh1_vcam_r2_road_resolve(VcWork *w, const VcRoadData *roads,
  * cutscene_border.c:179-182: while a border draws WITHOUT SysFlag_
  * CutsceneActive, vcChangeProjectionValue(SCREEN_GEOM_DIST + Q12_MULT(377
  * - SCREEN_GEOM_DIST, shade)) — the letterbox fade ZOOMS the projection
- * 224 -> 377 (fov 53.1 -> 32.7 deg).  cutscene_border.c:120: vcSetEvCam-
+ * 224 -> 377 (fov 53.1 -> 33.1 deg).  cutscene_border.c:120: vcSetEvCam-
  * Rate(g_Screen_BlackBorderShade) every border frame; the consumer is
  * vcMoveAndSetCamera's normal-play branch (vc_util.c:132-142):
  * hero_bottom_y = feet + Q12_MULT(ev_cam_rate, Q12(-0.5)) and the

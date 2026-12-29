@@ -601,6 +601,14 @@ void sh1_glyph_string_draw(const char *text, int displayChars, int colorId,
      * glyphs, not spaces. */
     s = (const unsigned char *)text;
     sizeCpy = displayChars;
+    /* W210: the engine adds each glyph packet with addPrim (a HEAD insert)
+     * and the OT walk is LIFO — the LAST (rightmost) glyph is drawn FIRST
+     * and the LEFTMOST glyph wins any overlap. The old port drew the cells
+     * in walk order (leftmost first), so a later glyph's non-transparent
+     * texel overwrote the earlier one wherever two 12-px cells share a
+     * pixel. Collect the drawn glyphs and emit them in reverse. */
+    struct { int idx, x, y; unsigned r, g, b; } draws[512];
+    int nDraws = 0;
     while (sizeCpy > 0) {
         unsigned charCode = *s;
 
@@ -619,11 +627,22 @@ void sh1_glyph_string_draw(const char *text, int displayChars, int colorId,
                    charCode <= (unsigned)'z') {  /* text_draw.c:256 */
             int glyphIdx = (int)charCode - GLYPH_TABLE_ASCII_OFFSET;
             sizeCpy--;                            /* text_draw.c:258 */
-            if (halfHeight) {                     /* text_draw.c:261-286 */
-                glyph_draw_half(glyphIdx, sx,
-                                SCREEN_CENTER_Y + vy * 2,
+            if (nDraws < (int)(sizeof(draws) / sizeof(draws[0]))) {
+                draws[nDraws].idx = glyphIdx;
+                draws[nDraws].x = sx;
+                draws[nDraws].y = halfHeight
+                    ? SCREEN_CENTER_Y + vy * 2 : sy;
+                draws[nDraws].r = colR;
+                draws[nDraws].g = colG;
+                draws[nDraws].b = colB;
+                nDraws++;
+            } else if (halfHeight) {
+                /* the 400-glyph budget never reaches this; an overflow is
+                 * drawn immediately = the LIFO head, then the first 512
+                 * reverse below — still the engine's order. */
+                glyph_draw_half(glyphIdx, sx, SCREEN_CENTER_Y + vy * 2,
                                 colR, colG, colB);
-            } else {                              /* text_draw.c:288-309 */
+            } else {
                 glyph_draw_cell(glyphIdx, sx, sy, colR, colG, colB);
             }
             sx += FONT_12X16_GLYPH_WIDTHS[glyphIdx]; /* text_draw.c:298 */
@@ -640,6 +659,16 @@ void sh1_glyph_string_draw(const char *text, int displayChars, int colorId,
             break;                                /* text_draw.c:324-327 */
         }
         s++;
+    }
+    /* the OT walk: the last-added glyph is drawn first (the head insert),
+     * the leftmost last — it wins the overlap. */
+    for (int i = nDraws - 1; i >= 0; i--) {
+        if (halfHeight)
+            glyph_draw_half(draws[i].idx, draws[i].x, draws[i].y,
+                           draws[i].r, draws[i].g, draws[i].b);
+        else
+            glyph_draw_cell(draws[i].idx, draws[i].x, draws[i].y,
+                            draws[i].r, draws[i].g, draws[i].b);
     }
 }
 
@@ -859,6 +888,10 @@ int sh1_glyph_selftest(void)
     sh1_glyph_string_draw("WHITE_TEXT_LINE", 15, 7, 64, 96, 0);
     sh1_glyph_string_draw("BANG_!_AMP_&", 12, 6, 64, 112, 0);
     sh1_glyph_string_draw("GREY_TEXT_LINE", 14, 6, 64, 128, 0);
+    /* W210: the overdraw-order probe — '^' (advance 8, texels to col 11)
+     * followed by '(' at x+8: the cells overlap at col 10..11. The engine's
+     * addPrim LIFO draws '^' last, so the overlap keeps '^'s white texel. */
+    sh1_glyph_string_draw("^(", 2, 7, 64, 144, 0);
     /* the half-height law (text_draw.c:270-274): the quad top is
      * posY*2 center-relative — posY=136 -> screen y0 = 2*136-112 = 160,
      * 12x30 stretched cells at x=240 (clear of every band above) */

@@ -68,5 +68,54 @@ static const Sh1NpcEnemyStateMapRow k_npcEnemyStateMap[] = {
     { "MonsterCybil", 10, 37, "src/maps/common/characters/monster_cybil.c:591-598 (case 10, animIdx 18, true)" },
     { "MonsterCybil", 11, 39, "src/maps/common/characters/monster_cybil.c:612-619 (case 11, animIdx 19, true)" },
     { "MonsterCybil", 12, 43, "src/maps/common/characters/monster_cybil.c:571-573 (case 12, animIdx 21, true)" },
+    /* Incubus — W207 (the spawnmap/twin salvage): THE HELPER-DISPATCH
+     * class — the generator's filter gaps this controller twice: the
+     * control switch (func_800DEC74, incubus.c:855-906) routes every
+     * case to a HELPER fn, and the helpers write `model.anim.status =
+     * ANIM_STATUS(IncubusAnim_N, active)` DIRECTLY (incubus.c:214/:227/
+     * :277/:286 — not the Model_AnimStatusSet call form the ANIM_CALL
+     * regex matches). The rows are the entry writes — each helper's
+     * `stateStep == 0` one-shot (the engine's case-entry gate,
+     * model.h:145-152), consumed the same tick the control state lands:
+     * Incubus_Update runs the dispatch AFTER Init on the SAME first
+     * tick (incubus.c:1036-1061 — the Init gate at :1038-1040 arms the
+     * controlState from the armed stateStep at :103-113, then the
+     * dispatch :1045 runs). The walk sites that reach them: the
+     * controller-arm rows (#1087) — func_800DD9B0 -> Control_2 (the
+     * intro, map7_s03_3.c:5416/:6507), func_800DD9F8 -> Control_3 (the
+     * writhe, :6648); Control_4/5 are the writhe's own tail
+     * (func_800DDDD8's anim-hit advance at incubus.c:264-268 hands 4
+     * -> 5) and the fight's bolt stance. Status = ANIM_STATUS(idx<<1|
+     * active) (anim.h:50-51; IncubusAnim_1/2/4 = 1/2/4, incubus.h:26-31). */
+    { "Incubus", 2, 2, "src/maps/common/characters/incubus.c:210-217 (IncubusControl_2 -> func_800DDDB0, ANIM_STATUS(IncubusAnim_1, false) = 1*2+0, the intro anim)" },
+    { "Incubus", 3, 4, "src/maps/common/characters/incubus.c:219-231 (IncubusControl_3 -> func_800DDDD8, ANIM_STATUS(IncubusAnim_2, false) = 2*2+0, the writhe)" },
+    { "Incubus", 4, 8, "src/maps/common/characters/incubus.c:273-280 (IncubusControl_4 -> func_800DDEEC, ANIM_STATUS(IncubusAnim_4, false) = 4*2+0)" },
+    { "Incubus", 5, 8, "src/maps/common/characters/incubus.c:282-289 (IncubusControl_5 -> func_800DDF14, ANIM_STATUS(IncubusAnim_4, false) = 4*2+0)" },
+    /* Incubus 12/13 (the death states, func_800DEBA8 :815-840 and
+     * func_800DEC38 :842-853) are GUARDED writes — `stateStep == 0 &&
+     * anim.status != ANIM_STATUS(IncubusAnim_3, true)` (:819-824/:844-
+     * 849): the write is conditional on the anim HISTORY, not the entry
+     * one-shot a static table expresses; they stay rows-off (the
+     * fight-side damage law reaches them, never a walk row). Incubus 1
+     * (idle, incubus.c:859-860 — the bare break), 10 (the fight start,
+     * func_800DEA54 :760-767 writes no anim), 11 (the wait,
+     * func_800DEAF4 :785-813) and the attack machines 6/7/8
+     * (func_800DDF3C/func_800DE2A4/func_800DE68C) write NO anim — the
+     * honest no-map, like the engine's own runtime. */
+    /* MonsterIncubator — W207: THE HONEST NO-MAP (zero rows, the file's
+     * own census): monster_incubator.c's ONLY anim-status write is Init's
+     * Chara_AnimSet(ANIM_STATUS(MonsterIncubatorAnim_2, false), 115) at
+     * :468 (the spawn seed — the boss-seeds front's own row, PR #1082);
+     * the dispatch func_800E05DC (:848-875) routes Control 1 (idle, the
+     * case-1 break :872-873), 2 (the wait, func_800E0528 :819-846), 3
+     * (the attack, func_800DFF60 :585-817), 4 (the rise, func_800DFEF0
+     * :554-567 — WAITS for the anim-link chain to reach Anim_4 at :562,
+     * writes nothing), 5/6 (func_800DFF28/func_800DFF44, the stateStep++
+     * only) — NONE writes an anim status. A post-swap MAR SetState
+     * therefore lands the control word and changes NO anim: the engine's
+     * god keeps the Init's Anim_2 float (the port's print-only no-map is
+     * the same law). The twin-swap resolution (sh1_dms.c's
+     * sem_setstate_apply) routes the Chara_Incubator slot's consult here
+     * when the monster twin is armed (map7_s03_3.c:8092-8100). */
 };
 #define K_NPC_ENEMY_STATE_MAP_N ((int)(sizeof(k_npcEnemyStateMap)/sizeof(k_npcEnemyStateMap[0])))

@@ -11,9 +11,9 @@
 /* and fx_q12_angle, sh1_render.c's sh1x_rot_matrix_zxy_neg,             */
 /* sh1_anm.c's g_anmInsts — and before sh1_vcam.c/sh1_main.c). The ONE  */
 /* frame entry is sh1_worldobj_frame_tick(Scene*) — the call line in      */
-/* sh1x_anims_draw_apply (sh1_render.c:2828, right after the propAnim    */
-/* apply loop; the W117 ADOO block (:2854-2892) and the FOGPOC_DOORHACK   */
-/* TEMP EXP (:2893-2911) sit BELOW the call in the same function — the     */
+/* sh1x_anims_draw_apply (sh1_render.c:3082, right after the propAnim    */
+/* apply loop; the W117 ADOO block (:3111-3149) and the FOGPOC_DOORHACK  */
+/* TEMP EXP (:3150-3169) sit BELOW the call in the same function — the  */
 /* reported one-line wiring; see the W115 report).                        */
 /*                                                                      */
 /*  (a) THE WorldObject_Door CONSUMPTION — the owner's ADOO gap —        */
@@ -33,7 +33,7 @@
 /*      the owner's list, engine-verbatim:                              */
 /*        triggers: Collision_NearbyTriggersGet (collision.c:44-81,     */
 /*              the ±16 m AABB_BUFFER collect — already ported at        */
-/*              sh1_mapdata.c:550-573) + the trigger-flags state         */
+/*              sh1_mapdata.c:560-583) + the trigger-flags state         */
 /*              machine: the Map base (collision.c:20), the location     */
 /*              rects (Collision_TriggerFlagsLocationUpdate,             */
 /*              world/draw.c:39-66 — THR 191.6..198.8 x -96..-90.3,      */
@@ -78,8 +78,8 @@
 /*              FOGPOC_EVENT_SUBJECT seam overrides the loop — the       */
 /*              E2E harness's stand-in for the player at the door).     */
 /*        zones: Map_SpeedZoneTypeGet (draw.c:146-175 — already ported    */
-/*              sh1_mapdata.c:581-594) + GET_MOVE_SPEED                 */
-/*              (player_control.c:4603-4605 — sh1_mapdata.c:596-598):    */
+/*              sh1_mapdata.c:591-604) + GET_MOVE_SPEED                 */
+/*              (player_control.c:4603-4605 — sh1_mapdata.c:605-608):    */
 /*              the zone verdict at the subject + the run cap, logged    */
 /*              on the verdict change. The zone's own consumer is the    */
 /*              player controller (the walk speed) — the render engine   */
@@ -216,7 +216,7 @@ static int wobj_collide_facing(const Sh1xMapPoint *pt, int32_t posX,
 /* Event_CollideObbCheck (events_main.c:346-393, 0x80037C5C) — VERBATIM */
 static int wobj_collide_obb(const Sh1xMapPoint *pt, int32_t posX,
                             int32_t posZ) {
-    int tp0 = (int)(signed char)((pt->packed4 >> 16) & 0xFF);
+    int tp0 = (int)((pt->packed4 >> 16) & 0xFF);   /* q24_8 UNSIGNED (map.h:372) */
     int tp1 = (int)((pt->packed4 >> 24) & 0xFF);
     int shift8Field_7 = tp1 << 8;
     int32_t deltaX = posX - pt->x;
@@ -252,7 +252,7 @@ static int wobj_collide_obb(const Sh1xMapPoint *pt, int32_t posX,
 /* VERBATIM (the decompiled control flow, condition-for-condition).      */
 static int wobj_collide_obb_facing(const Sh1xMapPoint *pt, int32_t posX,
                                    int32_t posZ, int32_t rotYQ12) {
-    int tp0 = (int)(signed char)((pt->packed4 >> 16) & 0xFF);
+    int tp0 = (int)((pt->packed4 >> 16) & 0xFF);   /* q24_8 UNSIGNED (map.h:372) */
     int tp1 = (int)((pt->packed4 >> 24) & 0xFF);
     /* Q12_ANGLE_FROM_Q8(tp0) = tp0 << 4 (fixed_point.h)                  */
     int halfSinRotY = fx_div_fast(sh_sin_q12(rotYQ12), 2);
@@ -263,10 +263,10 @@ static int wobj_collide_obb_facing(const Sh1xMapPoint *pt, int32_t posX,
      * The Q16 product is reduced ONCE by
      * DIV_FAST(x,16) = >>4 at the temp_a0 site (:288/:314) -> Q12
      * meters. The OLD port pre-shifted >>12 here as well: the extents
-     * came out ~4096x too small (temp_a0 ~ 2 instead of ~2048 for
-     * tp1=8/cos=4096) and the whole TouchObbFacing walk rejected
-     * everything outside a ~0.5mm window — the trigger class was
-     * dead. |cos*tp1| <= 4096*255 = 1,044,480 — fits int32 raw. */
+     * came out ~4096x too small (temp_a0 = 8 — a ~2mm extent — instead
+     * of the raw 32768 for tp1=8/cos=4096) and the whole TouchObbFacing
+     * walk rejected everything outside a ~2mm window — the trigger
+     * class was dead. |cos*tp1| <= 4096*255 = 1,044,480 — fits int32 raw. */
     int scaledCosRotY = -(int)(sh_cos_q12(tp0 << 4) * tp1);
     int clamped = halfSinRotY > 0 ? halfSinRotY : 0;   /* MAX(h, 0) */
     int32_t deltaX = pt->x - posX;
@@ -395,7 +395,12 @@ static int wobj_event_walk(const Sh1xMapData *md, int32_t posX,
          * CLICK — the port takes the synthesized click, the
          * FOGPOC_EVENT_BUTTON latch (the harness seam: set = the click
          * is present, the documented stand-in for Pad_ButtonClickedBind
-         * (action); unset = no pad = the old skip). The :182-191
+         * (action); unset = no pad = the old skip). The engine's OTHER
+         * two operands of the same gate (events_main.c:108-113) stay
+         * structurally always-false stand-ins (no attack-received /
+         * busy surface in the render engine): disableButtonEvents
+         * (= player->attackReceived != NO_VALUE, game_sys_states.c:197)
+         * and Player_IsBusy(). The :182-191
          * WorldEnv_IsWorldLit second gate stays unported (no flashlight/
          * lit-state surface in the render engine; the engine's own
          * post-fn0 world IS lit — Game_TurnFlashlightOn at fn0's case 0
@@ -405,7 +410,7 @@ static int wobj_event_walk(const Sh1xMapData *md, int32_t posX,
             ev->mapPointIdx < (unsigned)md->nPoints
                 ? &md->points[ev->mapPointIdx] : NULL;
         if (!pt) continue;
-        int tp0 = (int)(signed char)((pt->packed4 >> 16) & 0xFF);
+        int tp0 = (int)((pt->packed4 >> 16) & 0xFF);   /* q24_8 UNSIGNED (map.h:372) */
         int tp1 = (int)((pt->packed4 >> 24) & 0xFF);
         int hit = 0;
         switch (tt) {
@@ -678,7 +683,7 @@ static void sh1_worldobj_mapdata_tick(Scene *sc) {
     {
         /* Collision_NearbyTriggersGet (collision.c:44-81) — the ±16 m   */
         /* AABB_BUFFER collect at the subject (the port:                 */
-        /* sh1_mapdata.c:550-573). Logged on the count change.           */
+        /* sh1_mapdata.c:560-583). Logged on the count change.           */
         static int lastNearby = -1;
         /* the engine scratch is s_ActiveCollisionTriggers.             */
         /* collisionTriggers[20] (trigger.h:50); the collect walk is     */
@@ -718,9 +723,9 @@ static void sh1_worldobj_mapdata_tick(Scene *sc) {
     }
 
     /* ---- (3) the speed-zone verdict at the subject -------------------- */
-    /* Map_SpeedZoneTypeGet (draw.c:146-175, ported sh1_mapdata.c:581-    */
-    /* 594) + GET_MOVE_SPEED (player_control.c:4603-4605, ported         */
-    /* :596-598): the zone + the run cap, logged on the change. The      */
+    /* Map_SpeedZoneTypeGet (draw.c:146-175, ported sh1_mapdata.c:591-    */
+    /* 604) + GET_MOVE_SPEED (player_control.c:4603-4605, ported         */
+    /* :605-608): the zone + the run cap, logged on the change. The      */
     /* zone's consumer is the player controller (the walk speed) — the   */
     /* render engine reads + logs the law only (REPORTED).               */
     {
