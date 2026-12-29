@@ -154,11 +154,11 @@ static void glb_walk_node(Glb *g, const JValue *nodes, int nodeIdx, mat4 parent,
              * never wrote before sb_push_item's struct copy carried
              * them (stack garbage into the item buffer). Every current
              * read is gated (animInst under animIdx >= 0 — the bind
-             * pass at sh1_render.c:2433/:2458/:2488 writes both; the
-             * anchor pass zeroes hasInstAnchor for every item at :637
-             * and sh1_render.c:916 reads under it), so this changes no
+             * pass at sh1_render.c:2537-2538/:2562-2563/:2592-2593 writes
+             * both; the anchor pass zeroes hasInstAnchor for every item at
+             * :716 and sh1_render.c:1004 reads under it), so this changes no
              * behavior today — but the values were garbage-by-luck, and
-             * the neighbor path (:812-813) already inits animIdx/animInst
+             * the neighbor path (:892-893) already inits animIdx/animInst
              * explicitly. Zeros = the gated-off semantics of all three. */
             item.animInst = 0;
             item.hasInstAnchor = 0;
@@ -252,7 +252,8 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
     int nRoots = jcount(roots);
     if (nRoots == 0) {
         /* v43 (E-03-3): present-but-invalid neighbor GLBs are a SILENT
-         * no-op (the scene_load_glb_q contract) — gate like 2731-2734    */
+         * no-op (the scene_load_glb_q contract) — gate like the !quiet
+         * image-decode arm below (:549-563) */
         if (!quiet) LOG_ERR("GLB has no scene nodes\n");
         glb_close(&g); return 0;
     }
@@ -301,8 +302,9 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
      * ZERO times: the engine boots the room and draws NOTHING (the RSU
      * cutscene map6_s00.c:170 func_800EB11C runs over a black screen).
      * The old hard reject made the boot die before the walk could start
-     * ("GLB has no drawable meshes" -> return 0 -> sh1_main.c:5530
-     * return 1 — W186-I re-pointed from the rotted :5197). ACCEPT the room: itemCount 0 — the render loop iterates
+     * ("GLB has no drawable meshes" -> return 0 -> sh1_main.c:5617
+     * return 1 — W186-I re-pointed from the rotted :5197; W213 re-pointed
+     * again from the rotted :5530). ACCEPT the room: itemCount 0 — the render loop iterates
      * zero times, exactly WorldMap_Draw's own zero iterations. The v43
      * quiet family keeps its teeth: a GLB with NO scene nodes at all is
      * still rejected above (nRoots == 0), and a meshless NEIGHBOR still
@@ -352,7 +354,7 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
          * to the live animated tile at every chunk load
          * (WorldMap_ChunkPropertiesSet -> func_8008E4EC matches the
          * material by NAME — "DWAVE" in the sewer IPDs — and rewrites
-         * its tpage to 13 x=832, lens_flare.c:497-502 + map.c:1167-1186);
+         * its tpage to 13 x=832, lens_flare.c:502-507 + map.c:1167-1186);
          * func_8008E5B4 then rewrites the 32x32 window per frame.
          * v45: the extras' "floor" spec (uvUnits) marks the TILE-relative
          * UV form — the v45 ripper normalizes the MIZ floor prims' UVs on
@@ -654,8 +656,9 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
      * modelOrder iterations, map.c:1348) leaves the sentinel box
      * inverted (+/-1e30) — the loop above never ran. Collapse it to the
      * degenerate zero box so every bounds consumer (the mapdata plane
-     * anchor sh1_main.c:5538, the camera fit sh1_main.c:6194-6200 —
-     * both W186-I re-pointed from the rotted :5205/:5844) stays
+     * anchor sh1_main.c:5625, the camera fit sh1_main.c:6285-6291 —
+     * W186-I re-pointed from the rotted :5205/:5844; W213 re-pointed
+     * again from the rotted :5538/:6194-6200) stays
      * finite; the 10.0 diag floor below then applies. */
     if (s->itemCount == 0) {
         bmin.x = bmin.y = bmin.z = 0.0f;
@@ -901,10 +904,10 @@ static int scene_merge(Scene *dst, Scene *src) {
                                   chunk's billboards follow the NEIGHBOR's
                                   own chunk; always-drawn is the merge
                                   block's documented contract, see
-                                  2912-2914) and (b) non-bindable — checked
+                                  :799-801 above) and (b) non-bindable — checked
                                   at the top of the bind candidate loop
                                   (the "neighbors render static"
-                                  contract, see 2912-2914)               */
+                                  contract, see :799-801 + the :892-893 inits below)   */
         dst->item[dst->itemCount + i] = it;
     }
     dst->texCount += src->texCount;
@@ -1049,11 +1052,20 @@ static int sh_cs_padded_dist_edge_q8(int posQ8x, int posQ8z,
  *   admission — posQ8 is WorldGfx_CloseRangeChunksInit's `pos` (the
  *     player-keyed load point; the caller passes the legacy camera when
  *     no player chara is staged). The interior ring's own-cell-only
- *     constraint is exactly the unpadded-distance admission
+ *     constraint is the unpadded-distance admission
  *     (map.c:780-781): `PaddedDistanceToChunkEdgeGet(pos, ...) <= 0` with
  *     NO exterior pad means the point must be INSIDE the cell — i.e. the
- *     pos cell itself. Every merged neighbour whose cell is not the pos
- *     cell is never admitted.
+ *     pos cell itself — EXCEPT at an exact cell edge: a pos on a multiple
+ *     of 10240 Q8 measures OUTSIDE_DIST 0 from the LOWER cell's side too
+ *     and would admit a neighbour the engine's own ring never considers
+ *     (map.c:774: interiors gate on curChunkX == 0 && curChunkZ == 0 —
+ *     only the FLOOR cell is ever a ring candidate). Unreachable in
+ *     practice: every real interior is TwoActiveChunks (map_info.c:517-
+ *     530) and the engine-faithful player point is align-clamped off
+ *     every 2.5 m edge (draw.c:393-417, ported at sh1_water.c:2862-2883)
+ *     — the corner needs a hostile/hand-made extras block. Off the
+ *     exact-edge lattice, every merged neighbour whose cell is not the
+ *     pos cell is never admitted.
  *   draw match — map.c:1128-1129 + :1136-1145
  *     (WorldMap_ChunksDraw's WorldMap_ChunkPositionMatchCheck): an
  *     interior chunk is drawn only when its cell equals terrain->chunkX/Z,

@@ -140,7 +140,7 @@
 /*             carry the STP bit 15) — TWO 128x64 sprite frames stacked   */
 /*             (the polyV 0/64 selector). The compiled-in sheet is        */
 /*             VERBATIM (ufo_tim_data.h, tools/extract_ufo_tim.py —       */
-/*             sh1_assets/TIM/ENBAN.TIM); a GLB SH1X.ufoTex EXTRAs block  */
+/*             input/ENBAN.TIM); a GLB SH1X.ufoTex EXTRAs block           */
 /*             (the W149 ripper, _room_ufo_tex) OVERRIDES it at load —    */
 /*             the fireTex contract.                                       */
 /*   per frame func_8005E89C (env_effects.c:382-676) sets the scratch     */
@@ -150,8 +150,9 @@
 /*   buffer    g_Particle_Buffer[MAP_PARTICLE_COUNT_MAX]: 300             */
 /*             (map1_s03.h:23), 250 (map4_s05.h:17), 200 (map5_s01.h:12,  */
 /*             map6_s01.h:22, map6_s02.h:19).                              */
-/*   RNG       the GLOBAL kernel RNG (main/rng.c LCG, seed 1664525 /      */
-/*             1013904223; Rng_Rand16 = Rand32 >> 17, rng.c:5-18) — the    */
+/*   RNG       the GLOBAL kernel RNG (main/rng.c LCG — the constants     */
+/*             are the multiplier 1664525 / increment 1013904223,        */
+/*             NOT a seed; Rng_Rand16 = Rand32 >> 17, rng.c:5-18) — the  */
 /*             same fixed-seed module stream stand-in as the fire/snow    */
 /*             (--ufo-seed). The draw consumes 4 draws per jittered quad   */
 /*             (x, y, z offsets + the polyV gen), 12 per particle.         */
@@ -360,8 +361,11 @@ static const UfoEmitter kUfoEmitMap5S01Beam[1] = {
  * verbatim LUT (sh_math_sin/cos) and sh1_ufo_cutscene_arm OVERWRITES
  * the emitters for the armed overlay — the static kUfoEmitMap6S01 rows
  * below are the CENTER stand-in {-94208,-4096,73728} (the pre-W199
- * form, kept for the --no-cutscene room model + the census), NOT the
- * computed ring. */
+ * form); their POSITION fields are dead in EVERY overlay-3 path —
+ * ufo_reset's computed ring overwrites vx/vy/vz for the armed overlay
+ * AND the --no-cutscene room model alike, only the size/jitter/flags
+ * survive the copy (the census still checks the static rows against
+ * the recovered BIN). */
 static const int16_t kUfoRingTabMap6S01[5][2] = {   /* D_800D4114 */
     { -2457, -4915 }, { -2293, -4259 }, { -2785, -3850 },
     { -1802, -6635 }, { -2129, -4628 },

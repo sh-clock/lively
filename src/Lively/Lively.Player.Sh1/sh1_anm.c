@@ -3441,7 +3441,9 @@ void sh1_anm_npc_state_apply(const char *charaName, int controlState) {
  * gate anim.c:267/332/387/451 passes on Visible). The corpus rows:
  * map4_s04_2.c:498/:503 (HSPTL5, Lisa), map6_s04_2.c:2263/:2268 (the
  * func_800E2950 driver — not in the port corpus), map7_s03_3.c:5753/:5761
- * (the LAST12 prelude, EndingCybil). */
+ * (the LAST12 prelude, EndingCybil), map4_s01_2.c:969/:974/:1019/:1029
+ * (AQRM fn1, Cybil — the W212 rows), map3_s00_2.c:177/:182 (HP1F03,
+ * Kaufmann — the W212 rows). */
 void sh1_anm_npc_set_unlock(const char *charaName, int set) {
     if (!charaName || !charaName[0]) return;
     int row = -1;
@@ -5865,6 +5867,33 @@ int sh1_anm_chara_slot_spawn_at(const char *charaName, int32_t xQ12,
 /*     false) — status ONLY, no keyframe seed (monster_cybil.c:259-263)    */
 /*   - Cat: the init law (controlState None -> ANIM_STATUS(CatAnim_       */
 /*     IdleToJump, true) at kf 7, cat.c:16-26)                             */
+/* W205: THE FINALE-BOSS TRIO — the func_800E9444 zeroed-slot class         */
+/* (map7_s03_3.c:8078-8085). The slot spawns with controlState 0 + the     */
+/* bzeroed stateStep 0, and the chara's OWN controller Init runs on the     */
+/* first Game_NpcUpdate tick (the controlState != None || Init() form —    */
+/* incubus.c:1036-1061, monster_incubator.c:974-980, little_incubus.c:      */
+/* 6-16): the Init's Chara_AnimSet is UNCONDITIONAL in the stateStep       */
+/* (the armed stateStep only re-points controlState — incubus.c:103-113,   */
+/* monster_incubator.c:457-465), so the rows are stateStep-agnostic (-1):  */
+/*   - Incubus: Chara_AnimSet(incubus, ANIM_STATUS(IncubusAnim_3, false),   */
+/*     338) — incubus.c:115 (the controlState None || Init gate :1038-1039);*/
+/*     the Init ALSO writes model.anim.alpha = Q12(0.0f) BEFORE the seed    */
+/*     (incubus.c:70 — the blend-phase accumulator reset; the port's        */
+/*     AnmModelState.alpha twin carries it)                                */
+/*   - MonsterIncubator (the MAR god, the func_800E9498-swapped slot):     */
+/*     Chara_AnimSet(chara, ANIM_STATUS(MonsterIncubatorAnim_2, false),    */
+/*     115) — monster_incubator.c:468, with the same alpha=0 reset at       */
+/*     :436; the twin fires ONLY on the chain's case-8 else branch (the    */
+/*     spawn :5453 + the swap :5454 in the same case body) — the walk/      */
+/*     embed spawns of Chara_Incubator (LAST12 :6007 / LAST3 :6271 — the   */
+/*     vial-path embryo) run the INCUBATOR twin, whose controlState-None    */
+/*     case writes NO anim (incubator.c:66-69) and whose Init is a bare     */
+/*     collision reset (incubator.c:104-107): no row for "Incubator" —      */
+/*     the seed consult at the CHAIN fire passes "MonsterIncubator" as the  */
+/*     controller (sh1_dms.c's sem_chain_row_fire — the twin law)           */
+/*   - LittleIncubus: Chara_AnimSet(incubus, ANIM_STATUS(LitteIncubusAnim_*/
+/*     1, true), 0) + anim.alpha = Q12(0.0f) + D_800EDA00 = 0 (the scale    */
+/*     pulse accumulator — its own follow-up front) — little_incubus.c:13-17*/
 /* GhostDoctor (ghost_doctor.c:37-45: the Still + stateStep!=0 gate leaves */
 /* the status at 0) and GhostChildAlessa (ghost_child_alessa.c:48-51: the  */
 /* None state writes nothing) keep status 0 — the port's staged default —  */
@@ -5874,26 +5903,57 @@ int sh1_anm_chara_slot_spawn_at(const char *charaName, int32_t xQ12,
 /* drivers' own SetState rows (the npcSetState family).                    */
 /* ==================================================================== */
 static const struct { const char *chara; int stateStep; int status;
-                      int kfStart; } ANM_SPAWN_SEEDS[] = {
-    { "Stalker",        17, ANIM_STATUS(14, true), 176 }, /* stalker.c:135-138 */
-    { "LarvalStalker",  17, ANIM_STATUS(14, true), 176 }, /* the Stalker_Update family */
-    { "GreyChild",      17, ANIM_STATUS(14, true), 176 },
-    { "Mumbler",        17, ANIM_STATUS(14, true), 176 },
-    { "Bloodsucker",    17, ANIM_STATUS(7,  true), 81  }, /* bloodsucker.c:120-123 */
-    { "Parasite",       -1, ANIM_STATUS(1,  true), 0   }, /* parasite.c:9-14 */
-    { "MonsterCybil",   -1, ANIM_STATUS(9,  false), -1 }, /* monster_cybil.c:259-263 */
+                      int kfStart; int alphaReset; } ANM_SPAWN_SEEDS[] = {
+    { "Stalker",        17, ANIM_STATUS(14, true), 176, 0 }, /* stalker.c:135-138 */
+    { "LarvalStalker",  17, ANIM_STATUS(14, true), 176, 0 }, /* the Stalker_Update family */
+    { "GreyChild",      17, ANIM_STATUS(14, true), 176, 0 },
+    { "Mumbler",        17, ANIM_STATUS(14, true), 176, 0 },
+    { "Bloodsucker",    17, ANIM_STATUS(7,  true), 81,  0 }, /* bloodsucker.c:120-123 */
+    { "Parasite",       -1, ANIM_STATUS(1,  true), 0,   0 }, /* parasite.c:9-14 */
+    { "MonsterCybil",   -1, ANIM_STATUS(9,  false), -1,  0 }, /* monster_cybil.c:259-263 */
     /* W206: PuppetNurse_Init (puppet_nurse.c:113-167) — the spawn-seed
      * family: (stateStep-1)/3/3 = charaQuery -> PuppetNurseControl_11/10/9
      * (the auto-advance rows :138-160, ALL with model.stateStep = 0), and
      * the UNCONDITIONAL anim seed :143-144/:150-151/:157-158
      * anim.time = Q12(459), keyframeIdx = 459 + the init status write
      * :164-165 anim.status = ANIM_STATUS(PuppetNurseAnim_17, false).
-     * The doctor twin rides the same Init (:115, isDoctor). */
-    { "PuppetNurse",    -1, ANIM_STATUS(17, false), 459 }, /* puppet_nurse.c:143-144/:164-165 */
-    { "PuppetDoctor",   -1, ANIM_STATUS(17, false), 459 }, /* puppet_nurse.c:115+PuppetNurse_Init */
-    { "Cat",            -1, ANIM_STATUS(3,  true), 7   }, /* cat.c:16-26 */
-    { NULL, 0, 0, 0 }
+     * The doctor twin rides the same Init (:115, isDoctor). W214 note (the
+     * primary's audit fix): PuppetNurse_Init DOES write anim.alpha =
+     * Q12(0.0f) (puppet_nurse.c:164) — the same fade-in-0 the finale
+     * trio's Inits write — so the rows carry alphaReset 1. */
+    { "PuppetNurse",    -1, ANIM_STATUS(17, false), 459, 1 }, /* puppet_nurse.c:143-144/:164-165 */
+    { "PuppetDoctor",   -1, ANIM_STATUS(17, false), 459, 1 }, /* puppet_nurse.c:115+PuppetNurse_Init */
+    { "Cat",            -1, ANIM_STATUS(3,  true), 7,   0 }, /* cat.c:16-26 */
+    /* W205 — the finale-boss trio (the 9444 class): */
+    { "Incubus",        -1, ANIM_STATUS(3,  false), 338, 1 }, /* incubus.c:115 (+alpha :70) */
+    { "MonsterIncubator", -1, ANIM_STATUS(2,  false), 115, 1 }, /* monster_incubator.c:468 (+alpha :436) */
+    { "LittleIncubus",  -1, ANIM_STATUS(1,  true), 0,   1 }, /* little_incubus.c:16 (+alpha :13) */
+    { NULL, 0, 0, 0, 0 }
 };
+
+/* W207 (the spawnmap/twin salvage): THE CONTROLLER TWIN STATE —
+ * func_800E9498/func_800E94AC's write (map7_s03_3.c:8092-8100):
+ * g_MapOverlayHdr.charaUpdateFuncs[Chara_Incubator] = MonsterIncubator_
+ * Update / Incubator_Update. The engine's dispatch-table default is the
+ * incubator twin (map7_s03/header.c:152); the god-birth's no-vial path
+ * arms the monster twin (the case-8 staging :5454 / the default-clause
+ * re-arm :5504) and the god-death scene restores the incubator twin
+ * (func_800E7380 case 0 at :7096 — three lines before the MAR SetState
+ * 3 at :7099, so THAT row's controller is always the incubator twin).
+ * The twin is the ENGINE's dispatch-table write, not a walk cursor: it
+ * survives every sub-driver hand-off until the next 9498/94AC fire
+ * (only the walk's boot reset re-writes the default — sh1_dms.c's
+ * sh1_dms_player_init). The port consumers: sh1_dms.c's SetState
+ * resolution (sem_setstate_apply — the twin picks which controller's
+ * state map answers for the "Incubator"/"MonsterIncubator" slot) and
+ * the 9444 spawn-seed consult (the boss-seeds front's own seam, the
+ * open PR #1082 — its chain-side hard-code can adopt this bit at the
+ * merge point). */
+static int g_anmIncubatorTwinMonster = 0;
+
+void sh1_anm_incubator_twin_set(int monsterTwin) {
+    g_anmIncubatorTwinMonster = monsterTwin ? 1 : 0;
+}
 
 /* W187: the spawn-step VISIBILITY gate — the engine's NPC slot is
  * Chara_None until the driver's Chara_Spawn fires (Game_NpcUpdate skips
@@ -5919,6 +5979,82 @@ void sh1_anm_chara_spawn_pending(const char *charaName) {
                 " instance%s held off)\n", c, n, n == 1 ? "" : "s");
 }
 
+/* W205: the 9444 SLOT-SPAWN'S CONTROLLER SEED — the split the twin needs.
+ * The engine's func_800E9444 (map7_s03_3.c:8078-8085) zeroes the slot and
+ * hands the anim seed to the chara's OWN controller: the first
+ * Game_NpcUpdate tick dispatches charaUpdateFuncs[charaId] (npc_main.c:356)
+ * and the controller's Init writes the anim (incubus.c:115,
+ * monster_incubator.c:468, little_incubus.c:16 — the zeroed stateStep 0
+ * passes every Init's controlState gate). The port applies the seed AT the
+ * row's fire (the walk's stand-in for the first tick), and the two names
+ * the twin law splits apart arrive as the pair:
+ *   - charaName: the WRITE TARGET — the spawn row's own chara (the alias
+ *     row's instances the slot spawn's re-bind took, e.g. the god's
+ *     "Incubator" row after sh1_anm_npc_rebind);
+ *   - controllerName: the ANM_SPAWN_SEEDS lookup key — the controller the
+ *     engine runs at the spawn (charaUpdateFuncs's CURRENT entry). The
+ *     walk/embed fires pass the chara's own name (the default table,
+ *     header.c:149-153); the CHAIN's case-8 else branch — the no-vial god
+ *     path — passes "MonsterIncubator" because func_800E9498 swaps the
+ *     slot's controller in the SAME case body as the spawn
+ *     (map7_s03_3.c:5453 spawn + :5454 swap), so the god's first tick runs
+ *     MonsterIncubator_Init, not the Incubator twin's write-nothing None
+ *     case (incubator.c:66-69). The vial-path embryo spawns (LAST12
+ *     :6007 / LAST3 :6271) never swap — the 9498 sites are only :5454/
+ *     :5504, both in func_800E3390's case-8/default no-vial bodies.
+ * stateStep: the 9444 class always passes 0 (the bzero); the -1 rows match
+ * any (the Init's seed is stateStep-unconditional — incubus.c:103-113). */
+void sh1_anm_chara_spawn_seed(const char *charaName,
+                              const char *controllerName, int stateStep) {
+    if (!charaName || !charaName[0]) return;
+    const char *cn = (!strncmp(charaName, "Chara_", 6) &&
+                      charaName[6]) ? charaName + 6 : charaName;
+    const char *ctl = (!controllerName || !controllerName[0]) ? cn :
+                      controllerName;
+    int row = -1;
+    AnmChara *c = sh1_anm_chara_find(cn, &row);
+    if (!c) return;
+    /* the seed-anim lookup (the controller's first-tick law, verbatim) */
+    int seedStatus = -1, seedKf = -1, seedAlpha = 0, seedHave = 0;
+    for (int t = 0; ANM_SPAWN_SEEDS[t].chara; t++)
+        if (!strcmp(ANM_SPAWN_SEEDS[t].chara, ctl) &&
+            (ANM_SPAWN_SEEDS[t].stateStep < 0 ||
+             ANM_SPAWN_SEEDS[t].stateStep == stateStep)) {
+            seedStatus = ANM_SPAWN_SEEDS[t].status;
+            seedKf = ANM_SPAWN_SEEDS[t].kfStart;
+            seedAlpha = ANM_SPAWN_SEEDS[t].alphaReset;
+            seedHave = 1;
+            break;
+        }
+    if (!seedHave) return;
+    int placed = 0;
+    for (int k = 0; k < g_anmInstCount; k++) {
+        AnmCharaInst *inst = &g_anmInsts[k];
+        if (!inst->c || inst->c != c) continue;
+        if (row >= 0 && inst->idRow != row) continue;
+        /* Chara_AnimSet (chara.h:259-268): status + time = Q12(kf) +
+         * keyframeIdx; the -1 kf form is Model_AnimStatusSet's
+         * status-only write (model.h:144-151). alphaReset carries the
+         * Init's OWN preceding anim.alpha = Q12(0.0f) line (incubus.c:70,
+         * monster_incubator.c:436, little_incubus.c:13) — the blend-phase
+         * accumulator's start. */
+        inst->lower.anim.status = (uint8_t)seedStatus;
+        if (seedKf >= 0) {
+            inst->lower.anim.time = ANM_Q12((float)seedKf);
+            inst->lower.anim.keyframeIdx = seedKf;
+        }
+        if (seedAlpha) {
+            inst->lower.anim.alpha = 0;
+            inst->upper.anim.alpha = 0;
+        }
+        placed++;
+    }
+    if (placed && sh1_log_verbose())
+        LOG_DBG("[anm-chara] %s: the 9444 controller seed (%s's first-tick"
+                " Init — %d instance%s)\n", cn, ctl, placed,
+                placed == 1 ? "" : "s");
+}
+
 /* W187: the spawn-step PAYLOAD — the Chara_Spawn position/rotation/anim
  * seed write (spawn.c:96/:107-113), applied to the chara's live instances
  * at the row's fire. x/z are q19_12 engine-frame meters, rotY q3_12.
@@ -5934,14 +6070,17 @@ void sh1_anm_chara_spawn_place(const char *charaName, int hasPos,
     int row = -1;
     AnmChara *c = sh1_anm_chara_find(cn, &row);
     if (!c) return;
-    /* the seed-anim lookup (the controller's first-tick law, verbatim) */
-    int seedStatus = -1, seedKf = -1, seedHave = 0;
+    /* W205: the seed half delegates to the controller-seed helper (the
+     * chara's OWN controller for the Chara_Spawn class — the default
+     * charaUpdateFuncs entry; the position half stays here) */
+    sh1_anm_chara_spawn_seed(cn, cn, stateStep);
+    /* the seed-anim re-lookup for the payload print below (the helper
+     * owns the write) */
+    int seedHave = 0;
     for (int t = 0; ANM_SPAWN_SEEDS[t].chara; t++)
         if (!strcmp(ANM_SPAWN_SEEDS[t].chara, cn) &&
             (ANM_SPAWN_SEEDS[t].stateStep < 0 ||
              ANM_SPAWN_SEEDS[t].stateStep == stateStep)) {
-            seedStatus = ANM_SPAWN_SEEDS[t].status;
-            seedKf = ANM_SPAWN_SEEDS[t].kfStart;
             seedHave = 1;
             break;
         }
@@ -5960,16 +6099,6 @@ void sh1_anm_chara_spawn_place(const char *charaName, int hasPos,
             inst->rotQ312[0] = 0;
             inst->rotQ312[1] = rotYQ312 & 0xFFF;
             inst->rotQ312[2] = 0;
-        }
-        if (seedHave) {
-            /* Chara_AnimSet (chara.h:259-268): status + time = Q12(kf) +
-             * keyframeIdx; the -1 kf form is Model_AnimStatusSet's
-             * status-only write (model.h:144-151) */
-            inst->lower.anim.status = (uint8_t)seedStatus;
-            if (seedKf >= 0) {
-                inst->lower.anim.time = ANM_Q12((float)seedKf);
-                inst->lower.anim.keyframeIdx = seedKf;
-            }
         }
         placed++;
     }

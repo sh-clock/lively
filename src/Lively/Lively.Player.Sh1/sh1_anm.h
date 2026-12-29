@@ -138,6 +138,18 @@ void sh1_anm_chara_anim_file_restore(void);
  * state).  Returns 1 = the row's instance is live, 0 = the loud
  * refusal (no staged chara row / no live host instance). */
 int  sh1_anm_chara_slot_spawn(const char *charaName);
+/* W207 (the spawnmap/twin salvage): THE CONTROLLER TWIN STATE — the
+ * engine's charaUpdateFuncs[Chara_Incubator] entry (charaId 36, MAR.ILM
+ * — the same model on both ending paths). func_800E9498() writes
+ * MonsterIncubator_Update (map7_s03_3.c:8092-8095), func_800E94AC()
+ * writes Incubator_Update (:8097-8100); the dispatch-table default is
+ * the incubator twin (map7_s03/header.c:152). The walk side (sh1_dms.c's
+ * sem_ctrltwin_apply) fires the swap at the engine's own sites and
+ * carries the same bit here — the twin picks WHICH controller's law
+ * answers for the Chara_Incubator slot (the walk's SetState resolution
+ * consults it through sh1_dms.c's sem_setstate_apply; the 9444 spawn
+ * seed consult is the boss-seeds front's own seam, PR #1082). */
+void sh1_anm_incubator_twin_set(int monsterTwin);
 /* W188: the Chara_Spawn position law (spawn.c:111-115): the slot write
  * (the _at form calls sh1_anm_chara_slot_spawn) + posX/posZ/rotY on the
  * row's instances -- the floor via the room-plane datum (the
@@ -173,6 +185,20 @@ void sh1_anm_chara_spawn_pending(const char *charaName);
 void sh1_anm_chara_spawn_place(const char *charaName, int hasPos,
                                int32_t xQ12, int32_t zQ12,
                                int32_t rotYQ312, int stateStep);
+/* W205: THE 9444 CONTROLLER SEED (func_800E9444, map7_s03_3.c:8078-8085) —
+ * the zeroed-slot spawn class's anim seed, the chara's OWN controller Init's
+ * first-tick write (incubus.c:115 / monster_incubator.c:468 /
+ * little_incubus.c:16 — the W201-ENEMY audit's PR-1). charaName selects the
+ * WRITE TARGET (the spawn row's own chara — the alias-row instances the
+ * slot spawn's re-bind took); controllerName selects the ANM_SPAWN_SEEDS
+ * row (the controller charaUpdateFuncs actually runs at the spawn — the
+ * chain's case-8 else branch passes "MonsterIncubator" for the god because
+ * func_800E9498 swaps the slot's controller in the same case body,
+ * map7_s03_3.c:5453-5454; the walk/embed fires pass the chara's own name).
+ * stateStep: the 9444 bzero always passes 0 — the -1 (stateStep-agnostic)
+ * rows match (the Init's seed is stateStep-unconditional). */
+void sh1_anm_chara_spawn_seed(const char *charaName,
+                              const char *controllerName, int stateStep);
 /* W179: THE REGISTERED-MODEL TRANSPARENCY — WorldGfx_CharaModel
  * TransparentSet/CharaModelMaterialSet's port twin (draw.c:1034-1070 /
  * :1072-1079). transparent_set: the whole-model semi-transparency state

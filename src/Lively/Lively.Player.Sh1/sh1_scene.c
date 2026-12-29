@@ -962,7 +962,7 @@ static void sh_smoketex_default(void) {
 
 /* W149 (ufo): the UFO family's sheet (ENBAN.TIM — the effect texture the
  * five Channeling-Stone cutscene drivers load per map: map1_s03.c:1479 /
- * map4_s05.c:360 / map5_s01.c:830 / map6_s01_2.c:725 / map6_s02_2.c:423,
+ * map4_s05.c:360 / map5_s01.c:830 / map6_s01_2.c:724 / map6_s02_2.c:423,
  * Fs_QueueStartReadTim(FILE_TIM_ENBAN_TIM) into each map's own s_FsImage-
  * Desc). The draw's own constants fix the upload: the tpage word 44 =
  * 0b0101100 = 4bpp page 12 (VRAM x 768, y 0 — dumpTPage's split,

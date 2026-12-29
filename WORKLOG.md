@@ -599,3 +599,38 @@ build + md5 parity + the audio-carry gate against a staged corpus); the
 audio-carry gate re-run defers to the fresh corpus (the 8 honest engine
 FAILs of the LAST5 class close as corpus-side per the W197-era
 analysis); the ipc16/type16 CI legs ride the sh1-app.yml zig matrix.
+
+## SESSION W214 RECORD (2026-12-30) — THE W214 TWIN CARRY (PoC main b5a5e0d, v33.386 — the post-W207 engine wave)
+
+THE DELTA: the twin's last carry was W207 (PoC-main acbe8fef, v33.379 —
+seam count unchanged since). The PoC landed since: the W208 spawnmap +
+W212 LAST5 + W214 boss-seed families, the W210 glyph LIFO law, the
+W211 lightning family (A/B/C + static-stop), the glass/ufo/vcam/
+worldobj/hud/sh1x-ot docs re-points, the ENBAN TIM half-decode fix.
+Pre-carry md5 audit: 16 shared TUs drifted; every one a pure
+historical PoC blob (pure carry lag, 0 twin-side edits — verified by
+blob search against the PoC history).
+
+CARRIED: 16 engine TUs byte-copied into src/Lively/Lively.Player.Sh1/
+(md5 == PoC main b5a5e0d, the table in the PR): sh1_anm.c, sh1_anm.h,
+sh1_dms.c, sh1_dms_dr_tab.h, sh1_glass.c, sh1_glyph.c, sh1_hud.c,
+sh1_lightning.c, sh1_npc_enemy_state_map.h, sh1_scene.c, sh1_sh1x_ot.c,
+sh1_ufo.c, sh1_vcam.c, sh1_vcam.h, sh1_worldobj.c, ufo_tim_data.h.
+
+THE SEAM PRESERVED: sh1_main.c's LIVELY_PLAYER IPC seam + fog_poc.c's
+D5-1 printf silencer are UNTOUCHED (the delta touches neither file);
+verified: sh1_main.c = the PoC-current base (the PoC's sh1_main.c is
+unchanged since W201) + the 10-region seam, delta == seam only; this
+twin carries NO PoC tools (no tools tranche, per the W207 record).
+
+PROOFS: THE TWIN MD5 LAW VERIFIED — the plain gcc build
+(gcc -O2 -std=c99 -Wall -Wextra -Wno-unused-parameter, no
+-DLIVELY_PLAYER) is md5-IDENTICAL to the PoC HEAD build at b5a5e0d
+(d964690627961913445ab17949c450f7 both sides; rc=0; 0 warnings); the
+unity-TU check cc -fsyntax-only -std=c99 -I src/Lively/Lively.Player.Sh1
+fog_poc.c rc=0 zero diagnostics; the seam build (-DLIVELY_PLAYER)
+compiles rc=0 (its unused-variable notes are the seam path's own — the
+D5-1 silencer voids printf; both seam files untouched by this carry);
+the PoC clean build at b5a5e0d rc=0, 0 warnings. The IPC gate is not
+runnable on this host (no Windows exe/toolchain — the sh1-app.yml zig
+CI matrix owns it, per the W207 record).

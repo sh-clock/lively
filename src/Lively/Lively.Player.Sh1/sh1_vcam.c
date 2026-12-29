@@ -152,7 +152,7 @@ static inline int16_t vc_s16(int32_t v) { return (int16_t)v; }
  *                     ([-2048, 2047]). DEVIATION, documented: libgte's
  *                     ratan2 is documented 0..4095; the decomp compares
  *                     its result against 0 / negative angles directly
- *                     (vcMakeNewBaseCamAng :2710/:2725/:2734 `angle < 0`
+ *                     (vcMakeNewBaseCamAng :2725/:2734 `angle < 0`
  *                     — the base PITCH sign) with no Math_AngleNormalize
  *                     in between, which is only meaningful for a signed
  *                     return; the SETTLE cameras look DOWN at Harry (the
@@ -455,15 +455,19 @@ static void vw_matrix_to_angle_yxz(VcSVec *ang, const VcMatrix *mat) {
     }
 }
 
-/* vwOresenHokan (vw_calc.c:878-919, 0x8004A7C8) — the PoC's verbatim port
- * (fx_oresen_hokan, sh1_lens_flare.c) is reused for the tables. */
+/* vwOresenHokan (vw_calc.c:878-919, 0x8004A7C8) — the PoC's port
+ * (fx_oresen_hokan, sh1_lens_flare.c) is reused for the tables; NOT
+ * strictly verbatim: the reused function carries its own annotated
+ * degenerate-span guard (kukanW <= 0 -> dat[0]) which the engine's
+ * vw_calc.c:897 straight-line form lacks (a kukan_w of 0 divides by
+ * zero there) — unreachable at every call site (all spans positive). */
 
 /* ====================================================================
  * D. THE vc_main.c SYSTEM (verbatim)
  * ==================================================================== */
 #define VC_MIN_IN_ROAD_DIST VC_Q12F(1.0f)   /* vc_main.c:13 */
 
-/* vcNullRoadArray (screen/data.c:18-40) + vcNullNearRoad (vc_main.c:19-28) */
+/* vcNullRoadArray (screen/data.c:18-49) + vcNullNearRoad (vc_main.c:19-28) */
 static const VcRoadData vc_null_road_array[2] = {
     { { -7680, 7680, -7680, 7680 }, { -7680, 7680, -7680, 7680 },   /* Q8(-30) in the q11_4 fields */
       VC_RD_NOFLAG, VC_AREA_WIDE, VC_RD_TYPE_ROAD, VC_MV_SELF_VIEW,
@@ -2014,6 +2018,25 @@ static void vc_mix_self_view_effect_to_watch_tgt_pos(int32_t watch_tgt_pos[3], i
     watch_tgt_pos[1] += vc_mul_fixed(new_y - watch_tgt_pos[1], effect_rate, VC_Q12_SHIFT);
     watch_tgt_pos[2] += vc_mul_fixed(new_z - watch_tgt_pos[2], effect_rate, VC_Q12_SHIFT);
 }
+/* The raw s32 divide under the console's own div-by-zero LO law — the
+ * same SwanStation law vc_q12_div_dt rides above (cpu_recompiler_code_
+ * generator.c:1453-1458: denom 0 -> LO = -1 for a non-negative numerator,
+ * +1 for a negative one). W213: the LIM_UP tangent divide's denominator
+ * is Math_Cos(max_cam_ang_x), EXACTLY 0 on the ±90°/±270° lattice of the
+ * 4096-angle circle (sh_math_cos = kSineTable[(ang & 0xFFF) + 0x400]:
+ * cos(±1024) reads table[2048], cos(±3072) reads table[4096] — both 0),
+ * and max_cam_ang_x = ratan2(cam_vy + Q12(5), Q12(13)) - ratan2(112, sy)
+ * lands there on a dense (cam_vy, sy) integer lattice (e.g. cam_vy ==
+ * Q12(-5) && sy == 0 -> exactly -1024; every pair with term1 - term2 ==
+ * ±1024/±3072). The engine has NO guard (vc_main.c:1830) — the console
+ * executes the divide and reads LO = ±1, so the tangent collapses to ±1
+ * and ofs_y = Q4(±1) = ±16. The old host form divided by zero and
+ * SIGFPE'd. */
+static int32_t vc_div_mips_lo(int32_t numer, int32_t denom) {
+    if (denom != 0) return numer / denom;
+    return (numer >= 0) ? -1 : 1;   /* MIPS LO on div-by-zero */
+}
+
 /* vcAdjustWatchYLimitHighWhenFarView (vc_main.c:1817-1833, 0x800835E0) */
 static void vc_adjust_watch_y_limit_high_when_far_view(int32_t *watch_pos, const int32_t *cam_pos, int32_t sy) {
     int32_t max_cam_ang_x = vc_ratan2(cam_pos[1] + VC_Q12F(5.0f), VC_Q12F(13.0f)) -
@@ -2021,7 +2044,12 @@ static void vc_adjust_watch_y_limit_high_when_far_view(int32_t *watch_pos, const
     int32_t dist = vc_ret_3d_length(watch_pos[0] - cam_pos[0], 0, watch_pos[2] - cam_pos[2]);
     int32_t cam_ang_x = vc_ratan2(-watch_pos[1] + cam_pos[1], dist);
     if (cam_ang_x > max_cam_ang_x) {
-        int32_t ofs_y = (VC_FP_FROM(dist, 4) * vc_sin(max_cam_ang_x) / vc_cos(max_cam_ang_x)) * 16;  /* Q4(int) */
+        /* W213: the console's mult/mflo dividend (the wrapped s32 product,
+         * vc_q12_mult's own idiom without the shift), then the LO-law
+         * divide — Q4(quotient) = quotient << 4 like the engine's Q4() */
+        int32_t prod = (int32_t)((uint32_t)VC_FP_FROM(dist, 4) *
+                                 (uint32_t)vc_sin(max_cam_ang_x));
+        int32_t ofs_y = vc_div_mips_lo(prod, vc_cos(max_cam_ang_x)) * 16;  /* Q4(int) */
         watch_pos[1] = cam_pos[1] - ofs_y;
     }
 }
@@ -2244,7 +2272,8 @@ static void vc_renewal_cam_mat_ang(VcWork *w_p, const VcWatchMvParam *watch_mv_p
  * R2_NS_*); the s16 matrix element store truncates like the engine    */
 #define vc_cam_mat_noise(noise_w, spd1, spd2, t) r2_cam_mat_noise((noise_w), (spd1), (spd2), (t))
 /* vcSetDataToVwSystem (vc_main.c:2888-2932, 0x80085884) — the PoC has no
- * look-at bone/matrix hooks (updateLookAtPoint/Mat never set)
+ * look-at bone/matrix hooks (updateLookAtPoint has no writer; the
+ * updateLookAtMat half IS armed — see W135-A2 below)
  * W135-A2 (D6): updateLookAtMat IS now settable — the 5 bone-camera shots
  * (Vc_SetLookAtMatFromBoneCoord, the walk's rows) arm it + the branch
  * order is the engine's own (:2894-2905): updateLookAtPoint first (the
@@ -2459,8 +2488,8 @@ static Sh1Vcam g_vcam;
  * The cutscene border's no-flag zoom (cutscene_border.c:179-182) calls it
  * every border frame — SCREEN_GEOM_DIST + Q12_MULT(377 - SCREEN_GEOM_DIST,
  * shade): the letterbox fade narrows the projection 224 -> 377 (fov
- * 53.1 -> 32.7 deg).  The next tick's vc_pre_set_data_in_vc_work
- * recomputes scr_half_ang_wx/wy from it (vc_main.c:94-99's own recompute
+ * 53.1 -> 33.1 deg).  The next tick's vc_pre_set_data_in_vc_work
+ * recomputes scr_half_ang_wx/wy from it (vc_main.c:823-824's own recompute
  * path) and the LIM_UP far-watch adjust reads it (vc_main.c:1817-1833) —
  * the write is the ONLY carrier, exactly the engine's law. */
 void sh1_vcam_change_projection_value(int32_t scr_y) {
@@ -2991,7 +3020,7 @@ int vcam_zone_flare_follow(const VcRoadData *roads, v3 posGlb) {
      * tick; standing still keeps the last one, so the heading only updates
      * when the subject actually moves (> 1 cm), mirroring the player state.
      * The glTF motion (dx, dz) -> engine yaw = ratan2(dx, -dz) (the same
-     * form vcam_boot resolves Harry's facing in, sh1_vcam.c:1971).           */
+     * form vcam_boot resolves Harry's facing in, sh1_vcam.c:2611).           */
     if (!g_zone_has_prev) {
         g_zone_prev_q12[0] = px; g_zone_prev_q12[1] = py; g_zone_prev_q12[2] = pz;
         g_zone_has_prev = 1;
@@ -3022,7 +3051,7 @@ int vcam_zone_flare_follow(const VcRoadData *roads, v3 posGlb) {
 /* W194 (P2-1): the R2/self-view path's per-tick cur-road resolve — the
  * engine resolves the near road from the character position EVERY
  * vcExecCamera tick (vcPreSetDataInVC_WORK's road half, the call at
- * vc_main.c:833, then vcSetCurNearRoadInVC_WORK at :320) and the
+ * vc_main.c:833, then vcSetCurNearRoadInVC_WORK at :317) and the
  * SELF_VIEW watch pipeline gates its LIM_UP far-view clamp on the
  * resolved road's flags (vc_main.c:348-352). The r2 runtime
  * (sh1_playback_selfview.c) sits EARLIER in the unity TU than this

@@ -658,9 +658,15 @@ static void ln_blit_sprite(int x0, int y0, int x1, int y1, int x2, int y2,
             double a = ((double)xx - X[0]) * by - bx * ((double)yy - Y[0]);
             double b = ax * ((double)yy - Y[0]) - ((double)xx - X[0]) * ay;
             double fa = a / det, fb2 = b / det;
-            int u = u0 + (int)((double)(u1 - u0) * fa);
-            int v = v0 + (int)((double)(v1 - v0) * fb2);
-            if (u < u0 || u >= u1 || v < v0 || v >= v1) continue;
+            /* W117/W125-R1: the GPU's texel read is floor(u_plane + 0.5)
+             * (the DDA's +2048 init bias, gpu_sw_backend.cpp:491-492);
+             * the old plain floor sampled one texel lower on every pixel
+             * whose plane value had frac >= 0.5 (the static sprite's
+             * 64-texel sheet: 5 of 11 columns off at 5 m). The window is
+             * the engine's inclusive [u0,u1] (setUV4, map7_s03_3.c:2807). */
+            int u = u0 + (int)((double)(u1 - u0) * fa + 0.5);
+            int v = v0 + (int)((double)(v1 - v0) * fb2 + 0.5);
+            if (u < u0 || u > u1 || v < v0 || v > v1) continue;
             unsigned char byte = idxPlane[v][u >> 1];
             int nib = (u & 1) ? (byte >> 4) : (byte & 0xF);
             uint16_t entry = clut[nib];
@@ -963,7 +969,7 @@ static void ln_build_mesh(int16_t grid[6][16][2], uint8_t gridCol[6][16][3],
                           const int32_t sp0[2], const int32_t sp1[2],
                           int32_t arg5, int32_t arg6, int32_t angle0,
                           int32_t angle1, const uint8_t color[3],
-                          int32_t arg10, int32_t arg11) {
+                          int32_t arg10, uint8_t arg11) {
     const int colCount = 16, rowCount = 6;
     for (int i = 0; i < rowCount; i++) {
         int32_t temp_lo = LN_Q12(i) / (rowCount - 1);
@@ -974,6 +980,8 @@ static void ln_build_mesh(int16_t grid[6][16][2], uint8_t gridCol[6][16][3],
         uint8_t col[3];
         for (int ch = 0; ch < 3; ch++) {
             int32_t colorComp = LN_Q12_MULT(arg10, LN_Q12_MULT(color[ch], temp_v0));
+            /* the decomp's arg11 is u8 (map7_s03_3.c:5073) — the
+             * brightness cap is field_14 & 0xFF, not the raw s16. */
             col[ch] = (uint8_t)(colorComp < arg11 ? colorComp : arg11);
         }
         for (int j = 0; j < colCount; j++) {
@@ -1052,7 +1060,8 @@ static void ln_beam_draw(int bi) {
     static const uint8_t colors[3] = { 250, 200, 150 };   /* field_18 */
     int32_t sp0[2] = { sx0, sy0 }, sp1[2] = { sx1, sy1 };
     ln_build_mesh(grid, gridCol, sp0, sp1, 0, width, LN_Q12(0.0f),
-                  LN_Q12(1.0f), colors, beam->field_12, beam->field_14);
+                  LN_Q12(1.0f), colors, beam->field_12,
+                  (uint8_t)beam->field_14);
     g_lnBeamQuads += ln_draw_mesh(grid, gridCol);
 }
 
@@ -1942,7 +1951,17 @@ static int32_t ln_rand_range(int32_t min, int32_t max) {
         range = min; min = max; max = range;
     }
     range = max - min;
-    if (range == 0) return min;        /* the R3000A div-0 undefined law */
+    /* W211-C: the decomp draws UNCONDITIONALLY (map7_s03_3.c:2473 —
+     * min += Rng_Rand16() / ((0x7FFF/range)+1). range==0 is a divide by
+     * zero on the R3000A: LO = -1 for a non-negative numerator
+     * (swanstation divide_constants, cpu_recompiler_code_generator.c:1455-1457); the
+     * old port returned min WITHOUT the draw, shifting every later RNG
+     * consumer (the D_800CC5C8 row's field_14/field_18 pair is the live
+     * range-0 case). The draw must happen; the result is min-1. */
+    if (range == 0) {
+        (void)ln_rng16();
+        return min - 1;               /* the R3000A div-0 LO law */
+    }
     min += ln_rng16() / ((LN_SHRT_MAX / range) + 1);
     return min;
 }
