@@ -11,7 +11,12 @@
  * (g_WorldEnvWork.colorMat = the world tint), and the background color
  * BK. All leaf quads of the cluster share the SAME 4 colors; corner j
  * of every quad gets colors[j] (the engine's own cross-wiring:
- * top<-N0(up), right<-N1(left), left<-N2(right), bottom<-N3(down)).
+ * top<-N0(DOWN-tilt), right<-N1(left-tilt), left<-N2(right-tilt),
+ * bottom<-N3(UP-tilt) — the glosses are the TILT directions in the
+ * engine's y-DOWN view frame below: N0's vy is POSITIVE (= down),
+ * N3's vy NEGATIVE (= up); the old header's "(up)/(down)" glosses
+ * read as directions were inverted — the corner assignments
+ * themselves were and remain bit-exact, only the labels were wrong).
  *
  * Frame mapping (documented, math-preserving): the engine computes in
  * its view space (x-right, y-DOWN, z-into-screen) because
@@ -31,10 +36,10 @@
  * sqrt(2)*2908 = 4112.53 (near-unit Q12; the old comment's 4115 was the
  * rounded-literal magnitude and still wrong — 2909 gives 4113.95).   */
 static const int16_t SH_BB_NORMALS[4][3] = {
-    { 0,  2908,  2908 },   /* D_800AE500[0]: top-tilt      */
-    { -2908, 0,  2908 },   /* D_800AE500[1]: left-tilt     */
-    { 2908, 0,  2908 },    /* D_800AE500[2]: right-tilt    */
-    { 0, -2908,  2908 },   /* D_800AE500[3]: down-tilt     */
+    { 0,  2908,  2908 },   /* D_800AE500[0]: down-tilt (serves top)    */
+    { -2908, 0,  2908 },   /* D_800AE500[1]: left-tilt (serves right) */
+    { 2908, 0,  2908 },    /* D_800AE500[2]: right-tilt (serves left)  */
+    { 0, -2908,  2908 },   /* D_800AE500[3]: up-tilt (serves bottom)   */
 };
 
 /* Math_Vector3MagCalc = SquareRoot0(x^2+y^2+z^2) — the GTE integer floor

@@ -97,7 +97,7 @@ static void catmull_rom_tangent(v3 p0, v3 p1, v3 p2, v3 p3, double u,
             2 * (2 * a[i] - 5 * b[i] + 4 * c[i] - d[i]) * u +
             3 * (-a[i] + 3 * b[i] - 3 * c[i] + d[i]) * u2);
 }
-/* dist3 (camtrack.html:7463, Math.hypot) — the double chord; the sqrt
+/* dist3 (camtrack.html:7491, Math.hypot) — the double chord; the sqrt
  * form is the file's established W132 tangent idiom (1 ulp vs hypot) */
 static double cam_dist3_d(const double a[3], const double b[3]) {
     double dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
@@ -212,7 +212,7 @@ static v3 curve_tangent_at(const CamTrack *t, const CurveLUT *lut, double d) {
     double L = sqrt(tv[0] * tv[0] + tv[1] * tv[1] + tv[2] * tv[2]);
     if (L < 1e-9) {
         /* degenerate derivative: fall back to the table chord (the JS's
-         * sub3 on the float64 samples, camtrack.html:7862-7869) */
+         * sub3 on the float64 samples, camtrack.html:7890-7897) */
         for (int kk = lo; kk < lut->n1 - 1; kk++) {
             double c[3] = { lut->samples[(kk + 1) * 3] - lut->samples[kk * 3],
                             lut->samples[(kk + 1) * 3 + 1] - lut->samples[kk * 3 + 1],
@@ -221,7 +221,7 @@ static v3 curve_tangent_at(const CamTrack *t, const CurveLUT *lut, double d) {
             if (cl > 1e-9) { tv[0] = c[0]; tv[1] = c[1]; tv[2] = c[2]; L = cl; break; }
         }
     }
-    /* normSafe (camtrack.html:7468): divide in double, [0,0,-1] default */
+    /* normSafe (camtrack.html:7496): divide in double, [0,0,-1] default */
     if (L > 1e-9) {
         v3 out = { (float)(tv[0] / L), (float)(tv[1] / L), (float)(tv[2] / L) };
         return out;
@@ -232,7 +232,7 @@ static v3 curve_tangent_at(const CamTrack *t, const CurveLUT *lut, double d) {
 /* lookMode "normal": N = normalize(cross(T, up)), +Y up; fallback chain
  * cross(T,+Z) then cross(T,+X); backward selects -N.
  * W139: normalFromTangent's internals run in float64 on both sides
- * (camtrack.html:7965-7972: normSafe / cross3 / Math.hypot checks); the
+ * (camtrack.html:7993-7998: normSafe / cross3 / Math.hypot checks); the
  * old float32 v3_cross/v3_len/v3_norm chain added roundings the JS
  * never performs. The T argument stays the caller's float32 store and
  * the return stays the float32 store — the file's established form. */
@@ -274,7 +274,7 @@ static v3 cam_normal_from_tangent(v3 T, int backward) {
 typedef struct {
     double *P;                /* waypoints as [x,y,z] triplets — the JS's
                               * float64 table (pointsLUT keeps P verbatim,
-                              * camtrack.html:7883-7889); the polyline path
+                              * camtrack.html:7911-7917); the polyline path
                               * widens the loader's float32 anchors exactly,
                               * the zigzag path stores the derived float64
                               * waypoints (no (float) store — see below) */
@@ -284,7 +284,7 @@ typedef struct {
 } PolyLUT;
 
 /* the shared chord walk: cum from the double chords — the JS's dist3
- * (camtrack.html:7463, Math.hypot; the sqrt form is the file's W132
+ * (camtrack.html:7491, Math.hypot; the sqrt form is the file's W132
  * tangent idiom, 1 ulp) — the old v3_dist ran the diff/dot/sqrtf chain
  * in float32 on every segment */
 static void poly_lut_chords(PolyLUT *lut) {
@@ -338,7 +338,7 @@ static v3 poly_pos_at(const PolyLUT *lut, double d) {
     poly_param_at(lut, d, &seg, &f);
     /* W139: the lerp3 form verbatim (a + (b - a) * f) in double on the
      * float64 table, cast once at the store — the JS's polyPosAt
-     * (camtrack.html:7910-7913) lerps the float64 table in float64; the
+     * (camtrack.html:7938-7941) lerps the float64 table in float64; the
      * old v3_scale/v3_add chain ran the float32 form a*(1-f)+b*f. */
     v3 out;
     out.x = (float)(lut->P[seg * 3] +
@@ -352,7 +352,7 @@ static v3 poly_pos_at(const PolyLUT *lut, double d) {
 /* polyTangentAt: segment direction, skipping zero-length segments forward,
    then backward (degenerate anchors); fallback [0,0,-1]
    W139: sub3 + the > 1e-9 checks + normSafe run in float64 in the JS
-   (camtrack.html:7915-7927); the old float32 v3_sub/v3_len/v3_norm chain
+   (camtrack.html:7943-7955); the old float32 v3_sub/v3_len/v3_norm chain
    added roundings the reference never performs. */
 static v3 poly_tangent_at(const PolyLUT *lut, double d) {
     int seg; double f;
@@ -382,7 +382,7 @@ static v3 poly_tangent_at(const PolyLUT *lut, double d) {
    direction, advancing sizeZ/(lanes-1) in Z between passes. Pure function
    of params. 2*lanes waypoints (max 128 for lanes<=64).
    W139: the JS pushes the float64 waypoints straight into the LUT
-   (camtrack.html:7931-7944, the pushes at :7939-7941); the old port
+   (camtrack.html:7959-7972, the pushes at :7967-7969); the old port
    stored each through (float) into a v3 scratch — a
    rounding the reference never performs on the derived waypoints. */
 static int cam_zigzag_points(const CamTrack *tr, double out[3 * 128]) {
@@ -432,7 +432,7 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
     memset(&ev, 0, sizeof(ev));
     ev.fovDeg = tr->fovDeg;
     if (tr->type == TRK_LINE) {
-        /* W139: dist3 in double (camtrack.html:7463, Math.hypot; the
+        /* W139: dist3 in double (camtrack.html:7491, Math.hypot; the
          * sqrt form is the file's W132 tangent idiom) — the old v3_dist
          * ran the float32 diff/dot/sqrtf chain on the chord */
         double dx = (double)tr->end.x - (double)tr->start.x;
@@ -442,7 +442,7 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
         double T = L / (tr->speedMS > 1e-6 ? tr->speedMS : 1e-6);
         double s = cam_phase01(time, T, tr->loopMode);
         /* W139: the lerp3 form verbatim — a + (b - a) * s computed in double
-         * (the JS's own op order, camtrack.html:7464 `lerp3`, used at :7980)
+         * (the JS's own op order, camtrack.html:7492 `lerp3`, used at :8008)
          * and cast ONCE at the ev.pos store. The old form
          * v3_scale(start,(float)(1-s)) + v3_scale(end,(float)s) ran the
          * multiply-add chain in float32 AND with a formula the reference
@@ -575,7 +575,7 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
             double tx = -(double)tr->radiusX * sin(rad), tz = (double)tr->radiusZ * cos(rad);
             double Ll = sqrt(tx * tx + tz * tz);
             /* W198-F2 corrected (the PRV-Q verdict): the twin's guard is
-             * `Math.hypot(tx, tz) || 1` (camtrack.html:8018) — JS `||`
+             * `Math.hypot(tx, tz) || 1` (camtrack.html:8046) — JS `||`
              * fires on EVERY falsy number: 0, -0 and NaN (NaN || 1 -> 1,
              * node-proven — NaN is falsy, not truthy as the first W198
              * reading claimed). The exact C law: `Ll == 0.0 ||
@@ -589,7 +589,7 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
              * so a live Ll >= 0.01 — the guard never fires on authored
              * data. The sqrt form stays (the W132 <=1-ulp hypot idiom). */
             if (Ll == 0.0 || isnan(Ll)) Ll = 1.0;
-            /* W198: the sum rides the twin's f64 add3 (camtrack.html:8019
+            /* W198: the sum rides the twin's f64 add3 (camtrack.html:8047
              * `add3(pos, [tdir * tx / L, 0, tdir * tz / L])`) — the line
              * branch's note; one cast at the lookAt store. */
             double tnx = tdir * tx / Ll, tny = 0.0, tnz = tdir * tz / Ll;
@@ -601,7 +601,7 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
             double tx = -(double)tr->radiusX * sin(rad), tz = (double)tr->radiusZ * cos(rad);
             double Ll = sqrt(tx * tx + tz * tz);
             /* W198-F2 corrected: the falsy || 1 law — the :548 note (the
-             * JS twin of this branch: camtrack.html:8022). */
+             * JS twin of this branch: camtrack.html:8050). */
             if (Ll == 0.0 || isnan(Ll)) Ll = 1.0;
             v3 tan = { (float)(tdir * tx / Ll), 0, (float)(tdir * tz / Ll) };
             /* W198: the sum rides the f64 add3 with the f64 pos (the line
@@ -628,7 +628,7 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
                             fmod(fmod(u, 2.0) + 2.0, 2.0) >= 1.0;
             v3 tan = curve_tangent_at(tr, &lut, d);
             if (returning) tan = v3_scale(tan, -1.0f);
-            /* W198: the sum takes the twin's add3 form (camtrack.html:8035
+            /* W198: the sum takes the twin's add3 form (camtrack.html:8063
              * `add3(pos, returning ? [-t[0],…] : tan)`) — but both operands
              * here are the helpers' float32 stores (curve_pos_at /
              * curve_tangent_at cast once inside, the W139 storage law), so
@@ -674,7 +674,7 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
                             fmod(fmod(u, 2.0) + 2.0, 2.0) >= 1.0;
             v3 tan = poly_tangent_at(&lut, d);
             v3 tanT = returning ? v3_scale(tan, -1.0f) : tan;
-            /* W198: the add3 form (camtrack.html:8055/:8056) on the helpers'
+            /* W198: the add3 form (camtrack.html:8083/:8084) on the helpers'
              * float32 stores — the curve 'path' note (the operand class
              * survives; the sum's own rounding is law-exact). */
             if (tr->lookMode == LOOK_PATH || tr->lookMode == LOOK_LAZY) {
@@ -730,7 +730,7 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
             double dy = tr->yEnd - tr->yStart;
             /* W139: normalize the double tangent, cast ONCE at the store —
              * the JS normalizes the float64 components (normSafe,
-             * camtrack.html:8077-8078 `normSafe([dr * Math.cos(th) -
+             * camtrack.html:8105-8106 `normSafe([dr * Math.cos(th) -
              * r * Math.sin(th) * dth, dy, ...])`, Math.hypot). The old form
              * cast each component to float32 BEFORE v3_norm — three
              * roundings the reference never performs: on the camtest
@@ -748,7 +748,7 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
             double ttz = dr * sin(th) + r * cos(th) * dth;
             double ttL = sqrt(ttx * ttx + tty * tty + ttz * ttz);
             /* W198: the tangent quotients stay in double (the JS never
-             * materializes a float32 tangent, camtrack.html:8077-8080) and
+             * materializes a float32 tangent, camtrack.html:8105-8108) and
              * the negation rides the double too (exact — the JS's
              * `[-t[0], -t[1], -t[2]]`); the sum rides the f64 add3 with the
              * px/py/pz locals (the line 'path' note), one cast at the
@@ -795,7 +795,7 @@ static TrackEv camtrack_eval(const CamTrack *tr, double time) {
                             fmod(fmod(u, 2.0) + 2.0, 2.0) >= 1.0;
             v3 tan = poly_tangent_at(&lut, d);
             v3 tanT = returning ? v3_scale(tan, -1.0f) : tan;
-            /* W198: the add3 form (camtrack.html:8096/:8097) on the helpers'
+            /* W198: the add3 form (camtrack.html:8124/:8125) on the helpers'
              * float32 stores — the curve 'path' note (the operand class
              * survives; the sum's own rounding is law-exact). */
             if (tr->lookMode == LOOK_PATH || tr->lookMode == LOOK_LAZY) {
@@ -1034,8 +1034,8 @@ static double camtrack_cycle_duration(const CamTrack *tr) {
 /* W139 float32 param/pos stores vs the JS's float64 JSON (declared      */
 /* throughout) and — until W198 — the lookAt SUM itself, which ran the   */
 /* float32 v3_add of the two float32 stores while the JS sums in         */
-/* float64 (add3, camtrack.html:7466) and rounds once at the Q12 gate's  */
-/* Math.fround (:9285); W198 made the 14 lookAt sites ride the twin's    */
+/* float64 (add3, camtrack.html:7494) and rounds once at the Q12 gate's  */
+/* Math.fround (:9377); W198 made the 14 lookAt sites ride the twin's    */
 /* f64 add3 (one cast at the store — see the evalTrack line-branch       */
 /* note), eliminating that double-rounding class.                        */
 /* ==================================================================== */
@@ -1254,9 +1254,9 @@ static CamPose cam_update_track(TurnFilter *tf, const CamTrack *tr, double t,
     double jumpThresh = modelDiag * 0.5;
     if (jumpThresh < 0.5) jumpThresh = 0.5;
     /* W139: the jump distance in double — dist3 is Math.hypot float64
-     * (camtrack.html:7463) and the threshold is the uncast double
+     * (camtrack.html:7491) and the threshold is the uncast double
      * Math.max(diag*0.5, 0.5) of the turn-filter step (camtrack.html:
-     * 9379-9380). The old v3_dist + (float)jumpThresh pair ran the
+     * 9474-9475). The old v3_dist + (float)jumpThresh pair ran the
      * float32 sub/dot/sqrtf chain AND cast the threshold — two roundings
      * the JS never performs: a wrap displacement within ~1 ulp32 of the
      * threshold flipped `jumped` (C slews where JS snaps), the same

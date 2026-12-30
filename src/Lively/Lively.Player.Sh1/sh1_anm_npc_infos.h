@@ -2,6 +2,14 @@
  * (W124-A5/F1).  The per-chara NPC anim-info tables (the
  * engine's Anim_InfoGet law, anim.c:181-203; the same rows the
  * ripper's chara_anim_infos.json carries).  Do not hand-edit.
+ *
+ * W217-E3: the VARIABLE-duration rows (hasVariableDuration=1) hold
+ * the FROZEN NPCINF_Q12(0.0f) stand-in — the PoC has no NPC
+ * controllers; the engine's variableFunc runs 10-72 kf/s
+ * (air_screamer.c:13142-13148 the per-status arms + the :13198-
+ * 13199 default Q12(10.0f)) or is physics-dependent (the 77D0
+ * family). NO corpus driver writes an NPC SetState on these
+ * charas — the rows are latent for the DMS walk.
  */
 #ifndef SH1_ANM_NPC_INFOS_H
 #define SH1_ANM_NPC_INFOS_H

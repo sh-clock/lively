@@ -100,7 +100,12 @@
 /*                 identical RGB output to the engine's own pass.        */
 /*              3. then FOUR world POLY_FT4s (ufo.c:99-153): for i 0..3,  */
 /*                 the offset SVECTOR = particle Q8 - the PLAYER Q8 (the  */
-/*                 scratch field_0, func_8005E89C:399-404), each axis of  */
+/*                 scratch field_0, func_8005E89C:399-404) — the x and    */
+/*                 y components TRUNCATED to s16 (Math_SetSVectorFastSum, */
+/*                 ufo.c:101-104 + math.h:256-258: the (u16) casts and   */
+/*                 the packed *(s32*)&vx store — vx = x & 0xFFFF, vy =    */
+/*                 y & 0xFFFF — a wrap at ±128 m (Q8 32768); vz keeps     */
+/*                 the FULL s32), each axis of                            */
 /*                 i != 0 += Rng_SymmetricOffset(Rng_Rand16(),            */
 /*                 (u16)field_C.s_0.field_2) = (rand % range) - (range >> */
 /*                 1) (ufo.c:34-35, 109-111) and polyV =                  */
@@ -353,8 +358,9 @@ static const UfoEmitter kUfoEmitMap5S01Beam[1] = {
  *   D_800D4174[i].vy = FP_FROM(D_800D4114[i].vx * Math_Cos((i<<12)/5), 12) - Q12(1.0f)
  *   D_800D4174[i].vz = Q12(18.0f)
  * FP_TO(i,12) = i<<12 and /5 is INTEGER division — the angles
- * {0, 819, 1638, 2457, 3276} q12-turns = {0, 72.0, 144.0, 216.0,
- * 287.9} deg (the Q3.12 LUT: 819/4096 of a full turn = 72.0 exactly) (the truncated pentagon); the radii |vx| are 0.44-0.68 m
+ * {0, 819, 1638, 2457, 3276} q12-turns = {0, 71.98, 143.96, 215.95,
+ * 287.93} deg (819/4096 of a full turn = 71.982421875 deg, not 72.0 —
+ * exact 72 deg would need 819.2) (the truncated pentagon); the radii |vx| are 0.44-0.68 m
  * (a TIGHT ring around (-23, -1, 18); the step-9 expansion
  * map6_s01_2.c:801-819 then scales the .vy speeds outward — the walk's
  * motion law). ufo_reset runs the engine's own law through the
@@ -364,8 +370,8 @@ static const UfoEmitter kUfoEmitMap5S01Beam[1] = {
  * form); their POSITION fields are dead in EVERY overlay-3 path —
  * ufo_reset's computed ring overwrites vx/vy/vz for the armed overlay
  * AND the --no-cutscene room model alike, only the size/jitter/flags
- * survive the copy (the census still checks the static rows against
- * the recovered BIN). */
+ * survive the copy (the w149 F3 census still checks the static rows —
+ * the ring-center constants + size/jitter/flags — against the decomp source). */
 static const int16_t kUfoRingTabMap6S01[5][2] = {   /* D_800D4114 */
     { -2457, -4915 }, { -2293, -4259 }, { -2785, -3850 },
     { -1802, -6635 }, { -2129, -4628 },

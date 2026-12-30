@@ -7,7 +7,7 @@ static v3 v3_add(v3 a, v3 b) { v3 r = {a.x + b.x, a.y + b.y, a.z + b.z}; return 
 static v3 v3_scale(v3 a, float s) { v3 r = {a.x * s, a.y * s, a.z * s}; return r; }
 static float v3_dot(v3 a, v3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 /* W139: cam_normal_from_tangent now runs its cross chain in double (the
- * JS's cross3, camtrack.html:7467), so this float32 twin has no caller
+ * JS's cross3, camtrack.html:7495), so this float32 twin has no caller
  * in the unity build — kept for the v3 API's completeness (the same
  * __attribute__((unused)) pattern as sh1_drool.c:664-665). */
 __attribute__((unused))
@@ -23,7 +23,7 @@ static v3 v3_norm(v3 a) {
     return d;
 }
 /* W184: the TurnFilter jump test now runs its distance in double (the
- * JS's dist3, camtrack.html:7463, Math.hypot — sh1_camera.c's W139 law),
+ * JS's dist3, camtrack.html:7491, Math.hypot — sh1_camera.c's W139 law),
  * so this float32 twin has no caller in the unity build — kept for the
  * v3 API's completeness (the same __attribute__((unused)) pattern as
  * v3_cross above). */
@@ -62,13 +62,13 @@ static Quat quat_id(void) { Quat q = {0, 0, 0, 1}; return q; }
  *             + z * qb._z;                      (float64 — W191: this
  *             W-FIRST accumulate is inlined at quat_slerp's own call
  *             site below; quat_dot64 models dot()/the norm laws only)
- * and camtrack.html's quat-norm law (:9328-9329, inlined in the
- * basis->quat tail of engineLookAtQuat — the file has no quatNorm
- * function) Math.sqrt's the float64 accumulate. The float32 accumulate
- * rounds to exactly 1.0f for pairs closer than ~6.9e-4 rad
- * (2*acos(1 - 2^-24) — nextDown(1.0f)), zeroing
- * quat_angle_to and early-returning quat_slerp where the JS interpolates
- * (the W139 float32-vs-float64 class, in the quaternion helpers). */
+ * and camtrack.html's quat-norm law (:9423-9424, inlined in the basis->quat
+ * tail of engineLookAtQuat — the file has no quatNorm function) Math.sqrt's
+ * the float64 accumulate. The float32 accumulate rounds to exactly 1.0f for
+ * pairs closer than ~4.9e-4 rad (2*acos(1 - 2^-25) — the round-to-nearest
+ * midpoint), its rounding noise extending the zeroing to ~8.4e-4 (the W142
+ * dead zone), zeroing quat_angle_to and early-returning quat_slerp where the
+ * JS interpolates (the W139 float32-vs-float64 class). */
 static double quat_dot64(Quat a, Quat b) {
     return (double)a.x * b.x + (double)a.y * b.y + (double)a.z * b.z + (double)a.w * b.w;
 }
@@ -77,7 +77,7 @@ static Quat quat_neg(Quat q) {
     return r;
 }
 static Quat quat_norm(Quat q) {
-    /* W142: the JS quat-norm law verbatim (camtrack.html:9328-9329 —
+    /* W142: the JS quat-norm law verbatim (camtrack.html:9423-9424 —
      * inlined in the basis->quat tail of engineLookAtQuat, not a
      * named function):
      *   const l = Math.sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
@@ -110,22 +110,15 @@ static double quat_angle_to(Quat a, Quat b) {
     if (d < -1.0) d = -1.0;
     return 2.0 * acos(fabs(d));
 }
-/* three.js Quaternion.slerp: this=qA rotates toward qB by t (mathematically
- * the standard slerp with sign fix + linear blend near 0 angle) */
+/* three.js Quaternion.slerp: this=qA rotates toward qB by t. W191: r170's
+ * slerp does NOT call dot() — it INLINES the W-FIRST accumulation
+ * (s = this._w, n = this._x, i = this._y, r = this._z; a = s*t._w +
+ * n*t._x + i*t._y + r*t._z, left-assoc), a DIFFERENT float64 sum from
+ * dot()'s xyzw order (quat_dot64 above models dot()/the camtrack norm
+ * law, stays xyzw) — the verbatim form restored for fidelity. */
 static Quat quat_slerp(Quat a, Quat b, float t) {
     if (t <= 0.0f) return a;
     if (t >= 1.0f) return b;
-    /* W191: three.js r170's slerp does NOT call dot() — it INLINES the
-     * W-FIRST accumulation (Quaternion.js slerp: let a = s*t._w + n*t._x
-     * + i*t._y + r*t._z, with s = this._w, n = this._x, i = this._y,
-     * r = this._z — left-assoc), a DIFFERENT float64 sum from dot()'s
-     * xyzw order (quat_dot64 above models dot()/the camtrack norm law
-     * and stays xyzw). The straddle class: a = b = (4.177032768660449e-05,
-     * 2.1477068531608739e-04, -1.0653512150927406e-04, 0.9999999703895297)
-     * gives xyzw -> exactly 1.0 (the early-return), w-first -> the next
-     * double below (the lerp branch). Unobservable in the caller domain
-     * (sh1_camera.c's ang > 1e-7 guard keeps both orders strictly < 1 —
-     * the W139 law); the verbatim form restored for fidelity. */
     double cosHalf = (double)a.w * b.w + (double)a.x * b.x
                    + (double)a.y * b.y + (double)a.z * b.z;
     Quat target = b;
@@ -136,15 +129,22 @@ static Quat quat_slerp(Quat a, Quat b, float t) {
     if (cosHalf >= 1.0) return a; /* identical */
     double sqrSinHalf = 1.0 - cosHalf * cosHalf;
     /* three.js r170: the lerp branch fires at o <= Number.EPSILON
-     * (= DBL_EPSILON = 2.220446049250313e-16), not 1e-12 (V46 O1-a) */
+     * (= DBL_EPSILON = 2.220446049250313e-16), not 1e-12 (V46 O1-a);
+     * unreachable in the caller domain (ang > 1e-7). W215: the tail
+     * is r170's this.normalize() twin — the dot()-order length in
+     * double, 0 === l -> {0,0,0,1}, reciprocal multiply, NOT quat_norm. */
     if (sqrSinHalf <= 2.2204460492503131e-16) {
-        Quat r;
-        float s = 1.0f - t;
+        Quat r; float s = 1.0f - t;
         r.x = s * a.x + t * target.x;
         r.y = s * a.y + t * target.y;
         r.z = s * a.z + t * target.z;
         r.w = s * a.w + t * target.w;
-        return quat_norm(r);
+        double l = sqrt(quat_dot64(r, r));
+        if (l == 0.0) { r.x = r.y = r.z = 0.0f; r.w = 1.0f; return r; }
+        double inv = 1.0 / l;
+        r.x = (float)(r.x * inv); r.y = (float)(r.y * inv);
+        r.z = (float)(r.z * inv); r.w = (float)(r.w * inv);
+        return r;
     }
     double sinHalf = sqrt(sqrSinHalf);
     double halfTheta = atan2(sinHalf, cosHalf);
