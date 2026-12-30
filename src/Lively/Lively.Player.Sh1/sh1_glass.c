@@ -115,6 +115,44 @@
 /*              two MAP0_S01 breaks 53 ticks apart (the cutscene timer  */
 /*              115 -> 146 at 18/s, map0_s01_events.c:693).            */
 /*                                                                      */
+/* THE W215 COEXISTENCE LAW (the double-fire resolution): the ENGINE   */
+/*              fires the break from the DRIVER CASE ONLY —            */
+/*              sharedFunc_800CCB8C_0_s01 has exactly THREE call sites  */
+/*              in the whole decomp (map0_s01_events.c:688/:701, both   */
+/*              inside MapEvent_AirScreamerIntroCutscene = the         */
+/*              CAFE2.DMS driver; map7_s01_2.c:962, the NON-driver     */
+/*              Nowhere clock map event func_800D8FF8) — NO room-level */
+/*              path exists. While ANY cutscene is armed in a glass    */
+/*              room, the WALK owns the break: the room-stand-in      */
+/*              fixed-tick heuristic (the W117 event clock above —    */
+/*              the pre-W215 "no cutscene scripting" documented       */
+/*              approximation) STANDS DOWN (breakTick -1) — the       */
+/*              module-global hold (sh1_glass_cutscene_hold) is       */
+/*              armed at BOTH cutscene arms (the boot's glass_init    */
+/*              block + live_cutscene_arm's re-arm, sh1_main.c — the  */
+/*              fire family's W179 boot-hold discipline: ANY armed    */
+/*              cutscene in the room, rows or no rows) and AGAIN at   */
+/*              the walk's first tick (sh1_dms.c's sem_glass_hold_    */
+/*              arm — the dump path's only arm: --audio-dump has no  */
+/*              App boot, so the headless instance below binds and   */
+/*              stands down from the walk alone); once armed it      */
+/*              NEVER clears in-process (the re-arm clear drops      */
+/*              only the stale pending row + the dump binding —       */
+/*              the engine's EventFlag_46/47 law: the windows stay    */
+/*              broken for the save). The rows then fire  */
+/*              the module's verbatim break table at the driver's     */
+/*              own steps (CAFE2: 15/17, one per window — never       */
+/*              twice); a glass-less driver of the same room          */
+/*              (CAFE.DMS in the cafe) fires NOTHING — the engine's   */
+/*              own law. The stand-in stays ONLY for the no-walk      */
+/*              preview modes (the plain room render, the            */
+/*              --glass-break debug tick) — the fire family's        */
+/*              coexistence form verbatim (the walk owns the          */
+/*              cutscene path, the room model owns the plain          */
+/*              render; in a MAP7_S01 room the clock-event stand-in   */
+/*              likewise survives ONLY in no-cutscene sessions —      */
+/*              the price of the law, disclosed in the W215 record).  */
+/*                                                                      */
 /* THE WALK'S CONTINUE LAW (source-proven — glass.c:97's for loop has    */
 /* NO increment clause (the increment is the body tail at :149-151),    */
 /* so BOTH skip paths RETRY the same cell; W185: the W151-era disasm   */
@@ -605,6 +643,13 @@ static void glass_tick(Glass *G, int32_t dt, int32_t gravity) {
             if (G->ticksDone >= fireAt) {
                 glass_break(G, &G->cfg[G->breaksDone]);
                 G->breaksDone++;
+                /* W215: the verbose beacon of the stand-in path — the
+                 * NO-WALK preview fire (the W117 event clock). Its
+                 * ABSENCE under an armed walk is the double-fire
+                 * suppression made measurable (the gate parses it). */
+                LOG_DBG("[glass] the room-stand-in break #%d fired at "
+                        "tick %d (the W117 event clock; no walk armed)\n",
+                        G->breaksDone, G->ticksDone);
             }
         }
     }
@@ -628,6 +673,73 @@ static unsigned g_glassSeed = GLASS_SEED_DEFAULT;
 static double  g_glassBreakT = 0.0;        /* --glass-break (seconds)          */
 static int     g_glassAtSet = 0;           /* --glass-at (debug origin shift)  */
 static float   g_glassAt[3];               /* glTF metres                       */
+
+/* W215 (glassvis): THE CUTSCENE GLASS LAW's module state — the walk's
+ * hands (the fire family's W179 discipline, verbatim):
+ *   g_glassCsHold/g_glassCsHoldOverlay: the armed DMS walk carries
+ *     glassBreak rows for this overlay — the room-stand-in fixed-tick
+ *     heuristic STANDS DOWN (the engine fires from the driver case
+ *     ONLY; the coexistence law in the header). Armed at the walk's
+ *     first tick (sh1_dms.c's sem_glass_hold_arm), BEFORE any glass
+ *     tick of any path (the walk precedes the family sync in every
+ *     per-tick order — playback_step then glass_sync_live).
+ *   g_glassCsPendingBreak/g_glassCsPendingOverlay: the walk's row
+ *     (one slot — CAFE2's two breaks are 52 ticks apart, each consumed
+ *     at the very next sync head). Consumed at the head of every glass
+ *     sync — AFTER the backward-jump reset, BEFORE the tick loop —
+ *     the engine's own order (the driver case body runs, then the same
+ *     tick's func_8005E89C advances the family). The overlay binding is
+ *     the fire's cross-family no-op law: a row for another room's
+ *     overlay never fires this instance's pane. */
+static int g_glassCsHold = 0;            /* the armed walk owns the breaks    */
+static int g_glassCsHoldOverlay = -1;    /* its overlay (0/1; -1 = none)     */
+static int g_glassCsPendingBreak = -1;   /* the pending walk row's break idx  */
+static int g_glassCsPendingOverlay = -1; /* the pending row's overlay        */
+/* W215: the DUMP path's headless instance — the --audio-dump walk has no
+ * renderer (no App boot at all: the dump returns before any family
+ * init), so the module owns a private instance bound to the armed
+ * hold's overlay; the walk's rows consume + the 30 Hz family advance
+ * tick there (the W178 C.2 law: the dump path ticked NO glass at all
+ * before W215). g_glassDumpBound: the bound overlay (-1 = none). */
+static Glass g_glassDump;
+static int   g_glassDumpBound = -1;
+
+void sh1_glass_cutscene_hold(int overlay) {
+    g_glassCsHold = 1;
+    g_glassCsHoldOverlay = overlay;
+}
+
+void sh1_glass_cutscene_break(int overlay, int breakIdx) {
+    g_glassCsPendingOverlay = overlay;
+    g_glassCsPendingBreak = breakIdx;
+}
+
+/* W215 (glassvis): THE RE-ARM CLEAR — the walk's boundary. The
+ * PENDING row + the dump binding are session-walk state: a row fired
+ * at the very last tick of a previous walk (never consumed — the
+ * family disabled, the cross-family no-op) must NOT leak into the next
+ * walk's first sync (one phantom break), and the headless dump instance
+ * re-binds at the next armed walk. The HOLD itself NEVER clears
+ * in-process (the E2E-measured CAFE law — the W215 gate's D3 leg): the
+ * engine fires sharedFunc_800CCB8C_0_s01 from the CAFE2 driver's cases
+ * ONLY, and CAFE's own driver (MapEvent_CafeCutscene,
+ * map0_s01_events.c:140, loads FILE_ANIM_CAFE_DMS :174) never calls
+ * it — a stand-in firing DURING a walk (any walk: the window is only
+ * broken by the Air Screamer cutscene) is the engine violation. The
+ * hold's own lifetime law is the engine's permanent flag: the boot
+ * glass_init block arms it at ANY armed cutscene in a glass room
+ * (sh1_main.c — the fire family's W179 discipline), live_cutscene_arm
+ * re-asserts it at every runtime arm, and it survives every attach
+ * (the engine's EventFlag_46/47 stay set: the windows stay broken for
+ * the save — a disarm + scrub re-fire is the W117 preview's own class,
+ * not the engine's). The no-cutscene plain render never arms it (the
+ * fresh process boots the static clear) — the stand-in's documented
+ * home. */
+void sh1_glass_cutscene_reset(void) {
+    g_glassCsPendingBreak = -1;
+    g_glassCsPendingOverlay = -1;
+    g_glassDumpBound = -1;
+}
 
 static int glass_event_tick(const Glass *G) {
     /* W117: the overlay's own break-event clock — MAP7_S01 the Nowhere
@@ -658,6 +770,12 @@ static void glass_reset(Glass *G) {
                          ? (int)floor(g_glassBreakT * 30.0 + 1e-9)
                          : glass_event_tick(G);
     if (G->breakTick < 0) G->breakTick = 0;
+    /* W215 (the coexistence law): the armed walk's glassBreak rows own
+     * the break — the stand-in heuristic stands down (the header's
+     * double-fire resolution; AFTER the clamp above, which would else
+     * undo a -1) */
+    if (g_glassCsHold && g_glassCsHoldOverlay == G->overlay)
+        G->breakTick = -1;
     G->liveCount   = 0;
     G->dt = 0;
     G->gravity = 0;
@@ -687,12 +805,44 @@ static void glass_init(Glass *G, int overlay) {
     glass_reset(G);
 }
 
+/* W215 (glassvis): the walk's pending rows, consumed at the sync head —
+ * the engine's own driver-then-family order (the fire's
+ * fire_cutscene_consume discipline verbatim). The hold stands the
+ * stand-in heuristic down on ANY already-armed instance too (the boot
+ * inits the family BEFORE the walk arms the hold — sh1_main.c's
+ * glass_init precedes the first walk tick — so the first sync head is
+ * the earliest the stand-down can land; it is still long before tick
+ * 227/253, the stand-in's own event clock, and the walk precedes the
+ * sync in every per-tick order). */
+static void glass_cutscene_consume(Glass *G) {
+    if (g_glassCsHold && g_glassCsHoldOverlay == G->overlay &&
+        G->breakTick >= 0) {
+        G->breakTick = -1;     /* the coexistence law: the walk owns it */
+    }
+    if (g_glassCsPendingBreak >= 0) {
+        /* the row's OWN overlay binding must match the booted family
+         * (the fire's cross-family no-op law: a glass row for another
+         * room's overlay is never this driver's pane) */
+        if (g_glassCsPendingOverlay == G->overlay &&
+            g_glassCsPendingBreak < G->nBreaks) {
+            glass_break(G, &G->cfg[g_glassCsPendingBreak]);
+            G->breaksDone++;
+            LOG_DBG("[glass] the walk's glassBreak row fired — break %d of "
+                    "overlay %d (the driver's own case body; the module's "
+                    "verbatim table)\n", g_glassCsPendingBreak,
+                    g_glassCsPendingOverlay);
+        }
+        g_glassCsPendingBreak = -1;   /* consumed either way */
+    }
+}
+
 static void glass_sync_live(Glass *G, double t) {
     int target = (int)floor(t * 30.0 + 1e-9);
     if (target < 0) target = 0;
     if (target < G->ticksDone || t < G->lastTickT - 1e-9) {
         glass_reset(G);                   /* backward jump: re-simulate (the event re-fires) */
     }
+    glass_cutscene_consume(G);           /* W215: the walk's pending rows */
     while (G->ticksDone < target) {
         glass_tick(G, GLASS_TS30, GLASS_GRAVITY30);
         G->ticksDone++;
@@ -702,7 +852,42 @@ static void glass_sync_live(Glass *G, double t) {
 
 /* the engine's V_BLANKS_MAX stall frame: ONE update with dt = 273 */
 static void glass_sync_live_stall(Glass *G, double t) {
+    glass_cutscene_consume(G);           /* W215: the walk's pending rows */
     glass_tick(G, GLASS_TS30_STALL, GLASS_GRAVITY_STALL);
     G->ticksDone += 2;
     G->lastTickT  = t;
+}
+
+/* W215 (glassvis): THE DUMP PATH'S GLASS TICK — one family tick per
+ * walk tick (the W178 C.2 gap: the dump path never ticked the family —
+ * no fire/smoke/blood twin exists; this is the family's FIRST dump
+ * tick, built on the dump path's own per-iteration convention — the
+ * W181 border/fade law "ONE tick each, the engine's own per-iteration
+ * cadence, at this tick's dt"). Binds to the armed hold's overlay (the
+ * rows' own overlay — the binding the rows themselves assert; nothing
+ * ticks when no walk rows are armed), consumes the walk's pending
+ * break rows at the head (the engine's driver-then-family order), then
+ * advances the module one 30 Hz family tick — the 273 rung (the
+ * 4-vblank V_BLANKS_MAX frame) takes the family's own stall form
+ * VERBATIM (glass_sync_live_stall: ONE update with dt 273 / gravity
+ * 2675, ticksDone += 2); every other rung the 30 Hz form (dt 136 /
+ * gravity 1337, +1) — the same binary coalescing the live path's t*30
+ * grid makes (the 68/204 rungs' fractional vblank counts are not
+ * modeled: a headless, renderless approximation whose only observable
+ * is the break-event fires themselves). */
+void sh1_glass_cutscene_dump_tick(int stall) {
+    if (g_glassCsHoldOverlay >= 0 &&
+        g_glassDumpBound != g_glassCsHoldOverlay) {
+        glass_init(&g_glassDump, g_glassCsHoldOverlay);
+        g_glassDumpBound = g_glassCsHoldOverlay;
+    }
+    if (g_glassDumpBound < 0) return;   /* no armed glass rows — nothing */
+    glass_cutscene_consume(&g_glassDump);
+    if (stall) {
+        glass_tick(&g_glassDump, GLASS_TS30_STALL, GLASS_GRAVITY_STALL);
+        g_glassDump.ticksDone += 2;   /* glass_sync_live_stall's law */
+    } else {
+        glass_tick(&g_glassDump, GLASS_TS30, GLASS_GRAVITY30);
+        g_glassDump.ticksDone++;
+    }
 }

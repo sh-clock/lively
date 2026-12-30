@@ -2675,7 +2675,7 @@ static CamPose vcam_pose_from_matrix(const Sh1Vcam *V) {
         col[2][i] = (i == 0 ? -Z[i] : Z[i]) / 4096.0;   /* back  = -(S*Z) */
     }
     /* rotation matrix with columns right|up|back -> quaternion (the
-     * Shepperd extraction of quat_from_basis, sh1_math.c:141-173)         */
+     * Shepperd extraction of quat_from_basis, sh1_math.c:167-199)         */
     float m00 = (float)col[0][0], m10 = (float)col[0][1], m20 = (float)col[0][2];
     float m01 = (float)col[1][0], m11 = (float)col[1][1], m21 = (float)col[1][2];
     float m02 = (float)col[2][0], m12 = (float)col[2][1], m22 = (float)col[2][2];

@@ -61,6 +61,13 @@
 /* ported.                                                                     */
 /* ========================================================================== */
 #include "sh1_lightning.h"
+#include "sh1_anm.h"     /* W219: the inst-list/bone-world API the sim
+                          * advance consumes (sh1_anm.h:63-64) — the
+                          * unity TU previously leaked the declarations
+                          * through sh1_anm.c's earlier include; the
+                          * standalone harness compile (tools/tests/
+                          * w198_ln_dolly_order_gate.py) builds THIS file
+                          * alone and needs the header */
 #include "sh_sine_table.h"
 #include "elast_tim_data.h"
 #include "sh1_gte.h"
@@ -726,9 +733,29 @@ static int ln_project(const int32_t worldQ12[3], int32_t *sx, int32_t *sy,
     if (!c) return 0;
     int32_t pQ8[3], aQ8[3];
     int16_t v[3];
+    /* W219 (render-freeze #2, the visible half): THE FRAME LAW — the
+     * GTE view (gte_build_view, sh1_render.c) IS the ENGINE frame:
+     * camQ8 = (x, -y_port, -z_port) maps the port's GLTF camera back
+     * onto the ENGINE Y-down/Z-backward grid (the port world = the
+     * engine frame with (y, z) negated), and the mesh path feeds
+     * ENGINE-frame Q8 verts through the SAME view raw
+     * (gte_compose_view's tmQ8-anchor-minus-camQ8, sh1_render.c:
+     * 295-301 — the actors render correctly through it). This module's
+     * points are ALL the ENGINE frame (the D_800CC5C8 row pos, the
+     * D_800F3D58 (64,0,-64) anchor, the beam chase endpoints, the
+     * hero bone worlds) — they feed the GTE RAW. The old (y, z)
+     * negation mirrored every family point into the wrong half-space:
+     * the LAST5 god-birth entries ((135, 0, -105) engine) landed at
+     * GTE z = +105 against the camera's -102 — 207 m BEHIND the camera
+     * — every ln_project returned 0 (the UNRDivide overflow gate, sz3
+     * = 0) and the whole epilogue static family drew NOTHING while its
+     * pool was full (worldActive = 38-39, quads = 0, spr = 0). The
+     * engine's own law: Vw_CoordToWorldAndViewMatrices' world-to-view
+     * (vw_calc.c:415-417 — worldMat.t -= VwCrdVwMat.t) consumes the
+     * positions as authored, no axis flip at the feed. */
     pQ8[0] = LN_Q12_TO_Q8(worldQ12[0]);
-    pQ8[1] = -LN_Q12_TO_Q8(worldQ12[1]);
-    pQ8[2] = -LN_Q12_TO_Q8(worldQ12[2]);
+    pQ8[1] = LN_Q12_TO_Q8(worldQ12[1]);
+    pQ8[2] = LN_Q12_TO_Q8(worldQ12[2]);
     for (int i = 0; i < 3; i++) {
         aQ8[i] = pQ8[i] & ~16383;
         v[i] = (int16_t)(pQ8[i] - aQ8[i]);
@@ -2569,6 +2596,59 @@ void sh1_lightning_tick(float dt, void *renderctx) {
         ln_dolly_walk();                          /* the E7380 tail (:119) */
         ln_world_walk();                          /* func_800D917C (:155) */
     }
+}
+
+/* sh1_lightning_tick_sim — the deterministic fast-forward's per-tick
+ * family advance. THE ENGINE LAW (the W219 render-freeze #2 root cause):
+ * the per-frame FX hook func_800E9874 (map7_s03_3.c:8233-8252) runs on
+ * EVERY game frame — the update phase's map-event fns (the DMS walk +
+ * the E7380 tail's D_800ED8B0 row feed) run FIRST (game_sys_states.c:
+ * 119 -> SysState_EventCallback_Update), the family's hook + the world
+ * list draw (func_800D917C) in the same frame's draw phase (:153-156)
+ * — but the shot paths fast-forward the playback session WITHOUT
+ * rendering the intermediate frames (sh1_main.c's shots loop:
+ * `while (tSim < shots[i].t)` runs playback_step per whole tick and
+ * calls render_frame only at the shot boundary), and the family's ONLY
+ * tick site was the render bridge — so in shot mode the epilogue static
+ * family advanced exactly ONCE per run (at the shot frame) instead of
+ * once per tick: the D_800ED8B0 dolly rows (rows 6-11, D_800CC5C8)
+ * never walked between shots, the 80-slot world list stayed empty
+ * (worldActive=0, quads=0 — the measured freeze) and every post-END
+ * frame was byte-identical. The live/benchmark paths render EVERY game
+ * frame (the bridge ticks once per frame — the engine's own fused
+ * frame) and need no change; THIS entry is the fast-forward's advance:
+ * the same fused tick, the ctx built per tick from the LIVE state (the
+ * inst list's god/dahlia rows + Harry's bone worlds — the bridge's own
+ * sources, sh1_water.c:6110-6136) painting into the module's scratch
+ * raster (the intermediate frames' paints are discarded — the family
+ * consumes no RNG in any paint path, so the scratch does not perturb
+ * the deterministic sequence; the boundary tick's advance+paint stays
+ * the render bridge's call, driven by the walk's stored clock
+ * sh1_lightning_set_dt — sh1_dms.c:11301). */
+void sh1_lightning_tick_sim(float dt) {
+    static unsigned char scratch[320 * 224 * 3];   /* the NTSC frame */
+    static int32_t pos[8][3];                      /* the inst list's Q12 worlds */
+    static int32_t hero[18][3];                    /* HarryBone_Count == 18 */
+    Sh1LightningCtx c;
+    int ids[8];
+    int n = sh1_chara_inst_list(8, pos, ids);
+    const int (*god)[3] = NULL, (*dah)[3] = NULL;
+    for (int i = 0; i < n; i++) {
+        /* e_CharaId (chara.h:98-117): Incubator=36 / MonsterIncubator=23
+         * (the god) and EndingDahlia=31 — the bridge's own resolution
+         * law (sh1_water.c:6120-6126) */
+        if (!god && (ids[i] == 36 || ids[i] == 23)) god = &pos[i];
+        if (!dah && ids[i] == 31) dah = &pos[i];
+    }
+    int32_t heroR[9], heroT[3];
+    for (int b = 0; b < 18; b++)
+        if (sh1_anm_player_bone_world(b, heroR, heroT))
+            memcpy(hero[b], heroT, sizeof(heroT));
+    memset(&c, 0, sizeof(c));
+    c.rgb = scratch; c.w = 320; c.h = 224; c.viewH = 224;
+    c.godPos = god; c.dahliaPos = dah;
+    c.heroBones = (const int (*)[3])hero;
+    sh1_lightning_tick(dt, &c);
 }
 
 /* the stats probe (the non-engine surface the tests + the report use). */

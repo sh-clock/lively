@@ -103,6 +103,10 @@ enum {
 
 void sh1_lightning_state_set(int state);
 void sh1_lightning_tick(float dt, void *renderctx);
+/* the fast-forward paths' per-tick advance (the engine's per-frame hook
+ * on the whole-tick grid — the render bridge still owns the boundary
+ * tick's advance+paint); see sh1_lightning.c's W219 block */
+void sh1_lightning_tick_sim(float dt);
 void sh1_lightning_static_on(int on);
 void sh1_lightning_ground_static(int on);
 void sh1_lightning_epilogue(int on, int step);   /* E37: D_800F4820 + the

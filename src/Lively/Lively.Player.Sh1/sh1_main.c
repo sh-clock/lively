@@ -707,6 +707,18 @@ static void dump_cs_tick(double dt, void *ctx) {
             int32_t dtQ12 = (int32_t)(tickDt * 4096.0);   /* the ladder rung (68/136/204/273), truncated like the engine's g_DeltaTime */
             sh1_cutscene_border_tick(dtQ12);
             sh1_screen_fade_tick(dtQ12, 0);   /* Fs_QueueGetLength() = 0: nothing loads in the PoC */
+            /* W215 (glassvis): THE GLASS FAMILY'S DUMP TICK — the W178
+             * C.2 gap closed: the dump path never ticked the glass at
+             * all (no fire/smoke/blood twin exists either — the glass
+             * is the family's FIRST dump tick). The module's headless
+             * instance (bound to the armed hold's overlay — the rows'
+             * own binding) consumes the walk's pending break rows at
+             * the head (the engine's driver-then-family order) and
+             * advances one 30 Hz family tick; the 4-vblank rung (dtQ12
+             * 273) takes the stall form exactly like the live path's
+             * stall frame. No armed glass rows (the module's hold
+             * unset) = the no-op. */
+            sh1_glass_cutscene_dump_tick(dtQ12 > 200);
         }
         s_tickAcc -= tickDt;
     }
@@ -1081,6 +1093,21 @@ static int live_cutscene_arm(LiveApp *A, const char *path, const char *name) {
     if (A->sc && A->sc->sh1x.smokeOverlay == 1) {
         sh1_smoke_cutscene_hold();
         smoke_reset(&A->smoke);
+    }
+    /* W215 (glassvis): the runtime re-arm's glass hold — the same law
+     * the boot arm applies (the fire family's W179 discipline): while
+     * ANY cutscene is armed in a glass room the room-stand-in fixed
+     * tick stands down and the walk's glassBreak rows own the break
+     * (the engine fires sharedFunc_800CCB8C_0_s01 from the driver case
+     * ONLY — map0_s01_events.c:688/:701; NO room-level path exists).
+     * The family re-boots to the held state for the armed session (the
+     * shards of a prior stand-in/scrub fire fall away; the walk's rows
+     * fire fresh at their own steps). A disarm leaves the family as
+     * the walk left it (the engine's post-cutscene state: the windows
+     * are already broken, EventFlag_46/47 hold, nothing re-fires). */
+    if (A->sc && A->sc->sh1x.glassOverlay >= 0) {
+        sh1_glass_cutscene_hold(A->sc->sh1x.glassOverlay);
+        glass_reset(&A->glass);
     }
     /* W199: the UFO family's re-arm hold — the same law the boot arm
      * applies (any armed cutscene in a UFO room stands the room-level
@@ -9268,6 +9295,22 @@ int main(int argc, char **argv) {
     g_glassBreakT = glassBreakT;
     g_glassAtSet = glassAtSet;
     for (int c = 0; c < 3; c++) g_glassAt[c] = glassAt[c];
+    /* W215 (glassvis): the armed cutscene's glass HOLD — the fire
+     * family's W179 boot law. The engine fires the glass family ONLY
+     * from the cutscene driver's own case body (sharedFunc_800CCB8C_
+     * _0_s01 has exactly THREE call sites in the whole decomp:
+     * map0_s01_events.c:688/:701 inside the CAFE2 driver + the
+     * map7_s01 clock event — NO room-level path exists), so while ANY
+     * cutscene is armed in a glass room the room-stand-in fixed-tick
+     * heuristic (the W117 "no cutscene scripting" approximation) STANDS
+     * DOWN: the walk's glassBreak rows own the break (CAFE2 steps
+     * 15/17), and a glass-less driver of the same room (CAFE.DMS in
+     * the cafe) fires NOTHING — the engine's own law. The plain
+     * no-cutscene room render keeps the stand-in (the documented
+     * preview approximation — and MAP7_S01's clock-event model, an
+     * in-game interaction that cannot fire during a cutscene anyway). */
+    if (ovr.cut && sc.sh1x.glassOverlay >= 0)
+        sh1_glass_cutscene_hold(sc.sh1x.glassOverlay);
     glass_init(&A.glass, sc.sh1x.glassOverlay);
     /* W181 (S6): the BLOOD family (env_effects.c's func_8005F6B0/func_800625F4
      * + the drawers). The engine's particle buffer is GLOBAL — every map
@@ -9683,10 +9726,14 @@ int main(int argc, char **argv) {
         memset(&cpBody, 0, sizeof(cpBody));
         int haveCp = 0;
         double tSim = 0;
+        double lnDebt = 0.0;   /* W219: the family's per-tick advance debt (see the shots loop) */
         int32_t tgtYawQ = (int32_t)llround(r2Shot.panYawDeg / 360.0 * 4096.0);
         int32_t tgtPitchQ = (int32_t)llround(r2Shot.panPitchDeg / 360.0 * 4096.0);
 sh1_worldobj_scene_bind(&sc);   /* W183-E1c: the gameplay-tick event machine's scene */
                 while (tSim < r2Shot.t - 1e-12) {
+            if (lnDebt > 0.0 && sh1_lightning_active())
+                sh1_lightning_tick_sim((float)lnDebt);
+            lnDebt = 0.0;
             /* W181: the domain-aware tick — a cutscene session (ovr.cut)
              * runs the PER-STEP cadence walk (the measured per-driver
              * grid through the engine's own ladder — the step the tick
@@ -9750,6 +9797,7 @@ sh1_worldobj_scene_bind(&sc);   /* W183-E1c: the gameplay-tick event machine's s
             fx_water_scroll_sync(&R.sc->sh1x, &Es, &cp); /* v34: scroll per tick */
             sh1x_water_ripple_tick((Sh1x *)&R.sc->sh1x, &Es, &cp); /* v37: ripple walk per tick */
             sh1x_waterfall_tick((Sh1x *)&R.sc->sh1x, &cp, tSim); /* v39 */
+            lnDebt = tickDt;   /* W219: this tick's family advance — flushed at the next top */
             haveCp = 1;
         }
         if (!haveCp) {
@@ -9763,6 +9811,7 @@ sh1_worldobj_scene_bind(&sc);   /* W183-E1c: the gameplay-tick event machine's s
         sh1x_anims_sync((Sh1x *)&R.sc->sh1x, tSim, &cp.pos); /* v43: hold at the final session time (the in-loop call is post-advance, live parity; the V44 C-6 3rd arg kept) */
         Frame fb2; frame_alloc(&fb2, w, h);
         render_frame(&fb2, &R, &cp);
+        lnDebt = 0.0;   /* W219: the bridge advanced the boundary tick — the debt is consumed */
         /* THE RESTRICTION PROOF (all values from the verbatim pipeline) */
         {
             int32_t hy = Vr.headYaw, hp = Vr.headPitch;
@@ -10016,8 +10065,27 @@ sh1_worldobj_scene_bind(&sc);   /* W183-E1c: the gameplay-tick event machine's s
          * authentic across the wrap, and the env/snow systems carry their
          * own wrap guards.                                                */
         double tSim = 0;                /* monotonic session seconds */
+        /* W219 (render-freeze #2): the lightning family's per-tick advance
+         * debt. The engine ticks the family's hook on EVERY game frame
+         * (func_800E9874, map7_s03_3.c:8233-8252 — the walk's tick k
+         * feeds the D_800ED8B0 rows, the hook advances the static family
+         * for the SAME frame), but this fast-forward renders only the
+         * shot boundary — the family advanced once per RUN at the old
+         * render-bridge-only site, freezing every epilogue frame (the
+         * world list never filled). The debt form: each whole tick's
+         * advance is flushed at the NEXT iteration's top (the engine's
+         * walk(k) -> family(k) -> walk(k+1) order preserved — the flush
+         * lands after the previous tick's playback_step and before this
+         * one); the loop's FINAL tick stays pending — the render bridge
+         * (render_frame below) consumes it with the walk's stored clock
+         * (sh1_lightning_set_dt), advancing+painting the boundary frame
+         * exactly once, then the debt resets. */
+        double lnDebt = 0.0;
 sh1_worldobj_scene_bind(&sc);   /* W183-E1c: the gameplay-tick event machine's scene */
                 while (tSim < shots[i].t - 1e-12) {
+            if (lnDebt > 0.0 && sh1_lightning_active())
+                sh1_lightning_tick_sim((float)lnDebt);
+            lnDebt = 0.0;
             const double tickDt = sh1_dms_cutscene_domain(ovr.cut) ?
                                   sh1_dms_cutscene_step_dt(ovr.cut) : (1.0 / 30.0);
             if (tSim + tickDt > shots[i].t + 1e-12)
@@ -10071,6 +10139,7 @@ sh1_worldobj_scene_bind(&sc);   /* W183-E1c: the gameplay-tick event machine's s
             fx_water_scroll_sync(&R.sc->sh1x, &Es, &cp); /* v34: scroll per tick */
             sh1x_water_ripple_tick((Sh1x *)&R.sc->sh1x, &Es, &cp); /* v37: ripple walk per tick */
             sh1x_waterfall_tick((Sh1x *)&R.sc->sh1x, &cp, tSim); /* v39 */
+            lnDebt = tickDt;   /* W219: this tick's family advance — flushed at the next top */
             haveCp = 1;
         }
         if (!haveCp)
@@ -10112,6 +10181,7 @@ sh1_worldobj_scene_bind(&sc);   /* W183-E1c: the gameplay-tick event machine's s
                     cp.forward.x, cp.forward.y, cp.forward.z, cp.fovDeg);
         }
         render_frame(&fb, &R, &cp);
+        lnDebt = 0.0;   /* W219: the bridge advanced the boundary tick — the debt is consumed */
         char out[1024];
         if (cli_path_is_abs(shots[i].file)) snprintf(out, sizeof(out), "%s", shots[i].file);
         else snprintf(out, sizeof(out), "%s/%s", outdir, shots[i].file);
