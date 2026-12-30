@@ -213,6 +213,13 @@ typedef struct {
                          * masked to 0x7F; -1 = not a CC7 (the tracker's
                          * fire-time input, control_change case 0x7,
                          * smf_io.c:1548-1552)                           */
+    int express;        /* W219: a stream CC11 (ctrl 0x0B, expression)
+                         * event's value; -1 = not a CC11. The engine
+                         * latches it per-channel as express_5
+                         * (smf_io.c:1568-1572) and multiplies it into
+                         * EVERY key-on volume product (the smf_io.c:310
+                         * term) + re-volumes the channel's sounding
+                         * voices (the vol_flag law, smf_io.c:1783-1793) */
     int firstVoice;     /* into g_bgmEventVoices[]                       */
     int nVoices;
 } BgmEvent;
@@ -231,12 +238,26 @@ typedef struct {
     unsigned pitch;     /* W110: the SPU pitch register (capped 0x3FFF —
                          * the counter advance, spu.c:672-673)          */
     double gain;
+    double gainBase;    /* W219: the key-on evv->gain (vel/toneVol/32) —
+                         * the vol_flag re-volume recomputes the product
+                         * from the CURRENT trackers (smf_io.c:1783-1793:
+                         * volume_calc re-runs the whole smf_io.c:310
+                         * product on the sounding voice)              */
     Sh1Adsr adsr;        /* W111: the live envelope (sh1_audio.c's port —
                          * the unity includes it before this file)      */
     unsigned long long counter; /* W110: the SPU pitch counter (12-bit
                          * fraction — the walk law, spu.c:665-676)      */
     int looping;        /* the sustain loop while unreleased            */
     int playing;
+    int held;           /* W219: the stat_16 mirror (smf_io.c:14) — 1
+                         * while the note is HELD (set at key-on,
+                         * cleared at key_off :1245); the engine's
+                         * vol_flag re-volume (:1783-1793) walks ONLY
+                         * the held voices — a release-tail voice keeps
+                         * its pre-CC11 volume. Corpus-exact without
+                         * the CC64 pedal gate (0 ctrl-0x40 rows in all
+                         * 40 KDTs — the pedal's deferred-key-off
+                         * branch is the corpus-dead class)          */
 } BgmLiveVoice;
 
 /* ==================================================================== */
@@ -452,8 +473,12 @@ static char g_bgmFirst[3][112];      /* the dump's first 3 events        */
 /* every corpus CC7 event PRECEDES every note (all at t=0), so a fire-  */
 /* time factor is exact for the corpus; a later CC7 would re-volume    */
 /* sounding voices in the engine (:1783-1793) — not modeled, the corpus */
-/* carries none. CC11 (express_5, the same product term) stays out of  */
-/* scope this wave.                                                    */
+/* carries none (the documented latent). W219: CC11 (express_5, the    */
+/* same product term) IS MODELED NOW — ALL 40 KDTs carry CC11 rows     */
+/* (B.KDT 652 / 636 mid-song, B2 461 / 452, Z3 5 / 3; the rest head-   */
+/* latched), so the express factor rides every key-on AND the vol_flag */
+/* re-volume re-applies it to the HELD voices (see bgm_express_factor  */
+/* + the CC11 fire in bgm_fire).                                       */
 /* ==================================================================== */
 #define BGM_LAYER_SLOTS 8        /* layerVols[0..7] — the Q12 flags     */
 static double g_bgmLayerVol[BGM_LAYER_SLOTS];   /* Q12-in-1.0 domain:     */
@@ -468,9 +493,12 @@ static int    g_bgmHaveLayerCh = 0;  /* W137: the ROW parsed (the static
                                       * the flags gate the FACTORS, the
                                       * row gates the stream-CC7 law)   */
 static int    g_bgmCc7[16];         /* W137: the stream's own CC7 per
-                                      * MIDI channel (the engine's
-                                      * mvol_3 — seeded 127, written by
-                                      * the stream's ctrl-0x07 events)  */
+                                       channel (the mvol_3 law); seeded
+                                       127 (smf_io.c:700)                */
+static int    g_bgmExpress[16];    /* W219: the stream's CC11 expression
+                                       per channel (express_5, smf_io.c
+                                       :1568-1572); seeded 127 (the
+                                       smf_midi init, smf_io.c:705)     */
 
 /* the layer lookup at mix time: slot 0/unmanaged -> 1.0; slot s>=1 ->  */
 /* layerVol[s] (the linear CC7 law — bgmChannelVols[s] within the       */
@@ -500,6 +528,23 @@ static double bgm_stream_cc7_factor(int channel) {
     if (slot > 0 && slot < BGM_LAYER_SLOTS)
         return 1.0;                            /* managed: the layer's   */
     return (double)g_bgmCc7[channel & 15] / 127.0;  /* unmanaged: mvol_3 */
+}
+/* W219: THE EXPRESSION FACTOR — the engine's express_5 product term
+ * (smf_io.c:310: l_vol = mvol * master_vol * express_5 * mvol_3 >> 14).
+ * Unlike CC7 (the layer's per-frame Sd_MidiChannelsVolumeSet owns the
+ * managed channels' mvol_3), express_5 is a SEPARATE product term the
+ * layer never writes — it multiplies EVERY channel's key-on volume and
+ * the vol_flag re-volume (smf_io.c:1783-1793) re-applies it live on the
+ * sounding voices when a mid-song CC11 fires. The corpus census (the
+ * glbc sweep, this session): ALL 40 KDTs carry CC11 rows — B.KDT
+ * (Map_RoomBg) alone carries 652, 636 of them AFTER the first noteOn
+ * (values 0..127, exactly 1 at the seed); B2 461 (452 mid) and Z3 5
+ * (3 mid) are the other mid-song users; the remaining 11 embedded
+ * songs latch head CC11s (values 20..127) BEFORE their first note —
+ * every shipped song's key-on gains change (e.g. E.KDT's notes at
+ * 70..110/127). Unmodeled, every note played at full volume.       */
+static double bgm_express_factor(int channel) {
+    return (double)g_bgmExpress[channel & 15] / 127.0;
 }
 /* the defined double->int element read (the sh1_json.c jd2i law — the  */
 /* unity carries the static; a local re-implementation keeps this file  */
@@ -699,6 +744,9 @@ static void bgm_release(int channel, int note) {
              * W99 simplification — the exact current behavior)        */
             if (v->looping) v->looping = 0;
         }
+        v->held = 0;   /* W219: the stat_16 clear — smf_io.c:1245 (the
+                        * no-pedal branch; the pedal latches the deferral
+                        * instead — corpus-dead, 0 CC64 rows)          */
         g_bgmStatKeyoffs++;
     }
 }
@@ -743,8 +791,17 @@ static void bgm_fire(const BgmEvent *ev) {
              * (smf_io.c:310) into the voice AT KEY-ON (smf_io.c:1148);
              * every corpus CC7 precedes every note, so consuming the
              * tracker at fire time is exact for the corpus (a later CC7
-             * would re-volume sounding voices, smf_io.c:1783-1793). */
-            v->gain = evv->gain * bgm_stream_cc7_factor(ev->channel);
+             * would re-volume sounding voices, smf_io.c:1783-1793 — the
+             * corpus carries none, the documented latent). W219: the
+             * express_5 product term (the same smf_io.c:310 product)
+             * rides EVERY channel's key-on — all 40 KDTs carry CC11
+             * rows (B/B2/Z3 mid-song; the rest head-latched before the
+             * first note), so the re-volume below consumes the
+             * trackers live. */
+            v->gainBase = evv->gain;
+            v->gain = evv->gain * bgm_stream_cc7_factor(ev->channel) *
+                      bgm_express_factor(ev->channel);
+            v->held = 1;   /* W219: stat_16 set at key-on (smf_io.c:14) */
             v->counter = 0;
             /* W111: the key-on writes the tone's own ADSR pair (the
              * key_on law, smf_io.c:1064-1073) — the envelope starts its
@@ -767,6 +824,26 @@ static void bgm_fire(const BgmEvent *ev) {
          * UNMANAGED channels consume it (at note fire, above); a managed
          * channel's next per-frame layer write supersedes it. */
         g_bgmCc7[ev->channel & 15] = ev->cc7;
+    } else if (ev->type == BGMEV_OTHER && ev->express >= 0) {
+        /* W219: the stream's CC11 (expression) event — the engine's
+         * control_change case 0xB (smf_io.c:1568-1572: express_5 = c2 +
+         * set_midi_info) + the vol_flag re-volume (smf_io.c:1783-1793:
+         * the channel's HELD voices — stat_16 != 0, the key_off clear
+         * at :1245 excludes the release tails — re-run volume_calc,
+         * the whole smf_io.c:310 product with the CURRENT trackers,
+         * and smf_vol_set writes it live; a release-tail voice keeps
+         * its pre-CC11 volume). The recompute is from gainBase (the
+         * engine re-reads the key-on-constant pvol/tvol/vel from the
+         * port state — constant per voice, so gainBase is exact) and
+         * NEVER compounds (two CC11s land at the last value's factor). */
+        int ch = ev->channel & 15;
+        g_bgmExpress[ch] = ev->express;
+        for (int i = 0; i < BGM_MAX_VOICES; i++) {
+            BgmLiveVoice *v = &g_bgmVoice[i];
+            if (!v->inUse || !v->held || v->channel != ch) continue;
+            v->gain = v->gainBase * bgm_stream_cc7_factor(v->channel) *
+                      bgm_express_factor(v->channel);
+        }
     }
     /* the remaining data-only kinds (tempo/programChange/pitchBend/...)
      * ride the stream for the consumers — the player has nothing to
@@ -1175,6 +1252,8 @@ typedef struct {
     int            haveLayerLaw;
     int            haveLayerCh;      /* W137: the row parsed (the
                                     * stream-CC7 law's gate) */
+    int            express[16];     /* W219: the stream's CC11 expression
+                                      (express_5, smf_io.c:1568-1572)   */
     int            cc7[16];         /* W137: the stream's own CC7
                                     * (mvol_3) mid-session state */
     /* the LIVE session state (the pending-parse round trip must not
@@ -1223,6 +1302,7 @@ static void bgm_stash_save(BgmSongStash *s, int keepLive) {
     s->haveLayerLaw = g_bgmHaveLayerLaw;
     s->haveLayerCh = g_bgmHaveLayerCh;
     memcpy(s->cc7, g_bgmCc7, sizeof(s->cc7));
+    memcpy(s->express, g_bgmExpress, sizeof(s->express));
     s->playing = g_bgmPlaying;
     s->clock = g_bgmClock;
     s->session = g_bgmSession;
@@ -1253,6 +1333,7 @@ static void bgm_stash_save(BgmSongStash *s, int keepLive) {
     /* W137: the fresh-slot CC7 seed (the sound_seq_off default,
      * smf_io.c:700 — the moved-out session keeps its own in the stash) */
     for (int c = 0; c < 16; c++) g_bgmCc7[c] = 127;
+    for (int c = 0; c < 16; c++) g_bgmExpress[c] = 127;   /* W219 */
     /* the playback state resets with the swap-out (the session state
      * travels WITH the stash — a stashed-out song resumes from its own
      * clock/cursor on the restore). W189-H: the note-off walk is the
@@ -1320,6 +1401,7 @@ static void bgm_stash_restore(const BgmSongStash *s, int keepLive) {
     g_bgmHaveLayerLaw = s->haveLayerLaw;
     g_bgmHaveLayerCh = s->haveLayerCh;
     memcpy(g_bgmCc7, s->cc7, sizeof(g_bgmCc7));
+    memcpy(g_bgmExpress, s->express, sizeof(g_bgmExpress));
     g_bgmPlaying = s->playing;
     g_bgmClock = s->clock;
     g_bgmSession = s->session;
@@ -1633,6 +1715,7 @@ static int bgm_parse_body(const JValue *aud) {
      * change runs the stop/off path first — the parse is that fresh
      * session). The stream's head CC7 events overwrite it at fire. */
     for (int c = 0; c < 16; c++) g_bgmCc7[c] = 127;
+    for (int c = 0; c < 16; c++) g_bgmExpress[c] = 127;   /* W219 */
     for (int s = 0; s < BGM_LAYER_SLOTS; s++) {
         g_bgmLayerVol[s] = 0.0;
         g_bgmLayerTarget[s] = 0.0;
@@ -1790,6 +1873,12 @@ static int bgm_parse_body(const JValue *aud) {
          * domain); -1 = not a CC7 event (the tracker ignores those) */
         d->cc7 = (jint(ev, "ctrl", -1) == 0x07) ?
             (jint(ev, "value", 0) & 0x7F) : -1;
+        /* W219: the stream CC11 capture (control_change ctrl 0x0B — the
+         * expression). The engine latches c2 RAW into express_5 (no
+         * mask, smf_io.c:1568-1569) — the ripper's values are 0..127;
+         * -1 = not a CC11 event */
+        d->express = (jint(ev, "ctrl", -1) == 0x0B) ?
+            jint(ev, "value", 0) : -1;
         d->firstVoice = nextVoice;
         d->nVoices = 0;
         if (!strcmp(ty, "noteOn")) {
@@ -1969,6 +2058,7 @@ void sh1_bgm_free(void) {
      * sound_seq_off mvol_3 = 127 (smf_io.c:700; every song change runs
      * the stop/off path). The next parse re-seeds identically. */
     for (int c = 0; c < 16; c++) g_bgmCc7[c] = 127;
+    for (int c = 0; c < 16; c++) g_bgmExpress[c] = 127;   /* W219 */
     g_bgmStatFired = g_bgmStatNoteOns = g_bgmStatKeyoffs =
     g_bgmStatStarts = g_bgmStatRekeys = g_bgmStatSteals =
     g_bgmStatStops = g_bgmStatDrops = 0;
