@@ -219,6 +219,19 @@ static void glb_walk_node(Glb *g, const JValue *nodes, int nodeIdx, mat4 parent,
  * bind-cache reset every NEW Scene instance must perform */
 static void sh1x_anims_bind_scene_reset(void);
 
+/* W189-M (the W176 OOM law, this file's catch-up): scene_load_glb_q's
+ * mid-assembly OOM refuses free the partially-assembled Scene through
+ * scene_free — defined at this file's tail (after the loader, next to
+ * the merge that owns it). Hoisted here like scene_load_glb_q's own
+ * decl below. Safe on every refuse point the loader can reach: the
+ * rawTex walk is count-gated and a count is only ever nonzero over a
+ * LIVE mat array (the one site where the mat calloc itself refuses
+ * is BEFORE anything else lands in s and frees its parts directly,
+ * never through scene_free), free(NULL) is a no-op for the not-yet-
+ * allocated fields, and sh1x_free on the still-zeroed sh1x frees
+ * nothing (sh1x_load runs at the loader's tail). */
+static void scene_free(Scene *s);
+
 /* full GLB -> Scene load. Returns 1 on success. */
 static int scene_load_glb_q(Scene *s, const char *path, int quiet);
 static int scene_load_glb(Scene *s, const char *path) {
@@ -315,6 +328,24 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
     int nMats = jcount(materials);
     s->matCount = nMats ? nMats : 1;
     s->mat = (MaterialInfo *)calloc((size_t)s->matCount, sizeof(MaterialInfo));
+    /* W189-M (the W176 OOM law — this loader's own catch-up; the
+     * sb_push precedent is 60 lines above, the sh1_scene.c :1089-1244
+     * landed form): the calloc refused — the loop below writes texIdx
+     * through the NULL at once. Refuse the load cleanly: free the
+     * walk's assembled parts, close the GLB, return 0. Nothing is in
+     * s yet (s->mat IS the NULL this refuse is about), so no
+     * scene_free needed — the same shape as the sb.failed refuse
+     * above. The 0-return contract is SELF-CLEANING: every caller
+     * treats the Scene as garbage (sh1_main.c's stack sc + return 1;
+     * sh1_anm.c's two stack-tmp loads that return without
+     * scene_free(&tmp); the mapLink probe's free(ns) frees the STRUCT
+     * ONLY — the fields must already be gone). */
+    if (!s->mat) {
+        free(sb.v); free(sb.i); free(sb.it);
+        glb_close(&g);
+        if (!quiet) LOG_ERR("scene assembly out of memory\n");
+        return 0;
+    }
     for (int i = 0; i < nMats; i++) {
         const JValue *m = jat(materials, i);
         s->mat[i].texIdx = -1;
@@ -501,6 +532,16 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
     int nImgs = jcount(images);
     s->texCount = nImgs ? nImgs : 1;
     s->tex = (TexInfo *)calloc((size_t)s->texCount, sizeof(TexInfo));
+    /* W189-M (the W176 OOM law): same refuse as the mat calloc above —
+     * every tex[i] write below would deref the NULL. s->mat (and its
+     * rawTex sheets) is live at this point: scene_free owns that walk. */
+    if (!s->tex) {
+        free(sb.v); free(sb.i); free(sb.it);
+        scene_free(s);
+        glb_close(&g);
+        if (!quiet) LOG_ERR("scene assembly out of memory\n");
+        return 0;
+    }
     size_t blobCap = 0, blobN = 0;
     /* W111 (perf): the blob-dead image set. An image's RGBA8 blob is
      * dereferenced ONLY through the OT quad loop's `tex = texBlob + off`
@@ -522,6 +563,15 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
      * tex-replacement for every consumer of the image). */
     unsigned char *imgBlobDead = (unsigned char *)calloc(
         (size_t)(nImgs > 0 ? nImgs : 1), 1);
+    /* W189-M (the W176 OOM law): same refuse — the tri-state analysis
+     * loop below writes imgBlobDead[ti] through the NULL. */
+    if (!imgBlobDead) {
+        free(sb.v); free(sb.i); free(sb.it);
+        scene_free(s);
+        glb_close(&g);
+        if (!quiet) LOG_ERR("scene assembly out of memory\n");
+        return 0;
+    }
     for (int i = 0; i < nMats; i++) {
         int ti = s->mat[i].texIdx;
         if (ti < 0 || ti >= nImgs) continue;
@@ -567,7 +617,31 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
             continue;
         }
         size_t sz = (size_t)w * h * 4;
-        while (blobN + sz > blobCap) { blobCap = blobCap ? blobCap * 2 : 1 << 20; s->texBlob = (uint8_t *)realloc(s->texBlob, blobCap); }
+        /* W189-M (the W176 OOM law — the blob grow): the old loop
+         * assigned the realloc result straight over s->texBlob AND
+         * updated blobCap regardless of failure: on an OOM the pointer
+         * became NULL while blobCap kept growing, the loop EXITED (the
+         * cap test now passes) and the memcpy below wrote through the
+         * NULL — the old block leaked. (If the loop instead ran again,
+         * the next grow re-realloc'd the NULL: a FRESH block — every
+         * earlier image's assembled bytes LOST.) Grow through a
+         * checked temp; on the refuse, free this image's decoded rgba
+         * and the analysis set (locals), the walk's parts, the
+         * assembled Scene (scene_free: mat+rawTex, tex, the partial
+         * blob), close the GLB — the self-cleaning 0-return. */
+        while (blobN + sz > blobCap) {
+            size_t nc = blobCap ? blobCap * 2 : (size_t)1 << 20;
+            uint8_t *np = (uint8_t *)realloc(s->texBlob, nc);
+            if (!np) {
+                free(rgba); free(imgBlobDead);
+                free(sb.v); free(sb.i); free(sb.it);
+                scene_free(s);
+                glb_close(&g);
+                if (!quiet) LOG_ERR("scene assembly out of memory\n");
+                return 0;
+            }
+            s->texBlob = np; blobCap = nc;
+        }
         s->tex[i].w = w; s->tex[i].h = h; s->tex[i].off = (uint32_t)blobN;
         memcpy(s->texBlob + blobN, rgba, sz);
         blobN += sz;
@@ -588,8 +662,21 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
         for (int i = 0; i < nMats; i++)
             if (s->mat[i].texIdx < 0) flatN++;
         if (flatN > 0) {
-            s->tex = (TexInfo *)realloc(s->tex,
+            /* W189-M (the W176 OOM law — the flat-tex grow): the old
+             * unchecked form clobbered s->tex with the NULL (the old
+             * block leaked) and the tex[ti] writes at the loop's tail
+             * deref'd it. The failed realloc leaves the OLD block
+             * intact — refuse and let scene_free own it. */
+            TexInfo *ntex = (TexInfo *)realloc(s->tex,
                 sizeof(TexInfo) * (size_t)(s->texCount + flatN));
+            if (!ntex) {
+                free(sb.v); free(sb.i); free(sb.it);
+                scene_free(s);
+                glb_close(&g);
+                if (!quiet) LOG_ERR("scene assembly out of memory\n");
+                return 0;
+            }
+            s->tex = ntex;
             for (int i = 0; i < nMats; i++) {
                 if (s->mat[i].texIdx >= 0) continue;
                 const JValue *m = jat(materials, i);
@@ -611,8 +698,25 @@ static int scene_load_glb_q(Scene *s, const char *path, int quiet) {
                     cb = jd2f(jat(bcf, 2)->num);
                 }
                 while (blobN + 4 > blobCap) {
-                    blobCap = blobCap ? blobCap * 2 : 1 << 20;
-                    s->texBlob = (uint8_t *)realloc(s->texBlob, blobCap);
+                    /* W189-M (the W176 OOM law — the flat-texel blob
+                     * grow): the twin of the image-loop grow above
+                     * (same NULL clobber — the loop exits once blobCap
+                     * is big enough and the byte writes below it go
+                     * through the NULL; the earlier flat texels'
+                     * bytes are already in the block scene_free
+                     * frees). imgBlobDead and rgba are already
+                     * released at this point (the loop locals). */
+                    size_t nc = blobCap ? blobCap * 2 : (size_t)1 << 20;
+                    uint8_t *np = (uint8_t *)realloc(s->texBlob, nc);
+                    if (!np) {
+                        free(sb.v); free(sb.i); free(sb.it);
+                        scene_free(s);
+                        glb_close(&g);
+                        if (!quiet) LOG_ERR("scene assembly out of "
+                                            "memory\n");
+                        return 0;
+                    }
+                    s->texBlob = np; blobCap = nc;
                 }
                 s->texBlob[blobN + 0] = (uint8_t)jd2i(cr * 255.0f + 0.5f);
                 s->texBlob[blobN + 1] = (uint8_t)jd2i(cg * 255.0f + 0.5f);
@@ -829,15 +933,92 @@ static int scene_merge(Scene *dst, Scene *src) {
     const int texOff = dst->texCount, matOff = dst->matCount;
     const int vertOff = dst->vertCount, idxOff = dst->idxCount;
     const size_t blobOff = dst->texBlobSize;
-    dst->tex = (TexInfo *)realloc(dst->tex,
-        (size_t)(dst->texCount + src->texCount) * sizeof(TexInfo));
+    /* W189-M (the W176 OOM law — the merge's catch-up, the same PR #985
+     * family as the loader's refuses above): the six grow reallocs used
+     * to assign their result straight over the live dst pointer. On an
+     * OOM realloc returns NULL and leaves the OLD block intact — the
+     * assignment clobbered the only live pointer to it (the block
+     * LEAKED) and the copy loop right below wrote through the NULL
+     * (SEGV); and since the counts bump only at the END of the merge,
+     * a mid-merge failure left dst with NULL pointers under the OLD
+     * counts — the LIVE room scene corrupted for every later deref.
+     *
+     * THE PRE-FLIGHT: grow all six arrays BEFORE any copy or ownership
+     * transfer, each success COMMITTED immediately (dst->X = nX). A
+     * LATER refusal must not leak the EARLIER successes — a committed
+     * realloc has already moved/freed the old block, and the moved
+     * block's CONTENT is identical (realloc preserves), so committing
+     * keeps dst owning exactly one live copy. A commit-then-refused dst
+     * is therefore bit-identical to the pre-merge dst within the
+     * counts: every count is unchanged (the counts are the only
+     * authoritative bounds — every consumer indexes within them), every
+     * array is valid, so the 0-return contract "leave dst UNCHANGED"
+     * holds logically and byte-for-byte. On the first refusal: return 0
+     * — the CALLERS free src themselves and never touch dst (the
+     * mapLink loader's scene_free(ns) + free(ns) refusal arm; the
+     * sh1_anm.c chara/re-bind callers' scene_free(&tmp) arms — the
+     * W149 comment at the mapLink call site documents the same
+     * "returned 0 WITHOUT scene_free(src)" contract).
+     *
+     * The rawTex ownership transfer (the mat copy loop below) stays in
+     * the COPY phase, AFTER the pre-flight: a refused merge never moves
+     * sheet ownership — src keeps owning its rawTex blocks, the
+     * caller's scene_free(src) frees them exactly once (no leak, no
+     * double-free).
+     *
+     * Zero-count corners: only grow when the new total is > 0 —
+     * realloc(ptr, 0) is glibc's free+NULL (a FALSE OOM refusal, plus
+     * the NULL clobber all over again), and a zero-total grow's copy
+     * below is count-gated to a no-op anyway. Every loadable scene
+     * carries texCount/matCount >= 1 (the loader folds the empty count
+     * to 1) and a mergeable src has itemCount >= 1 (the gate above), so
+     * the guards never fire on a real pair — they exist for the
+     * hand-constructed degenerate corners only. */
+    if (dst->texCount + src->texCount > 0) {
+        TexInfo *ntex = (TexInfo *)realloc(dst->tex,
+            (size_t)(dst->texCount + src->texCount) * sizeof(TexInfo));
+        if (!ntex) return 0;
+        dst->tex = ntex;
+    }
+    if (dst->matCount + src->matCount > 0) {
+        MaterialInfo *nmat = (MaterialInfo *)realloc(dst->mat,
+            (size_t)(dst->matCount + src->matCount) * sizeof(MaterialInfo));
+        if (!nmat) return 0;
+        dst->mat = nmat;
+    }
+    if (dst->vertCount + src->vertCount > 0) {
+        float *nverts = (float *)realloc(dst->verts,
+            (size_t)(dst->vertCount + src->vertCount) * 8 * sizeof(float));
+        if (!nverts) return 0;
+        dst->verts = nverts;
+    }
+    if (dst->idxCount + src->idxCount > 0) {
+        uint32_t *nidxs = (uint32_t *)realloc(dst->idxs,
+            (size_t)(dst->idxCount + src->idxCount) * sizeof(uint32_t));
+        if (!nidxs) return 0;
+        dst->idxs = nidxs;
+    }
+    if (src->texBlobSize) {
+        uint8_t *nblob = (uint8_t *)realloc(dst->texBlob,
+            dst->texBlobSize + src->texBlobSize);
+        if (!nblob) return 0;
+        dst->texBlob = nblob;
+    }
+    {
+        /* src->itemCount > 0 (the gate above) — the total is always
+         * positive here; kept in the same guard shape as its siblings
+         * for the family's uniformity. */
+        DrawItem *nitem = (DrawItem *)realloc(dst->item,
+            (size_t)(dst->itemCount + src->itemCount) * sizeof(DrawItem));
+        if (!nitem) return 0;
+        dst->item = nitem;
+    }
+    /* ---- the copy phase: every loop is count-gated, none can fail ---- */
     for (int i = 0; i < src->texCount; i++) {
         dst->tex[texOff + i] = src->tex[i];
         if (dst->tex[texOff + i].w > 0)
             dst->tex[texOff + i].off += (uint32_t)blobOff;
     }
-    dst->mat = (MaterialInfo *)realloc(dst->mat,
-        (size_t)(dst->matCount + src->matCount) * sizeof(MaterialInfo));
     for (int i = 0; i < src->matCount; i++) {
         dst->mat[matOff + i] = src->mat[i];
         if (dst->mat[matOff + i].texIdx >= 0)
@@ -858,21 +1039,13 @@ static int scene_merge(Scene *dst, Scene *src) {
             src->mat[i].rawTex.clut = NULL;
         }
     }
-    dst->verts = (float *)realloc(dst->verts,
-        (size_t)(dst->vertCount + src->vertCount) * 8 * sizeof(float));
     memcpy(dst->verts + (size_t)dst->vertCount * 8, src->verts,
            (size_t)src->vertCount * 8 * sizeof(float));
-    dst->idxs = (uint32_t *)realloc(dst->idxs,
-        (size_t)(dst->idxCount + src->idxCount) * sizeof(uint32_t));
     memcpy(dst->idxs + dst->idxCount, src->idxs,
            (size_t)src->idxCount * sizeof(uint32_t));
     if (src->texBlobSize) {
-        dst->texBlob = (uint8_t *)realloc(dst->texBlob,
-            dst->texBlobSize + src->texBlobSize);
         memcpy(dst->texBlob + blobOff, src->texBlob, src->texBlobSize);
     }
-    dst->item = (DrawItem *)realloc(dst->item,
-        (size_t)(dst->itemCount + src->itemCount) * sizeof(DrawItem));
     for (int i = 0; i < src->itemCount; i++) {
         DrawItem it = src->item[i];
         /* v43 (E-03-4): the -1 "no material" sentinel must survive the

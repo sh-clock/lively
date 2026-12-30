@@ -634,3 +634,52 @@ D5-1 silencer voids printf; both seam files untouched by this carry);
 the PoC clean build at b5a5e0d rc=0, 0 warnings. The IPC gate is not
 runnable on this host (no Windows exe/toolchain — the sh1-app.yml zig
 CI matrix owns it, per the W207 record).
+
+## SESSION W218 RECORD (2026-12-30) — THE W218 TWIN CARRY (PoC main 686f154, v33.387 — the post-W214 engine wave)
+
+THE DELTA: the twin's last carry was W214 (PoC-main b5a5e0d,
+v33.386). Since then the PoC landed the W215-W218 waves (58
+merge-side commits on main): the W215 glass-family visual break
+(#1145/#1146 — the glassBreak sem family + the dump-path tick + the
+W215 glassvis holds in sh1_main.c), the camdat speedMS double-domain
+floor + the empty-tracks leak (#1141/#1142), the W189-M OOM alloc
+family (sh1_sh1x_ot.c), the W215 math cite wave (30 anchors re-pointed
+— sh1_math.c/sh1_vcam.c/sh1_camera.c), the slerp lerp-tail r170 twin
+(#1149), the UFO pentagon precision (#1150), the billboard
+tilt-gloss corrections, the W217 cutscene-timing family (#1153-#1157
+— the 7 Q12 reverse-play wrap rates, the bloodPools truncation, the
+CAFE2 maxlift, the pre-advance timer reads, the kind-2 skip gate:
+sh1_dms.c + the regenerated sh1_dms_dr_tab.h), the anm-docs wave +
+the #1163 cull pre-pass (the player TRS read moved to the engine's
+updateWorldObjects-before-Game_NpcUpdate order — the LAST5 god-birth
+root cause; sh1_anm.c + the regenerated anm_map_infos/anm_npc_infos
+tables), the w217 skipgate-stub finisher (#1164). Pre-carry md5
+audit: 14 shared TUs drifted; all 14 pure historical PoC blobs at
+b5a5e0d (pure carry lag, 0 twin-side edits — sh1_billboard.c's
+tilt-gloss delta included: a plain byte-copy this wave).
+
+CARRIED: 14 engine TUs into src/Lively/Lively.Player.Sh1/ — 13
+byte-copies (md5 == PoC main 686f154, the table in the PR):
+sh1_anm.c, sh1_anm_map_infos.h, sh1_anm_npc_infos.h, sh1_billboard.c,
+sh1_camdat.c, sh1_camera.c, sh1_dms.c, sh1_dms_dr_tab.h, sh1_glass.c,
+sh1_math.c, sh1_sh1x_ot.c, sh1_ufo.c, sh1_vcam.c.
+
+THE SEAM PRESERVED: sh1_main.c's LIVELY_PLAYER 10-region IPC seam
+RE-GRAFTED (the PoC's sh1_main.c base changed this wave — the W215
+glassvis dump-tick/hold hunks; the 3-way graft verified seam-only:
+the twin's sh1_main.c = the new PoC-current base + the seam, the seam
+content byte-identical to the pre-carry seam — the W215 hunks land
+outside the seam regions); fog_poc.c's D5-1 silencer untouched; this
+twin carries NO PoC tools (no tools tranche, per the W214 record).
+
+PROOFS: THE TWIN MD5 LAW VERIFIED — the plain gcc build
+(gcc -O2 -std=c99 -Wall -Wextra -Wno-unused-parameter, no
+-DLIVELY_PLAYER) is md5-IDENTICAL to the PoC HEAD build at 686f154
+(4339cef4ff5bc4bc4d139ef340a51c1c both sides; rc=0; 0 warnings); the
+unity-TU check cc -fsyntax-only -std=c99 -I src/Lively/Lively.Player.Sh1
+fog_poc.c rc=0 zero diagnostics; the seam build (-DLIVELY_PLAYER)
+compiles rc=0 (46 warnings — the same 46 pre-existing seam-path
+notes, count-verified against the pre-carry tree: 0 new); the PoC
+clean build at 686f154 rc=0, 0 warnings. The IPC gate is not runnable
+on this host (no Windows exe/toolchain — the sh1-app.yml zig CI
+matrix owns it, per the W207 record).

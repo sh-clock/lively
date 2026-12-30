@@ -12,6 +12,13 @@
  * -> FILE enum 60+i; the specials HBM6_S4B/S4C/HBM7_SLS are the
  * drivers' direct Fs_QueueStartRead loads into the same FS_BUFFER_4).
  * 43 overlays, 46 registry files, 150 weapon rows / 11 weapon registry rows.
+ * W217-E1: overflowed Q12(k) literals — BOTH spellings — are
+ * INT-wrap folds in the decomp (fixed_point.h:30-31 TO_FIXED, PS1
+ * gcc 32-bit wrap; ROM-proven from the VIN BINs): the reverse-play
+ * rates fold Q12(1048575)=Q12(-1.0f), Q12(1048566)=Q12(-10.0f),
+ * Q12(1048568)=Q12(-8.0f), Q12(1048564)=Q12(-12.0f) — the int forms
+ * (map1_s03_anim_info.c:42/:46/:50, map7_s01:36, map7_s02:42) and the
+ * float forms (map1_s02_anim_info.c:42/:44) — emitted WRAPPED.
  * Regenerate: SH1_DECOMP=<decomp> python3 tools/gen_map_anim_infos.py
  */
 #ifndef SH1_ANM_MAP_INFOS_H
@@ -228,9 +235,9 @@ static const AnmInfo MI_map1_s02[] = {
     { anm_blend_linear, ANIM_STATUS(55, false), 0, ANIM_STATUS(55, true), ANM_Q12(10.0f), ANM_NO_VALUE, 1038 },
     { anm_play_once, ANIM_STATUS(55, true), 0, ANIM_STATUS(55, true), ANM_Q12(12.0f), 1038, 1049 },
     { anm_blend_linear, ANIM_STATUS(56, false), 0, ANIM_STATUS(56, true), ANM_Q12(10.0f), ANM_NO_VALUE, 1050 },
-    { anm_play_once, ANIM_STATUS(56, true), 0, ANIM_STATUS(56, true), ANM_Q12(1048564.0f), 1050, 1061 },
+    { anm_play_once, ANIM_STATUS(56, true), 0, ANIM_STATUS(56, true), ANM_Q12(-12.0f), 1050, 1061 },
     { anm_blend_linear, ANIM_STATUS(57, false), 0, ANIM_STATUS(57, true), ANM_Q12(10.0f), ANM_NO_VALUE, 1037 },
-    { anm_play_once, ANIM_STATUS(57, true), 0, ANIM_STATUS(57, true), ANM_Q12(1048568.0f), 1032, 1037 },
+    { anm_play_once, ANIM_STATUS(57, true), 0, ANIM_STATUS(57, true), ANM_Q12(-8.0f), 1032, 1037 },
     { anm_blend_linear, ANIM_STATUS(58, false), 0, ANIM_STATUS(58, true), ANM_Q12(10.0f), ANM_NO_VALUE, 960 },
     { anm_play_once, ANIM_STATUS(58, true), 0, ANIM_STATUS(58, true), ANM_Q12(20.0f), 960, 1016 },
     { anm_blend_linear, ANIM_STATUS(59, false), 0, ANIM_STATUS(59, true), ANM_Q12(10.0f), ANM_NO_VALUE, 1062 },
@@ -280,15 +287,15 @@ static const AnmInfo MI_map1_s03[] = {
     { anm_blend_linear, ANIM_STATUS(55, false), 0, ANIM_STATUS(55, true), ANM_Q12(10), ANM_NO_VALUE, 1008 },
     { anm_play_once, ANIM_STATUS(55, true), 0, ANIM_STATUS(55, true), ANM_Q12(12), 1008, 1019 },
     { anm_blend_linear, ANIM_STATUS(56, false), 0, ANIM_STATUS(56, true), ANM_Q12(25), ANM_NO_VALUE, 1027 },
-    { anm_play_once, ANIM_STATUS(56, true), 0, ANIM_STATUS(56, true), ANM_Q12(1048575), 1020, 1027 },
+    { anm_play_once, ANIM_STATUS(56, true), 0, ANIM_STATUS(56, true), ANM_Q12(-1.0f), 1020, 1027 },
     { anm_blend_linear, ANIM_STATUS(57, false), 0, ANIM_STATUS(57, true), ANM_Q12(10), ANM_NO_VALUE, 1032 },
     { anm_play_once, ANIM_STATUS(57, true), 0, ANIM_STATUS(57, true), ANM_Q12(10), 1032, 1092 },
     { anm_blend_linear, ANIM_STATUS(58, false), 0, ANIM_STATUS(58, true), ANM_Q12(10), ANM_NO_VALUE, 1092 },
-    { anm_play_once, ANIM_STATUS(58, true), 0, ANIM_STATUS(58, true), ANM_Q12(1048566), 1032, 1092 },
+    { anm_play_once, ANIM_STATUS(58, true), 0, ANIM_STATUS(58, true), ANM_Q12(-10.0f), 1032, 1092 },
     { anm_blend_linear, ANIM_STATUS(59, false), 0, ANIM_STATUS(59, true), ANM_Q12(10), ANM_NO_VALUE, 1047 },
     { anm_play_once, ANIM_STATUS(59, true), 0, ANIM_STATUS(59, true), ANM_Q12(8), 1047, 1092 },
     { anm_blend_linear, ANIM_STATUS(60, false), 0, ANIM_STATUS(60, true), ANM_Q12(10), ANM_NO_VALUE, 1092 },
-    { anm_play_once, ANIM_STATUS(60, true), 0, ANIM_STATUS(60, true), ANM_Q12(1048568), 1045, 1092 },
+    { anm_play_once, ANIM_STATUS(60, true), 0, ANIM_STATUS(60, true), ANM_Q12(-8.0f), 1045, 1092 },
     { anm_blend_linear, ANIM_STATUS(61, false), 0, ANIM_STATUS(61, true), ANM_Q12(10), ANM_NO_VALUE, 1093 },
     { anm_play_once, ANIM_STATUS(61, true), 0, ANIM_STATUS(61, true), ANM_Q12(15), 1093, 1122 },
     { anm_blend_linear, ANIM_STATUS(62, false), 0, ANIM_STATUS(62, true), ANM_Q12(10), ANM_NO_VALUE, 485 },
@@ -1264,7 +1271,7 @@ static const AnmInfo MI_map7_s01[] = {
     { anm_blend_linear, ANIM_STATUS(52, false), 0, ANIM_STATUS(52, true), ANM_Q12(10), ANM_NO_VALUE, 979 },
     { anm_play_once, ANIM_STATUS(52, true), 0, ANIM_STATUS(52, true), ANM_Q12(10), 979, 1036 },
     { anm_blend_linear, ANIM_STATUS(53, false), 0, ANIM_STATUS(53, true), ANM_Q12(10), ANM_NO_VALUE, 1069 },
-    { anm_play_once, ANIM_STATUS(53, true), 0, ANIM_STATUS(53, true), ANM_Q12(1048566), 1037, 1069 },
+    { anm_play_once, ANIM_STATUS(53, true), 0, ANIM_STATUS(53, true), ANM_Q12(-10.0f), 1037, 1069 },
     { anm_blend_linear, ANIM_STATUS(54, false), 0, ANIM_STATUS(54, true), ANM_Q12(10), ANM_NO_VALUE, 1070 },
     { anm_play_once, ANIM_STATUS(54, true), 0, ANIM_STATUS(54, true), ANM_Q12(20), 1070, 1085 },
     { anm_blend_linear, ANIM_STATUS(55, false), 0, ANIM_STATUS(55, true), ANM_Q12(10), ANM_NO_VALUE, 678 },
@@ -1318,7 +1325,7 @@ static const AnmInfo MI_map7_s02[] = {
     { anm_blend_linear, ANIM_STATUS(55, false), 0, ANIM_STATUS(55, true), ANM_Q12(10), ANM_NO_VALUE, 1108 },
     { anm_play_once, ANIM_STATUS(55, true), 0, ANIM_STATUS(55, true), ANM_Q12(10), 1108, 1125 },
     { anm_blend_linear, ANIM_STATUS(56, false), 0, ANIM_STATUS(56, true), ANM_Q12(10), ANM_NO_VALUE, 1158 },
-    { anm_play_once, ANIM_STATUS(56, true), 0, ANIM_STATUS(56, true), ANM_Q12(1048566), 1126, 1158 },
+    { anm_play_once, ANIM_STATUS(56, true), 0, ANIM_STATUS(56, true), ANM_Q12(-10.0f), 1126, 1158 },
     { anm_blend_linear, ANIM_STATUS(57, false), 0, ANIM_STATUS(57, true), ANM_Q12(10), ANM_NO_VALUE, 678 },
     { anm_play_once, ANIM_STATUS(57, true), 0, ANIM_STATUS(57, true), ANM_Q12(10), 678, 732 },
     { anm_blend_linear, ANIM_STATUS(58, false), 0, ANIM_STATUS(58, true), ANM_Q12(10), ANM_NO_VALUE, 733 },
