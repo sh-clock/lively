@@ -4,7 +4,9 @@
 /* Engine configuration for this map (all from the decomp):             */
 /*   load_screen.c  : Particle_EnvironmentSet(field_17=2, field_16=1)   */
 /*                    -> SnowType_Heavy, D_800C39A0=1                   */
-/*   particle.h     : WEATHER_PARTICLE_COUNT_MAX=300, SNOW_COUNT_LIGHT_MAX=300 */
+/*   particle.h     : WEATHER_PARTICLE_COUNT_MAX — 450 on the MAP7_S03
+ *                    endings overlay, 300 on every other compile
+ *                    (particle.h:6-10); SNOW_COUNT_LIGHT_MAX=300 (flat) */
 /*   WeatherParticle_SnowInit: settingsState=1 -> types SnowType_Light,  */
 /*                    density=3 (field_2349=2), spawnMult=2 (Heavy),    */
 /*                    wind=1 (E0CAC=1 — case 2's var_s0,                */
@@ -25,9 +27,26 @@
 /*   cross-checked byte-identical against the previous verified baseline) */
 /* ==================================================================== */
 
-#define SNOW_COUNT_MAX        300   /* WEATHER_PARTICLE_COUNT_MAX (not MAP7_S03) */
-#define SNOW_COUNT_LIGHT_MAX  300   /* particle.h SNOW_COUNT_LIGHT_MAX     */
-#define SNOW_SPAWN_COUNT_MAX  150   /* WEATHER_PARTICLE_COUNT_MAX/2 warmup iters */
+/* particle.h:6-10 — the engine's per-compile bank size:
+ *   #if defined(MAP7_S03)
+ *       #define WEATHER_PARTICLE_COUNT_MAX 450
+ *   #else
+ *       #define WEATHER_PARTICLE_COUNT_MAX 300
+ *   #endif
+ * The PoC is ONE binary across every overlay, so the BUFFER takes the
+ * 450 max (g_WeatherParticle_Buffer[WEATHER_PARTICLE_COUNT_MAX],
+ * particle.h:104) while every COUNT-law site reads the per-map ACTIVE
+ * bound Snow.countMax — 450 on the endings overlay (mapIdxGate), 300
+ * elsewhere (the snow_init set beside mapIdxGate). Every 450 use below
+ * is the compile's own constant re-derived: the SnowInit SNOW_COUNT_MAX
+ * = WEATHER_PARTICLE_COUNT_MAX and SNOW_SPAWN_COUNT_MAX = /2
+ * (particle.c:659-660 -> 450/225 on MAP7_S03, 300/150 elsewhere), the
+ * transition driver's sine amplitude/addend and the 800DD592 count
+ * thresholds (particle.c:442-443/:474/:488/:500/:508/:531/:539 — the
+ * 225/450 and (450/4)+1 / (450/2)+1 families), the beyond-banks tail
+ * zero (:631-634). */
+#define WEATHER_PARTICLE_COUNT_MAX 450 /* the buffer bound (the max compile) */
+#define SNOW_COUNT_LIGHT_MAX  300   /* particle.h SNOW_COUNT_LIGHT_MAX (flat) */
 #define SNOW_Y_START_SPEED    100   /* Q12(0.0245)                         */
 #define SNOW_XZ_RANGE         20480 /* FP_TO(5, Q12_SHIFT)                 */
 #define SNOW_BOX_Y            -24576/* Q12(-6.0) (engine y-down: 6m up)    */
@@ -49,7 +68,7 @@ typedef struct {
 } SnowPart;
 
 typedef struct {
-    SnowPart  p[SNOW_COUNT_MAX];
+    SnowPart  p[WEATHER_PARTICLE_COUNT_MAX];
     int       addedCount;      /* g_WeatherParticle_ActiveCount[0] (snow bank) */
     int       addedCount1;     /* v8: g_WeatherParticle_ActiveCount[1] (RAIN bank) */
     uint8_t   spawnCount;      /* g_WeatherParticleSpawnCount (per tick) */
@@ -176,6 +195,20 @@ typedef struct {
      * MAP7_S03 leaves the map weatherless again, engine-true). */
     int       mapIdxGate;
     int       cutsceneArmedTicks;
+
+    /* W221 (the 450 bank): the per-compile WEATHER_PARTICLE_COUNT_MAX as
+     * the per-map ACTIVE bound (particle.h:6-10: 450 on MAP7_S03, 300 on
+     * every other overlay). The buffer above takes the 450 max; every
+     * count law — the SnowInit warm-up iterations + clamps (particle.c
+     * :659-660/:678-681/:691/:700/:740/:751/:755), the transition driver's
+     * sine amplitude/addend + the 800DD592 thresholds (:442-443/:474/
+     * :488/:500/:508/:531/:539), the beyond-banks tail zero (:631-634)
+     * — reads THIS, so the endings room (ER03FD, recipe 2 -> settingsState
+     * 1, SnowType_Heavy -> spawnMult 2) boots 225 warm-up iterations x 2
+     * = 450 flakes engine-true instead of the 300 the flat constants
+     * gave. Set once at snow_init beside mapIdxGate (the overlay never
+     * changes mid-session). */
+    int       countMax;
 
     /* ---- ground probe (Collision_SurfaceGet equivalent) --------------
      * The engine queries the IPD collision mesh per flake (particle.c
