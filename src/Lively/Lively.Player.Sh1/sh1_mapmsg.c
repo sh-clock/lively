@@ -209,33 +209,6 @@ typedef struct Sh1MapMsg {
                                * Pending tick (:127) or any no-VoiceDialog
                                * tick (:138) — the page's lead hold window
                                * (see the hold block at the tick head)   */
-    int         pageXaId;     /* W222: the XA voiceline id THIS page's own
-                               * start fires — the driver's audioCmd the
-                               * page INIT / chain advance dispatches
-                               * (events_util.c:577 — the u8-cursor fire
-                               * one line per page start; the port's twin
-                               * is sh1_dms.c's sem_fire_next, which
-                               * writes this field at every fire). The
-                               * page-gate arm's payload CLAMP reads it
-                               * (see the case 'J' arm, W222): the ~J
-                               * seconds ride UP to the line's registered
-                               * payload length — CUTSCENE_LOADER_DESIGN.md
-                               * §6 item 9's "the page gate clamped to the
-                               * XA payload's decoded length" (the
-                               * voiceline-skip fix). 0 = no line for this
-                               * page (plain rows, the read-past past the
-                               * array, the ~J2 videotape class whose single
-                               * stream spans pages with no per-page fire)
-                               * — the arm keeps the authored ~J seconds
-                               * alone, the ENGINE's own law (M1). The
-                               * engine itself never gates on the payload
-                               * (map_msg.c:159-163 counts the authored ~J
-                               * alone; the stream's own audioLength+32
-                               * VBlank auto-stop is sd_call.c:935's
-                               * PARALLEL clock, :1785-1797 — the page never
-                               * reads it); the clamp is the port's own
-                               * design mandate against an extraction that
-                               * under-reports ~J vs the payload. */
     int         freshText;    /* W141-V1b F7: 1 = the text changed (start/
                                * chain/input-advance) and NO tick has
                                * walked it yet — the engine's init tick

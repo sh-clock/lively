@@ -53,9 +53,10 @@
 /* interference bank's own tick chain (func_800D7D08 -> D7BF4/D7CB4/D75D0/    */
 /* D7AD0/D77E4 — the 20-pixel faller bank func_800D5EC0 + the 49x49 noise    */
 /* grid func_800D625C behind D_800F4820's gate), and the strike bolts'         */
-/* tpage-53/clut-67 texture sheet (the UV law is ported; the sheet lives in    */
-/* VRAM this port does not carry — the pool bolts paint with the engine's     */
-/* own 0xC0C0C0 grey + 0x80808/frame decay law instead). The bolt damage     */
+/* tpage-53/clut-67 texture sheet (the UV/tpage/clut law is documented   */
+/* at the bolt draw's own note, NOT ported — the pool bolts paint with   */
+/* the engine's own 0xC0C0C0 grey + 0x80808/frame decay law; the sheet   */
+/* lives in VRAM this port does not carry). The bolt damage              */
 /* branch (func_800DBD94's field_4E8/DBCA4 block) is structurally dead in      */
 /* the finale (the grid arms field_44=1/field_48=2, func_800DD7D0) — not      */
 /* ported.                                                                     */
@@ -198,13 +199,21 @@ static int ln_distance_check(const int32_t from[3], const int32_t to[3],
 /* 2. THE RNG LAWS                                                             */
 /* ========================================================================== */
 /* Rng_Rand32/Rng_Rand16/Rng_GenerateInt (src/main/rng.c:5-18 + rng.h:62-91).
- * The port already carries this law as sh_rng_next (sh1_render.c:2113-2119,
+ * The port already carries this law as sh_rng_next (sh1_render.c:2388-2394,
  * "the GLOBAL engine RNG (main/rng.c verbatim; Rand16 = >>17)") — but it
  * is a STATIC kernel of the renderer TU and carries no Rng_SetSeed seam
  * (func_800DA774's terminator/count laws WRITE Rng_SetSeed(0),
  * map7_s03_3.c:2535/:2556), so the module keeps its own seed handle over
  * the SAME verbatim law — the engine's one global RNG, reproduced here
- * 1:1 (seed 0, Rand32 = s*1664525+1013904223, Rand16 = >>17). */
+ * 1:1 (seed 0, Rand32 = s*1664525+1013904223, Rand16 = >>17) EXCEPT the
+ * documented open items' own draws: a faller's landing consumes 5
+ * alloc-gated draws (func_800D997C x5, :2298-2301, one per spark that
+ * finds a free slot — func_800D905C's pool gate) + 1 terminator-gated
+ * draw (func_800D982C:2309, the walk's D_800EC3EC return), and the
+ * landed flicker's terminator riser draws through func_800D9AA0 — the
+ * splash/riser families themselves are un-ported, so those draws are
+ * not consumed and the stream can walk away from the engine's on a
+ * landing/terminator (see the open-item ledger at ln_world_one). */
 static uint32_t g_lnRngSeed = 0;    /* g_RngSeed — the engine's global RNG */
 
 static uint32_t ln_rng32(void) {
@@ -369,7 +378,21 @@ static const struct { uint16_t sfxId, vol; int16_t f4, f6; } g_lnFlash[5] = {
     { 0x692,  50, 4096, 4096 },
 };
 static int32_t g_lnFlashTimer[5];     /* D_800F3D98[5] — the elapsed timers */
-static int32_t g_lnFlashCool[5];      /* the live field_6 values */
+/* the live field_6 values — seeded ONCE at process boot with the .data
+ * image (D_800EC770[i].field_6 == field_4 in the image: 4096/2048/6144/
+ * 2048/4096). The engine's field_6 is .data whose ONLY writer is the
+ * fire itself (func_800DBAE8:3136) — it is NEVER restored, so
+ * sh1_lightning_reset() deliberately does not touch this array (the W139
+ * never-restore law: a grown cooldown survives every reset exactly like
+ * the engine's .data). The old zero boot made the FIRST fire check
+ * after an arm pass on the port (0 < Q12(1.0)) where the engine's does
+ * not (4096 < 4096 — the state-4/state-10 arm ticks preset the timers
+ * to Q12(1.0) via func_800DBABC, map7_s03_3.c:4810-4820/:4846-4865, then
+ * strike on the SAME tick through func_800DD738's func_800DBAE8 call):
+ * one early impact flash + one extra ln_rng16() draw, desynchronizing
+ * the module's ONE global RNG stream from the engine's from the first
+ * strike (every later node pick / spawn ring / flash spread). */
+static int32_t g_lnFlashCool[5] = { 4096, 2048, 6144, 2048, 4096 };
 
 /* D_800EC798[7] (BIN 0x23220) — the sky-target VECTOR3s the bolt path
  * builder's cases 2/16 read (func_800DC6DC:3614/:3787 — the OTHER
@@ -545,7 +568,7 @@ static LnWorld g_lnWorld[80];
 
 /* the gates (the .bss law): D_800F4828 (the ground-static overlay) and
  * D_800F4820 (the epilogue static family). The func_800E9874 sub-gates
- * D_800F4830/D_800F4838 (the noise-grid/TV families' gates :8246-8251)
+ * D_800F4830/D_800F4838 (the noise-grid/TV families' gates :8239-8251)
  * gate the open-item families — NOTE (W139): D_800F4838 == 0 also gates
  * func_800D5E78 (the ported epilogue flash, run here ungated along the
  * E7380 finale path where 4838 stays 0), and D_800F3D8C/D_800F3D90
@@ -1383,7 +1406,7 @@ static void ln_bolt_draw(LnBolt *b) {
             int32_t sx0 = swap ? prevB[0] : prevA[0], sy0 = swap ? prevB[1] : prevA[1];
             int32_t sx1 = swap ? prevA[0] : prevB[0], sy1 = swap ? prevA[1] : prevB[1];
             if (okA && okB && prevDepth != 0 && b->bright[i] != 0) {
-                if (g_lnDt != 0) b->bright[i] -= 0x80808;    /* :3373 */
+                if (g_lnDt != 0) b->bright[i] -= 0x80808;    /* :3400-3403 */
                 int g = (b->bright[i] >> 16) & 0xFF;         /* the r0 store */
                 const int col[3] = { g, g, g };
                 ln_blit_g4(sx0, sy0, col, sx1, sy1, col, ax, ay, col, bx, by, col, 1);
@@ -1498,7 +1521,7 @@ static void ln_strike_god(int32_t arg0, int32_t arg1, int32_t arg2,
  * the ground-static overlay), the two beam updates + draws (E20A4/E24A0),
  * and the timer increments. The state-13 walk keeps the engine's own
  * case-2 -> case-3 fallthrough (the decomp's "@bug Missed break" —
- * map7_s03_3.c:4779-4781 — carried verbatim: after the 3.0 s wait the
+ * map7_s03_3.c:4769-4778 — carried verbatim: after the 3.0 s wait the
  * same tick runs case 3's 0.1 s check against the just-zeroed timer). */
 static void ln_state_machine(void) {
     int32_t sp10[3], sp20[3];
@@ -1619,7 +1642,7 @@ static void ln_state_machine(void) {
                         g_ln.timer = 0;
                         g_ln.substate++;
                     }
-                    /* @bug the engine's missed break (map7_s03_3.c:4779):
+                    /* @bug the engine's missed break (map7_s03_3.c:4769):
                      * falls into case 3 on the SAME tick. */
                     /* fallthrough */
                 case 3:
@@ -1779,11 +1802,19 @@ static void ln_static_draw_slot(LnStatic *p) {
         g_lnStaticAnchor[1] + p->pos[1],
         g_lnStaticAnchor[2] + p->pos[2],
     };
+    /* the node walk FIRST — the engine walks EVERY active slot in
+     * func_800DB154's argument evaluation (func_800DADE0(curPtr,
+     * (s_800F3D48_0_0*)func_800D88E8(curPtr)), map7_s03_3.c:2869) and
+     * only THEN gates the draw on the projection (DADE0's
+     * flags & (1 << 17) return, :2764-2768): an offscreen/behind
+     * sprite still advances its texture cycle every tick; the old
+     * port returned before the walk, freezing any gated sprite's
+     * cycle (see ln_world_draw_rot's identical note). */
+    const LnTexDesc *desc =
+        ln_node_walk((LnWalk *)&p->node, g_lnDt);
     int32_t sx, sy, sz;
     if (!ln_project(world, &sx, &sy, &sz)) return;
 
-    const LnTexDesc *desc =
-        ln_node_walk((LnWalk *)&p->node, g_lnDt);
     int32_t temp_v0 = g_lnCtx ? g_lnCtx->viewH : 224;   /* ReadGeomScreen */
 
     /* temp_s1 = RotTransPers's return = SZ3>>2 (smp_02.o `mfc2 $2, $19;
@@ -2213,11 +2244,17 @@ static void ln_world_draw_flat(LnWorld *w) {
         g_lnStaticAnchor[1] + w->pos[1],
         g_lnStaticAnchor[2] + w->pos[2],
     };
-    int32_t sx, sy, sz;
-    if (!ln_project(world, &sx, &sy, &sz)) return;
+    /* the node walk FIRST (the engine's D917C order — the update's
+     * D88E8 return, D9C20 case 1/case 2 at map7_s03_3.c:2219/:2238,
+     * precedes the draw; the draw's own projection gate (:1644-1648)
+     * then skips only the PAINT — see ln_world_draw_rot's identical
+     * note): a gated-off sprite still advances its texture cycle. */
     LnWalk walk = { w->node, w->countdown, w->isB };
     const LnTexDesc *desc = ln_node_walk(&walk, g_lnDt);
     w->node = walk.node; w->countdown = walk.countdown;
+
+    int32_t sx, sy, sz;
+    if (!ln_project(world, &sx, &sy, &sz)) return;
 
     int32_t temp_v0 = g_lnCtx ? g_lnCtx->viewH : 224;
     /* temp_s1 = RotTransPers's return = SZ3>>2 (func_800D8954:1666-1671,
@@ -2246,7 +2283,7 @@ static void ln_world_draw_flat(LnWorld *w) {
  * floor y=0 for the engine's Collision_SurfaceGet, documented), the
  * landed case-1 flicker (the D9C20 sub-walk: the grey *0.9 decay in case
  * 2, the 0.7 s timer resets, the node pick), the D9114 decay, the draws.
- * The 5-spark landing splash (func_800D997C x5, D9DF8:2287-2291) and the
+ * The 5-spark landing splash (func_800D997C x5, D9DF8:2298-2301) and the
  * noise-grid paint (func_800D7D08 behind the D_800F4838 gate) are the
  * documented open items — with the ticks' own sub-spawn family: the
  * faller's terminator riser (func_800D982C, gated at D9DF8:2307-2310 on
@@ -2289,7 +2326,9 @@ static void ln_world_one(LnWorld *w, int decay) {
                 w->timer = LN_Q12(5.0f);
                 w->substate++;            /* 0 -> 1 */
                 /* the 5-spark splash (func_800D997C x5,
-                 * :2287-2291) — the documented open item */
+                 * :2298-2301) — the documented open item (its 5 RNG
+                 * draws are part of the open item — see the header's
+                 * stream caveat) */
             }
         } else {
             /* D9DF8 case 1 (:2313-2318) — the re-arm: ret stays NULL
@@ -2403,7 +2442,7 @@ static void ln_world_walk(void) {
 /* sh1_lightning_state_set — func_800E1788 (map7_s03_3.c:4411-4421), VERBATIM:
  * the re-arm only on a state CHANGE (all five progress fields reset). The
  * finale's call sites: func_800E4714 case 19 (:5995, state 1) and case 22
- * (:6017/:6033, states 2/3 at t>230/t>285), func_800E70F0 case 0 (:7021,
+ * (:6017/:6033, states 2/3 at t>230/t>285), func_800E70F0 case 0 (:7022,
  * state 4) and case 4 (:7045-7047, state 5), func_800E7380 case 0 (:7107,
  * state 7) and case 5 (:7141, state 8) — plus the states 9-15 arm sites
  * the port's state machine also implements (:6336/:6549/:6658/:6668/
@@ -2447,7 +2486,7 @@ void sh1_lightning_ground_static(int on) {
 }
 
 /* sh1_lightning_epilogue — the E37 family's driver surface: func_800E7380
- * case 5's arm (:7134-7136 — func_800D7E50 + func_800D947C + D_800F4824
+ * case 5's arm (:7134-7139 — func_800D7E50 + func_800D947C + D_800F4824
  * = 0 + D_800F4820 = 1) and the tail's D_800ED8B0[step] walk
  * (:7196-7220). step = the driver's g_SysWork.sysStateSteps[0] (the row
  * index; the D_800ED8B0 rows 6-11 carry the overlay). */
@@ -2624,7 +2663,7 @@ void sh1_lightning_tick(float dt, void *renderctx) {
  * consumes no RNG in any paint path, so the scratch does not perturb
  * the deterministic sequence; the boundary tick's advance+paint stays
  * the render bridge's call, driven by the walk's stored clock
- * sh1_lightning_set_dt — sh1_dms.c:11301). */
+ * sh1_lightning_set_dt — sh1_dms.c:11498). */
 void sh1_lightning_tick_sim(float dt) {
     static unsigned char scratch[320 * 224 * 3];   /* the NTSC frame */
     static int32_t pos[8][3];                      /* the inst list's Q12 worlds */

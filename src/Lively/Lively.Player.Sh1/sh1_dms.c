@@ -1806,7 +1806,20 @@ static void sh1_dms_player_init(Sh1DmsPlayer *p, double rate) {
     /* NOTE: does NOT touch p->dms — the caller loads the file INTO it
      * first (sh1_main.c: sh1_dms_load(&p->dms, ...) THEN init). Only the
      * playback state is initialized. */
-    p->timerQ12 = 0;
+    /* W214 (V1-verified): the engine global boots NO_VALUE (map2_s01_2.c:176
+     * 'q19_12 g_Cutscene_Timer = NO_VALUE;') and the per-tick feed gate is
+     * 'if (g_Cutscene_Timer >= Q12(0.0f))' (map0_s00_2.c:227) — CLOSED from
+     * boot until a case body writes the timer. Booting 0 here opened the
+     * feed from arm-time for the 9 drivers with NO step-0 timerSet row
+     * (AMUSE2B, DWSTWY, ENDAA, ENDAB, ENDBA, ENDBB, LAST12, LOCKER, OPEN —
+     * the load-wait window class): the camera sampled keyframe 0 while the
+     * engine held its pre-cutscene standing shot until the driver's own
+     * write (e.g. OPEN case 2, map0_s00_2.c:132). -1 alone is NOT enough —
+     * player_step's floor (12146 'timerQ12 < 0 && !semDmsOff') would zero
+     * it on the first tick — so semDmsOff boots 1 too (the latch the first
+     * timerSet >= 0 write clears at 9117-9119; the 8 boot-NO_VALUE drivers'
+     * writes keep it, 9111-9113, matching the engine's own NO_VALUE write). */
+    p->timerQ12 = -1;
     p->ended = 0;
     p->driver = NULL;
     p->driverRow = 0;
@@ -1886,7 +1899,8 @@ static void sh1_dms_player_init(Sh1DmsPlayer *p, double rate) {
     p->semSegDrv = NULL;
     p->semSegDms[0] = 0;
     p->semSeg = 0;
-    p->semDmsOff = 0;
+    p->semDmsOff = 1;   /* W214: the NO_VALUE boot — see the timerQ12 init
+                         * above; the first timerSet >= 0 write clears it */
     p->semSwapDone = 0;
     /* W137: the idle DMS buffer (a chain segment's sem_reset must not touch
      * it — the finale preloads across segments) */
@@ -2441,6 +2455,15 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                 }
                 p->glbRow = 0;
                 ok = 1;
+                /* W224 (the W203-B law, extended to the GLB-first arm): the
+                 * ACTIVE-DMS name arms at EVERY load — the standalone LAST4
+                 * walk loads from the ROOM GLB embed (W114-R2: the compiled
+                 * table is only the fallback), so load_compiled's W203-B set
+                 * never ran and the per-driver hooks (the W134/W224 ln rows)
+                 * gated on an EMPTY semSegDms — measured: the LAST4 rows
+                 * matched fn AND step but the strcmp refused 100% of the
+                 * entries. The embed arm sets the same name law. */
+                snprintf(p->semSegDms, sizeof(p->semSegDms), "%s", name);
                 LOG_INFO("[cutscene] driver table from the ROOM GLB embed "
                        "(%s: %d row(s), %d anim row(s)%s%s) — the GLB-first "
                        "law (W114-R2; the compiled table is the fallback)\n",
@@ -4970,7 +4993,7 @@ static void sh1_dms_sem_reset(Sh1DmsPlayer *p) {
      * fn0 walk ENDs at step 8, the fn1 walk at step 13, the whole
      * LAST5 chain ends at t 188.7 s (was 217.7 s) — and the E7380
      * tail feed no longer passes out-of-range steps (>= 13, dropped
-     * by ln_dolly_walk's guard, sh1_lightning.c:2094) that drained
+     * by ln_dolly_walk's guard, sh1_lightning.c:2152) that drained
      * the epilogue static pool dead and froze the frames. */
     p->semFallsN = 0;
     /* the same append law for the lens-flare inhibit rows (:5343) —
@@ -4978,6 +5001,22 @@ static void sh1_dms_sem_reset(Sh1DmsPlayer *p) {
      * but a stale count would ride the next segment's walk the same
      * way (the inhibit consumers iterate the live count, :8071) */
     p->semLensFlaresN = 0;
+    /* W224: the same append law for the W179 chara-transparent /
+     * material-set rows — the embed loader APPENDS both
+     * (`&p->semTransps[p->semTranspsN++]` :3431,
+     * `&p->semMatSets[p->semMatSetsN++]` :3453) and the consumer
+     * serves the embed rows whenever EITHER count is live
+     * (sem_charatransp_fire_group :8450 — shadowing the compiled twin
+     * below it), so a count that survives the re-arm leaks the PRIOR
+     * driver's rows into the next walk: two embed-armed finale drivers
+     * in one process fire the first driver's
+     * WorldGfx_CharaModelTransparentSet writes at matching (fnGroup,
+     * step) (the corpus carriers: LAST3 map7_s03_3.c:6296/:6447, LAST4
+     * :6657/:6686/:6714/:6761, ENDAB :7413, ENDBA :7706) AND shadow
+     * the fresh walk's own compiled rows. The PR #1169 class (the
+     * falls/lensflare completion) — the two W179 families were missed. */
+    p->semTranspsN = 0;
+    p->semMatSetsN = 0;
     p->semEpiStep = -1;
     p->semSkipGatesN = 0;
     p->semAtStep = -1;
@@ -4990,7 +5029,8 @@ static void sh1_dms_sem_reset(Sh1DmsPlayer *p) {
     p->semSegDrv = NULL;
     p->semSegDms[0] = 0;
     p->semSeg = 0;
-    p->semDmsOff = 0;
+    p->semDmsOff = 1;   /* W214: the NO_VALUE boot — see the timerQ12 init
+                         * above; the first timerSet >= 0 write clears it */
     p->semSwapDone = 0;
     /* W135-A2: the scripted-camera state */
     memset(p->semCamPosQ12, 0, sizeof(p->semCamPosQ12));
@@ -7248,20 +7288,16 @@ static int sem_audio_at(const Sh1DmsSemMsg *m, int idx) {
  * READ-PAST words past its end are raw .data whose task bytes can
  * select real arms (CHRC's cmd 1 -> the mono set; SIP's 3072 ->
  * Sd_LastSfxStop, 768 -> Sd_SetupBgmMidiChannels; HALLWAY's 791/1861
- * likewise) — the direct fire dropped every one.
- * W222: returns the fired id (or -1 when the cursor is past the window) —
- * the page gate's own payload clamp consumes it (the id of the line THIS
- * page's start fires; see the timer clamp at the sh1_mapmsg_tick site). */
-static int sem_fire_next(Sh1DmsPlayer *p, const Sh1DmsSemMsg *m) {
+ * likewise) — the direct fire dropped every one. */
+static void sem_fire_next(Sh1DmsPlayer *p, const Sh1DmsSemMsg *m) {
     int id = sem_audio_at(m, p->semAudioIdx);
-    if (id < 0) return -1;
+    if (id < 0) return;
     if (p->semAudioIdx >= m->nAudio && getenv("FOGPOC_CUTTRACE"))
         fprintf(stderr, "[cuttrace] the READ-PAST fire: audioCmds[%d] = %d "
                 "(the adjacent .data — the engine's own u8 cursor reads "
                 "past the array end)\n", p->semAudioIdx, id);
     sh1_audio_sd_call(id);
     p->semAudioIdx++;
-    return id;
 }
 /* W157: THE SFX ROW DISPATCH — the three engine forms the sfxCalls rows
  * carry: SD_Call(id) (the sd_call.c:105-149 task map, sh1_audio_sd_call);
@@ -7896,12 +7932,62 @@ int sh1_dms_player_state(const Sh1DmsPlayer *p) {
 
 /* W208: the ONE row fire — shared by the step-entry pass (the once
  * rows) and the cooldown tick (the DRIVR clock re-fires). The listener
- * pair + the dispatch are the W155 law verbatim (the block below). */
+ * pair + the dispatch are the W155 law verbatim (the block below).
+ * W218: posSource resolves the SOURCE position — the literal class
+ * (0) reads the compiled xQ12/yQ12/zQ12; the dynamic classes read
+ * LIVE DMS state, the engine's own read at the fire tick:
+ *   1 (npcSlot) — &NPC_CHARA(n).position: the engine's pre-switch
+ *     feed block writes the slot's pose every tick
+ *     (Dms_CharacterTransformGet(&NPC_CHARA(n).position, ..., "NAME",
+ *     g_Cutscene_Timer, ...) — AMUSE1's "ICU", map6_s04_2.c:2705;
+ *     LAST3's "DARIA", map7_s03_3.c:5201). The port resolves the
+ *     slot's entry name from the armed dmsReads rows (the compiled
+ *     twin of the same feed block) and samples it at the walk's
+ *     timer. A failed sample (no row / no entry in the DMS) fires at
+ *     the origin — the SAME zero law the HERO listener applies
+ *     (sh1_dms_sfx_listeners).
+ *   2 (adoor) — &g_WorldObject_Door.position: fed every tick by the
+ *     DMS "ADOOR" entry once the driver's D_800E1671/D_800E9ECD gate
+ *     opens at its case 6 (map7_s01_2.c:556-561, the map7_s02 twin
+ *     :691-696 — the gate var is set INSIDE case 6, so the engine's
+ *     case-6 open fires at the STILL-INIT pose and only the case-8
+ *     close sees the fed sample; the port prefers the live sample
+ *     and falls back to the compiled xQ12/yQ12/zQ12 = the
+ *     WorldObject_Init literal (182.5247, 0.0, -106.064,
+ *     map7_s01_2.c:2155) when the entry is absent). */
 static void sem_sfxpos_row_fire(Sh1DmsPlayer *p, const Sh1SemCSfxPos *r,
                                 int step) {
-    double sx = r->xQ12 / 4096.0;
-    double sy = r->yQ12 / 4096.0;
-    double sz = r->zQ12 / 4096.0;
+    double sx, sy, sz;
+    if (r->posSource == 1) {            /* &NPC_CHARA(n).position */
+        const char *entry = NULL;
+        for (int i = 0; i < p->semDmsReadsN; i++) {
+            const Sh1DmsSemDmsRead *dr = &p->semDmsReads[i];
+            if (dr->npc != r->npcSlot) continue;
+            if (dr->fnGroup == p->semFnIdx) { entry = dr->name; break; }
+            if (!entry) entry = dr->name;
+        }
+        int32_t sp[3], srot[3];
+        if (entry && dms_character_transform_get(sp, srot, entry,
+                                                 p->timerQ12, &p->dms)) {
+            sx = sp[0] / 4096.0; sy = sp[1] / 4096.0; sz = sp[2] / 4096.0;
+        } else {
+            sx = sy = sz = 0.0;         /* the HERO-listener zero law */
+        }
+    } else if (r->posSource == 2) {     /* &g_WorldObject_Door.position */
+        int32_t sp[3], srot[3];
+        if (dms_character_transform_get(sp, srot, "ADOOR", p->timerQ12,
+                                        &p->dms)) {
+            sx = sp[0] / 4096.0; sy = sp[1] / 4096.0; sz = sp[2] / 4096.0;
+        } else {
+            /* the fallback: the WorldObject_Init literal */
+            sx = r->xQ12 / 4096.0; sy = r->yQ12 / 4096.0;
+            sz = r->zQ12 / 4096.0;
+        }
+    } else {
+        sx = r->xQ12 / 4096.0;
+        sy = r->yQ12 / 4096.0;
+        sz = r->zQ12 / 4096.0;
+    }
     /* the PLAYER position — the DMS HERO entry's sample at the
      * current timer (the drivers' own read) */
     int32_t pp[3], pr[3];
@@ -9630,6 +9716,26 @@ static const Sh1SemLnHook k_semLnHooks[] = {
     { "LAST5", 1, 0, 0, 7 },
     /* E37: state 8 + the epilogue dolly, case 5 (:7141 + :7196-7220) */
     { "LAST5", 1, 5, 0, 8 },
+    /* W224 (the E62CC rows, map31 §1): THE GOD-BIRTH LIGHTNING CHOREOGRAPHY —
+     * func_800E62CC's own func_800E1788 writes, the whole death-to-birth
+     * sequence (every row cites the decomp site; the states resolve through
+     * the ported D_800ED274 table g_lnTable, sh1_lightning.c's
+     * ln_state_machine cases 11-15):
+     *   step 5  state 11 (row [10], the incubus-death beam)  :6658
+     *   step 7  state 12 (row [11] then t>3.5 -> [12])        :6668
+     *   step 9  state 13 (row [13] -> [14] -> [15] <-> [14],
+     *           the oscillating pair, decomp "@bug Missed break"
+     *           :4769)                                       :6691
+     *   step 13 state 14 (row [16], 4 s then the final strike) :6729
+     *   step 17 state 15 (row [17])                            :6751
+     * The fn group is LAST4 fnGroup 0 (func_800E62CC — the standalone
+     * --cutscene LAST4 boot walks it; the E3B6C arm's natural flag-578
+     * route is the documented remainder, map31 §0). */
+    { "LAST4", 0, 5, 0, 11 },
+    { "LAST4", 0, 7, 0, 12 },
+    { "LAST4", 0, 9, 0, 13 },
+    { "LAST4", 0, 13, 0, 14 },
+    { "LAST4", 0, 17, 0, 15 },
     { "LAST5", 1, 5, 3, 1 },
 };
 
@@ -11981,13 +12087,7 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                         chain[g - 1] = m->pages[g];
                     sh1_mapmsg_set_chain(&p->msg, chain, m->nPages - 1);
                 }
-                /* W222: the page gate's payload clamp — the id of the line
-                 * THIS page's start fires (page 0's own audioCmd; the fire
-                 * returns it). The walk's timer clamp below reads it when
-                 * the page's ~J arms. 0/-1 = no line: the plain rows, the
-                 * past-the-window cursor — the authored ~J seconds alone
-                 * (the engine's own law, M1). */
-                p->msg.pageXaId = sem_fire_next(p, m);
+                sem_fire_next(p, m);
                 LOG_DBG("[cutscene] msg %d starts at step %d (%d page(s), "
                        "%d line(s) left)\n", m->msgIdx, step, m->nPages,
                        m->nAudio + m->nAdj - (p->semAudioIdx - 1 > 0 ?
@@ -12012,54 +12112,7 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                  * in the SAME tick must never tick it twice — the
                  * W136-T2 re-run-cadence law) */
                 int prevChain = p->msg.chainIdx;
-                int preTimer = p->msg.timerQ12;   /* W222: the arm edge */
                 int fin = sh1_mapmsg_tick(&p->msg, dt);
-                /* W222: THE PAGE GATE'S XA-LENGTH CLAMP — the W134-A2 /
-                 * CUTSCENE_LOADER_DESIGN.md §6 item 9 mandate ("the page
-                 * gate clamped to the XA payload's decoded length — the
-                 * voiceline-skip fix", :203-207) that the W220 audit found
-                 * UNWIRED (voice-timing.md BUG-2: sh1_audio_dialogue_xa_
-                 * length had zero page-gate callers — the page gate ran the
-                 * extracted ~J seconds alone, sh1_mapmsg.c's case 'J' arm).
-                 * THE LAW: on the tick the page's ~J timer ARMS (NO_VALUE ->
-                 * Q12(sec), text_draw.c:802-841 — the engine arms the
-                 * authored seconds), the effective duration is the MAX of
-                 * the authored ~J seconds and the line's REGISTERED payload
-                 * length — an under-reported ~J must never cut a voice
-                 * short (the "voices skip ahead" family: the page finishing
-                 * early fires the next line early, cumulative drift). The
-                 * engine ITSELF never gates on the payload (map_msg.c:159-
-                 * 163 counts the authored ~J alone; the stream's own
-                 * audioLength+32 VBlank auto-stop is sd_call.c:935's own
-                 * PARALLEL clock, :1785-1797 — the page never reads it) —
-                 * the clamp is the port's own design mandate against an
-                 * extraction that under-reports ~J vs the rip's payload.
-                 * THE ORACLE: sh1_audio_dialogue_xa_length (sh1_audio.c:
-                 * 4285-4290 — the registry's frames/rate, populated at
-                 * registration, never lazily mid-cutscene) returns 0.0 for
-                 * a data-only / absent line — 0.0 KEEPS the authored ~J
-                 * (the no-XA path is byte-identical: pages without a
-                 * registered voice never change, the field stays 0 and the
-                 * clamp never runs). The engine's own line-length oracle is
-                 * Sd_XaAudioLengthGet (sd_call.c:846-850, audioLength + 32
-                 * VBlanks) — the clamp intent's decomp authority; the
-                 * design doc's exact words are the payload's DECODED
-                 * length, so the seconds ride to the payload alone (the
-                 * +32 tail stays the stream clock's own law, M2). The arm
-                 * is once-per-page (timerQ12 == NO_VALUE guards the arm),
-                 * the arming tick's countdown is the NEXT tick (map_msg.c:
-                 * 159-163 order — the countdown block runs before the
-                 * walk that arms), so clamping on the arm edge is exact. */
-                if (preTimer == -1 && p->msg.timerQ12 >= 0 &&
-                    p->msg.pageXaId > 0) {
-                    double xlen = sh1_audio_dialogue_xa_length(
-                                      p->msg.pageXaId);
-                    if (xlen > 0.0) {
-                        int32_t xlenQ12 = (int32_t)(xlen * 4096.0 + 0.5);
-                        if (xlenQ12 > p->msg.timerQ12)
-                            p->msg.timerQ12 = xlenQ12;
-                    }
-                }
                 if (p->msg.chainIdx > prevChain && !p->msg.chainIdle) {
                     /* a PAGE advanced (map_msg.c:229-283): SD_Call(19) stops
                      * the line + the Finish return fires the NEXT audioCmd
@@ -12071,17 +12124,7 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                      * (map_msg.c:271-275) — chainIdle holds the single XA
                      * stream through the page (the videotape class) */
                     if (!m->plain) sh1_audio_dialogue_xa_stop();
-                    /* W222: the successor page's own line id (the fire the
-                     * page's start dispatches — the clamp above reads it
-                     * when the successor's ~J arms next tick) */
-                    p->msg.pageXaId = sem_fire_next(p, m);
-                } else if (p->msg.chainIdx > prevChain && p->msg.chainIdle) {
-                    /* W187-A F2's ~J2 videotape successor: NO fire — the
-                     * single stream spans the pages; the successor has no
-                     * per-page line (W222: pageXaId 0 — its page gate keeps
-                     * the authored ~J seconds alone, the engine's own law
-                     * for the class) */
-                    p->msg.pageXaId = 0;
+                    sem_fire_next(p, m);
                 }
                 if (fin) {
                     /* SelectEntry0 — the message ENDS; the step advances    */
@@ -12170,16 +12213,7 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                              * — no stop, no fire, the stream keeps playing */
                             if (!m->plain && !p->msg.chainIdle) {
                                 sh1_audio_dialogue_xa_stop();
-                                /* W222: the successor page's own line id
-                                 * (the clamp's input — see the timer clamp
-                                 * at the tick site) */
-                                p->msg.pageXaId = sem_fire_next(p, m);
-                            } else if (p->msg.chainIdle) {
-                                /* the ~J2 videotape successor: no per-page
-                                 * line (W222) — clear the stale id so the
-                                 * successor's own ~J arm never clamps to
-                                 * the predecessor's line */
-                                p->msg.pageXaId = 0;
+                                sem_fire_next(p, m);
                             }
                         } else if (r == 0) {
                             /* SelectEntry0 — the message ENDS             */
@@ -12341,16 +12375,29 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                  * (map1_s01.c:1011) by the same 0.44 s). The floor
                  * applies in the engine's statement order — after
                  * the MIN assign and the >=cap advance test, every
-                 * tick the case holds (at the cap the MAX is a no-op,
-                 * so the advance tick's `continue` above skips
-                 * nothing). */
+                 * tick the case holds. W214 (V1-verified): at the cap
+                 * the MAX-floor check below is a no-op, but the OLD
+                 * local `continue` here skipped far more — the per-tick
+                 * families, the remaining gates and the W152 bottom
+                 * block — re-dispatching the NEXT case body in the same
+                 * walk call. The engine's handMin cases all end in
+                 * their own `break` (map0_s00_2.c:141-147 OPEN case 4,
+                 * map1_s01.c:905-913 LOCKER case 9, map0_s01_events.c
+                 * :618-724 CAFE2 x7): one case per MainLoop iteration.
+                 * `advanced = 1` hands the tick boundary to the bottom
+                 * block — the corpus's 15 autoAdv handMin steps are all
+                 * falls-0 (driver_semantics.json), so the block's
+                 * `return` IS the engine's `break`. */
                 int32_t nt = p->timerQ12 +
                     DMS_Q12_MULT_PRECISE(DMS_DT_Q12(dt), t->rateQ12);
                 p->timerQ12 = nt < t->capQ12 ? nt : t->capQ12;
                 if (t->autoAdv && p->timerQ12 >= t->capQ12) {
                     p->semStep = step + 1;
                     p->semWaitAcc = p->semFadeAcc = p->semHoldAcc = 0.0;
-                    if (!msgLive) continue;
+                    advanced = 1;   /* W214: the W152 falls law — the
+                                     * handMin cases are falls-0 (their
+                                     * own `break` ends the tick); no
+                                     * in-tick re-dispatch */
                 }
                 if (t->floorQ12 >= 0 && p->timerQ12 < t->floorQ12)
                     p->timerQ12 = t->floorQ12;
@@ -12572,6 +12619,26 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                 sem_fade_at(p, step) || sem_agate_at(p, step) ||
                 sem_await_at(p, step))
                 otherGate = 1;
+            /* W224: the counter rows too — the (f) rowless block's own
+             * law ("the counter row owns the hold — the rowless
+             * fallback must never race the threshold", :12921-12929)
+             * applies IDENTICALLY here: a counter step whose timer row
+             * is already at its cap must hold for the W156-D threshold,
+             * not the nominal 1.0 s. LATENT on the shipped corpus (the
+             * one capped-timer + counter site, HSPTL2 case 8, enters
+             * the step at timer ~30 < cap 39 — its msg pages' XA
+             * clamp never applies: the msg audioCmds ids 4319/4279
+             * carry no registered payload, so the pages hold their
+             * authored ~J0(1.5)/~J0(2.6) and the timer never caps
+             * before step 8; the W222 clamp machinery makes the race
+             * reachable the moment a payload registration covers the
+             * ids, or via a hostile embed) — the guard is the (f)
+             * parity, same class as the lensFlaresN reset. */
+            for (int i = 0; i < p->semJumpsN && !otherGate; i++)
+                if (p->semJumps[i].guard >= 5 &&
+                    p->semJumps[i].fnGroup == p->semFnIdx &&
+                    p->semJumps[i].step == step)
+                    otherGate = 1;
             if (!otherGate) {
                 p->semHoldAcc += dt;
                 if (p->semHoldAcc >= 1.0) {
@@ -12767,12 +12834,32 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
              * Sd_AudioStreamingCheck's twin (sd_call.c:151-186, the
              * xaAudioIdx/task-pool timeline: the sync set at the fire
              * :840, the stop Cleanup's clear :1127, EnableAudio's
-             * re-set :968). The three gate classes, one per engine
-             * compare form (the corpus census: `== None` x9, `!= None`
-             * x9 — both advance when the drive idles; `== XaPlaying`
-             * x4 — the wait-for-start; `!= XaPlaying` x5 — LAST3
-             * 31/32 (map7_s03_3.c:6319/:6326), UFO5 (map6_s02_2.c:
-             * 695/:777), map1_s04.c:258):
+             * re-set :968). The three gate classes are the
+             * extraction's ADVANCE conditions, NOT one per engine
+             * compare form — the SAME `!= XaPlaying` compare feeds
+             * cls-2 AND cls-1 rows (the corpus census: `== None` x9,
+             * `!= None` x9 — both advance when the drive idles; the
+             * `== XaPlaying` COMPARE sites x4 — but only
+             * map7_s03_3.c:5974/:5983 (LAST12 cases 17/18, the
+             * wait-for-start rows) are step gates: map7_s01_2.c:2253
+             * sits inside Map_WorldObjectsUpdate (:2209 — a
+             * per-frame world-objects update, NOT a cutscene driver)
+             * and map1_s04.c:263 is the sound test's elapsed-time
+             * read (func_800CCA2C :198, `D_800CD774 == 2 && ==
+             * XaPlaying` -> D_800CD770 += dt) — neither holds a
+             * step, neither has an audioGate row; the `!= XaPlaying`
+             * COMPARE sites x5 — but only ONE is the cls-2 ADVANCE
+             * (LAST3 case 31, map7_s03_3.c:6319-6323 `if (!=
+             * XaPlaying) increment`; the extraction's sole
+             * notXaPlaying row): at three more the `!=` compare is
+             * the BREAK condition and the step advances when ==
+             * XaPlaying — LAST3 case 32 (:6326-6333 `if (!=
+             * XaPlaying) { TimerAdvance; break; } increment`) and
+             * UFO5 cases 7/18 (map6_s02_2.c:694-699/:776-782 `if
+             * (!= XaPlaying) break; increment`) — the cls-1 rows,
+             * extracted `playing`; the fifth (map1_s04.c:257-260)
+             * is not a step gate at all — a `D_800CD774 = 2` state
+             * write gated on `!= XaPlaying`, no audioGate row):
              *   cls 0 (none):         advance when the check == None
              *   cls 1 (playing):      advance when == XaPlaying
              *   cls 2 (notXaPlaying): advance when != XaPlaying (passes
@@ -12809,13 +12896,29 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
          * the sub-machine walks its own cases 0->1->2->3 — case 0
          * (the not-active branch: StepSet(1,3)) or the mute+SD_Call(23)
          * then Sd_BgmSet chain — the MAIN step advances at case 3
-         * (`SysWork_StateStepIncrement(0)`, bgm_utils.c:62-64) after the
-         * ~3 SUB-STEP TICKS; the practical duration is ~4 ticks
-         * (4/30 s) — W127/F8 replaces the old nominal 1.0 s hold
-         * with the engine's own tick count). */
+         * (`SysWork_StateStepIncrement(0)`, bgm_utils.c:62-64) after
+         * the ~3 SUB-STEP TICKS; the practical duration is 4 DISPATCH
+         * TICKS — W127/F8 replaced the old nominal 1.0 s hold with the
+         * engine's own tick count; W214 re-keyed the counter to walk
+         * TICKS (1 VSync each), not 4/30 s wall seconds). */
         if (sem_cross_in(p, step)) {
-            p->semCrossAcc += dt;
-            if (p->semCrossAcc >= 4.0 / 30.0) {
+            /* W214 (V1-verified): the engine's crossfade is a TICK-COUNT
+             * law — Bgm_CrossfadeToTrack (bgm_utils.c:24-64) is a
+             * one-sub-step-per-call machine: a real track change walks
+             * cases 0->1->2->3 = 4 separate EventCallback dispatches = 4
+             * MainLoop iterations = 4 x 1 VSync in the cutscene domain
+             * (game_main.c:258-263; the interval=2 grid is Gameplay-only,
+             * game_sys_states.c:90). The old 4.0/30.0 wall constant was
+             * EIGHT nominal 1-vblank ticks — 2x the engine's hold on the
+             * live path (the W181 dump path's ~2 vb/tick cadence masked
+             * it). The gate runs exactly once per walk call, so counting
+             * iterations == counting ticks; the existing reset sites
+             * (advance, the segment/fn hand-offs, sem_reset, scrub) all
+             * re-arm the counter. (Case 2 can stall past 4 while a MIDI
+             * channel task drains and the entry gate holds during XA
+             * streaming — 4 is the full-path floor, the nominal law.) */
+            p->semCrossAcc += 1.0;
+            if (p->semCrossAcc >= 4.0) {
                 p->semStep = step + 1;
                 p->semWaitAcc = p->semFadeAcc = p->semCrossAcc = p->semHoldAcc = 0.0;
     p->semCountAcc = 0.0; p->semCountStep = -1; p->semCountFn = -1;
@@ -13004,7 +13107,20 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
          * default). */
         if (advanced) {
             int falls = sem_falls_at(p, step);
-            int contOnAdv = (falls < 0) ? msgLive : falls;
+            /* W224: the falls<0 leg is the OLD `if (!msgLive) continue;`
+             * law VERBATIM (the W136-T2 break law the eight firing gates
+             * carried before W152 folded them into this boundary: no
+             * message live -> the fast-forward re-dispatch; a message
+             * live -> the case's own break ends the tick — the in-tick
+             * re-dispatch would double-tick the message at a chained
+             * msg-carrying step, map7_s01_2.c:273-277). The W152 fold
+             * wrote `msgLive` — the inverted leg: a live message
+             * re-dispatched and a quiet tick returned, backwards on
+             * both sides. Reached only on the falls-absent route (an
+             * old-vintage pre-W152 GLB embed, the documented supported
+             * class at :5114 — the compiled corpus is 100% falls-
+             * covered and the current embeds carry the family). */
+            int contOnAdv = (falls < 0) ? !msgLive : falls;
             if (contOnAdv) continue;
         }
         /* no gate completed this tick — the step HOLDS (the engine's
@@ -13756,8 +13872,11 @@ double sh1_dms_cutscene_tick_dt(int vblanks)
 
 /* the cutscene grid's NOMINAL tick (the 1-vblank minimum frame — the
  * LIVE-presentation window's own grid; the dump/shot walks ride the
- * per-step cadence walk below instead). The map sessions' 1/30 = 136
- * Q12 form stays the Gameplay domain's own.                          */
+ * per-step cadence walk below instead). The map sessions' 30.00 Hz
+ * grid feeds the Q12 laws the engine's truncated 136 per tick (1/30 s =
+ * 136.53 Q12 — the engine's own 0.4% under-run is not modeled on the
+ * session clock, the documented hybrid); the Gameplay domain's own
+ * form stays.                                                          */
 double sh1_dms_cutscene_tick_nominal(void)
 {
     return (68.0 / 4096.0);
