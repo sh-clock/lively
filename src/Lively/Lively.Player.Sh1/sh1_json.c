@@ -105,7 +105,7 @@ static char *jparse_string_raw(JParser *p) {
         char c = p->s[p->pos++];
         /* W120: the raw control byte is not a JSONStringCharacter
          * (ECMA-262 excludes U+0000-U+001F; JSON.parse throws and the
-         * Java twin rejects — CamtrackJson.java:280-281); only the
+         * Java twin rejects — CamtrackJson.java:394-395); only the
          * ESCAPED forms (\n, \t, \uXXXX...) reach the output. */
         if ((unsigned char)c < 0x20) { p->failed = 1; free(out); return NULL; }
         if (c == '\\' && p->pos < p->len) {
@@ -312,7 +312,7 @@ static JValue *jparse_value(JParser *p) {
          * '.5', '01', '1.', '1e', '1e+', 'e1' with FABRICATED values
          * (strtod's prefix: [-] -> 0, [.5] -> 0.5, [1e] -> 1, [e1] -> 0)
          * where JSON.parse throws SyntaxError and the Java twin validates
-         * the grammar digit-by-digit (CamtrackJson.java:288-346) — a
+         * the grammar digit-by-digit (CamtrackJson.java:402-464) — a
          * corrupt payload field silently booted with a garbage value
          * instead of rejecting the file (the hostile-GLB law). */
         if (!json_number_valid(buf, n)) {
@@ -335,7 +335,7 @@ static JValue *json_parse(const char *text, size_t len) {
     /* W120 (the trailing-content law): ECMA-262 JSONText permits ONLY
      * JSONWhitespace after the root value — 'A B' concatenations and
      * any trailing garbage are a SyntaxError under JSON.parse, and the
-     * Java twin refuses ('trailing content', CamtrackJson.java:79-84).
+     * Java twin refuses ('trailing content', CamtrackJson.java:88-90).
      * The old form silently loaded document A and DROPPED the tail —
      * a hand-merged camdat booted the wrong file. The corpus is safe:
      * every GLB JSON chunk and camdat carries a whitespace-only tail

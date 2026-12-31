@@ -7247,16 +7247,20 @@ static int sem_audio_at(const Sh1DmsSemMsg *m, int idx) {
  * READ-PAST words past its end are raw .data whose task bytes can
  * select real arms (CHRC's cmd 1 -> the mono set; SIP's 3072 ->
  * Sd_LastSfxStop, 768 -> Sd_SetupBgmMidiChannels; HALLWAY's 791/1861
- * likewise) — the direct fire dropped every one. */
-static void sem_fire_next(Sh1DmsPlayer *p, const Sh1DmsSemMsg *m) {
+ * likewise) — the direct fire dropped every one.
+ * W222: returns the fired id (or -1 when the cursor is past the window) —
+ * the page gate's own payload clamp consumes it (the id of the line THIS
+ * page's start fires; see the timer clamp at the sh1_mapmsg_tick site). */
+static int sem_fire_next(Sh1DmsPlayer *p, const Sh1DmsSemMsg *m) {
     int id = sem_audio_at(m, p->semAudioIdx);
-    if (id < 0) return;
+    if (id < 0) return -1;
     if (p->semAudioIdx >= m->nAudio && getenv("FOGPOC_CUTTRACE"))
         fprintf(stderr, "[cuttrace] the READ-PAST fire: audioCmds[%d] = %d "
                 "(the adjacent .data — the engine's own u8 cursor reads "
                 "past the array end)\n", p->semAudioIdx, id);
     sh1_audio_sd_call(id);
     p->semAudioIdx++;
+    return id;
 }
 /* W157: THE SFX ROW DISPATCH — the three engine forms the sfxCalls rows
  * carry: SD_Call(id) (the sd_call.c:105-149 task map, sh1_audio_sd_call);
@@ -10497,6 +10501,76 @@ static void sem_default_crossfade_rows(Sh1DmsPlayer *p) {
  * twin-overlay drivers (NURSE2/DRIVR: the same fn in MAP7_S01 +
  * MAP7_S02) fire each distinct row ONCE, exactly the one fn the boot
  * ran. Returns the fire count. */
+/* W222b: THE MASTER'S OWN DEFAULT-CLAUSE FADES — the chain.fades rows
+ * the generator compiles (k_semCChainFades, step -1 = the master
+ * func_800E3390's own `default:` clause, map7_s03_3.c:5510/:5511).
+ * THE LAW: the ending fn's default bumps D_800F4805 (fn0's
+ * `D_800F4805++` at :7066) and the master's switch has NO case 4 —
+ * the state lands on the DEFAULT clause, whose body fires the
+ * Event_ScreenFadeCmd(Start, false, 0, ...) black fade-IN (:5510) +
+ * the (Start, false, 2, ...) border retract (:5511) BEFORE the map
+ * event arms the next fn (func_800E3D18 -> E7380). The walk's concat
+ * boundary (the fn-group hand-off below) is the port's model of that
+ * boundary: the driver's own -1 rows fire first (sem_default_fade_rows
+ * / sem_default_spawns2_rows — the fn's own default body), then THESE
+ * rows (the master's default body), then the re-arm. Without the
+ * :5510 fade-in the fn0 fade-out (its own case-7 Auto, :7059) holds
+ * the FadeOutComplete black tile through the WHOLE fn1 god-birth
+ * storm — the measured 39 s black window (t 149-187) over the
+ * family the #1177 fix had just made visible. The case-5/case-8
+ * rows (steps 5/8) are the vial-path skip states — they never fire
+ * in the headless no-flags default (the master's walk never reaches
+ * them: fn0's default goes to 4 -> the default clause, not 5), kept
+ * compiled for the day the skip path is modeled. */
+static void sem_chain_default_fades(Sh1DmsPlayer *p) {
+    if (!p->semChain) return;
+    /* THE MASTER-STATE GATE: the concat boundary must CROSS a chain
+     * segment boundary — the current fn group is a chain seg AND the
+     * next fn group is the FOLLOWING seg of the SAME driver (the
+     * engine's between-fns master default: the fn's own default bumps
+     * D_800F4805 onto the master's default clause, and the NEXT fn is
+     * armed by a SEPARATE machine invocation — the E3D18 event for
+     * the LAST5 fg0 -> fg1 form, map7_s03_3.c:5594-5634). The fn
+     * groups ONE master state runs back-to-back (the LAST12 E3F30 ->
+     * E4714 class: master case 1 -> case 2, no default clause between
+     * them) must NOT fire — the old ungated form fired the :5510
+     * fade-IN mid-LAST12 and derailed the whole chain's fade
+     * lifecycle (the measured dead tail). */
+    const char *cur = p->semC ? p->semC->name : NULL;
+    if (!cur) return;
+    int at = -1;
+    for (int i = 0; i < p->semChain->nSegs; i++) {
+        const Sh1SemCChainSeg *sg = &p->semChain->segs[i];
+        if (strcmp(sg->dms, cur) == 0 && sg->fnGroup == p->semFnIdx) {
+            at = i;
+            break;
+        }
+    }
+    if (at < 0) return;                 /* the current fn is not a chain seg */
+    if (at + 1 >= p->semChain->nSegs) return;  /* no following seg */
+    {
+        const Sh1SemCChainSeg *nx = &p->semChain->segs[at + 1];
+        if (strcmp(nx->dms, cur) != 0 || nx->fnGroup != p->semFnIdx + 1)
+            return;                      /* the concat is not the seg crossing */
+    }
+    for (int i = 0; i < p->semChain->nFades; i++) {
+        const Sh1SemCChainFade *f = &p->semChain->fades[i];
+        if (f->step != -1) continue;          /* the default clause only */
+        if (f->cmd == 1 /*ScreenFadeCmd_Wait: a poll, never a fire*/)
+            continue;
+        if (!sem_guard_pass(f->guard)) continue;
+        sh1_cutscene_event_fade_cmd(1, f->fadeOut, f->fadeType,
+                                    f->timestepQ12);
+        LOG_INFO("[cutscene] the fn boundary: Event_ScreenFadeCmd(Start,"
+               " %s, %d, Q12(%.4f), false) — the MASTER's own default-"
+               "clause fade row (func_800E3390, the D_800F4805 machine;"
+               " the black fade-in at 0 clears the ending fn's fade-out,"
+               " the border retract at 2)\n",
+               f->fadeOut ? "true" : "false", f->fadeType,
+               (double)f->timestepQ12 / 4096.0);
+    }
+}
+
 static int sem_default_fade_rows(Sh1DmsPlayer *p) {
     int fired = 0;
     for (int i = 0; i < p->semFadesN; i++) {
@@ -11713,6 +11787,14 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                  * sub-drivers are separate map events, each ending in
                  * its own `default:` body before the next arms) */
                 sem_default_spawns2_rows(p);
+                /* W222b: the MASTER's own default-clause fades — the
+                 * engine's between-fns machine: the ending fn's default
+                 * bumps D_800F4805 onto the master's default clause
+                 * (no case 4 exists), whose :5510 fade-IN clears the
+                 * fn's own fade-out before the next fn arms. The LAST5
+                 * chain's fn0->fn1 boundary is the visible case (the
+                 * 39 s black over the god-birth storm). */
+                sem_chain_default_fades(p);
                 if (getenv("FOGPOC_CUTTRACE"))
                     fprintf(stderr, "[cuttrace] fn group %d END — the "
                             "sequential hand-off to group %d step 0\n",
@@ -11895,7 +11977,13 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                         chain[g - 1] = m->pages[g];
                     sh1_mapmsg_set_chain(&p->msg, chain, m->nPages - 1);
                 }
-                sem_fire_next(p, m);
+                /* W222: the page gate's payload clamp — the id of the line
+                 * THIS page's start fires (page 0's own audioCmd; the fire
+                 * returns it). The walk's timer clamp below reads it when
+                 * the page's ~J arms. 0/-1 = no line: the plain rows, the
+                 * past-the-window cursor — the authored ~J seconds alone
+                 * (the engine's own law, M1). */
+                p->msg.pageXaId = sem_fire_next(p, m);
                 LOG_DBG("[cutscene] msg %d starts at step %d (%d page(s), "
                        "%d line(s) left)\n", m->msgIdx, step, m->nPages,
                        m->nAudio + m->nAdj - (p->semAudioIdx - 1 > 0 ?
@@ -11920,7 +12008,54 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                  * in the SAME tick must never tick it twice — the
                  * W136-T2 re-run-cadence law) */
                 int prevChain = p->msg.chainIdx;
+                int preTimer = p->msg.timerQ12;   /* W222: the arm edge */
                 int fin = sh1_mapmsg_tick(&p->msg, dt);
+                /* W222: THE PAGE GATE'S XA-LENGTH CLAMP — the W134-A2 /
+                 * CUTSCENE_LOADER_DESIGN.md §6 item 9 mandate ("the page
+                 * gate clamped to the XA payload's decoded length — the
+                 * voiceline-skip fix", :203-207) that the W220 audit found
+                 * UNWIRED (voice-timing.md BUG-2: sh1_audio_dialogue_xa_
+                 * length had zero page-gate callers — the page gate ran the
+                 * extracted ~J seconds alone, sh1_mapmsg.c's case 'J' arm).
+                 * THE LAW: on the tick the page's ~J timer ARMS (NO_VALUE ->
+                 * Q12(sec), text_draw.c:802-841 — the engine arms the
+                 * authored seconds), the effective duration is the MAX of
+                 * the authored ~J seconds and the line's REGISTERED payload
+                 * length — an under-reported ~J must never cut a voice
+                 * short (the "voices skip ahead" family: the page finishing
+                 * early fires the next line early, cumulative drift). The
+                 * engine ITSELF never gates on the payload (map_msg.c:159-
+                 * 163 counts the authored ~J alone; the stream's own
+                 * audioLength+32 VBlank auto-stop is sd_call.c:935's own
+                 * PARALLEL clock, :1785-1797 — the page never reads it) —
+                 * the clamp is the port's own design mandate against an
+                 * extraction that under-reports ~J vs the rip's payload.
+                 * THE ORACLE: sh1_audio_dialogue_xa_length (sh1_audio.c:
+                 * 4285-4290 — the registry's frames/rate, populated at
+                 * registration, never lazily mid-cutscene) returns 0.0 for
+                 * a data-only / absent line — 0.0 KEEPS the authored ~J
+                 * (the no-XA path is byte-identical: pages without a
+                 * registered voice never change, the field stays 0 and the
+                 * clamp never runs). The engine's own line-length oracle is
+                 * Sd_XaAudioLengthGet (sd_call.c:846-850, audioLength + 32
+                 * VBlanks) — the clamp intent's decomp authority; the
+                 * design doc's exact words are the payload's DECODED
+                 * length, so the seconds ride to the payload alone (the
+                 * +32 tail stays the stream clock's own law, M2). The arm
+                 * is once-per-page (timerQ12 == NO_VALUE guards the arm),
+                 * the arming tick's countdown is the NEXT tick (map_msg.c:
+                 * 159-163 order — the countdown block runs before the
+                 * walk that arms), so clamping on the arm edge is exact. */
+                if (preTimer == -1 && p->msg.timerQ12 >= 0 &&
+                    p->msg.pageXaId > 0) {
+                    double xlen = sh1_audio_dialogue_xa_length(
+                                      p->msg.pageXaId);
+                    if (xlen > 0.0) {
+                        int32_t xlenQ12 = (int32_t)(xlen * 4096.0 + 0.5);
+                        if (xlenQ12 > p->msg.timerQ12)
+                            p->msg.timerQ12 = xlenQ12;
+                    }
+                }
                 if (p->msg.chainIdx > prevChain && !p->msg.chainIdle) {
                     /* a PAGE advanced (map_msg.c:229-283): SD_Call(19) stops
                      * the line + the Finish return fires the NEXT audioCmd
@@ -11932,7 +12067,17 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                      * (map_msg.c:271-275) — chainIdle holds the single XA
                      * stream through the page (the videotape class) */
                     if (!m->plain) sh1_audio_dialogue_xa_stop();
-                    sem_fire_next(p, m);
+                    /* W222: the successor page's own line id (the fire the
+                     * page's start dispatches — the clamp above reads it
+                     * when the successor's ~J arms next tick) */
+                    p->msg.pageXaId = sem_fire_next(p, m);
+                } else if (p->msg.chainIdx > prevChain && p->msg.chainIdle) {
+                    /* W187-A F2's ~J2 videotape successor: NO fire — the
+                     * single stream spans the pages; the successor has no
+                     * per-page line (W222: pageXaId 0 — its page gate keeps
+                     * the authored ~J seconds alone, the engine's own law
+                     * for the class) */
+                    p->msg.pageXaId = 0;
                 }
                 if (fin) {
                     /* SelectEntry0 — the message ENDS; the step advances    */
@@ -12021,7 +12166,16 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
                              * — no stop, no fire, the stream keeps playing */
                             if (!m->plain && !p->msg.chainIdle) {
                                 sh1_audio_dialogue_xa_stop();
-                                sem_fire_next(p, m);
+                                /* W222: the successor page's own line id
+                                 * (the clamp's input — see the timer clamp
+                                 * at the tick site) */
+                                p->msg.pageXaId = sem_fire_next(p, m);
+                            } else if (p->msg.chainIdle) {
+                                /* the ~J2 videotape successor: no per-page
+                                 * line (W222) — clear the stale id so the
+                                 * successor's own ~J arm never clamps to
+                                 * the predecessor's line */
+                                p->msg.pageXaId = 0;
                             }
                         } else if (r == 0) {
                             /* SelectEntry0 — the message ENDS             */

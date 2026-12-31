@@ -142,6 +142,45 @@ static void rain_movement_update(Snow *S, SnowPart *p, uint16_t *randv,
     }
 }
 
+/* sharedFunc_800D0690_1_s03 — the rain rest-state DRIP re-fall — 1:1
+ * (particle.c:3408-3426, compiled under MAP_PARTICLE_HAS_800D0690 =
+ * the rain overlays minus MAP0_S00/MAP1_S02/MAP4_S03, particle.c:76).
+ * W221: the ONE call site is the WeatherParticle_Update rest branch's
+ * else leg (particle.c:1372-1377): once a resting particle's stateStep
+ * passes SNOW_REST_TICKS_UPDATE_MAX (32, :822), the 7 drip overlays
+ * stop the CFFF8 world-anchor drift and re-fall the particle instead —
+ * a landed drip (the FloorType_11 type-3 puddle conversion, :3333-3339)
+ * gains downward speed and falls again with a fixed Q12(1/32)=128
+ * streak, until the horizontal camera-relative distance leaves the 6 m
+ * rain box (respawn). The engine pass/rand ABI args are unused by the
+ * body (:3408-3411 reads only the BOX delta PrevPosition-Position and
+ * deltaTime); the port mirrors the snow_rest_handler discipline — the
+ * caller's deltaX/deltaZ ARE that box delta, dtQ12 the live g_DeltaTime.
+ * Presently dead PoC code exactly as in engine rooms without FloorType_
+ * 11 surfaces (the room rip carries no collision material — the
+ * documented floorType stand-in gap above), but the type-3 lifecycle's
+ * other half (the 49-reset RainDraw fold) already lives in snow_tick;
+ * this completes it engine-verbatim. Every constant is the engine's:
+ * Q12(0.001f) = (s32)(4096*0.001f) = 4 (TO_FIXED truncation — the W189
+ * law), the <<2 vy pre-scale, the 128 streak, ABS+ABS > Q12(6.0f)=24576. */
+static void rain_drip_refall(SnowPart *p, int32_t deltaX, int32_t deltaZ,
+                             int dtQ12) {
+    int32_t x = deltaX;   /* g_WeatherParticle_PrevPosition.vx - .Position.vx */
+    int32_t z = deltaZ;   /* g_WeatherParticle_PrevPosition.vz - .Position.vz */
+    p->pos1[1] = p->pos[1] - p->mv[1];            /* the OLD-movement tail  */
+    p->pos[0] += x * dtQ12 / SNOW_TS30;           /* TS30(dt, x)            */
+    p->mv[1]  = (int16_t)(p->mv[1] + 4);          /* += Q12(0.001f)         */
+    p->pos[1] += (p->mv[1] << 2) * dtQ12 / SNOW_TS30;  /* TS30(dt, mv.vy<<2) */
+    p->pos1[1] = p->pos[1] - 128;                 /* -= Q12(1.0f/32.0f)    */
+    p->pos[2] += z * dtQ12 / SNOW_TS30;           /* TS30(dt, z)            */
+    p->pos1[0] = p->pos[0];
+    p->pos1[2] = p->pos[2];
+    int ax = p->pos[0] < 0 ? -p->pos[0] : p->pos[0];
+    int az = p->pos[2] < 0 ? -p->pos[2] : p->pos[2];
+    if (ax + az > RAIN_XZ_RANGE)                  /* Q12(6.0f) = 24576      */
+        p->state = 0;                             /* WeatherParticleState_Spawn */
+}
+
 /* sharedFunc_800D0A60 — the particle draw-case bit merge (1:1) */
 static void sh_particle_draw_case_merge(Snow *S, int caseArg) {
     int var0, var1, var2;
@@ -766,6 +805,16 @@ static void snow_tick(Snow *S, v3 camPos, v3 camFwd, int dtQ12) {
         default:
             p->state++;
             if (p->state < 32) snow_rest_handler(S, p, deltaX, deltaZ, 0);
+            /* W221: the engine's rest branch is ONE switch shared by BOTH
+             * passes (the pass loop wraps it, particle.c:1352-1379) — the
+             * MAP_PARTICLE_HAS_800D0690 else leg (:1372-1377) is therefore
+             * compiled for the snow pass too on the 7 drip overlays. It is
+             * UNREACHABLE there engine-true: the same tick's Particle_
+             * SnowDraw fold resets any resting snow particle at stateStep
+             * >= 31 (:2611-2615, our fold right below) before it can pass
+             * 32 — mirrored verbatim, dead like the engine's own leg. */
+            else if (S->dripRefall)
+                rain_drip_refall(p, deltaX, deltaZ, dtQ12);
             break;
         }
     }
@@ -824,6 +873,17 @@ static void snow_tick(Snow *S, v3 camPos, v3 camFwd, int dtQ12) {
             p->state++;
             if (p->state < 32)
                 snow_rest_handler(S, p, deltaX, deltaZ, 1);
+            /* W221 (particle.c:1372-1377): the drip overlays' else leg —
+             * the resting particle re-falls instead of freezing at
+             * stateStep 32..48 (the type-3 49-reset RainDraw fold below
+             * bounds the drip window; splashes reset at 17, so only the
+             * FloorType_11 puddle drips reach this leg). On the three
+             * non-800D0690 rain overlays (MAP0_S00/MAP1_S02/MAP4_S03)
+             * and every snow-only compile the leg is not compiled —
+             * the resting particle simply freezes until the u8
+             * stateStep wraps to Spawn at 256. */
+            else if (S->dripRefall)
+                rain_drip_refall(p, deltaX, deltaZ, dtQ12);
             break;
         }
     }
@@ -1237,6 +1297,22 @@ static void snow_init(Snow *S, const Scene *sc, const CamTrack *trk) {
      * "MAP7_S03"). */
     S->mapIdxGate = sc && sc->sh1x.envOverlay[0] &&
                     !strcmp(sc->sh1x.envOverlay, "MAP7_S03");
+    /* W221: the MAP_PARTICLE_HAS_800D0690 compile gate (particle.c:76) as
+     * the per-overlay runtime flag — the 7 rain overlays minus
+     * MAP0_S00/MAP1_S02/MAP4_S03 (the sym.map census: exactly
+     * map1_s03/map4_s02/map4_s04/map4_s05/map5_s00/map6_s00/map6_s03
+     * carry sharedFunc_800D0690_1_s03). Read live by snow_tick's rest
+     * branches; a session never changes overlays, so this one boot set
+     * (the mapIdxGate/sewerRain pattern) covers every later re-warm. */
+    S->dripRefall =
+        sc && sc->sh1x.envOverlay[0] &&
+        (!strcmp(sc->sh1x.envOverlay, "MAP1_S03") ||
+         !strcmp(sc->sh1x.envOverlay, "MAP4_S02") ||
+         !strcmp(sc->sh1x.envOverlay, "MAP4_S04") ||
+         !strcmp(sc->sh1x.envOverlay, "MAP4_S05") ||
+         !strcmp(sc->sh1x.envOverlay, "MAP5_S00") ||
+         !strcmp(sc->sh1x.envOverlay, "MAP6_S00") ||
+         !strcmp(sc->sh1x.envOverlay, "MAP6_S03"));
     snow_reset(S);
 }
 

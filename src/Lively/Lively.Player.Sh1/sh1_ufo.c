@@ -100,12 +100,18 @@
 /*                 identical RGB output to the engine's own pass.        */
 /*              3. then FOUR world POLY_FT4s (ufo.c:99-153): for i 0..3,  */
 /*                 the offset SVECTOR = particle Q8 - the PLAYER Q8 (the  */
-/*                 scratch field_0, func_8005E89C:399-404) — the x and    */
-/*                 y components TRUNCATED to s16 (Math_SetSVectorFastSum, */
-/*                 ufo.c:101-104 + math.h:256-258: the (u16) casts and   */
-/*                 the packed *(s32*)&vx store — vx = x & 0xFFFF, vy =    */
-/*                 y & 0xFFFF — a wrap at ±128 m (Q8 32768); vz keeps     */
-/*                 the FULL s32), each axis of                            */
+/*                 scratch field_0, func_8005E89C:399-404 — a LOSSY Q8:    */
+/*                 Q8(FP_FROM(player,12)), the player position truncated */
+/*                 to whole metres then re-scaled, NOT the exact player    */
+/*                 Q8) — ALL THREE components TRUNCATED to s16 (Math_      */
+/*                 SetSVectorFastSum, ufo.c:101-104 + math.h:256-258 +     */
+/*                 libgte.h:148-151: the (u16) casts + the packed         */
+/*                 *(s32*)&vx store — vx = x & 0xFFFF, vy = y & 0xFFFF —  */
+/*                 and the vz store (vec)->vz = (z) into the s16 SVECTOR  */
+/*                 field (only the z ARGUMENT, field_4.vz_4 - field_0.vz  */
+/*                 both s32, is computed at full s32 before the           */
+/*                 truncating store) — a wrap at ±128 m (Q8 32768) on     */
+/*                 EVERY axis), each axis of                             */
 /*                 i != 0 += Rng_SymmetricOffset(Rng_Rand16(),            */
 /*                 (u16)field_C.s_0.field_2) = (rand % range) - (range >> */
 /*                 1) (ufo.c:34-35, 109-111) and polyV =                  */
@@ -149,9 +155,10 @@
 /*             (the W149 ripper, _room_ufo_tex) OVERRIDES it at load —    */
 /*             the fireTex contract.                                       */
 /*   per frame func_8005E89C (env_effects.c:382-676) sets the scratch     */
-/*             (field_0 = the player Q8, worldToScreenMat, field_2C =      */
-/*             gte_ReadGeomScreen) and dispatches every live slot at the  */
-/*             30 Hz logic rate.                                           */
+/*             (field_0 = the whole-metre player Q8 — Q8(FP_FROM(player,  */
+/*             12)), the lossy scratch above; worldToScreenMat,            */
+/*             field_2C = gte_ReadGeomScreen) and dispatches every live   */
+/*             slot at the 30 Hz logic rate.                               */
 /*   buffer    g_Particle_Buffer[MAP_PARTICLE_COUNT_MAX]: 300             */
 /*             (map1_s03.h:23), 250 (map4_s05.h:17), 200 (map5_s01.h:12,  */
 /*             map6_s01.h:22, map6_s02.h:19).                              */
@@ -182,11 +189,15 @@
 /* call per saucer per game frame). The PoC models the POST-event room   */
 /* (the family enabled = the overlay's own compilation, ufo.c #included  */
 /* by the five map overlays): the module fires the overlay's per-frame  */
-/* spawn cadence at the emitter position — verbatim where the decomp      */
-/* carries it in code (MAP4_S05 (155,-16,28); MAP6_S01's ring CENTER     */
-/* (-23,-1,18), the binary radius table degenerating the 5 emitters to  */
-/* the center), the documented (0,0,0) stand-in for the three            */
-/* binary-only .data origins (MAP1_S03/MAP5_S01/MAP6_S02) — --ufo-at     */
+/* spawn cadence at the emitter position — MAP4_S05's (155,-16,28) is     */
+/* code-verbatim (map4_s05.c:394-396), MAP6_S01's ring is COMPUTED from   */
+/* the recovered radius table D_800D4114 through the verbatim sine LUT   */
+/* (the engine's own case-0 law, map6_s01_2.c:735-740 — a tight           */
+/* 0.44-0.68 m pentagon around the code-verbatim CENTER (-23,-1,18),      */
+/* NOT degenerate to the center), and the three .data origins (MAP1_S03/ */
+/* MAP5_S01/MAP6_S02) are the W199 disc-BIN recoveries (MAP1_S03.BIN     */
+/* @0x18A94, MAP5_S01.BIN@0x26C08, MAP6_S02.BIN@0xA600 — the values sit   */
+/* outside the decomp sources) — --ufo-at                                  */
 /* overrides. The close-up variant (the beam) is --ufo-beam (the step-8   */
 /* call's arg3&1). The cutscene drift laws (map1_s03.c:1542-1545 etc.)   */
 /* stay in the emission catalog — they are the MAP EVENT code, not the   */
@@ -225,8 +236,9 @@ typedef struct {
     uint16_t sizeQ12;       /* arg1 (the engine's Q12 literal)             */
     uint16_t jitterQ12;     /* arg2 (the engine's Q12 literal)             */
     uint32_t flags;         /* arg3 (the step-8 close-up sets bit 0)       */
-    int      binOnly;       /* 1 = the .data origin is binary-only: the    */
-                            /* documented (0,0,0) stand-in (--ufo-at)     */
+    int      binOnly;       /* 1 = the .data origin recovered from the     */
+                            /* disc BIN (W199; still outside the decomp    */
+                            /* sources) — --ufo-at overrides               */
 } UfoEmitter;
 
 typedef struct {
@@ -610,13 +622,23 @@ static void ufo_init(Ufo *U, int overlay) {
     memset(U, 0, sizeof(*U));
     U->overlay = overlay;
     U->enabled = 1;
-    /* W199: a fresh room boot clears the armed-cutscene hold — the
-     * hold is the cutscene session's own law (a room booted with no
-     * cutscene keeps the W149 room model, the documented deviation) */
-    g_ufoCsHold = 0;
-    g_ufoCsOverlay = -1;
-    g_ufoCsN = 0;
-    g_ufoCsReq = 0;
+    /* W223: NO hold clear here. The statics boot at 0 (a fresh room
+     * with NO cutscene keeps the W149 room model, the documented
+     * deviation), but the boot ARM runs BEFORE the family inits:
+     * sh1_main.c's --cutscene block arms at cutscene_arm_loaded :5879
+     * (-> sh1_dms_driver_attach -> sh1_ufo_cutscene_arm, sh1_dms.c:6462)
+     * and the room-level hold gate fires at :7437-7438, while ufo_init
+     * runs at :7646 — a clear HERE wiped the boot arm, and the
+     * armed-boot sessions with no later re-arm (the live window's
+     * first pass, --r2shot, the benchmark; only the --shot loop's
+     * per-shot cutscene_rewind re-arms, sh1_main.c:8106) fell back
+     * onto the room-model stand-in cadence, the W199 law violation
+     * the hold exists to prevent. The fire/glass law: fire_init
+     * (sh1_fire.c:643) and glass_init (sh1_glass.c:800) never clear
+     * their holds (glass's own W215 law: the hold NEVER clears
+     * in-process), and ufo_init runs ONCE per process (the K_R
+     * restart and the sync's backward jump reload through ufo_reset,
+     * which never touches the hold globals). */
     ufo_reset(U);
 }
 

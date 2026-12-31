@@ -475,6 +475,20 @@ static int g_xaVolToSet = 0;      /* gSDVolConfig.volumeXaToSet — the bss 0
 static int g_xaStopVoice = -1;    /* the port's voice-pool projection of
                                    * the ONE serial register (the voice the
                                    * machine is fading; -1 = none live)    */
+static int g_xaStopVol = 0;       /* W222: the machine's OWN fade volume —
+                                   * the engine's volumeXa as the stop walk
+                                   * sees it (sd_call.c:1095-1097). The
+                                   * port's shared g_xaVol is the standing
+                                   * serial pair the newest FIRE owns (the
+                                   * W153-A fire-time collapse of the load
+                                   * walk's Initialize write, sd_call.c:
+                                   * 900-901 — whose true engine position
+                                   * is AFTER the whole stop walk), so at
+                                   * a superseding fire the fade rides this
+                                   * snapshot of the OLD standing value;
+                                   * the standalone walk (no newer fire)
+                                   * mirrors it back into the shared pair
+                                   * — the engine's real single variable. */
 static int g_dlgStreamGen = 0;    /* the stream generation — the fire re-
                                    * arms g_dlgStreamLeft; the machine must
                                    * not end a NEWER line's stream      */
@@ -5955,14 +5969,19 @@ static int  g_dlgBindCount = 0;
 /* TaskAdd's Sd_TaskPoolAdd(2) + Sd_TaskPoolAdd(1), sd_call.c:838-842), so */
 /* the old line fades to silence and the new line starts only AFTER the   */
 /* walk — the single serial stream NEVER overlaps two lines. The port's   */
-/* fire (the W153-A synchronous supersede) ends the old line NOW and      */
-/* STAGES the new key-on for the EnableAudio edge (W207 — the engine's    */
-/* own audible start, SdSetSerialAttr(0,0,1), sd_call.c:970):            */
-/* xa_stop_supersede below completes any in-flight machine and ends the   */
-/* playing line BEFORE the staged key-on can run (the exclusivity law —   */
-/* the DAC-saturation family stays dead; the fade survives on every       */
-/* standalone SD_Call(19): the 38 map stop rows, the message-END/skip-    */
-/* gate stops — the stop task's own audible law).                          */
+/* fire (W222) ARMS the stop machine on the old line — the engine's own   */
+/* TaskPoolAdd(2) at the fire (sd_call.c:838): the old line FADES        */
+/* -24/tick through the walk, its tail persisting into the new line's    */
+/* load window — and STAGES the new key-on for the EnableAudio edge      */
+/* (W207 — the engine's own audible start, SdSetSerialAttr(0,0,1),       */
+/* sd_call.c:970): xa_stop_supersede below completes any in-flight       */
+/* machine, arms the fade on the playing line and clears any staged     */
+/* key-on BEFORE the new fire's own stage can run (the exclusivity law   */
+/* — the DAC-saturation family stays dead: the gain fade 84->60->36->12  */
+/* ->0 ends the old line at the Mute, S-2 ticks BEFORE the new key-on's   */
+/* edge; the one law — the engine's fire IS a stop task add — now holds  */
+/* on every caller: the fire's supersede AND the 38 map stop rows, the    */
+/* message-END/skip-gate stops).                                          */
 /* ==================================================================== */
 
 /* the machine's Cleanup effects (sd_call.c:1125-1137), shared by the     */
@@ -5979,9 +5998,18 @@ static void xa_stop_machine_complete(void) {
     g_xaStopping = 0;
     g_xaStopVoice = -1;                 /* xaAudioIdx = 0, sd_call.c:1127  */
     g_xaStopState = XaStopState_FadeOut;/* sd_call.c:1128                  */
-    if (g_xaStopGen == g_dlgStreamGen)
+    if (g_xaStopGen == g_dlgStreamGen) {
         g_dlgStreamLeft = -1.0;         /* the stream the machine stopped   */
-    sh1_bgm_xa_duck(0);                  /* :1130-1133 via the W149 law     */
+        sh1_bgm_xa_duck(0);             /* :1130-1133 via the W149 law     */
+    }
+    /* W222: a machine that stopped an OLDER stream than the current one
+     * (a newer fire's line owns the timeline) restores NOTHING. The
+     * engine's own pool ORDER runs the stop walk's volumeBgm = 40 restore
+     * (:1130-1133) BEFORE the new play's Initialize re-drops it to 24
+     * (sd_call.c:862-866 — the stop task pops at :1135 first), so the NET
+     * window over the new line is the duck; the port's fire-time duck(1)
+     * already owns it — restoring here would lift the BGM over the new
+     * line's whole window (an engine-impossible state).                    */
     /* Sd_TaskPoolUpdate() — the pool advance: no pool in the port (the
      * W122 collapse); cdErrorCount = 0 (:1136) — the port's CD never
      * fails (the synchronous collapse), nothing to count. */
@@ -6006,23 +6034,60 @@ static void dlg_playing_end(int skipVoice) {
     }
 }
 
-/* the fire's own pre-stop (the play task's old-stream end): the engine */
-/* queues the stop walk before the play task (sd_call.c:838-842) — the   */
-/* old line fades out and the new line starts after the walk. The port's */
-/* W122 synchronous collapse: any in-flight machine completes NOW (the   */
-/* Cleanup effects — the net end state of the queued pair) and the       */
-/* playing line ends NOW (the old immediate form — the XA EXCLUSIVITY    */
-/* law's guard: without it the key-on overlaps the prior line and the    */
-/* summed voices saturate the DAC). The FADE survives on every standalone */
-/* SD_Call(19) (the machine above).                                       */
+/* W222: the fire's own pre-stop (the play task's old-stream end): the  */
+/* engine queues the stop walk BEFORE the play task (Sd_XaAudioPlay-    */
+/* TaskAdd's Sd_TaskPoolAdd(2) + Sd_TaskPoolAdd(1), sd_call.c:838-842)  */
+/* — the OLD line keeps streaming and FADES -24/tick through the whole */
+/* stop walk (Sd_XaVolumeSet(volumeXa, volumeXa); volumeXa -= 24,       */
+/* sd_call.c:1094-1103), the Mute's SdSetSerialAttr(0,0,0) ends it      */
+/* (:1105-1113), and the new line only becomes audible at the load      */
+/* walk's EnableAudio (SdSetSerialAttr(0,0,1), :970) — the old line's   */
+/* TAIL persists, fading, through the whole S+8-tick window after the  */
+/* fire. The old W122/W153-A synchronous collapse cut that tail to      */
+/* playing=0 AT the fire tick (~0.2-0.4 s of clipped silence on every   */
+/* chained page — the audible half of the owner's "voices skip ahead    */
+/* and bug out"). THE FIX: the supersede now ARMS the SAME four-state    */
+/* machine the standalone SD_Call(19) arms — the engine's fire IS a     */
+/* stop task add (one law, two callers). The in-flight-machine           */
+/* completion stays (the port's documented single-walk collapse of the  */
+/* engine's double-stop class: the standing walk's Cleanup, then the    */
+/* fresh task-2's post-Mute walk — the AMUSE2 fire+18 emulator form).   */
+/* The new line's key-on timing does NOT shift: the stage still lands at */
+/* the EnableAudio edge (fire+S+8), S still computed from the OLD        */
+/* standing volume (the W166 arm below reads g_xaVol BEFORE the        */
+/* Initialize write).                                                    */
 static void xa_stop_supersede(void) {
     if (g_xaStopping)
         xa_stop_machine_complete();
-    dlg_playing_end(-1);
+    /* the arm — the engine's TaskPoolAdd(2) at the fire (sd_call.c:838):
+     * the OLD playing line becomes the machine's fade voice, from the
+     * OLD standing serial volume. The fade rides g_xaStopVol (the
+     * engine's volumeXa as the stop walk sees it): the port's shared
+     * g_xaVol is the NEW fire's Initialize pair (the W153-A fire-time
+     * collapse of sd_call.c:900-901 — in the engine that write lands
+     * mid-load-walk, AFTER the whole stop walk, so the engine never lets
+     * the fade step the new line's volume either).                       */
+    g_xaStopping = 1;                    /* isXaStopping, sd_call.c:1090  */
+    g_xaStopGen = g_dlgStreamGen;        /* the OLD stream's generation   */
+    g_xaStopVoice = -1;                  /* the live old line (or none)   */
+    for (int i = 0; i < g_dlgBindCount; i++) {
+        int vi = g_dlgBind[i].voiceIdx;
+        if (vi < 0 || vi >= g_voiceCount) continue;
+        if (g_voices[vi].playing) { g_xaStopVoice = vi; break; }
+    }
+    g_xaStopVol = g_xaVol;               /* the OLD standing volumeXa     */
+    g_xaStopState = XaStopState_FadeOut; /* the fresh walk's first state  */
+    /* the XA EXCLUSIVITY law's guard (the W122 DAC-saturation family
+     * stays dead): every playing dialogue voice the machine is NOT
+     * fading ends NOW — the engine's single serial stream has no such
+     * class, but the port's synchronous fire can leave one (a machine-
+     * external leftover the walk would never re-capture).               */
+    dlg_playing_end(g_xaStopVoice);
     /* W207: any STAGED key-on dies with the old stream — the new fire
      * owns the timeline (the engine's TaskPoolAdd(2) compaction removes
      * the standing play task, sd_call.c:1203-1220: the superseded line
-     * never reaches EnableAudio, so it never becomes audible). */
+     * never reaches EnableAudio, so it never becomes audible). The new
+     * fire re-stages its OWN key-on below (the EnableAudio edge).       */
     g_xaKeyonVoice = -1;
 }
 
@@ -6061,10 +6126,12 @@ int sh1_audio_dialogue_xa_fire(int sfxId) {
      * explicit SD_Call(19) stop at each page advance (map_msg.c:277-280).
      * Without the stop, the fire's key-on overlaps the prior line and
      * the summed voices saturate the DAC (the owner's "heavily
-     * distorted" family: the clipping at full scale). W153-A: the fire's
-     * pre-stop is the engine's POOL-ORDERING collapse — the old line ends
-     * NOW (xa_stop_supersede above) so the synchronous key-on starts
-     * clean; the stop TASK's own fade lives in the machine.          */
+     * distorted" family: the clipping at full scale). W222: the fire's
+     * pre-stop IS the engine's own stop task (the TaskPoolAdd(2) at
+     * sd_call.c:838) — xa_stop_supersede above ARMS the four-state
+     * machine on the old line (the -24/tick fade; the Mute ends it S-2
+     * ticks before the new key-on's EnableAudio edge — the single serial
+     * stream never overlaps two lines at full scale).                  */
     xa_stop_supersede();
     int vi = -1;
     for (int i = 0; i < g_dlgBindCount; i++)
@@ -6248,6 +6315,10 @@ void sh1_audio_dialogue_xa_stop(void) {
             if (vi < 0 || vi >= g_voiceCount) continue;
             if (g_voices[vi].playing) { g_xaStopVoice = vi; break; }
         }
+        g_xaStopVol = g_xaVol;               /* W222: the fade origin —    */
+        /* the standing volumeXa at the arm (the same value the walk's
+         * tick count below is computed from — the engine's single
+         * variable at the task add).                                  */
         /* the arm's standing volume: g_xaVol IS gSDVolConfig.volumeXa —
          * the fired line's serial gain (the play's Initialize write,
          * sd_call.c:900) while the line plays, 0 after a completed stop
@@ -6357,6 +6428,24 @@ void sh1_audio_dialogue_xa_clock(double dt) {
         }
     } else if (g_xaLoadTicks > 0) {
         g_xaLoadTicks--;
+        if (g_xaLoadTicks == 7) {
+            /* W222: the load walk's INITIALIZE state (sd_call.c:862-904 —
+             * the walk's FIRST state, i.e. fire+S ticks, AFTER the stop
+             * walk): volumeXa = volumeXaToSet = the line's value (:900-
+             * 901). The port wrote the pair at the fire (the W153-A
+             * collapse); this re-asserts the value at the engine's own
+             * position — the AUDIBLE gain of a same-slot re-key (the
+             * bind cache's voice is BOTH the fading old line and the
+             * staged new line) was zeroed by the fade's Mute; the
+             * engine's mid-walk write is what restores the full serial
+             * volume before the EnableAudio key-on (without it the re-
+             * keyed line would inherit the faded gain — the W153-A law
+             * broken by the fire-time collapse). g_xaVol holds the
+             * Initialize value (the fire's write; the superseded fade
+             * never steps the shared pair). */
+            if (g_xaKeyonVoice >= 0 && g_xaKeyonVoice < g_voiceCount)
+                g_voices[g_xaKeyonVoice].gain = (float)g_xaVol / 128.0f;
+        }
         if (g_xaLoadTicks == 1)
             g_xaTaskPending = 0;          /* StartRead: :962             */
         if (g_xaLoadTicks == 0) {
@@ -6403,15 +6492,34 @@ void sh1_audio_dialogue_xa_clock(double dt) {
                        ? &g_voices[g_xaStopVoice] : NULL;
     switch (g_xaStopState) {
     case XaStopState_FadeOut:                 /* sd_call.c:1094-1103      */
-        if (v) v->gain = (float)g_xaVol / 128.0f;  /* Sd_XaVolumeSet(vol,vol) */
-        g_xaVol -= 24;                        /* volumeXa -= 24           */
-        g_xaVolToSet = g_xaVol;               /* volumeXaToSet = volumeXa  */
-        if (g_xaVol < 2) g_xaStopState = XaStopState_Mute;   /* :1099-1102 */
+        if (v) v->gain = (float)g_xaStopVol / 128.0f; /* Sd_XaVolumeSet   */
+        g_xaStopVol -= 24;                    /* volumeXa -= 24           */
+        /* W222: the fade rides the machine's own snapshot; the engine's
+         * real variable pair steps only on the STANDALONE walk (the
+         * machine's stream is still current — no newer fire owns the
+         * pair). At a superseding fire the engine's Initialize write
+         * (sd_call.c:900-901) lands mid-load-walk — AFTER the whole
+         * stop walk — so the port's fire-time Initialize value (the NEW
+         * line's) must NOT be stepped down by the OLD line's fade:   */
+        if (g_xaStopGen == g_dlgStreamGen) {
+            g_xaVol = g_xaStopVol;           /* the standalone: the real  */
+            g_xaVolToSet = g_xaStopVol;      /* pair steps (:1096-1097)    */
+        }
+        if (g_xaStopVol < 2) g_xaStopState = XaStopState_Mute; /* :1099-1102 */
         break;
 
     case XaStopState_Mute:                    /* sd_call.c:1105-1113      */
-        g_xaVol = 0;                          /* Q7(0)                     */
-        g_xaVolToSet = 0;
+        g_xaStopVol = 0;                      /* the fade pair's Q7(0)     */
+        /* W222: the engine's Mute zeroes the REAL volumeXa pair — the
+         * standalone walk (stream current) does exactly that (the next
+         * fire then queues its stop from 0, S=4 — the W187-B F4 law);
+         * a superseded walk leaves the shared pair at the new fire's
+         * Initialize value (the engine's post-walk standing IS the
+         * Initialize write — sd_call.c:900-901 runs after the Mute):  */
+        if (g_xaStopGen == g_dlgStreamGen) {
+            g_xaVol = 0;                      /* Q7(0)                     */
+            g_xaVolToSet = 0;
+        }
         if (v) {
             v->gain = 0.0f;                  /* Sd_XaVolumeSet(0,0)       */
             v->playing = 0;                  /* SdSetSerialAttr(0,0,0):   */

@@ -466,6 +466,18 @@ typedef struct {
     int liveVy[16], liveVz[16];     /* gravityScatter live pos (raw Q12 m)   */
     int seeded;                     /* gravityScatter: per-inst state seeded  */
     int isCabin;                    /* ferrisWheel cabin (FWBOX parity set)   */
+    int ferrisParity;               /* W221 (R1-A2-F1): the cabin family's
+                                       parityMod (0 = FWBOX1_B -> engine
+                                       arms 0,2,4; 1 = FWBOX2_B -> arms 1,3
+                                       — the V45 R2-F1 parity filter,
+                                       ipd2gltf.py:5272-5275/catalog :1885/
+                                       :1909); -1 = unfiltered (the 3 wheel
+                                       families / pre-V45 GLBs) -> the
+                                       animInst IS the engine arm           */
+    int ferrisLead;                 /* W221: the ONE ferris system's state
+                                       owner (the first driver-14 anim) —
+                                       the engine has ONE update function,
+                                       see the pass at the parse bottom     */
     int instBase;                   /* v36: sineBob's instRange base — the
                                      * GLOBAL horse index (UMA1_HID's 4 horses
                                      * are engine-loop indices 6..9, the i>=6
@@ -2181,6 +2193,7 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
         a->rawRebound = jint(e, "reboundVelRaw", 32);
         a->kickPhase = 0;
         a->sharedLeader = -1;
+        a->ferrisLead = -1;   /* W221: set by the post-parse ferris pass */
         a->count = jint(e, "count", jint(e, "arms", jint(e, "bladeCount", 1)));
         /* lightFlicker verbatim (map1_s05.c:287-305 init, 336-360 update):
          * periods D_800D86FC[0..1] = 0x40 = 64, amplitude D_800D86FE = 48;
@@ -2278,6 +2291,12 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
             }
         }
         a->isCabin = jintb(e, "cabin", 0);
+        /* W221 (R1-A2-F1): the parity filter marker the ripper emits on the
+         * two cabin catalog entries (ipd2gltf.py:1885/:1909 "parityMod") —
+         * the runtime's LOCAL->ENGINE arm map (sh1_render.c case 14).
+         * Absent (-1: the 3 wheel families, pre-V45 GLBs' unfiltered 5-node
+         * cabin families) = the animInst is already the engine arm. */
+        a->ferrisParity = jint(e, "parityMod", -1);
         /* v43 (rot0 fix): the per-instance init moved HERE, pre-parse —
          * the v36 commit 6a9e8c1 put `rot0PerInstN = 0; instBase = 0;`
          * in the POST-parse init block (next to tvChannel), which KILLED
@@ -2616,6 +2635,30 @@ static void sh1x_load(Sh1x *sx, const JValue *json, int quiet) {
         if (m >= 0 && m < sx->nAnims && sx->anims[m].sharedLeader == k) {
             sx->anims[k].sharedLeader = -1;
             sx->anims[m].sharedLeader = -1;
+        }
+    }
+    /* W221 (R1-A2-F1): the ferris ONE-SYSTEM link. The engine has ONE ride
+     * update — func_800E6CB8, called ONCE per frame while the player is in
+     * the near rect + on screen (Map_WorldObjectsUpdate's default case,
+     * map6_s04_2.c:3493-3497) — advancing ONE master D_800EBB30 (:3743-3744),
+     * ONE wrap counter D_800EBB34 (:3749) and ONE shared pendulum set
+     * D_800EBB10[4]/D_800EBB20[4] (file-scope q19_12[4], include/maps/
+     * map6/map6_s04.h:199-202; the wrap shift + the 4-slot update with the
+     * per-slot Rng_Rand16 draws live in that one function, :3751-3808).
+     * The 5 GLB families (FW1_BACK/FW2_BACK/FW3WIR_H wheels + FWBOX1_B/
+     * FWBOX2_B cabins) are 5 MODELS of that ONE system — the arm loop adds
+     * all 3 wheel models per arm (:3821-3824) and ONE parity-selected
+     * cabin (:3838) — not 5 independent tickers. Every driver-14 anim
+     * points at the FIRST one (the deterministic state owner; the engine
+     * order is the catalog's, FW1_BACK first); the tick runs only on it
+     * (sh1_tvnoise.c case 14) and pushes the shared state to the
+     * followers, so each family's pose path reads the ONE set. */
+    {
+        int ferrisLead = -1;
+        for (int k = 0; k < sx->nAnims; k++) {
+            if (sx->anims[k].driver != 14) continue;
+            if (ferrisLead < 0) ferrisLead = k;
+            sx->anims[k].ferrisLead = ferrisLead;
         }
     }
     const JValue *ul = jget(sh, "userLight");
