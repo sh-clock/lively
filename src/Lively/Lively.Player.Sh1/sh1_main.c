@@ -639,7 +639,7 @@ static void dump_cs_tick(double dt, void *ctx) {
         sh1_perf_exit();
         /* W181 (S3/BGM): THE ENDED EDGE — the W108 audio-end law rides
          * the SAME ended flag on EVERY surface that ticks the walk
-         * (sh1_playback_selfview.c:642-662 fires it on the live path;
+         * (sh1_playback_selfview.c:754-783 fires it on the live path;
          * the dump path ticked the walk WITHOUT it, so a dump that ran
          * past the cutscene's end carried the cutscene program sounding
          * FOREVER instead of the engine's room return — the SysState_
@@ -655,7 +655,7 @@ static void dump_cs_tick(double dt, void *ctx) {
             /* W183 (the songchange-restore regression, #875's ended-edge
              * composition): the W181-S2 PLAY-OUT POLL — the selfview's
              * ended block runs it EVERY frame while the cutscene stands
-             * ended (sh1_playback_selfview.c:672 — "the walk keeps
+             * ended (sh1_playback_selfview.c:773 — "the walk keeps
              * ticking the XA clock there"; the deferred room restore
              * completes once the dialogue stream twin reaches None, the
              * engine's own wait form — the vblank auto-stop is
@@ -675,7 +675,7 @@ static void dump_cs_tick(double dt, void *ctx) {
         /* W137 (the #614 merge interaction): the engine's frame order
          * runs the chara update (the Anim_Timestep playback, npc_main/
          * map0_s00_2.c:226-233) on the SAME tick as the driver walk —
-         * the live loop's own pair (sh1_playback_selfview.c:397/:613:
+         * the live loop's own pair (sh1_playback_selfview.c:660/:892:
          * sh1_dms_player_step THEN sh1_chara_tick).  The dump path
          * ticked ONLY the walk: the W137 NPC-animation awaits (the
          * fixed inverted strncmp — events_util.c:116-133) query the
@@ -701,7 +701,7 @@ static void dump_cs_tick(double dt, void *ctx) {
          * "the majority of the end of the cutscene doesn't play" (the
          * LAST5 god-birth tail never reached in the E2E dump mode; the
          * live window path walked it because ITS frame loop ticks the
-         * pair, sh1_playback_selfview.c:578-579). ONE tick each, the
+         * pair, sh1_playback_selfview.c:731-732). ONE tick each, the
          * engine's own per-iteration cadence, at this tick's dt. */
         {
             int32_t dtQ12 = (int32_t)(tickDt * 4096.0);   /* the ladder rung (68/136/204/273), truncated like the engine's g_DeltaTime */
@@ -917,7 +917,7 @@ static void cutscene_arm_loaded(CamOverrideFixed *ovr, double rate,
      * W194-B: the sample rides the driver's OWN entry timer state (the
      * engine's first post-tick carrier is the DMS sample ONLY when the
      * driver's case 0 turns the timer on — the feed gate
-     * `g_Cutscene_Timer >= Q12(0.0f)` (map0_s00_2.c:225) is closed
+     * `g_Cutscene_Timer >= Q12(0.0f)` (map0_s00_2.c:227) is closed
      * through every NO_VALUE entry: GARAGE1 map5_s03_2.c:332, KITCHEN1
      * map7_s02_2.c:1458, LOOKAR map6_s04_2.c:3298, UFO1-5, and the
      * no-row drivers' load wait — the global's own init is NO_VALUE,
@@ -1662,10 +1662,10 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
          * GATE-A probed. Mirror the boot exactly: the fade back at its
          * boot value 0 + the identity-pose dt=0 prime. v43 (E-07-1): the
          * engine's dt=0 frames are NOT 30Hz grid slots (the room-load
-         * frames sit outside the Gameplay cadence — game_sys_states.c:121
+         * frames sit outside the Gameplay cadence — game_sys_states.c:118
          * forces dt=0 BEFORE the world-scene block; every Gameplay frame
          * runs WorldEnv_Update + the weather particles on the SAME frame,
-         * :167/:171), so the prime no longer consumes slot 1 — both the
+         * :164/:168), so the prime no longer consumes slot 1 — both the
          * boot and this restart un-prime ticksDone, and restart == fresh
          * still holds since the two sites change together. NOTE: the
          * engine has no R key — the PoC's R models the v38/v41-E2/E3
@@ -2011,7 +2011,7 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
              * row-apply law above. */
             sh1_dms_skip_click();
             LOG_DBG("[cutscene] the skip bind clicked (the START button — "
-                   "Pad_ButtonClickedBind(skip), joy.h:162-166 + settings_"
+                   "Pad_ButtonClickedBind(skip), joy.h:195-196 + settings_"
                    "reset.c:46)\n");
         }
         break;
@@ -2072,7 +2072,7 @@ static int live_done(LiveApp *A) {
      * form's tolerance; the current form's epsilon is the shot
      * terminator's own 1e-12, below).                                */
     /* V2b audit F1: the terminator is the shot loop's own boundary form
-     * (the fast-forward terminator, sh1_main.c:7582-7584): the run ends
+     * (the fast-forward terminator, sh1_main.c:8258-8260): the run ends
      * when the NEXT whole tick would cross the requested duration — the
      * same held tick live_advance's boundary hold stops at (an off-grid
      * --duration, e.g. 6.016, ends at its last whole tick instead of
@@ -2081,7 +2081,7 @@ static int live_done(LiveApp *A) {
      * session clock is tick-quantized, so "one whole tick short of D"
      * only ever happens at the boundary itself). The 1e-12 s epsilon is
      * the shot terminator's own; the speed factor is playback_step's
-     * session-clock law (sh1_playback_selfview.c:348-349).               */
+     * session-clock law (sh1_playback_selfview.c:605-606).               */
     return A->duration > 0 && !A->play.paused &&
            A->play.sessionT +
                (sh1_dms_cutscene_domain(A->ovr.cut)
@@ -2097,7 +2097,7 @@ static int live_save_final(LiveApp *A) {
     if (A->duration > 0) {
         /* v10: force the track phase at the exact session boundary. The
          * phase must follow playback_step's own law: the session clock
-         * advances by dt*speed (sh1_playback_selfview.c:348-349), and a
+         * advances by dt*speed (sh1_playback_selfview.c:605-606), and a
          * LOOP_ONCE track CLAMPS at T (the end pose holds — v40 B-B1 /
          * v45 F-5), while loop/pingPong wrap (fmod). The old form used
          * the raw duration (ignoring speed) and fmod'd even a once track
@@ -2154,7 +2154,7 @@ static void sleep_ms(unsigned ms) {
 
 /* v22 — THE AUTHENTIC 30 fps PRESENTATION LOCK.
  *
- * The engine's in-game loop is g_IntervalVBlanks = 2 (game_sys_states.c:93):
+ * The engine's in-game loop is g_IntervalVBlanks = 2 (game_sys_states.c:90):
  * ONE game tick (update + OT build + GsDrawOt + double-buffer swap) per TWO
  * VBlanks on the 60 Hz NTSC field rate — the game PRESENTS strictly 30
  * frames per second. Menus use interval 1 (60 fps); the in-game world is
@@ -4685,7 +4685,8 @@ static int run_realtime(LiveApp *A, int winW, int winH) {
 
 /* headless realtime-loop simulation: N frames at fixed 1/rate steps.
  * With --duration/--save-final the last frame is bit-identical to
- * `--shot t=DURATION` (both simulate the same 60fps playback session),
+ * `--shot t=DURATION` (both simulate the same 30 Hz tick-lockstep
+ * playback session — a 60 fps presentation shows the same frames duplicated),
  * proving the realtime path renders the same pixels as the deterministic
  * pipeline. */
 /* V41 audit (E-12): sane scene-time bound for the deterministic time
@@ -6624,6 +6625,8 @@ int main(int argc, char **argv) {
                    "against the engine-exact SH1 fog + snow. The snow flake sprite/CLUTs\n"
                    "from the original BG_ETC.TIM are embedded in the binary.\n\n"
                    "  --glb FILE       input GLB (default: THRF9FD.glb, then input/)\n"
+                   "  --input DIR      asset search dir (camdat.json, THRF9FD.glb,\n"
+                   "                   the models' files resolve from here too)\n"
                    "  --camdat FILE    camdat.json camera track (default: camdat.json)\n"
                    "  --track N        play/dump track index N (0-based; default: first enabled)\n"
                    "  --res WxH        render resolution (default 320x224 — the\n"
@@ -6832,9 +6835,12 @@ int main(int argc, char **argv) {
                    "                     and the chara spawn instances at the decomp\n"
                    "                     world positions (tools/gen_map_data.py data)\n"
                    "  --shot t=S,file=F.png  deterministic still at track time S\n"
-                   "                        (simulates a 60fps playback session from t=0,\n"
+                   "                        (simulates the 30 Hz tick-lockstep playback\n"
+                   "                        session from t=0 — identical to what a 60 fps\n"
+                   "                        display-duplicate session shows, the v20 law;\n"
                    "                        including the camdat turn filter)\n"
-                   "  --tim-file F --tim N[,PAL]  view page N (palette PAL) of a TIM file\n"
+                   "  --tim-file F --tim N[,PAL]  view a TIM file (palette PAL;\n"
+                   "                   N is the V45 E-5 dead flag — parsed, never applied)\n"
                    "  --window         force the realtime window (default anyway)\n"
                    "  --window-size WxH  window client size (default 960x672; 960x720\n"
                    "                   under --aspect43 — the 4:3 client that presents the\n"
@@ -6869,7 +6875,8 @@ int main(int argc, char **argv) {
                    "                   chara's own file (input/HB_BASE.ANM for Harry, COC.ANM\n"
                    "                   for the Creeper); the TRS: the --cutscene DMS record\n"
                    "                   (name-paired), else the room's charaSpawns, else\n"
-                   "                   --chara-pos. Repeat for up to 4 charas.\n"
+                   "                   --chara-pos. Repeat for up to 6 charas (the\n"
+                   "                   engine's own NPC_COUNT_MAX cap).\n"
                    "  --chara-anm F    the explicit ANM (empty string = the bind pose)\n"
                    "  --chara-count N  the instance count (default: the room's spawn census)\n"
                    "  --anm-status N   the player's lower-body packed anim status (the\n"
@@ -6914,7 +6921,8 @@ int main(int argc, char **argv) {
                    "                   anim-info table + the fc48 time seed (model.h:129-136)\n"
                    "  --cutscene-rate R  the event-step rate (playback frames / s; the\n"
                    "                   real drivers' 10x/8x/5x/4x on their steps —\n"
-                   "                   map0_s00_2.c:142+; default 1.0)\n"
+                   "                   map0_s00_2.c:142+; default 10.0 — the corpus's\n"
+                   "                   dominant engine rate, the W101/A1-F2 law)\n"
                    "  --cutscene-dump F  audit: one CSV row per (playback frame x\n"
                    "                   actor) — camera pos/look/projDist/fov + every\n"
                    "                   chara entry's TRS (the design doc §6 --dump), then\n"
@@ -9520,10 +9528,10 @@ int main(int argc, char **argv) {
         v3 p0 = {0, 0, 0};
         sh_env_tick(&A.env, 0, p0, q0);
         /* v43 (E-07-1): the engine's dt=0 frames are NOT 30Hz grid slots
-         * (game_sys_states.c:121 forces g_DeltaTime=0 on the non-Gameplay
+         * (game_sys_states.c:118 forces g_DeltaTime=0 on the non-Gameplay
          * load/cutscene frames; every Gameplay frame pairs one dt=136
-         * WorldEnv_Update with one particle update, game_sys_states.c:167,
-         * 171). Keep the prime's dt=0 side effects but stop it consuming
+         * WorldEnv_Update with one particle update, game_sys_states.c:164,
+         * 168). Keep the prime's dt=0 side effects but stop it consuming
          * slot 1: the first dt=136 env tick fires at t=1/30 exactly like
          * the snow grid and the shot paths. The t=0 light pose comes from
          * sh_env_sync_live's ticksDone==0 boot-frame call with the REAL
@@ -9745,7 +9753,11 @@ sh1_worldobj_scene_bind(&sc);   /* W183-E1c: the gameplay-tick event machine's s
              * grid through the engine's own ladder — the step the tick
              * starts in; W155's flat 68-Q12 nominal retired here); the
              * map session keeps the Gameplay 136-Q12 30 Hz grid
-             * byte-identical. */
+             * byte-identical (the grid advances at exactly 30.00 Hz
+             * while the Q12-consuming laws take the engine's truncated
+             * 136 per tick — 1/30 s = 136.53 Q12; the engine's own
+             * 0.4% under-run is not modeled on the session clock, the
+             * documented hybrid). */
             const double tickDt = sh1_dms_cutscene_domain(ovr.cut) ?
                                   sh1_dms_cutscene_step_dt(ovr.cut) : (1.0 / 30.0);
             if (tSim + tickDt > r2Shot.t + 1e-12) break;
@@ -10046,7 +10058,8 @@ sh1_worldobj_scene_bind(&sc);   /* W183-E1c: the gameplay-tick event machine's s
          * new step's dt). The flat 68-Q12 nominal (W155's 60.24 Hz
          * walk) is retired on this path; the map session keeps the
          * Gameplay 136-Q12 30 Hz grid — every map golden stays
-         * byte-identical. The cutscene shot = the tick state the
+         * byte-identical (30.00 Hz on the session clock; the Q12 laws
+         * consume the engine's truncated 136 — see the hybrid note). The cutscene shot = the tick state the
          * engine displays at t — the frame drawn at tick k displays
          * for that step's vblanks ([k*dt, (k+1)*dt)), the same
          * whole-tick hold law. */

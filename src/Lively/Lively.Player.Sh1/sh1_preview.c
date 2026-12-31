@@ -148,10 +148,19 @@ typedef enum {
  * in lockstep, on the same tick state. There are NO intermediate camera
  * positions to render — a 30 fps game frame displays for 2 VBlank
  * periods.
+ * (W228 note: the ENGINE's own order is camera (:151) -> WorldEnv_Update
+ * (:164) -> weather particles (:168) -> NPC (:183) -> families
+ * (func_8005E89C, :184); live_advance dispatches snow + the particle
+ * families BEFORE the env sync — order-independent by construction: all
+ * the syncs are pure functions of (t, camera pose) with no cross-reads,
+ * so the frames are identical either way.)
  *
  * THE FIX (verbatim engine update model, no rendering math touched):
  * the playback session advances ONLY on whole 30 Hz tick boundaries
- * (playback_step dt=1/30 — the engine tick dt, turn filter included);
+ * (playback_step dt=1/30 — the session-clock grid, exactly 30.00 Hz;
+ * the Q12-consuming laws take the engine's truncated 136 Q12 per tick —
+ * 1/30 s = 136.53 Q12, the engine's own 0.4% under-run is not modeled on
+ * the session clock, the documented hybrid; turn filter included);
  * every output frame rendered before the next boundary re-renders the
  * LAST tick state (byte-identical duplication at 60 fps: F(2k)==F(2k+1)),
  * exactly the real game's 30 fps content on a 60 Hz display. The pending
@@ -298,7 +307,7 @@ static CamPose live_advance(LiveApp *A, double dt) {
          * sessionT = 5.9999999999999885 < 6.0 — one EXTRA tick fired
          * past the requested duration (window != --shot t=D).
          * V2b audit F1: the boundary tick fires only when it lands
-         * WHOLE — the shot terminator's own law (sh1_main.c:7583-7584
+         * WHOLE — the shot terminator's own law (sh1_main.c:8258-8260
          * "partial tick: engine never renders it"). The V42 form fired
          * the off-grid REMAINING dt as a partial step: --duration 6.016
          * advanced the camera/R2/vcam fractionally while the snow/env
@@ -313,7 +322,7 @@ static CamPose live_advance(LiveApp *A, double dt) {
          * (win32/sdl/x11) run through HERE.
          * V2b audit F2: the boundary math is speed-scaled exactly the
          * way playback_step advances the session clock
-         * (sh1_playback_selfview.c:348-349, `dt * P->speed`): the old
+         * (sh1_playback_selfview.c:605-606, `dt * P->speed`): the old
          * unscaled test overshot the requested duration at speed 2
          * (stepT = D - sessionT, then sessionT += stepT*2 > D — "never
          * past" violated) and crawled in ever-shrinking partials at
