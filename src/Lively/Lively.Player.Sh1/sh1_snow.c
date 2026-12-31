@@ -136,6 +136,22 @@ typedef struct {
      * (snow_reset_seed) the density. */
     int       sewerRain;
 
+    /* W221 (the 800D0690 drip re-fall): the per-overlay compile gate
+     * particle.c:76 — MAP_PARTICLE_HAS_800D0690 = MAP_PARTICLE_HAS_RAIN
+     * && !MAP0_S00 && !MAP1_S02 && !MAP4_S03, i.e. the 7 rain overlays
+     * {MAP1_S03, MAP4_S02, MAP4_S04, MAP4_S05, MAP5_S00, MAP6_S00,
+     * MAP6_S03} (the symbol census agrees: sharedFunc_800D0690_1_s03 is
+     * present in exactly those 7 sym.map files). On those overlays the
+     * engine's WeatherParticle_Update rest branch carries the else leg
+     * (particle.c:1372-1377) that calls sharedFunc_800D0690_1_s03 (the
+     * rain rest-state DRIP re-fall, :3408-3426) once stateStep passes
+     * SNOW_REST_TICKS_UPDATE_MAX=32; the other three rain overlays
+     * (MAP0_S00/MAP1_S02/MAP4_S03) and every snow-only compile omit the
+     * leg entirely. Set once at snow_init from the room's overlay
+     * (sc.sh1x.envOverlay — the mapIdxGate pattern); read live by
+     * snow_tick's rest branches. */
+    int       dripRefall;
+
     /* *data_190 (the overlay header's pointer, every room ->
      * &sharedData_800DFB70_0_s00): the engine's weather flag written
      * ONLY by Particle_EnvironmentSet's mode switch (modes 5/6 -> 1,

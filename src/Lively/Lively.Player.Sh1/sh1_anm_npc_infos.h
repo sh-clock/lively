@@ -21,7 +21,9 @@
  * rows 21/23) - ROM-verified, audit/w185/reports/rom_sweep.md */
 #define NPCINF_Q12(v) ((int32_t)((v) * 4096.0f))
 
-/* NPC_ALESSA_ANIM_INFOS — AR.ANM, 22 statuses (header transcription (alessa.h:45-68, the commented table)) */
+/* NPC_ALESSA_ANIM_INFOS — AR.ANM, 22 statuses
+ * (header transcription (alessa.h:45-68, the commented table))
+ */
 static const AnmInfo NPC_ALESSA_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), ANM_NO_VALUE, 1 },
@@ -47,7 +49,9 @@ static const AnmInfo NPC_ALESSA_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(10, 1), 0, ANM_NO_VALUE, NPCINF_Q12(3.0f), 326, 341 },
 };
 
-/* NPC_BLOODYINCUBATOR_ANIM_INFOS — BAR.ANM, 24 statuses (header transcription (bloody_incubator.h:44+)) */
+/* NPC_BLOODYINCUBATOR_ANIM_INFOS — BAR.ANM, 24 statuses
+ * (header transcription (bloody_incubator.h:44+))
+ */
 static const AnmInfo NPC_BLOODYINCUBATOR_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), ANM_NO_VALUE, 1 },
@@ -75,7 +79,12 @@ static const AnmInfo NPC_BLOODYINCUBATOR_ANIM_INFOS[] = {
     { anm_play_once, ANIM_STATUS(11, 1), 0, ANIM_STATUS(11, 1), NPCINF_Q12(10.0f), 295, 295 },
 };
 
-/* NPC_FLAUROS_ANIM_INFOS — BFLU.ANM, 4 statuses (binary decode: VIN/MAP6_S04.BIN .data VA 0x800EAE80-0x800EAE) */
+/* NPC_FLAUROS_ANIM_INFOS — BFLU.ANM, 4 statuses
+ * (binary decode: VIN/MAP6_S04.BIN .data VA 0x800EAE80-0x800EAEC0, 4 rows;
+ * anchor: FLAUROS_ANIM_INFOS = 0x800EAE80 (sym.map6_s04.txt:194); validation:
+ * row3 kfEnd 80 == keyframeCount-1 81, every linkStatus < 4; NOT in
+ * SLUS_007.07)
+ */
 static const AnmInfo NPC_FLAUROS_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -83,7 +92,18 @@ static const AnmInfo NPC_FLAUROS_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(1, 1), 0, ANM_NO_VALUE, NPCINF_Q12(10.0f), 0, 80 },
 };
 
-/* NPC_AIRSCREAMER_ANIM_INFOS — BIRD.ANM, 56 statuses (binary decode: VIN/MAP0_S01.BIN .data VA 0x800CAA98-0x800CAE) */
+/* NPC_AIRSCREAMER_ANIM_INFOS — BIRD.ANM, 56 statuses
+ * (binary decode: VIN/MAP0_S01.BIN .data VA 0x800CAA98-0x800CAE18, 56 rows
+ * (end == the transcription's own 56-row extent; air_screamer.c's
+ * sharedData_800CAA98_0_s01 animInfo array); anchor:
+ * sharedData_800CAA98_0_s01.animInfo_24 — ONE table serves BOTH
+ * Chara_AirScreamer and Chara_NightFlutter (air_screamer.c:40 transcription
+ * matches this decode row-for-row; air_screamer.c:795 branches health/rand
+ * only, sharedFunc_800D2BF4_0_s01 sets it); the 16 variable-rate rows use
+ * map0_s01's sharedFunc_800D77D0_0_s01/800D7714 (map2_s00's copy at VA
+ * 0x800CA908 carries the same rows with its own func VAs); validation: row51
+ * kfEnd 523 == keyframeCount-1 524, every linkStatus < 56; NOT in SLUS_007.07)
+ */
 static const AnmInfo NPC_AIRSCREAMER_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(0, 0), 0, ANM_NO_VALUE, NPCINF_Q12(10.0f), ANM_NO_VALUE, ANM_NO_VALUE },
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(10.0f), ANM_NO_VALUE, ANM_NO_VALUE },
@@ -143,7 +163,18 @@ static const AnmInfo NPC_AIRSCREAMER_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(27, 1), 1, ANM_NO_VALUE, NPCINF_Q12(0.0f), 365, 376 },
 };
 
-/* NPC_NIGHTFLUTTER_ANIM_INFOS — BIRD.ANM, 56 statuses (binary decode: VIN/MAP0_S01.BIN .data VA 0x800CAA98-0x800CAE) */
+/* NPC_NIGHTFLUTTER_ANIM_INFOS — BIRD.ANM, 56 statuses
+ * (binary decode: VIN/MAP0_S01.BIN .data VA 0x800CAA98-0x800CAE18, 56 rows
+ * (end == the transcription's own 56-row extent; air_screamer.c's
+ * sharedData_800CAA98_0_s01 animInfo array); anchor:
+ * sharedData_800CAA98_0_s01.animInfo_24 — ONE table serves BOTH
+ * Chara_AirScreamer and Chara_NightFlutter (air_screamer.c:40 transcription
+ * matches this decode row-for-row; air_screamer.c:795 branches health/rand
+ * only, sharedFunc_800D2BF4_0_s01 sets it); the 16 variable-rate rows use
+ * map0_s01's sharedFunc_800D77D0_0_s01/800D7714 (map2_s00's copy at VA
+ * 0x800CA908 carries the same rows with its own func VAs); validation: row51
+ * kfEnd 523 == keyframeCount-1 524, every linkStatus < 56; NOT in SLUS_007.07)
+ */
 static const AnmInfo NPC_NIGHTFLUTTER_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(0, 0), 0, ANM_NO_VALUE, NPCINF_Q12(10.0f), ANM_NO_VALUE, ANM_NO_VALUE },
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(10.0f), ANM_NO_VALUE, ANM_NO_VALUE },
@@ -203,7 +234,13 @@ static const AnmInfo NPC_NIGHTFLUTTER_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(27, 1), 1, ANM_NO_VALUE, NPCINF_Q12(0.0f), 365, 376 },
 };
 
-/* NPC_INCUBUS_ANIM_INFOS — BOS.ANM, 12 statuses (binary decode: VIN/MAP7_S03.BIN .data VA 0x800EC808-0x800EC8) */
+/* NPC_INCUBUS_ANIM_INFOS — BOS.ANM, 12 statuses
+ * (binary decode: VIN/MAP7_S03.BIN .data VA 0x800EC808-0x800EC8C8, 12 rows
+ * (end == D_800EC8C8[13], incubus.h's next extern — the 12-row symbol gap);
+ * anchor: INCUBUS_ANIM_INFOS = 0x800EC808 (sym.map7_s03.txt:153); validation:
+ * row7 kfEnd 338 == keyframeCount-1 339, every linkStatus < 12; NOT in
+ * SLUS_007.07)
+ */
 static const AnmInfo NPC_INCUBUS_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -219,7 +256,14 @@ static const AnmInfo NPC_INCUBUS_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(5, 1), 0, ANM_NO_VALUE, NPCINF_Q12(0.0f), 338, 338 },
 };
 
-/* NPC_CAT_ANIM_INFOS — CAT.ANM, 10 statuses (binary decode: VIN/MAP1_S01.BIN .data VA 0x800DC924-0x800DC9) */
+/* NPC_CAT_ANIM_INFOS — CAT.ANM, 10 statuses
+ * (binary decode: VIN/MAP1_S01.BIN .data VA 0x800DC924-0x800DC9C4, 10 rows
+ * (anchor: CAT_ANIM_INFOS = 0x800DC924, sym.map1_s01.txt:165); the rates are
+ * the ROM-exact Q12 decodes (row3 duration 64880 = 15.83984375 — cat.h:30's
+ * Q12(15.8f) = 64716 is the decomp header's own approximation, NOT the engine
+ * value); cross-reference: the decomp header cat.h:26-34 (structure + the
+ * non-rate fields, which match the ROM))
+ */
 static const AnmInfo NPC_CAT_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -233,12 +277,30 @@ static const AnmInfo NPC_CAT_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(4, 1), 0, ANM_NO_VALUE, NPCINF_Q12(0.0f), 22, 23 },
 };
 
-/* NPC_CHICKEN_ANIM_INFOS — CKN.ANM, 1 statuses (NO ENGINE TABLE EXISTS — Chara_Chicken is @unused (decomp ch) */
+/* NPC_CHICKEN_ANIM_INFOS — CKN.ANM, 1 statuses
+ * (NO ENGINE TABLE EXISTS — Chara_Chicken is @unused (decomp chara.h:88,
+ * chara_file_infos.c row 'Chicken / ** @unused * /'); no map overlay's
+ * charaUpdateFuncs references it and no s_AnimInfo table whose final kfEnd
+ * equals 246 (CKN.ANM keyframeCount-1) exists in any of the 16 staged VIN
+ * overlays (every discovered table's kf bounds were matched against its
+ * chara's ANM keyframeCount — none targets the chicken's 247-kf file); the
+ * SLUS_007.07 EXE scan found no Anim_* playback pointers either. SYNTHETIC
+ * fallback row: one whole-file clip [0..246] at 30 kf/s (the engine's
+ * universal row-1 PlayLoop rate) so the shipped ANM's real motion reaches
+ * animations[] — clearly NOT an engine-decoded row.)
+ */
 static const AnmInfo NPC_CHICKEN_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), 0, 246 },
 };
 
-/* NPC_LARVALSTALKER_ANIM_INFOS — CLD1.ANM, 38 statuses (binary decode: VIN/MAP1_S01.BIN .data VA 0x800DA3D8-0x800DA6) */
+/* NPC_LARVALSTALKER_ANIM_INFOS — CLD1.ANM, 38 statuses
+ * (binary decode: VIN/MAP1_S01.BIN .data VA 0x800DA3D8-0x800DA638, 38 rows
+ * (end == sharedData_800DA928_1_s00 @0x800DA638, the sym-file next symbol —
+ * the 38-row gap); anchor: LARVAL_STALKER_ANIM_INFOS = 0x800DA3D8
+ * (sym.map1_s01.txt:125; byte-identical copies in map1_s00@0x800DA6C8 and
+ * map6_s04@0x800E81CC — verified row-for-row); validation: row37 kfEnd 200 ==
+ * keyframeCount-1 201, every linkStatus < 38; NOT in SLUS_007.07)
+ */
 static const AnmInfo NPC_LARVALSTALKER_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -280,7 +342,18 @@ static const AnmInfo NPC_LARVALSTALKER_ANIM_INFOS[] = {
     { anm_play_once, ANIM_STATUS(18, 1), 0, ANIM_STATUS(2, 0), NPCINF_Q12(8.0f), 22, 32 },
 };
 
-/* NPC_STALKER_ANIM_INFOS — CLD2.ANM, 96 statuses (binary decode: VIN/MAP1_S01.BIN .data VA 0x800DAD58, 96 rows) */
+/* NPC_STALKER_ANIM_INFOS — CLD2.ANM, 96 statuses
+ * (binary decode: VIN/MAP1_S01.BIN .data VA 0x800DAD58, 96 rows (anchor:
+ * STALKER_ANIM_INFOS = 0x800DAD58, sym.map1_s01.txt:139; byte-identical in 8
+ * further overlays —
+ * map0_s00/map1_s00/map1_s02/map1_s03/map5_s02/map6_s03/map6_s04/map7_s02 —
+ * verified row-for-row); row91's rate is the SIGNED read of the ROM word
+ * 0xFFFF4000 = -49152 = -12.0 (resolves stalker.h:203's own unsure placeholder
+ * — its comment: "TODO: Unsure. Check data, the FFFF could be something
+ * else"); the NULL spacer rows are the W170-B verbatim restores;
+ * cross-reference: the decomp header stalker.h:111+ (all other fields match
+ * the ROM))
+ */
 static const AnmInfo NPC_STALKER_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -380,7 +453,18 @@ static const AnmInfo NPC_STALKER_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(47, 1), 0, ANIM_STATUS(15, 0), NPCINF_Q12(0.0f), 294, 295 },
 };
 
-/* NPC_GREYCHILD_ANIM_INFOS — CLD2.ANM, 96 statuses (binary decode: VIN/MAP1_S01.BIN .data VA 0x800DAD58, 96 rows) */
+/* NPC_GREYCHILD_ANIM_INFOS — CLD2.ANM, 96 statuses
+ * (binary decode: VIN/MAP1_S01.BIN .data VA 0x800DAD58, 96 rows (anchor:
+ * STALKER_ANIM_INFOS = 0x800DAD58, sym.map1_s01.txt:139; byte-identical in 8
+ * further overlays —
+ * map0_s00/map1_s00/map1_s02/map1_s03/map5_s02/map6_s03/map6_s04/map7_s02 —
+ * verified row-for-row); row91's rate is the SIGNED read of the ROM word
+ * 0xFFFF4000 = -49152 = -12.0 (resolves stalker.h:203's own unsure placeholder
+ * — its comment: "TODO: Unsure. Check data, the FFFF could be something
+ * else"); the NULL spacer rows are the W170-B verbatim restores;
+ * cross-reference: the decomp header stalker.h:111+ (all other fields match
+ * the ROM))
+ */
 static const AnmInfo NPC_GREYCHILD_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -480,7 +564,18 @@ static const AnmInfo NPC_GREYCHILD_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(47, 1), 0, ANIM_STATUS(15, 0), NPCINF_Q12(0.0f), 294, 295 },
 };
 
-/* NPC_MUMBLER_ANIM_INFOS — CLD2.ANM, 96 statuses (binary decode: VIN/MAP1_S01.BIN .data VA 0x800DAD58, 96 rows) */
+/* NPC_MUMBLER_ANIM_INFOS — CLD2.ANM, 96 statuses
+ * (binary decode: VIN/MAP1_S01.BIN .data VA 0x800DAD58, 96 rows (anchor:
+ * STALKER_ANIM_INFOS = 0x800DAD58, sym.map1_s01.txt:139; byte-identical in 8
+ * further overlays —
+ * map0_s00/map1_s00/map1_s02/map1_s03/map5_s02/map6_s03/map6_s04/map7_s02 —
+ * verified row-for-row); row91's rate is the SIGNED read of the ROM word
+ * 0xFFFF4000 = -49152 = -12.0 (resolves stalker.h:203's own unsure placeholder
+ * — its comment: "TODO: Unsure. Check data, the FFFF could be something
+ * else"); the NULL spacer rows are the W170-B verbatim restores;
+ * cross-reference: the decomp header stalker.h:111+ (all other fields match
+ * the ROM))
+ */
 static const AnmInfo NPC_MUMBLER_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -580,7 +675,13 @@ static const AnmInfo NPC_MUMBLER_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(47, 1), 0, ANIM_STATUS(15, 0), NPCINF_Q12(0.0f), 294, 295 },
 };
 
-/* NPC_CREEPER_ANIM_INFOS — COC.ANM, 36 statuses (binary decode: VIN/MAP1_S02.BIN .data VA 0x800E0D38-0x800E0F) */
+/* NPC_CREEPER_ANIM_INFOS — COC.ANM, 36 statuses
+ * (binary decode: VIN/MAP1_S02.BIN .data VA 0x800E0D38-0x800E0F78, 36 rows;
+ * anchor: CREEPER_ANIM_INFOS = 0x800E0D38 (sym.map1_s02.txt:172;
+ * byte-identical copies in map1_s03@0x800E0F78, map3_s02@0x800D16D4,
+ * map3_s05@0x800D9328 — verified row-for-row); validation: row27 kfEnd 131 ==
+ * keyframeCount-1 132, every linkStatus < 36; NOT in SLUS_007.07)
+ */
 static const AnmInfo NPC_CREEPER_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -620,7 +721,12 @@ static const AnmInfo NPC_CREEPER_ANIM_INFOS[] = {
     { anm_play_once, ANIM_STATUS(17, 1), 0, ANIM_STATUS(4, 0), NPCINF_Q12(10.0f), 64, 70 },
 };
 
-/* NPC_DAHLIA_ANIM_INFOS — DA.ANM, 52 statuses (header transcription (W185 note: the table follows the 5-of-) */
+/* NPC_DAHLIA_ANIM_INFOS — DA.ANM, 52 statuses
+ * (header transcription (W185 note: the table follows the 5-of-6 majority ROM
+ * copies — map2_s01@0x800CFDEC rows 8-15 is the engine's own per-map variant,
+ * Q12 rates 20480/17203/40960/28672/40960/28672/40960 vs the majority's, not
+ * documented pre-W185))
+ */
 static const AnmInfo NPC_DAHLIA_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), ANM_NO_VALUE, 1 },
@@ -676,7 +782,15 @@ static const AnmInfo NPC_DAHLIA_ANIM_INFOS[] = {
     { anm_play_once, ANIM_STATUS(25, 1), 0, ANIM_STATUS(24, 1), NPCINF_Q12(0.0f), 260, 296 },
 };
 
-/* NPC_ENDINGDAHLIA_ANIM_INFOS — DA2.ANM, 52 statuses (binary decode: VIN/MAP7_S03.BIN .data VA 0x800EA5E0-0x800EA9) */
+/* NPC_ENDINGDAHLIA_ANIM_INFOS — DA2.ANM, 52 statuses
+ * (binary decode: VIN/MAP7_S03.BIN .data VA 0x800EA5E0-0x800EA920, 52 rows
+ * (end == ALESSA_ANIM_INFOS @0x800EA920, sym.map7_s03.txt:144 — the 52-row
+ * symbol gap) — the DAHLIA_ANIM_INFOS table (sym.map7_s03.txt:143) reused by
+ * Chara_EndingDahlia via Dahlia_Update (charaUpdateFuncs[31], the same
+ * func_800E94F4 file-swap law); validation: rows with kf range beyond kfCount
+ * 313 EXCLUDED (7 rows: 21-27, kf 335..395 — DA2.ANM carries 313 of DA's 396
+ * kfs); NOT in SLUS_007.07)
+ */
 static const AnmInfo NPC_ENDINGDAHLIA_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), ANM_NO_VALUE, 1 },
@@ -732,7 +846,14 @@ static const AnmInfo NPC_ENDINGDAHLIA_ANIM_INFOS[] = {
     { anm_play_once, ANIM_STATUS(25, 1), 0, ANIM_STATUS(24, 1), NPCINF_Q12(0.0f), 260, 296 },
 };
 
-/* NPC_LOCKERDEADBODY_ANIM_INFOS — DEAD.ANM, 7 statuses (binary decode: VIN/MAP1_S03.BIN .data VA 0x800E1410-0x800E14) */
+/* NPC_LOCKERDEADBODY_ANIM_INFOS — DEAD.ANM, 7 statuses
+ * (binary decode: VIN/MAP1_S03.BIN .data VA 0x800E1410-0x800E1490, 8 rows
+ * (size 0x80 == the sym.map1_s03.txt:196 note); anchor:
+ * LOCKER_DEAD_BODY_ANIM_INFOS = 0x800E1410; validation: row3 kfEnd 16 ==
+ * keyframeCount-1 17; row7 (kfEnd 17 > 16, rate 0) EXCLUDED — the engine's own
+ * off-by-one row, dead in the emitter too; rows 5/7 are rate-0 frozen rows
+ * (the corpse never animates); NOT in SLUS_007.07)
+ */
 static const AnmInfo NPC_LOCKERDEADBODY_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -743,7 +864,9 @@ static const AnmInfo NPC_LOCKERDEADBODY_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(3, 0), 0, ANIM_STATUS(3, 1), NPCINF_Q12(64.0f), ANM_NO_VALUE, 16 },
 };
 
-/* NPC_GHOSTDOCTOR_ANIM_INFOS — DOC.ANM, 4 statuses (header transcription (ghost_doctor.h:26+)) */
+/* NPC_GHOSTDOCTOR_ANIM_INFOS — DOC.ANM, 4 statuses
+ * (header transcription (ghost_doctor.h:26+))
+ */
 static const AnmInfo NPC_GHOSTDOCTOR_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), ANM_NO_VALUE, 1 },
@@ -751,7 +874,16 @@ static const AnmInfo NPC_GHOSTDOCTOR_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(1, 1), 0, ANM_NO_VALUE, NPCINF_Q12(15.0f), 0, 15 },
 };
 
-/* NPC_GROANER_ANIM_INFOS — DOG.ANM, 48 statuses (binary decode: VIN/MAP2_S00.BIN .data VA 0x800EEB14, 48 rows) */
+/* NPC_GROANER_ANIM_INFOS — DOG.ANM, 48 statuses
+ * (binary decode: VIN/MAP2_S00.BIN .data VA 0x800EEB14, 48 rows (anchor:
+ * GROANER_ANIM_INFOS = 0x800EEB14, sym.map2_s00.txt:301; byte-identical copies
+ * in map6_s00@0x800ED784, map5_s01@0x800ED704, map4_s02@0x800EAE68,
+ * map2_s02@0x800EAE8C — verified row-for-row); the rates are the ROM-exact Q12
+ * decodes (rows 5/13/25 durations 101376/99328/99328 = 24.75/24.25/24.25 —
+ * groaner.h:140/148/160's Q12(24.8f)/Q12(24.2f) are the decomp header's own
+ * approximations, NOT the engine values); cross-reference: the decomp header
+ * groaner.h:134+ (structure + the non-rate fields, which match the ROM))
+ */
 static const AnmInfo NPC_GROANER_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -803,7 +935,16 @@ static const AnmInfo NPC_GROANER_ANIM_INFOS[] = {
     { anm_play_once, ANIM_STATUS(23, 1), 0, ANIM_STATUS(14, 0), NPCINF_Q12(12.0f), 244, 264 },
 };
 
-/* NPC_WORMHEAD_ANIM_INFOS — DOG.ANM, 48 statuses (binary decode: VIN/MAP2_S00.BIN .data VA 0x800EEB14, 48 rows) */
+/* NPC_WORMHEAD_ANIM_INFOS — DOG.ANM, 48 statuses
+ * (binary decode: VIN/MAP2_S00.BIN .data VA 0x800EEB14, 48 rows (anchor:
+ * GROANER_ANIM_INFOS = 0x800EEB14, sym.map2_s00.txt:301; byte-identical copies
+ * in map6_s00@0x800ED784, map5_s01@0x800ED704, map4_s02@0x800EAE68,
+ * map2_s02@0x800EAE8C — verified row-for-row); the rates are the ROM-exact Q12
+ * decodes (rows 5/13/25 durations 101376/99328/99328 = 24.75/24.25/24.25 —
+ * groaner.h:140/148/160's Q12(24.8f)/Q12(24.2f) are the decomp header's own
+ * approximations, NOT the engine values); cross-reference: the decomp header
+ * groaner.h:134+ (structure + the non-rate fields, which match the ROM))
+ */
 static const AnmInfo NPC_WORMHEAD_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -855,17 +996,43 @@ static const AnmInfo NPC_WORMHEAD_ANIM_INFOS[] = {
     { anm_play_once, ANIM_STATUS(23, 1), 0, ANIM_STATUS(14, 0), NPCINF_Q12(12.0f), 244, 264 },
 };
 
-/* NPC_DUMMYNURSE_ANIM_INFOS — DUMMY.ANM, 1 statuses (binary decode: VIN/MAP3_S03.BIN .data VA 0x800D5150-0x800D54) */
+/* NPC_DUMMYNURSE_ANIM_INFOS — DUMMY.ANM, 1 statuses
+ * (binary decode: VIN/MAP3_S03.BIN .data VA 0x800D5150-0x800D5430, 46 rows
+ * (the PUPPET_NURSE table; the doctor twin 0x800D5430-0x800D5710 follows —
+ * DummyNurse rides PuppetNurse_Update -> PuppetNurse_Init(false) -> stat[1..3]
+ * (chara.h:92); DummyDoctor rides PUPPET_DOCTOR_ANIM_INFOS @0x800D5430,
+ * chara.h:94); DUMMY.ANM is a 1-keyframe stub (anm keyframeCount 1): only the
+ * 4 kfEnd-0 blend rows survive cross-validation — NO clip exists for the dummy
+ * charas (their motion is not on the disc ANM at all); the engine reads out of
+ * bounds / stays frozen; NOT in SLUS_007.07 | W115 primary: the synthetic
+ * whole-file clip [0..0]@30 added — DummyNurse/DummyDoctor ride the 1-kf stub
+ * ANM (no engine table, no motion); the clip keeps every chara GLB carrying
+ * animations[] (the owner's law) without inventing motion)
+ */
 static const AnmInfo NPC_DUMMYNURSE_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), 0, 0 },
 };
 
-/* NPC_DUMMYDOCTOR_ANIM_INFOS — DUMMY.ANM, 1 statuses (binary decode: VIN/MAP3_S03.BIN .data VA 0x800D5150-0x800D54) */
+/* NPC_DUMMYDOCTOR_ANIM_INFOS — DUMMY.ANM, 1 statuses
+ * (binary decode: VIN/MAP3_S03.BIN .data VA 0x800D5150-0x800D5430, 46 rows
+ * (the PUPPET_NURSE table; the doctor twin 0x800D5430-0x800D5710 follows —
+ * DummyNurse rides PuppetNurse_Update -> PuppetNurse_Init(false) -> stat[1..3]
+ * (chara.h:92); DummyDoctor rides PUPPET_DOCTOR_ANIM_INFOS @0x800D5430,
+ * chara.h:94); DUMMY.ANM is a 1-keyframe stub (anm keyframeCount 1): only the
+ * 4 kfEnd-0 blend rows survive cross-validation — NO clip exists for the dummy
+ * charas (their motion is not on the disc ANM at all); the engine reads out of
+ * bounds / stays frozen; NOT in SLUS_007.07 | W115 primary: the synthetic
+ * whole-file clip [0..0]@30 added — DummyNurse/DummyDoctor ride the 1-kf stub
+ * ANM (no engine table, no motion); the clip keeps every chara GLB carrying
+ * animations[] (the owner's law) without inventing motion)
+ */
 static const AnmInfo NPC_DUMMYDOCTOR_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), 0, 0 },
 };
 
-/* NPC_SPLITHEAD_ANIM_INFOS — FAT.ANM, 30 statuses (header transcription (split_head.h:97+)) */
+/* NPC_SPLITHEAD_ANIM_INFOS — FAT.ANM, 30 statuses
+ * (header transcription (split_head.h:97+))
+ */
 static const AnmInfo NPC_SPLITHEAD_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -899,7 +1066,12 @@ static const AnmInfo NPC_SPLITHEAD_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(14, 1), 0, ANM_NO_VALUE, NPCINF_Q12(2.0f), 34, 36 },
 };
 
-/* NPC_PARASITE_ANIM_INFOS — ICU.ANM, 6 statuses (binary decode: VIN/MAP6_S04.BIN .data VA 0x800EAEC0-0x800EAF) */
+/* NPC_PARASITE_ANIM_INFOS — ICU.ANM, 6 statuses
+ * (binary decode: VIN/MAP6_S04.BIN .data VA 0x800EAEC0-0x800EAF20, 6 rows;
+ * anchor: PARASITE_ANIM_INFOS = 0x800EAEC0 (sym.map6_s04.txt:195); validation:
+ * row5 kfEnd 70 == keyframeCount-1 71, every linkStatus < 6; NOT in
+ * SLUS_007.07)
+ */
 static const AnmInfo NPC_PARASITE_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -909,7 +1081,9 @@ static const AnmInfo NPC_PARASITE_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(2, 1), 0, ANM_NO_VALUE, NPCINF_Q12(10.0f), 20, 70 },
 };
 
-/* NPC_ROMPER_ANIM_INFOS — JACK.ANM, 44 statuses (header transcription (romper.h:118+)) */
+/* NPC_ROMPER_ANIM_INFOS — JACK.ANM, 44 statuses
+ * (header transcription (romper.h:118+))
+ */
 static const AnmInfo NPC_ROMPER_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -957,7 +1131,13 @@ static const AnmInfo NPC_ROMPER_ANIM_INFOS[] = {
     { anm_play_once, ANIM_STATUS(21, 1), 0, ANIM_STATUS(12, 0), NPCINF_Q12(6.0f), 18, 19 },
 };
 
-/* NPC_KAUFMANN_ANIM_INFOS — KAU.ANM, 46 statuses (W170: verbatim decode of KAUFMANN_ANIM_INFOS from VIN/MAP7_S) */
+/* NPC_KAUFMANN_ANIM_INFOS — KAU.ANM, 46 statuses
+ * (W170: verbatim decode of KAUFMANN_ANIM_INFOS from VIN/MAP7_S03.BIN
+ * @0x800EAC80 (46 rows; the five overlay copies agree 45/46 — MAP5_S02.BIN row
+ * 7 duration Q12(8.0) vs Q12(12.0) in the other four; the pre-W170 JSON
+ * carried only the kaufmann.h commented 5-row snippet, so every status >= 5
+ * was refused and rows 3-4 read wrong kf/durations))
+ */
 static const AnmInfo NPC_KAUFMANN_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), ANM_NO_VALUE, 1 },
@@ -1007,7 +1187,14 @@ static const AnmInfo NPC_KAUFMANN_ANIM_INFOS[] = {
     { anm_play_once, ANIM_STATUS(22, 1), 0, ANIM_STATUS(22, 1), NPCINF_Q12(10.0f), 208, 290 },
 };
 
-/* NPC_ENDINGKAUFMANN_ANIM_INFOS — KAU2.ANM, 46 statuses (binary decode: VIN/MAP7_S03.BIN .data VA 0x800EAC80-0x800EAF) */
+/* NPC_ENDINGKAUFMANN_ANIM_INFOS — KAU2.ANM, 46 statuses
+ * (binary decode: VIN/MAP7_S03.BIN .data VA 0x800EAC80-0x800EAF60, 46 rows —
+ * the KAUFMANN_ANIM_INFOS table (sym.map7_s03.txt:147) reused by
+ * Chara_EndingKaufmann via Kaufmann_Update (charaUpdateFuncs[39], the same
+ * func_800E94F4 file-swap law); the ending cutscene drives statuses 19-25
+ * (map7_s03_3.c); validation: rows with kf range beyond kfCount 263 EXCLUDED
+ * (12 rows — KAU2.ANM carries 263 of KAU's 421 kfs); NOT in SLUS_007.07)
+ */
 static const AnmInfo NPC_ENDINGKAUFMANN_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), ANM_NO_VALUE, 1 },
@@ -1057,7 +1244,12 @@ static const AnmInfo NPC_ENDINGKAUFMANN_ANIM_INFOS[] = {
     { anm_play_once, ANIM_STATUS(22, 1), 0, ANIM_STATUS(22, 1), NPCINF_Q12(10.0f), 208, 290 },
 };
 
-/* NPC_LITTLEINCUBUS_ANIM_INFOS — LITL.ANM, 5 statuses (binary decode: VIN/MAP7_S03.BIN .data VA 0x800EAFA8-0x800EB0) */
+/* NPC_LITTLEINCUBUS_ANIM_INFOS — LITL.ANM, 5 statuses
+ * (binary decode: VIN/MAP7_S03.BIN .data VA 0x800EAFA8-0x800EB008, 6 rows;
+ * anchor: LITTLE_INCUBUS_ANIM_INFOS = 0x800EAFA8 (sym.map7_s03.txt:152);
+ * validation: row3 kfEnd 80 == keyframeCount-1 81; row5 (kfEnd 81 > 80, rate
+ * 0) EXCLUDED — engine off-by-one frozen row; NOT in SLUS_007.07)
+ */
 static const AnmInfo NPC_LITTLEINCUBUS_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -1066,7 +1258,11 @@ static const AnmInfo NPC_LITTLEINCUBUS_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(2, 0), 0, ANIM_STATUS(2, 1), NPCINF_Q12(10.0f), ANM_NO_VALUE, 80 },
 };
 
-/* NPC_MONSTERINCUBATOR_ANIM_INFOS — MAR.ANM, 8 statuses (header transcription (incubator.h:28+; W185: row3's rate is ) */
+/* NPC_MONSTERINCUBATOR_ANIM_INFOS — MAR.ANM, 8 statuses
+ * (header transcription (incubator.h:28+; W185: row3's rate is the ROM-exact
+ * Q12 decode — MAP7_S03.BIN@0x800EAC30 row3 duration 24985 = 6.099853515625,
+ * where incubator.h:32's Q12(6.1f) = 24986 approximates))
+ */
 static const AnmInfo NPC_MONSTERINCUBATOR_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), ANM_NO_VALUE, 1 },
@@ -1078,7 +1274,11 @@ static const AnmInfo NPC_MONSTERINCUBATOR_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(3, 1), 0, ANM_NO_VALUE, NPCINF_Q12(10.0f), 116, 132 },
 };
 
-/* NPC_INCUBATOR_ANIM_INFOS — MAR.ANM, 8 statuses (header transcription (incubator.h:28+; W185: row3's rate is ) */
+/* NPC_INCUBATOR_ANIM_INFOS — MAR.ANM, 8 statuses
+ * (header transcription (incubator.h:28+; W185: row3's rate is the ROM-exact
+ * Q12 decode — MAP7_S03.BIN@0x800EAC30 row3 duration 24985 = 6.099853515625,
+ * where incubator.h:32's Q12(6.1f) = 24986 approximates))
+ */
 static const AnmInfo NPC_INCUBATOR_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), ANM_NO_VALUE, 1 },
@@ -1090,7 +1290,14 @@ static const AnmInfo NPC_INCUBATOR_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(3, 1), 0, ANM_NO_VALUE, NPCINF_Q12(10.0f), 116, 132 },
 };
 
-/* NPC_MONSTERCYBIL_ANIM_INFOS — MSB.ANM, 44 statuses (binary decode: VIN/MAP6_S04.BIN .data VA 0x800EA718-0x800EA9) */
+/* NPC_MONSTERCYBIL_ANIM_INFOS — MSB.ANM, 44 statuses
+ * (binary decode: VIN/MAP6_S04.BIN .data VA 0x800EA718-0x800EA9D8, 44 rows;
+ * anchor: MONSTER_CYBIL_ANIM_INFOS = 0x800EA718 (sym.map6_s04.txt:188); rows
+ * 0-4 match the monster_cybil.h:49-55 transcription verbatim (row3 varDur
+ * func_800D8898 == func_800D8898); rows 21/23 carry NEGATIVE rates (-5/-10 —
+ * reverse playback, anim.c Q12_MULT_PRECISE timestep); validation: row43 kfEnd
+ * 373 == keyframeCount-1 374, every linkStatus < 44; NOT in SLUS_007.07)
+ */
 static const AnmInfo NPC_MONSTERCYBIL_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), ANM_NO_VALUE, 1 },
@@ -1138,7 +1345,11 @@ static const AnmInfo NPC_MONSTERCYBIL_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(21, 1), 0, ANM_NO_VALUE, NPCINF_Q12(5.0f), 358, 373 },
 };
 
-/* NPC_FLOATSTINGER_ANIM_INFOS — MTH.ANM, 26 statuses (header transcription (floatstinger.h:52+; W185 note: row 1 i) */
+/* NPC_FLOATSTINGER_ANIM_INFOS — MTH.ANM, 26 statuses
+ * (header transcription (floatstinger.h:52+; W185 note: row 1 is the W170-B
+ * NULL spacer, binary-decoded from MAP4_S05.BIN@0x800D7874 — the only
+ * ROM-decoded row))
+ */
 static const AnmInfo NPC_FLOATSTINGER_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -1168,7 +1379,18 @@ static const AnmInfo NPC_FLOATSTINGER_ANIM_INFOS[] = {
     { anm_play_once, ANIM_STATUS(12, 1), 0, ANIM_STATUS(9, 0), NPCINF_Q12(32.0f), 1, 31 },
 };
 
-/* NPC_PUPPETNURSE_ANIM_INFOS — PRS.ANM, 46 statuses (binary decode: VIN/MAP3_S03.BIN (hospital map overlay, load ) */
+/* NPC_PUPPETNURSE_ANIM_INFOS — PRS.ANM, 46 statuses
+ * (binary decode: VIN/MAP3_S03.BIN (hospital map overlay, load VA 0x800C9578)
+ * .data VA 0x800D5150-0x800D5430, 46 rows (the doctor twin
+ * 0x800D5430-0x800D5710 follows; the stat array sharedData_800D5710_3_s03 then
+ * starts at 0x800D5710); anchor: sharedData_800D5710_3_s03[1..3].animInfo_24
+ * -> 0x800D5150 (the nurse stats; sym.map3_s03.txt:140 lists the stat array;
+ * stat[0] (doctor, health 750) -> 0x800D5430 = PUPPET_DOCTOR_ANIM_INFOS, 9
+ * rows differ from the nurse table: rows 3,13,19,21,23,25,27,41,43);
+ * validation: max kfEnd 577 == keyframeCount-1 578, every linkStatus < 46, Q12
+ * rates 30/20/18/16/15/10/6/5/2.5/1.5; NOT in SLUS_007.07 (boot EXE
+ * 0x80010000-0x80023800 scanned: zero Anim_* playback pointers))
+ */
 static const AnmInfo NPC_PUPPETNURSE_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -1218,7 +1440,18 @@ static const AnmInfo NPC_PUPPETNURSE_ANIM_INFOS[] = {
     { anm_play_once, ANIM_STATUS(22, 1), 0, ANIM_STATUS(14, 0), NPCINF_Q12(20.0f), 120, 172 },
 };
 
-/* NPC_PUPPETDOCTOR_ANIM_INFOS — PRS.ANM, 46 statuses (binary decode: VIN/MAP3_S03.BIN (hospital map overlay, load ) */
+/* NPC_PUPPETDOCTOR_ANIM_INFOS — PRS.ANM, 46 statuses
+ * (binary decode: VIN/MAP3_S03.BIN (hospital map overlay, load VA 0x800C9578)
+ * .data VA 0x800D5150-0x800D5430, 46 rows (the doctor twin
+ * 0x800D5430-0x800D5710 follows; the stat array sharedData_800D5710_3_s03 then
+ * starts at 0x800D5710); anchor: sharedData_800D5710_3_s03[1..3].animInfo_24
+ * -> 0x800D5150 (the nurse stats; sym.map3_s03.txt:140 lists the stat array;
+ * stat[0] (doctor, health 750) -> 0x800D5430 = PUPPET_DOCTOR_ANIM_INFOS, 9
+ * rows differ from the nurse table: rows 3,13,19,21,23,25,27,41,43);
+ * validation: max kfEnd 577 == keyframeCount-1 578, every linkStatus < 46, Q12
+ * rates 30/20/18/16/15/10/6/5/2.5/1.5; NOT in SLUS_007.07 (boot EXE
+ * 0x80010000-0x80023800 scanned: zero Anim_* playback pointers))
+ */
 static const AnmInfo NPC_PUPPETDOCTOR_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -1268,7 +1501,13 @@ static const AnmInfo NPC_PUPPETDOCTOR_ANIM_INFOS[] = {
     { anm_play_once, ANIM_STATUS(22, 1), 0, ANIM_STATUS(14, 0), NPCINF_Q12(20.0f), 120, 172 },
 };
 
-/* NPC_BLOODSUCKER_ANIM_INFOS — ROD.ANM, 30 statuses (binary decode: VIN/MAP3_S03.BIN .data VA 0x800D5ABC-0x800D5C) */
+/* NPC_BLOODSUCKER_ANIM_INFOS — ROD.ANM, 30 statuses
+ * (binary decode: VIN/MAP3_S03.BIN .data VA 0x800D5ABC-0x800D5C9C, 30 rows;
+ * anchor: BLOODSUCKER_ANIM_INFOS = 0x800D5ABC (sym.map3_s03.txt:150;
+ * byte-identical copy in map7_s02@0x800E7988 — verified row-for-row);
+ * validation: row27 kfEnd 262 == keyframeCount-1 263, every linkStatus < 30,
+ * Q12 rates incl. 2.5/1.8/3.2; NOT in SLUS_007.07)
+ */
 static const AnmInfo NPC_BLOODSUCKER_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -1302,7 +1541,20 @@ static const AnmInfo NPC_BLOODSUCKER_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(14, 1), 0, ANM_NO_VALUE, NPCINF_Q12(0.0f), 81, 187 },
 };
 
-/* NPC_CYBIL_ANIM_INFOS — SBL.ANM, 64 statuses (binary decode: VIN/MAP7_S03.BIN .data VA 0x800EA1E0-0x800EA5) */
+/* NPC_CYBIL_ANIM_INFOS — SBL.ANM, 64 statuses
+ * (binary decode: VIN/MAP7_S03.BIN .data VA 0x800EA1E0-0x800EA5E0, 64 rows
+ * (end == DAHLIA_ANIM_INFOS @0x800EA5E0, sym.map7_s03.txt:142-143 — the 64-row
+ * symbol gap); anchor: CYBIL_ANIM_INFOS = 0x800EA1E0 (sym.map7_s03.txt:142);
+ * byte-identical copies in map0_s01@0x800DD890 and map4_s01@0x800D5150
+ * (verified row-for-row); map6_s01@0x800D35A0 is the engine's own variant
+ * (rows 33-35 carry kf 271-276/284/284-292 — the decomp cybil.h:135-140 #if
+ * MAP6_S01 branch; this table carries the 3-of-4 majority/MAP7_S03 branch
+ * 271-281/282/282-292); W185: the pre-fix census was a 67-row cybil.h
+ * transcription that mechanically included BOTH #if branches (rows 33-35 = the
+ * MAP6_S01 variant, rows 36-66 = the second branch +3 shifted) — re-derived
+ * verbatim from the ROM; cross-reference: the decomp header cybil.h:102-172
+ * (whose values match the majority copy on every row))
+ */
 static const AnmInfo NPC_CYBIL_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), ANM_NO_VALUE, 1 },
@@ -1370,7 +1622,16 @@ static const AnmInfo NPC_CYBIL_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(31, 1), 0, ANM_NO_VALUE, NPCINF_Q12(2.0f), 356, 371 },
 };
 
-/* NPC_ENDINGCYBIL_ANIM_INFOS — SBL2.ANM, 64 statuses (binary decode: VIN/MAP7_S03.BIN .data VA 0x800EA1E0-0x800EA5) */
+/* NPC_ENDINGCYBIL_ANIM_INFOS — SBL2.ANM, 64 statuses
+ * (binary decode: VIN/MAP7_S03.BIN .data VA 0x800EA1E0-0x800EA5E0, 64 rows —
+ * the CYBIL_ANIM_INFOS table (sym.map7_s03.txt:142) reused by
+ * Chara_EndingCybil via Cybil_Update (map7_s03 header.c charaUpdateFuncs[27]);
+ * map7_s03_3.c func_800E94C0/func_800E94F4 swap
+ * CHARA_FILE_INFOS[Chara_EndingCybil].animFileIdx between SBL/SBL2; the ending
+ * cutscene drives statuses 21-27 only (map7_s03_3.c); validation: rows with
+ * kfEnd > 371 EXCLUDED (1 row: row41 kfEnd 403 — SBL2.ANM carries 372 of SBL's
+ * 404 kfs, re-sequenced for the ending choreography); NOT in SLUS_007.07)
+ */
 static const AnmInfo NPC_ENDINGCYBIL_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), ANM_NO_VALUE, 1 },
@@ -1438,7 +1699,11 @@ static const AnmInfo NPC_ENDINGCYBIL_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(31, 1), 0, ANM_NO_VALUE, NPCINF_Q12(2.0f), 356, 371 },
 };
 
-/* NPC_HANGEDSCRATCHER_ANIM_INFOS — SLT.ANM, 54 statuses (header transcription (hanged_scratcher.h:72+; W185 note: row) */
+/* NPC_HANGEDSCRATCHER_ANIM_INFOS — SLT.ANM, 54 statuses
+ * (header transcription (hanged_scratcher.h:72+; W185 note: row 1 is the
+ * W170-B NULL spacer, binary-decoded from MAP5_S00.BIN@0x800D91B0 — the only
+ * ROM-decoded row))
+ */
 static const AnmInfo NPC_HANGEDSCRATCHER_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },
@@ -1496,7 +1761,12 @@ static const AnmInfo NPC_HANGEDSCRATCHER_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(26, 1), 0, ANM_NO_VALUE, NPCINF_Q12(0.0f), 97, 98 },
 };
 
-/* NPC_CHERYL_ANIM_INFOS — SRL.ANM, 8 statuses (binary decode: VIN/MAP0_S00.BIN .data VA 0x800DF174-0x800DF1) */
+/* NPC_CHERYL_ANIM_INFOS — SRL.ANM, 8 statuses
+ * (binary decode: VIN/MAP0_S00.BIN .data VA 0x800DF174-0x800DF1F4, 8 rows;
+ * anchor: CHERYL_ANIM_INFOS = 0x800DF174 (sym.map0_s00.txt:185); validation:
+ * row7 kfEnd 55 == keyframeCount-1 56, every linkStatus < 8, Q12 rates 30/5;
+ * NOT in SLUS_007.07 (see the PRS note))
+ */
 static const AnmInfo NPC_CHERYL_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), ANM_NO_VALUE, 1 },
@@ -1508,7 +1778,9 @@ static const AnmInfo NPC_CHERYL_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(3, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), 34, 55 },
 };
 
-/* NPC_GHOSTCHILDALESSA_ANIM_INFOS — TAR.ANM, 18 statuses (header transcription (ghost_child_alessa.h:44+)) */
+/* NPC_GHOSTCHILDALESSA_ANIM_INFOS — TAR.ANM, 18 statuses
+ * (header transcription (ghost_child_alessa.h:44+))
+ */
 static const AnmInfo NPC_GHOSTCHILDALESSA_ANIM_INFOS[] = {
     { anm_blend_linear, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { anm_play_loop, ANIM_STATUS(0, 1), 0, ANM_NO_VALUE, NPCINF_Q12(30.0f), ANM_NO_VALUE, 1 },
@@ -1530,7 +1802,14 @@ static const AnmInfo NPC_GHOSTCHILDALESSA_ANIM_INFOS[] = {
     { anm_play_loop, ANIM_STATUS(8, 1), 0, ANM_NO_VALUE, NPCINF_Q12(5.0f), 128, 137 },
 };
 
-/* NPC_TWINFEELER_ANIM_INFOS — WRM.ANM, 48 statuses (binary decode: VIN/MAP4_S03.BIN .data VA 0x800DAE90-0x800DB1) */
+/* NPC_TWINFEELER_ANIM_INFOS — WRM.ANM, 48 statuses
+ * (binary decode: VIN/MAP4_S03.BIN .data VA 0x800DAE90-0x800DB190, 48 rows
+ * (the Anim-pointer run's own 48-row extent; the next sym MAP_ROOM_IDXS
+ * @0x800DB3A4 does not bound it); anchor: TWINFEELER_ANIM_INFOS = 0x800DAE90
+ * (sym.map4_s03.txt:117); validation: max kfEnd 521 == keyframeCount-1 522,
+ * every linkStatus < 48, Q12 rates 60/40/30/24/20/15/10/5/2/0.9; NOT in
+ * SLUS_007.07)
+ */
 static const AnmInfo NPC_TWINFEELER_ANIM_INFOS[] = {
     { anm_blend_linear, ANM_NO_VALUE, 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), ANM_NO_VALUE, 0 },
     { 0, ANIM_STATUS(0, 0), 0, ANIM_STATUS(0, 0), NPCINF_Q12(0.0f), 0, 0 },

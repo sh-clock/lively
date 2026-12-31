@@ -9473,9 +9473,11 @@ int main(int argc, char **argv) {
      * forces it on for the overlay (the test-render switch), --no-ufo
      * forces it off. The staging globals are set BEFORE the init (the
      * --glass seed discipline, v41-ENGFX bug 2): --ufo-at pins the debug
-     * emitter origin (the MAP1_S03/MAP5_S01/MAP6_S02 origins are binary
-     * overlay .data — the documented stand-in; MAP4_S05's (155,-16,28) and
-     * MAP6_S01's ring center (-23,-1,18) are code-verbatim), --ufo-beam
+     * emitter origin (the MAP1_S03/MAP5_S01/MAP6_S02 origins are the W199
+     * disc-BIN recoveries — binary overlay .data, still outside the decomp
+     * sources; MAP4_S05's (155,-16,28) and MAP6_S01's ring center
+     * (-23,-1,18) are code-verbatim, the ring itself computed from the
+     * recovered D_800D4114), --ufo-beam
      * arms the close-up variant (the step-8 call's arg3&1 — the full-
      * screen beam overlay + the bigger close-up sprite). */
     g_ufoSeed = ufoSeed;
