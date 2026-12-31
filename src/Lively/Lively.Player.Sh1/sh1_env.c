@@ -894,7 +894,7 @@ void sh1_lens_flare_bone_arm(int on) { g_lensFlareBoneArmed = on; }
  * ~2.5 m ahead of the camera — the v48-verified ahead:2.5 A/B geometry
  * (the ring lands ON the water band). The pre-v49 default (camera-
  * coincident + the 0.12 m local offset) failed Gate 2 (vz > 112 Q8 —
- * lens_flare.c:73-75's early return kills the water branch too) and
+ * lens_flare.c:77-80's early return kills the water branch too) and
  * killed the WHOLE reflection family (measured: zero water prims); with
  * --userlight-ahead the camera-locked beam kept ang_z < 40 deg (sin<=0)
  * so the glint color clamped to BLACK — the engine's Harry aims from the

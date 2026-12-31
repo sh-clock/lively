@@ -1850,7 +1850,9 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
          * PrevPosition = 0, field_234A = true (the lock RE-ARMS — an
          * in-flight cross-fade is aborted engine-true), E0CB8 = E0CB0>>12,
          * E0CB6 = E0CB4 = E0CB0, then WeatherParticle_SnowInit re-runs
-         * (the 150-iteration warm-up). Chained presses rebuild
+         * (the countMax/2-iteration warm-up — 150 on the 300-bank
+         * overlays, 225 on the MAP7_S03 endings bank, particle.c:660/
+         * :740). Chained presses rebuild
          * weatherTarget from the RE-SYNCED recipe bits (the D0B18 alchemy
          * (old|temp)*8 & 0xE38 is old-dependent) and the cross-fade
          * starts from the fresh warm-up, exactly like the engine's event.
@@ -9579,11 +9581,13 @@ int main(int argc, char **argv) {
            SH_PAIR_COUNT);
     }
     LOG_INFO("engine weather: %s seed=%u ground=%.3fm — W cycles snow(2)->rain(6)->none(0); --weather N boots the map-load recipe\n",
-           A.snow.enabled ? "snow+rain stack armed (snow 300 flakes heavy, additive BG_ETC sprites)" : "off (--nosnow)",
+           A.snow.enabled ? "snow+rain stack armed (bank 450/300 per overlay: 450 on the MAP7_S03 endings room, 300 elsewhere — additive BG_ETC sprites)" : "off (--nosnow)",
            snowSeed, A.snow.datumM);
     if (g_verbose) {
-    printf("weather detail: maps/particle.c (map0_s00 THR outdoor street)\n"
-           "  snow: 300 flakes, SnowType_Heavy, density 3/tick, box +-5m L1 @ cam+3m fwd,\n"
+    printf("weather detail: maps/particle.c (the per-overlay compile)\n"
+           "  snow: bank %d flakes (WEATHER_PARTICLE_COUNT_MAX 450 on the\n"
+           "  MAP7_S03 endings overlay, 300 on every other — particle.h:6-10),\n"
+           "  SnowType_Heavy, density 3/tick, box +-5m L1 @ cam+3m fwd,\n"
            "  spawn y=-6m, 30Hz ticks, additive tpage-44 flakes from the EMBEDDED\n"
            "  BG_ETC CLUTs (768,96..103) + sprite (u0..7, v112..116)\n"
            "  v8 RAIN (Particle_RainDraw): streak/splash/drip prims from the\n"
@@ -9592,7 +9596,7 @@ int main(int argc, char **argv) {
            "  cross-fade;\n"
            "  ground: Collision_SurfaceGet-equivalent probe (render mesh,\n"
            "  datum=%.3fm, 0.25m grid) -> flakes rest ON the surface (+2cm)\n",
-           A.snow.datumM);
+           A.snow.countMax, A.snow.datumM);
     }
 
     A.R.sc = &sc; A.R.fog = &A.env.fog; A.R.env = &A.env; A.R.opts = opts;

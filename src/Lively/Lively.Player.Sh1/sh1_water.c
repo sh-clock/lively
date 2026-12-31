@@ -27,7 +27,8 @@ int sh1_anm_item_abr_override(int vbase);
  *   ADDITIVE over poly[0] (B5+F5 clamped 31 — PSX ABR mode 1; B5 is
  *   poly[0]'s DITHERED stored value, F5 is dithered BEFORE the blend).
  * ctr = D_800AFDAC, ++ per non-zero dt while the light is inside a water
- * zone (the fx_pass water-shimmer branch advances g_flaresys.counter).
+ * zone (fx_water_scroll_sync advances it on the tick discipline — the
+ * v34 note below; fx_pass only reads the tick-advanced tile).
  * Sampled from the embedded DR_WAVE left 64x64 (the scroll source).
  * v32.1 (audit V32-C): the v32 blend was AVERAGE — WRONG: setSemiTrans
  * only sets the enable bit (libgpu.h:253-254); the ABR mode lives in
@@ -118,7 +119,7 @@ static void fx_water_live_rgba(void) {
 
 /* v34: the water scroll counter advance moved to the TICK discipline.
  * D_800AFDAC (func_8008E5B4) advances per GAME FRAME while the LIGHT
- * is inside a water zone (lens_flare.c:76-93: WaterZoneGet(light x,z)
+ * is inside a water zone (lens_flare.c:83-98: WaterZoneGet(light x,z)
  * -> func_8008E5B4). The v33 advance lived inside fx_pass (per RENDERED
  * frame): correct only at the 30fps realtime lockstep — the deterministic
  * --shot path renders ONCE at the target time, so the scroll NEVER
@@ -140,27 +141,27 @@ static void fx_water_scroll_sync(const Sh1x *sx, const ShEnv *env,
     float wx = (float)g_fxLightPos[0] * (1.0f / 4096.0f);
     float wy = (float)g_fxLightPos[1] * (1.0f / 4096.0f);
     float wz = (float)g_fxLightPos[2] * (1.0f / 4096.0f);
-    /* GATE 2 + the water branch's own inhibit (lens_flare.c:59-93
+    /* GATE 2 + the water branch's own inhibit (lens_flare.c:56-98
      * structure — the maintainer's reimplementation of audit A-F3;
      * PR #3's hunk was rejected for the stale PAL constant 120):
      * the whole water branch is reachable only past the flare branch's
      * `scr_l_pos.vz > DIV_FAST(ReadGeomScreen(), 2)` gate — the early
      * `return` skips func_8008E5B4 and its D_800AFDAC++ too. proj =
      * ReadGeomScreen() = SCREEN_GEOM_DIST = gsScreenHeight = 224 on
-     * NTSC (v40; data.h:40-47, draw.c:35, game_main.c:84) — the SAME
+     * NTSC (v40; data.h:43-50, draw.c:35, game_main.c:81) — the SAME
      * `> 112` Q8 gate as the fx_pass draw side, where the light must
      * be more than 0.4375m ahead of the camera. flare_inhibit_f set
      * bypasses the entire first block (the gate does not apply then);
-     * water_inhibit_f gates the water branch itself (:78).           */
+     * water_inhibit_f gates the water branch itself (:84).           */
     if (!g_flaresys.flareInhibit) {
         mat4 view = mat4_view_from_quat(cam->pos, cam->q);
         float vzq = view.m[2] * wx + view.m[6] * wy +
                     view.m[10] * wz + view.m[14];
         float d = -vzq;                   /* forward depth (m)          */
         if (!(d > 0.05f) || !((int)(d * 256.0f) > 112))
-            return;                       /* lens_flare.c:73-75        */
+            return;                       /* lens_flare.c:77-80        */
     }
-    if (g_flaresys.waterInhibit) return; /* lens_flare.c:78            */
+    if (g_flaresys.waterInhibit) return; /* lens_flare.c:84            */
     /* the zone test (LensFlare_WaterZoneGet on the LIGHT position):
      * engine x = glTF x; engine z = -glTF z (meters) */
     for (int zi = 0; zi < sx->nWaterZones; zi++) {
@@ -470,7 +471,7 @@ static unsigned short sh_wspr_texel(int clutRow, int u, int v) {
  * corners shape coverage: the engine's water prims set x0..x3 from four
  * INDEPENDENT GTE projections (the droplets' rtpt + rtps with x3 stored
  * at water.c:421, corners projected :395-402; the strips' setXY0-3Fast of
- * field_13C[k][0..1] / [k+1][0..1], water.c:679-682), and a stream row
+ * field_13C[k][0..1] / [k+1][0..1], water.c:681-684), and a stream row
  * viewed along its flow is a perspective TRAPEZOID, not a parallelogram.
  * The v39/v41 solve P = P0 + a*(P1-P0) + b*(P2-P0) with a,b in
  * [-0.01,1.01] FABRICATED corner 3 at P1+P2-P0 — the far edge ran ~2 GTE
@@ -485,7 +486,7 @@ static unsigned short sh_wspr_texel(int clutRow, int u, int v) {
  * (swanstation sets up each triangle's own u/v/color DDAs), with the
  * quad's corner UVs cu={u0,u1,u0,u1}, cv={v0,v0,v1,v1} = water.c's
  * setUV corner map (u spans corner0->1, v spans corner0->2, :423-433 /
- * 674-685) and the corner colors riding each triangle's own 3 vertices
+ * 693-696) and the corner colors riding each triangle's own 3 vertices
  * (setRGB0-3, :688-691). For a true screen parallelogram corner 3 sits
  * exactly at P1+P2-P0 and the split reduces to the old solve's map.  */
 static void fx_blit_wsheet_q4(Frame *fb, const int sx[4], const int sy[4],
@@ -569,7 +570,7 @@ static void fx_blit_wsheet_q4(Frame *fb, const int sx[4], const int sy[4],
              * at the SAME integer sample as the coverage (the GPU's DDA
              * lattice) + the DDA's constant +0.5 init bias on BOTH the
              * UV and the color planes (the +2048 Q12 accumulator init,
-             * gpu_sw_backend.cpp:491-492 u/v and :494-496 r/g/b, read
+             * gpu_sw_backend.cpp:491-492 u/v and :495-497 r/g/b, read
              * back truncated at :389-393) — the +0.5 roundings below
              * (v46-B5-F1 for the UVs; the Gouraud already had it).     */
             double rx = (double)px - tAx[t], ry = (double)py - tAy[t];
@@ -843,7 +844,7 @@ static void sh1x_school_water_draw(Frame *fb, const Renderer *R,
          * `sp14 = field_28[i] - var_s4;`) and read by the last-quad vSpan
          * (water.c:671 `var_t3_2 = (sp14 << 6) / field_44[i];`) — so a
          * segment whose walk ends EXACTLY on len (the `var_s4 == len`
-         * break at water.c:649, never entering the clamp) consumes the
+         * break at water.c:653, never entering the clamp) consumes the
          * PREVIOUS segment's sp14 in the engine. The PoC declared it
          * per-segment (reset to 0 every sgi), so those segments read 0
          * instead — live on map1_s03-class data (segment 0 clamps every
@@ -1323,7 +1324,7 @@ static void sh1x_school_water_draw(Frame *fb, const Renderer *R,
 
 /* the water FX collect — the map5_s00 waterRipple (mesh + 12 ripple
  * sprites, func_800CB25C VERBATIM math) + the map1_s02 waterfall
- * droplets. GATE (map5_s00.c:72-84): player.vx > Q12(-80) -> off,
+ * droplets. GATE (map5_s00.c:80-93): player.vx > Q12(-80) -> off,
  * player.vz < Q12(0) -> off, flashlightAllowed && darkness -> off —
  * the PoC camera stands in for the player (no player entity; the
  * engine-frame coordinates via the glTF axis map: engine z = -glTF z).
@@ -1356,9 +1357,9 @@ static void sh1x_water_fx_collect(Frame *fb, const Renderer *R,
             float camZeng = -cam->pos.z;
             if (camX > -80.0f) continue;
             if (camZeng < 0.0f) continue;
-            /* v37 (W1-1 FIXED — map5_s00.c:89-92 VERBATIM): skip ONLY when
+            /* v37 (W1-1 FIXED — map5_s00.c:90-93 VERBATIM): skip ONLY when
              * WorldEnv_IsFlashlightAllowed() && WorldEnv_IsInDarkness() —
-             * both read the CURRENT BLENDED preset flags (effects.h:41-58,
+             * both read the CURRENT BLENDED preset flags (effects.h:58-66,
              * g_SysWork.worldEnv.current.params.flags). With the sewer
              * pair {6,3}: flashlight ON -> current = preset 3
              * (FLASHLIGHT|BRIGHTNESS|LENSFLARE, NO Dark) -> NOT in
@@ -1387,7 +1388,7 @@ static void sh1x_water_fx_collect(Frame *fb, const Renderer *R,
              * per-quad UV (u 224+8j .. 231+8j, v 160+sel*32+8i .. +7);
              * v37 (W1-7): brightness = !(func_80055D78(Q12(-92.0),
              * Q12(0.5), Q12(8.1)) < 129) * 8 — the VERBATIM light probe
-             * (map5_s00.c:197) via sh_light_query_pos (the exact
+             * (map5_s00.c:198) via sh_light_query_pos (the exact
              * func_80055D78 port); the old hardcoded `8' was the
              * documented approximation. mesh quads tpage 43 bits 5-6 =
              * 01 = ADDITIVE (B+F saturating — v32.2 relabel).          */
@@ -1427,6 +1428,110 @@ static void sh1x_water_fx_collect(Frame *fb, const Renderer *R,
                 gte_build_view(&rgv, &view, &cam->pos, 112.0f * proj.m[5]);
                 rg = &rgv;
             }
+            /* W219 (B-1, binary-verified): the map5_s00 mesh lattice's
+             * PHANTOM-VERTEX DEPTH CLOBBER. The engine fills the 5x5
+             * lattice in rtpt batches of 3 under `for (i = 0; i < 25;
+             * i += 3)` (map5_s00.c:172-186) — NINE batches storing 27
+             * slots into the 25-entry arrays DVECTOR sp10[5][5] / s32
+             * sp78[5][5]: the i=24 batch's stsxy3c/stsz3c triples reach
+             * flats 24, 25, 26, and the third SXY store — SXY2 of the
+             * phantom "row 5" vertex 26 (flat 26 = col 1, row 5) —
+             * lands at sp+0x78 = sp78[0][0], lattice corner (0,0)'s
+             * DEPTH slot. Binary-verified by W219-INV1: the function
+             * recompiled with the decomp repo's own Psy-Q GCC 2.8.1 cc1
+             * under the repo's exact build flags (the slti 25 bound, the
+             * sp+16/sp+120 array bases, the swc2 $12/$13/$14 + $17/$18/
+             * $19 triples at +0/+4/+8; decomp.dev 113/113 functions
+             * matched at that commit); the frame layout leaves a 4-byte
+             * pad at 0x74 and dead slots at 0xDC/0xE0, so the OTHER
+             * three OOB stores are unobservable and are NOT emulated.
+             * sp78[0][0] is then read by the quad loop's depth cull
+             * (:204) and the OT bucket (:232) — on hardware quad
+             * [0][0]'s "depth" is the packed SXY2 screen word
+             * (sy26<<16)|(sx26&0xFFFF) of the phantom point: engine
+             * world (x,y,z) = (-92.75, +0.5, +5.84765625) m — x =
+             * ((1*3072-382976)>>4) = -23744 Q8, z = ((39321-5*3072)>>4)
+             * = 1497 Q8 (the row-5 extension of the v45 D-1 z lattice,
+             * 0.75 m past the near edge), y = Q8(0.5) = 128. Read as
+             * the s32 depth, that word fails `<=0 || >>3>=2048` for
+             * every sy26 != 0 and for sy26 == 0 with sx26 <= 0; only
+             * sy26 == 0 with 1 <= sx26 <= 1023 survives (a 1-px
+             * center-line crossing, right-of-center) and then draws at
+             * the JUNK bucket. Net hardware law: the far-corner water
+             * tile [0][0] is effectively never drawn. Emulated here
+             * EXACTLY: project the phantom once per frame through the
+             * SAME GTE path as the mesh corners (the glTF feed
+             * (wx,-wy,-wz) = (-92.75, -0.5, -5.84765625); sz26's own
+             * OOB store is dead — sp+0xE0 is rewritten by the quad loop
+             * before its first read), pack the PushSXY pair into the
+             * SXY2 register word, and let ONLY quad [mi==0][mj==0]'s
+             * depth cull + OT-bucket corner-0 term read it (the XY cull
+             * and the quad geometry keep the TRUE corner-0 SXY —
+             * sp10[0][0] is never clobbered; the 12 sprites, the
+             * waterfall and every other water surface are untouched;
+             * the true depth is re-stored and re-clobbered every frame,
+             * so the quirk re-arms per frame).
+             * Naming note (W219-INV1): map5_s00 is the SEWERS' water
+             * room per the decomp project's own naming (decomp.dev:
+             * "5_00 — Sewers lower and upper levels"), NOT the school
+             * courtyard — the "school" descriptors and the legacy
+             * sh1x_school_water_draw name are mislabels kept for
+             * continuity (NOT renamed in this wave).                      */
+            int32_t junk26 = 0;   /* sp78[0][0] <- SXY2 of phantom 26  */
+            {
+                int32_t sx26, sy26, sz26;   /* sz26's store is dead    */
+                if (rg) {
+                    gte_rtps_world(&sx26, &sy26, &sz26, rg,
+                                   -92.75f, -0.5f, -5.84765625f);
+                } else {
+                    /* the --modern float fallback's mirror of the
+                     * phantom projection — the same view/floor/PushSXY-
+                     * saturation form the corner loop below uses (the F16
+                     * family form), with NO d<=0.05 skip: the console
+                     * always projects vertex 26. Inside the UNR warp
+                     * zone (sz3*2 <= H = 224, i.e. d <= 0.4375 m —
+                     * sh1_gte.c:90-91) or behind the plane (PushSZ
+                     * clamps MAC3 < 0 to 0) UNRDivide returns 0x1FFFF,
+                     * so S = (0x1FFFF*IR)>>16 ~= 2*IR — mirrored on the
+                     * IR ints rather than a divide-by-tiny-d float.    */
+                    float p26x = view.m[0] * -92.75f + view.m[4] * -0.5f
+                               + view.m[8] * -5.84765625f + view.m[12];
+                    float p26y = view.m[1] * -92.75f + view.m[5] * -0.5f
+                               + view.m[9] * -5.84765625f + view.m[13];
+                    float p26z = view.m[2] * -92.75f + view.m[6] * -0.5f
+                               + view.m[10] * -5.84765625f + view.m[14];
+                    float d26 = -p26z;
+                    int mqx, mqy;
+                    if (d26 > 0.4375f) {
+                        float iv = 224.0f / d26;
+                        mqx = (int)floorf(p26x * iv);
+                        mqy = (int)floorf(-p26y * iv);
+                    } else {
+                        int ir1 = (int)floorf(p26x * 256.0f);
+                        int ir2 = (int)floorf(-p26y * 256.0f);
+                        mqx = (int)(((int64_t)0x1FFFF * ir1) >> 16);
+                        mqy = (int)(((int64_t)0x1FFFF * ir2) >> 16);
+                    }
+                    if (mqx < -1024) mqx = -1024;
+                    else if (mqx > 1023) mqx = 1023;
+                    if (mqy < -1024) mqy = -1024;
+                    else if (mqy > 1023) mqy = 1023;
+                    sx26 = mqx;
+                    sy26 = mqy;
+                }
+                /* the SXY2 register word: x | y<<16, both 16-bit
+                 * two's-complement fields — what swc2 $14 writes at
+                 * sp+0x78 (gte_stsxy3c's third store)                  */
+                junk26 = (int32_t)(((uint32_t)(uint16_t)sx26) |
+                                   ((uint32_t)(uint16_t)sy26 << 16));
+            }
+            /* W219: the default-off test hook (the WATERDBG class) — the
+             * gate (tools/tests/w219_water_corner0_quirk_gate.py) reads
+             * the collect's OWN junk word per frame.                       */
+            if (getenv("FOGPOC_W219DBG"))
+                fprintf(stderr, "W219DBG junk=%d sx26=%d sy26=%d\n", junk26,
+                        (int)(int16_t)(junk26 & 0xFFFF),
+                        (int)(int16_t)(((uint32_t)junk26 >> 16) & 0xFFFF));
             /* V43 E-14-2: the mesh/sprite projections below are ENGINE px
              * (the GTE 320x224 screen) — scale to fb px with the SAME
              * factors the sibling FX use (the glint blit: fb->w/320,
@@ -1442,6 +1547,11 @@ static void sh1x_water_fx_collect(Frame *fb, const Renderer *R,
                     float dsum = 0.0f;
                     float d0 = 0.0f;   /* v41 (A-4): corner [i][j]'s depth */
                     int m0xe = 0, m0ye = 0;  /* E-14-2: corner-0 engine px */
+                    int sz3q[4] = {0, 0, 0, 0};  /* W219: the rg path's
+                                 * per-corner Q8 SZ3 ints — the engine's
+                                 * own s32 sp78 values the OT bucket
+                                 * sums (map5_s00.c:232)             */
+                    const int q0quirk = (mi == 0 && mj == 0); /* W219 */
                     /* grid corners (engine coords -> glTF)             */
                     float wx[4] = { -93.5f + mj * 0.75f, -93.5f + (mj + 1) * 0.75f,
                                     -93.5f + mj * 0.75f, -93.5f + (mj + 1) * 0.75f };
@@ -1478,6 +1588,7 @@ static void sh1x_water_fx_collect(Frame *fb, const Renderer *R,
                              * there, the w77 no-near-clip stretch). */
                             int32_t sx2, sy2, sz3;
                             gte_rtps_world(&sx2, &sy2, &sz3, rg, gx, gy, gz);
+                            sz3q[k] = (int)sz3;  /* W219: the s32 Q8 SZ */
                             float dz = (float)sz3 * (1.0f / 256.0f);
                             if (k == 0) d0 = dz;  /* sp78[i][j], cull corner */
                             dsum += dz;
@@ -1519,7 +1630,7 @@ static void sh1x_water_fx_collect(Frame *fb, const Renderer *R,
                      * ORDERING_TABLE_SIZE) continue; if (ABS(sp10[i][j].vx)
                      * > 200 || ABS(sp10[i][j].vy) > 160) continue;` on the
                      * quad's FIRST projected corner (screen-centered px +
-                     * Q8 z, ORDERING_TABLE_SIZE = 2048, data.h:53). v40
+                     * Q8 z, ORDERING_TABLE_SIZE = 2048, data.h:56). v40
                      * tested the 4-corner AVERAGE z here — the engine tests
                      * sp78[i][j], the [i][j] corner's OWN Q8 z; the average
                      * is only the OT-bucket value (line 232: (sp78[i][j]+
@@ -1531,7 +1642,17 @@ static void sh1x_water_fx_collect(Frame *fb, const Renderer *R,
                          * captured in the loop above), not the fb-px sxq  */
                         int m0x = m0xe;
                         int m0y = m0ye;
-                        int mzQ8 = (int)(d0 * 256.0f);
+                        /* W219: quad [0][0]'s corner-0 DEPTH is the junk
+                         * word (sp78[0][0] <- SXY2 of phantom vertex 26)
+                         * — the depth cull reads it FIRST, exactly like
+                         * map5_s00.c:204; the ±200/±160 XY cull below
+                         * keeps the TRUE corner-0 SXY (sp10[0][0] is
+                         * never clobbered). The exact int form on BOTH
+                         * paths (the (float)junk/256 mirror round-trips
+                         * to the same word for every value whose cull
+                         * verdict it could flip — |junk| >= 2^24 culls
+                         * by a landslide on either form).                 */
+                        int mzQ8 = q0quirk ? junk26 : (int)(d0 * 256.0f);
                         if (mzQ8 <= 0 || (mzQ8 >> 3) >= 2048) continue;
                         if (m0x > 200 || m0x < -200 ||
                             m0y > 160 || m0y < -160) continue;
@@ -1550,8 +1671,30 @@ static void sh1x_water_fx_collect(Frame *fb, const Renderer *R,
                      * mesh: tpage 43 = ADD; prim color (field_160, 0, 0)
                      * r-only — map5_s00.c:223-224 (v32.3 audit fix: g
                      * was brt). */
-                    fx_emit_water(post, nPost, seq, maxPost,
-                                  (((int)(dsum * 0.25f * 256.0f) + 128) >> 3),
+                    /* W219: the bucket's corner-0 term — the engine sums
+                     * the s32 Q8 SZ slots (map5_s00.c:232: sp78[i][j] +
+                     * sp78[i+1][j] + sp78[i][j+1] + sp78[i+1][j+1]) >> 2,
+                     * then (+128)>>3 at the addPrim :234) with the JUNK
+                     * word in corner (0,0)'s slot: the rg path uses the
+                     * exact ints (junk26 + the true sz3 of corners (0,1),
+                     * (1,0), (1,1)); the float fallback mirrors with
+                     * d0 := (float)junk26/256. Only reachable in the rare
+                     * survive case (sy26 == 0 && 1 <= sx26 <= 1023) — the
+                     * cull above skips the quad otherwise.               */
+                    int bucket26;
+                    if (q0quirk) {
+                        if (rg) {
+                            bucket26 = (((junk26 + sz3q[1] + sz3q[2] +
+                                          sz3q[3]) >> 2) + 128) >> 3;
+                        } else {
+                            float dj = (float)junk26 * (1.0f / 256.0f);
+                            bucket26 = (((int)((dsum - d0 + dj) * 0.25f *
+                                               256.0f)) + 128) >> 3;
+                        }
+                    } else {
+                        bucket26 = (((int)(dsum * 0.25f * 256.0f) + 128) >> 3);
+                    }
+                    fx_emit_water(post, nPost, seq, maxPost, bucket26,
                                   sxq, syq,
                                   8 * mj, 8 * mi, 8 * mj + 7, 8 * mi + 7,
                                   sel, 1, brt, 0, 0, 1);
@@ -1639,7 +1782,7 @@ static void sh1x_water_fx_collect(Frame *fb, const Renderer *R,
                 {   /* the OT bucket bound — v40 (audit B1): engine
                      * map5_s00.c:135 `field_148.vx <= 0 || (field_148.vx >> 3)
                      * >= ORDERING_TABLE_SIZE` with ORDERING_TABLE_SIZE=2048
-                     * (data.h:53) and NO +128 bias — the old `+128>>3>=1024`
+                     * (data.h:56) and NO +128 bias — the old `+128>>3>=1024`
                      * culled at Q8 8064 (31.5 m) instead of 16384 (64 m). */
                     float avgZQ8 = dsum * 0.25f * 256.0f;
                     int az = (int)avgZQ8;
@@ -1741,12 +1884,12 @@ static void sh1x_water_ripple_tick(Sh1x *sx, const ShEnv *env,
     for (int i = 0; i < sx->nAnims; i++) {
         Sh1xPropAnim *a = &sx->anims[i];
         if (a->driver != 21) continue;
-        /* the player gate (camera proxy; engine coords) — map5_s00.c:79-87 */
+        /* the player gate (camera proxy; engine coords) — map5_s00.c:80-88 */
         float camX = cam->pos.x;
         float camZeng = -cam->pos.z;
         if (camX > -80.0f) return;
         if (camZeng < 0.0f) return;
-        /* the flashlight-darkness gate — map5_s00.c:89-92 (see the draw) */
+        /* the flashlight-darkness gate — map5_s00.c:90-93 (see the draw) */
         if ((env->cur.effectsInfo.flags[0] & SHENV_FLAG_FLASHLIGHT) &&
             (env->cur.effectsInfo.flags[0] & SHENV_FLAG_DARKENV))
             return;
@@ -1771,7 +1914,7 @@ static void sh1x_water_ripple_tick(Sh1x *sx, const ShEnv *env,
  * One quad per small screen; the big near screen subdivides 3x3 with the
  * PROJECTED-space midpoint interpolation (sp10/sp30, map4_s03.c:1289-
  * 1373); the color is the flat grayscale (var_s2 188 / the pad&0xB flicker
- * 164, map4_s03.c:539-548) modulated with the style's noise plane.     */
+ * 164, map4_s03.c:540-550) modulated with the style's noise plane.     */
 typedef struct {
     RVert v[4];              /* the quad corners (snapped, UV'd)            */
     const unsigned char *tex;  /* the style's 256x256 RGBA plane          */
@@ -1830,10 +1973,12 @@ static int sh_tvpaint_project(const ShGteView *G, const mat4 *viewProj,
 }
 
 /* func_800D88C8 (map4_s03.c:1252-1409) — collect the screen quads into
- * the OT. Called AFTER the weather flakes, BEFORE the mesh quads (the
- * engine's map-update-before-WorldGfx_Draw order, game_sys_states.c:172
- * vs :189). nTvq/maxTvq: the side array; the return is always 0 — the
- * pushed PostEnt count rides *nPost (the sole caller ignores it). */
+ * the OT. Collected FIRST, BEFORE the weather flakes and the mesh quads
+ * (the engine's func_44@:155 -> weather-draw@:168 -> WorldGfx_Draw@:186
+ * order, game_sys_states.c; the v43 E-16-2 note at the call site — the
+ * old "AFTER the flakes" text here was the pre-v36 bug description).
+ * nTvq/maxTvq: the side array; the return is always 0 — the pushed
+ * PostEnt count rides *nPost (the sole caller ignores it). */
 static int sh_tvpaint_collect(const ShGteView *G, const Sh1x *sx,
                               const mat4 *viewProj,
                               const mat4 *view, Frame *fb, const Renderer *R,
@@ -1852,7 +1997,7 @@ static int sh_tvpaint_collect(const ShGteView *G, const Sh1x *sx,
         if (a->gated) continue;
         /* D_800DB924.pad++ (the flicker) — master != 0 only. ENGINE
          * CADENCE (V45 D-4): the engine advances the pad once per 30 Hz
-         * GAME frame with nonzero dt (map4_s03.c:539-548: if (field_0
+         * GAME frame with nonzero dt (map4_s03.c:540-550: if (field_0
          * != 0) { if (g_DeltaTime != Q12(0)) pad++; ... }); this collect
          * runs per RENDERED frame — exact only under the default 30 fps
          * presentation lock (maxFps=30, one present per tick — the
@@ -1892,7 +2037,7 @@ static int sh_tvpaint_collect(const ShGteView *G, const Sh1x *sx,
             /* the corners (func_800D761C's cross-wiring): c0 = A,
              * c1 = (B.x, A.y, B.z), c2 = (A.x, B.y, A.z), c3 = B.
              * World = anchor(engine Q12 m) + corner(Q8)/256, glTF map
-             * (x, -y, -z). anchor = (160, 0, 40) func_800D7718:535.     */
+             * (x, -y, -z). anchor = (160, 0, 40) func_800D7718:536.     */
             const int *A = sx->tvp.cA[si], *B = sx->tvp.cB[si];
             const float ax = 160.0f, aeng_y = 0.0f, az = 40.0f;
             float wx[4] = { ax + A[0] / 256.0f, ax + B[0] / 256.0f,
@@ -2100,7 +2245,7 @@ static int sh_tvpaint_collect(const ShGteView *G, const Sh1x *sx,
                 TvQuad *q = &tvq[(*nTvq)++];
                 for (int c = 0; c < 4; c++) {
                     q->v[c] = rv[c];
-                    /* setUV4's u8 truncation (func_800D88C8:1396-1400) */
+                    /* setUV4's u8 truncation (func_800D88C8:1316-1320) */
                     q->v[c].u = (float)((c == 1 || c == 3 ? u1 : u0) & 0xFF) / 256.0f;
                     q->v[c].v = (float)((c >= 2 ? v1 : v0) & 0xFF) / 256.0f;
                 }
@@ -2394,7 +2539,7 @@ static int32_t r2_ratan2(int32_t y, int32_t x);   /* the TU's libkmath
                                                    * the acid/glass fwd
                                                    * decl discipline) */
 
-/* SquareRoot0 (libkmath): floor(sqrt), the glass/acid twin */
+/* SquareRoot0 (libgte): floor(sqrt), the glass/acid twin */
 static uint32_t sh_drool_sqrt0(uint32_t a) {
     uint32_t r = (uint32_t)sqrt((double)a);
     while (r > 0 && r * r > a) r--;
@@ -2439,7 +2584,7 @@ static int sh1x_drool_fx_collect(const Renderer *R, const CamPose *cam,
              * W120 (the dispatch-at-entry law): the drawer is the one the
              * TICK dispatched (drool_drop_advance records it) — the
              * LANDING tick included: the engine reads field_B once at
-             * entry (env_effects.c:595-609), the landing flips it
+             * entry (drool.c:360-370), the landing flips it
              * MID-function (drool.c:67-80) and the SAME call still
              * draws the droplet quad at the landed position; the splat
              * branch only fires from the NEXT tick. */
@@ -3011,11 +3156,22 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
     const float geomScreenH = 112.0f * proj.m[5];
     /* W80-c — the fixed-point world->view state for the GTE transform (the
      * game's GsWSMATRIX + SetGeomScreen registers, built by gte_build_view
-     * in sh1_render.c). THE GATE is the renderer's own PS1 flag (ON by
-     * default): --modern keeps the legacy float raster path. */
+     * in sh1_render.c — a pure writer of *G from view/camPos/geomScreenH,
+     * sh1_render.c:391-412: no global state, no ps1-only dependency).
+     * W219-D-1: the view is built UNCONDITIONALLY — the map7_s03 lightning
+     * bridge at the overlay tail reads it directly in BOTH modes (the
+     * static family's projection law IS the GTE law: the engine has no
+     * float path — every family draw projects through the live GTE
+     * registers, RotTransPers4 func_800D8D90 map7_s03_3.c:1790 /
+     * RotTransPers func_800DADE0 :2764), so --modern must leave gteView
+     * DEFINED, not uninitialized stack. THE CONSUMER GATE stays the
+     * renderer's own PS1 flag (ON by default): gteViewP is NULL under
+     * --modern, so every gteViewP consumer (transform_item2, the collect
+     * hooks, the UFO/lens gates) keeps the legacy float raster path —
+     * only the bridge's GTE-exact copy reads the modern build. */
     ShGteView gteView, *gteViewP = NULL;
+    gte_build_view(&gteView, &view, &cam->pos, geomScreenH);
     if (R->opts.ps1) {
-        gte_build_view(&gteView, &view, &cam->pos, geomScreenH);
         gteViewP = &gteView;
     }
     for (int i = 0; i < nItems; i++) {
@@ -3052,13 +3208,13 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
      * over opaque prims); with the engine-exact veil structure it is
      * REQUIRED (distant opaque prims fade via vcolor, then drop out).
      * v21 FIX (the missing v18-era claim, re-derived from the decomp):
-     * the OUTDOOR world path is WorldGfx_Draw(1) — game_sys_states.c:189
+     * the OUTDOOR world path is WorldGfx_Draw(1) — game_sys_states.c:186
      * calls it with otShift=1, and the value flows UNCHANGED down
      * WorldMap_ChunksDraw(1) -> WorldMap_Draw -> func_80057090 ->
      * func_80057344 -> Gfx_MeshDraw(otShift=1) (and Gfx_BillboardDraw
      * receives the same 1 from WorldMap_Draw, world_map.c:1383/1391).
      * The engine therefore culls at 0x79C << 3 = 15584 Q8 = 60.875 m in
-     * fog-off modes (bodyprog_80056D8C.c:656, billboard_draw.c:124), NOT
+     * fog-off modes (bodyprog_80056D8C.c:660-674, billboard_draw.c:124), NOT
      * the 0x79C << 2 = 30.4 m a room-draw (otShift 0) would use. The OT
      * bucket shift in this PoC was already >>3 (otShift 1 semantics) —
      * the cull now matches the SAME call. Fog modes are unaffected (the
@@ -3149,11 +3305,11 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
     /* W89 (item 3): +112 for the water-FX OT entries (40 kind-8 ripple
      * quads + 72 kind-9 sheet quads = the g_fxWater/g_fxSheet caps). */
     PostEnt *post = (PostEnt *)malloc(sizeof(PostEnt) *
-                                      (size_t)(nQuadMax + SNOW_COUNT_MAX + FIRE_COUNT_MAX +
+                                      (size_t)(nQuadMax + WEATHER_PARTICLE_COUNT_MAX + FIRE_COUNT_MAX +
                                                nAcidSmokeCap + nDroolCap + nUfoCap +
                                                nBloodCap +
                                                nGlassTvCap + 65 + 112));
-    int nPostCap = nQuadMax + SNOW_COUNT_MAX + FIRE_COUNT_MAX +
+    int nPostCap = nQuadMax + WEATHER_PARTICLE_COUNT_MAX + FIRE_COUNT_MAX +
                    nAcidSmokeCap + nDroolCap + nUfoCap + nBloodCap +
                    nGlassTvCap + 65 + 112;
     int nPost = 0, seq = 0;
@@ -3163,11 +3319,11 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
 
     /* ---- v43 (E-16-2): the TV paint quads (func_800D88C8) — collected
      * FIRST, before the weather flakes and the mesh quads. The engine's
-     * add order is the map update's TV prims — game_sys_states.c:156-158
+     * add order is the map update's TV prims — game_sys_states.c:153-156
      * runs g_MapOverlayHdr.func_44 (map4_s03/header.c:54 = func_800DA3E0
      * -> func_800D7718 at map4_s03.c:1782 -> func_800D88C8's AddPrims)
-     * BEFORE the weather particle update (:171) and WorldGfx_Draw's mesh
-     * quads (:189). On an OT bucket tie the LIFO walk draws first-added
+     * BEFORE the weather particle update (:168) and WorldGfx_Draw's mesh
+     * quads (:186). On an OT bucket tie the LIFO walk draws first-added
      * LAST (on top), so the engine puts the TV paint OVER colliding
      * flakes. The v36 form collected the flakes first (seq order flakes
      * -> TV -> mesh), inverting the tie layering: a flake whose depth
@@ -3179,7 +3335,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
     if (R->dbgItem < 0) {
         sh_tvpaint_collect(gteViewP, &sc->sh1x, &viewProj, &view, fb, R,
                            post, &nPost, &seq, tvq, &nTvq, 24,
-                           nQuadMax + SNOW_COUNT_MAX + 1);
+                           nQuadMax + WEATHER_PARTICLE_COUNT_MAX + 1);
     }
 
     /* W207 (ENDSNOW): the MAP7_S03 draw gate — the engine's weather draw
@@ -3193,7 +3349,8 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
      * must not render while the map is dormant). */
     if (S && S->enabled && sh1_weather_draw_on(S) &&
         R->dbgItem < 0) {
-        for (int i = 0; i < S->addedCount && i < SNOW_COUNT_MAX; i++) {
+        for (int i = 0; i < S->addedCount &&
+                        i < WEATHER_PARTICLE_COUNT_MAX; i++) {
             const SnowPart *p = &S->p[i];
             if (p->hide) continue;               /* engine: type_1F >= 240  */
             if (p->state == 0) continue;         /* Spawn state not drawn   */
@@ -3319,7 +3476,8 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
         /* ---- v8: collect the visible RAIN (Particle_RainDraw, pure
          * render) — the pass-1 bank [addedCount, +addedCount1) ---- */
         for (int i = S->addedCount;
-             i < S->addedCount + S->addedCount1 && i < SNOW_COUNT_MAX; i++) {
+             i < S->addedCount + S->addedCount1 &&
+             i < WEATHER_PARTICLE_COUNT_MAX; i++) {
             const SnowPart *p = &S->p[i];
             if (p->state == 0) continue;          /* Spawn state not drawn  */
             /* world positions — engine Q12, y-down; glTF y = datum - y.
@@ -4965,7 +5123,7 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                          * px; the PoC screen grid = enginePixScale x 320) */
                         /* v24.1 FIX (audit #3): GTE projection bounds —
                          * v40: H = SCREEN_GEOM_DIST = gsScreenHeight = 224
-                         * (NTSC; draw.c:35 + game_main.c:84), screen half
+                         * (NTSC; draw.c:35 + game_main.c:81), screen half
                          * 160/112 px => |vx| <= d*160/224, |vy| <= d*112/224
                          * (engine's OWN frustum; fov-independent). */
                         if (d > 0.05f) {
@@ -5624,12 +5782,12 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
              * 15-bit DIRECT COLOR — the MIZ water-floor models are
              * field_B=0x10 -> func_80059D50(1) -> func_80059E34(1), whose
              * packet generator FORCES the tpage to (prim->u1 & 0x1FFFFF) |
-             * (0x140<<16) = 0x14D (bodyprog_80056D8C.c:1546): bits 7-8 = 2
+             * (0x140<<16) = 0x14D (bodyprog_80056D8C.c:1547): bits 7-8 = 2
              * = 15-bit DIRECT COLOR, bits 5-6 = 2 = ABR-2 B-F
              * SUBTRACTIVE, a FLAT code-0x2E POLY_FT4 (swanstation
              * gpu_types.h: quad + textured + flat + semi-trans +
              * modulated) with color (56,56,56) (packedColor 0x2E383838,
-             * :1465) at the FIXED OT bucket org[640] (:1455) — the quads
+             * :1465) at the FIXED OT bucket org[640] (:1456) — the quads
              * read the live 32x32 tile DIRECTLY as RGB555, NO CLUT, and
              * SUBTRACT the flat-modulated dapple from the background
              * (the dark murky water: the far walls / the fog color minus
@@ -5915,6 +6073,73 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
 
     free(xv); free(post);
 
+    /* W134-W2b (the W219-D-2 reorder): THE LIGHTNING/STATIC FAMILY'S
+     * RENDER BRIDGE — the engine's func_800E9874 fx hook (the map7_s03
+     * overlay's func_44, header.c:63) runs on the game frame at
+     * game_sys_states.c:153-156, BEFORE WorldGfx_Draw (:186), and every
+     * family draw adds to the WORLD OT g_OrderingTable0 at a DEPTH
+     * bucket — the rotating sprites addPrim(g_OrderingTable0[buf].
+     * org[OTZ>>1]) (func_800D8D90, map7_s03_3.c:1816-1821; func_800D8954
+     * :1697-1702; the static-on-Harry sprites func_800DADE0 :2817-2822)
+     * and the full-screen static grids org[depth>>1] (func_800D77E4
+     * :1024-1034 — (field_490>>1)+250 clamped at 2036; the smaller grids
+     * func_800D625C :262-264 / func_800D6C0C :626-628). The two-table
+     * draw law (game_main.c:300-301): the world OT walks FIRST, HIGH
+     * bucket down to 0 (GsDrawOt = DrawOTag(ot->tag) with tag =
+     * &org[2^length-1] — the retail libgs gs_111.o/gs_113.o; ClearOTagR
+     * chains org[i] -> org[i-1]), so the family paints UNDER the
+     * front-OT layers — the lens-flare sprites (org[1], game_main.c:222
+     * shLensFlareDraw), the light rings/edges (org[1], light_overlap.c
+     * :365/:382), the brightness G4 (org[0], bodyprog_80055028.c:129)
+     * and the light fans (org[0], light_overlap.c:361 — the bucket-0
+     * TAIL of the walk, on top of the whole world table) — and then the
+     * UI table g_OrderingTable2 (g_OtTags0[2][16], data.c:6/:61-64)
+     * walks AFTER at :301 (text [6] text_draw.c:688 -> fade [5]
+     * fade.c:148 -> border [4] cutscene_border.c:174): the bolts ride
+     * UNDER the fade tile/border/text. The PoC paints the family HERE —
+     * FIRST in the overlay tail, before the flare/rings/brightness/fans
+     * and the whole UI tail — which preserves every layering the tail
+     * can represent; the one approximation (documented): the engine
+     * depth-sorts the family's prims INTO the world OT (near geometry
+     * below a prim's own bucket covers it), the PoC's single post-walk
+     * paint puts them over the whole scene.
+     * The bridge is a NO-OP unless the walk armed the family
+     * (sh1_lightning_active, map7_s03-only) — every other room pays one
+     * branch. The ctx: the gte view registers (the same G the per-item
+     * compose uses), the live actor positions (the god NPC4 / Dahlia
+     * NPC1 — the AnmChara inst list by e_CharaId), and Harry's 18 bone
+     * worlds (the static family's node walk). */
+    if (sh1_lightning_active()) {
+        Sh1LightningCtx lnCtx;
+        static int32_t lnPos[8][3];       /* the inst list's Q12 worlds */
+        static int32_t lnHero[18][3];     /* HarryBone_Count == 18 */
+        int lnIds[8];
+        int lnN = sh1_chara_inst_list(8, lnPos, lnIds);
+        const int32_t (*god)[3] = NULL, (*dah)[3] = NULL;
+        for (int i = 0; i < lnN; i++) {
+            /* e_CharaId (chara.h:98-117): Incubator=36 / MonsterIncubator=23
+             * (the god — NPC_CHARA(4)'s spawned row) and EndingDahlia=31
+             * (NPC_CHARA(1)) */
+            if (!god && (lnIds[i] == 36 || lnIds[i] == 23)) god = &lnPos[i];
+            if (!dah && lnIds[i] == 31) dah = &lnPos[i];
+        }
+        int32_t heroR[9], heroT[3];
+        for (int b = 0; b < 18; b++)
+            if (sh1_anm_player_bone_world(b, heroR, heroT))
+                memcpy(lnHero[b], heroT, sizeof(heroT));
+        memset(&lnCtx, 0, sizeof(lnCtx));
+        lnCtx.rgb = fb->rgb;  lnCtx.w = fb->w;  lnCtx.h = fb->h;
+        memcpy(lnCtx.rt, gteView.rt, sizeof(lnCtx.rt));
+        memcpy(lnCtx.camQ8, gteView.camQ8, sizeof(lnCtx.camQ8));
+        lnCtx.viewH = gteView.h;
+        lnCtx.dither = R->dither;
+        lnCtx.ps1 = R->opts.ps1;
+        lnCtx.godPos = god;
+        lnCtx.dahliaPos = dah;
+        lnCtx.heroBones = (const int (*)[3])lnHero;
+        sh1_lightning_tick(0.0f, &lnCtx);   /* dt: the walk's stored clock */
+    }
+
     /* ---- v26 SH1X v3: LENS FLARE + WATER SHIMMER pass --------------------
      * Engine order: shLensFlareExec runs INSIDE WorldGfx_2dEffectsDraw
      * (before the GPU walk) computing the target rate + the occlusion
@@ -5979,54 +6204,21 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
      * brightness G4, light_overlap.c:351-360). */
     fx_light_overlap_fans(fb, R, cam);
     /* ---- W90b: the CUTSCENE UI layer (CutsceneBorder + ScreenFade) -----
-     * The engine's UI ordering table walk: the border G4s at g_OtTags0[4]
-     * (cutscene_border.c:174-177) and the fade TILE at [5] (fade.c:148-150)
-     * draw AFTER the whole 3D OT (GsDrawOt, game_main.c:300) and UNDER the
-     * bucket-6 text (the PoC's live_draw_overlay). Both are no-ops unless
-     * a --cutscene run armed them (the state machines stay None).          */
+     * The engine's UI ordering table (g_OrderingTable2 over the 16-entry
+     * g_OtTags0, data.c:6/:61-64) draws AFTER the whole 3D OT (GsDrawOt
+     * world then UI, game_main.c:300-301) and walks HIGH bucket first,
+     * so its stack is text [6] UNDER fade [5] UNDER border [4]: the
+     * border G4s at g_OtTags0[4] (cutscene_border.c:174-177) paint over
+     * the fade TILE at [5] (fade.c:148-150), which washes the bucket-6
+     * mapmsg text (text_draw.c:688 — sh1_cutscene_ui_draw draws all
+     * three in that order, sh1_raster.c:2280-2315). The PoC's own HUD
+     * overlay (live_draw_overlay, sh1_main.c — after render_frame
+     * returns) is a PoC-only top layer, not the engine's text bucket.
+     * Both are no-ops unless a --cutscene run armed them (the state
+     * machines stay None).                                          */
     sh1_perf_enter(SH1_PERF_CUT_UI);   /* W128-F: border + fade + mapmsg */
     sh1_cutscene_ui_draw(fb, R->dither);   /* B7-1: the border's DTE gate; the fade TILE never dithers */
     sh1_perf_exit();
-    /* W134-W2b: THE LIGHTNING/STATIC FAMILY'S RENDER BRIDGE — the engine's
-     * func_800E9874 fx hook runs on the game frame, AFTER the 3D OT and
-     * UNDER the fade tile/border/text (the bolts ride the world's own OT
-     * layers; the PoC's post-scene paint = the same stacking). The bridge
-     * is a NO-OP unless the walk armed the family (sh1_lightning_active,
-     * map7_s03-only) — every other room pays one branch. The ctx: the
-     * gte view registers (the same G the per-item compose uses), the live
-     * actor positions (the god NPC4 / Dahlia NPC1 — the AnmChara inst
-     * list by e_CharaId), and Harry's 18 bone worlds (the static family's
-     * node walk). */
-    if (sh1_lightning_active()) {
-        Sh1LightningCtx lnCtx;
-        static int32_t lnPos[8][3];       /* the inst list's Q12 worlds */
-        static int32_t lnHero[18][3];     /* HarryBone_Count == 18 */
-        int lnIds[8];
-        int lnN = sh1_chara_inst_list(8, lnPos, lnIds);
-        const int32_t (*god)[3] = NULL, (*dah)[3] = NULL;
-        for (int i = 0; i < lnN; i++) {
-            /* e_CharaId (chara.h:98-117): Incubator=36 / MonsterIncubator=23
-             * (the god — NPC_CHARA(4)'s spawned row) and EndingDahlia=31
-             * (NPC_CHARA(1)) */
-            if (!god && (lnIds[i] == 36 || lnIds[i] == 23)) god = &lnPos[i];
-            if (!dah && lnIds[i] == 31) dah = &lnPos[i];
-        }
-        int32_t heroR[9], heroT[3];
-        for (int b = 0; b < 18; b++)
-            if (sh1_anm_player_bone_world(b, heroR, heroT))
-                memcpy(lnHero[b], heroT, sizeof(heroT));
-        memset(&lnCtx, 0, sizeof(lnCtx));
-        lnCtx.rgb = fb->rgb;  lnCtx.w = fb->w;  lnCtx.h = fb->h;
-        memcpy(lnCtx.rt, gteView.rt, sizeof(lnCtx.rt));
-        memcpy(lnCtx.camQ8, gteView.camQ8, sizeof(lnCtx.camQ8));
-        lnCtx.viewH = gteView.h;
-        lnCtx.dither = R->dither;
-        lnCtx.ps1 = R->opts.ps1;
-        lnCtx.godPos = god;
-        lnCtx.dahliaPos = dah;
-        lnCtx.heroBones = (const int (*)[3])lnHero;
-        sh1_lightning_tick(0.0f, &lnCtx);   /* dt: the walk's stored clock */
-    }
     /* ---- W80 (MapDataRun): the SH1X.mapData debug overlay ----------------
      * ON TOP of everything (a debug layer — the trigger rects / speed
      * zones / map points / spawn instances at the decomp world positions;

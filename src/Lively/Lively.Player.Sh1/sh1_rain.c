@@ -374,12 +374,16 @@ static void sh_particle_weather_tick(Snow *S) {
     if (S->weatherCurrent == S->weatherTarget) return;
     {
         S->weatherTick++;                     /* 800DD598++ (unpaused)   */
-        /* temp_s0_2 = sin(Q12_ANGLE(270) + count*2)*150 + 150
-         * temp_a2   = sin(Q12_ANGLE(180) + count*2)*150 + 150           */
+        /* temp_s0_2 = sin(Q12_ANGLE(270) + count*2)*(MAX/2) + (MAX/2)
+         * temp_a2   = sin(Q12_ANGLE(180) + count*2)*(MAX/2) + (MAX/2)
+         * — the MAX/2 is the per-compile WEATHER_PARTICLE_COUNT_MAX/2
+         * (particle.c:442-443): 225 on the MAP7_S03 endings compile, 150
+         * on every other — W221: the runtime countMax, not the flat 150. */
         int ang270 = 3072 + S->weatherTick * 2;   /* Q12_ANGLE(270.0f) = 3072 */
         int ang180 = 2048 + S->weatherTick * 2;   /* Q12_ANGLE(180.0f) = 2048 */
-        int temp_s0_2 = (int)(((int64_t)sh_math_sin(ang270) * 150) >> 12) + 150;
-        int temp_a2   = (int)(((int64_t)sh_math_sin(ang180) * 150) >> 12) + 150;
+        int halfMax = S->countMax / 2;            /* MAX/2 — the sine law */
+        int temp_s0_2 = (int)(((int64_t)sh_math_sin(ang270) * halfMax) >> 12) + halfMax;
+        int temp_a2   = (int)(((int64_t)sh_math_sin(ang180) * halfMax) >> 12) + halfMax;
         /* temp_t0 = E0CB6 >> 14 — the CURRENT weather class (engine line
          * 444; used by the i==0 800DD592 gate below)                        */
         int temp_t0 = (int)(S->weatherCurrent >> 14);
@@ -399,17 +403,17 @@ static void sh_particle_weather_tick(Snow *S) {
                 case 32: case 48:
                     *count = temp_a2; break;
                 case 37: case 39: case 53: case 55:
-                    *count = temp_s0_2 + (SNOW_COUNT_MAX / 2); break;
+                    *count = temp_s0_2 + halfMax; break;
                 case 40: case 56:
                     *count = temp_a2 * 2; break;
                 case 44: case 46: case 60: case 62:
-                    *count = temp_a2 + (SNOW_COUNT_MAX / 2); break;
+                    *count = temp_a2 + halfMax; break;
                 case 0:
                     *count = 0; break;
                 case 36: case 38: case 52: case 54:
-                    *count = SNOW_COUNT_MAX / 2; break;
+                    *count = halfMax; break;
                 case 45: case 47: case 61: case 63:
-                    *count = SNOW_COUNT_MAX; break;
+                    *count = S->countMax; break;
                 default: break;
             }
             /* v12 VERBATIM (D3) — the i==0 snow-spawn-type switch
@@ -417,10 +421,12 @@ static void sh_particle_weather_tick(Snow *S) {
              *   if (currentClass < 2 && (currentClass != 1 || targetClass < 2))
              *       { 800DD592 = 1; continue; }
              *   switch (snowField) {
-             *     4/6/32/48: 800DD592 = (count >= 75 + 1)
-             *     5/7/40/56: 800DD592 = (count >= 150 + 1)
+             *     4/6/32/48: 800DD592 = (count >= (MAX/4) + 1)
+             *     5/7/40/56: 800DD592 = (count >= (MAX/2) + 1)
              *     default:   800DD592 = 1
-             *   }                                                            */
+             *   } — the MAX/4 / MAX/2 are WEATHER_PARTICLE_COUNT_MAX's
+             *   per-compile values (particle.c:531/:539): 75/150 on the
+             *   300 compiles, 112/225 on the MAP7_S03 endings bank.       */
             if (i == 0) {
                 if (temp_t0 < 2) {
                     if (temp_t0 != 1 ||
@@ -432,11 +438,11 @@ static void sh_particle_weather_tick(Snow *S) {
                 switch (snowField) {
                     case 4: case 6: case 32: case 48:
                         S->snowTypeEnable =
-                            !(*count < (SNOW_COUNT_MAX / 4) + 1);
+                            !(*count < (S->countMax / 4) + 1);
                         break;
                     case 5: case 7: case 40: case 56:
                         S->snowTypeEnable =
-                            !(*count < (SNOW_COUNT_MAX / 2) + 1);
+                            !(*count < (S->countMax / 2) + 1);
                         break;
                     default:
                         S->snowTypeEnable = 1;
@@ -447,15 +453,17 @@ static void sh_particle_weather_tick(Snow *S) {
         /* the banks are CONTIGUOUS in one array — clamp BOTH to the array
          * bound. NOTE: the ENGINE has no such clamp; its snow fields 5/7
          * (D0B18 args 2/4 — never called by the shipped game, which only
-         * uses arg 6) would set count = temp_s0_2*2 (up to 600 > 300) and
-         * overrun g_Particles[300]. We reproduce the verbatim count math
-         * above but clamp the stored counts — the closest lawful behavior
-         * (v11 had the same latent overrun via the W key's snow state). */
+         * uses arg 6) would set count = temp_s0_2*2 (up to 2*MAX: 600 > 300
+         * on the 300 compiles, 900 > 450 on MAP7_S03) and overrun
+         * g_Particles[WEATHER_PARTICLE_COUNT_MAX]. We reproduce the
+         * verbatim count math above but clamp the stored counts to the
+         * per-map active bound — the closest lawful behavior (v11 had the
+         * same latent overrun via the W key's snow state). */
         if (S->addedCount < 0) S->addedCount = 0;
-        if (S->addedCount > SNOW_COUNT_MAX) S->addedCount = SNOW_COUNT_MAX;
+        if (S->addedCount > S->countMax) S->addedCount = S->countMax;
         if (S->addedCount1 < 0) S->addedCount1 = 0;
-        if (S->addedCount1 > SNOW_COUNT_MAX - S->addedCount)
-            S->addedCount1 = SNOW_COUNT_MAX - S->addedCount;
+        if (S->addedCount1 > S->countMax - S->addedCount)
+            S->addedCount1 = S->countMax - S->addedCount;
         if (S->weatherTick >= 0x200) {
             S->weatherTick = 0;
             S->transitionLock = 1;     /* v12 (D6): g_SysWork.field_234A = true */
@@ -492,7 +500,7 @@ static void snow_reset_seed(Snow *S, unsigned seed) {
     S->rngSeed = seed;
     int settingsState = (S->weatherSettings & 0xC) >> 2;
     int density;
-    for (int i = 0; i < SNOW_COUNT_MAX; i++) {
+    for (int i = 0; i < S->countMax; i++) {
         S->p[i].state = 0;
         S->p[i].hide  = 0;
         S->p[i].type  = (settingsState == 1)
@@ -534,14 +542,18 @@ static void snow_reset_seed(Snow *S, unsigned seed) {
         int spawnMult = (snowType == 0 || snowType == 2) ? 1 : 2;
         int *count = (bank == 0) ? &S->addedCount : &S->addedCount1;
 
-        for (int j = 0; j < SNOW_SPAWN_COUNT_MAX; j++) {
+        /* W221: SNOW_SPAWN_COUNT_MAX = WEATHER_PARTICLE_COUNT_MAX/2
+         * (particle.c:660/:740) — the per-compile warm-up iteration count
+         * AND the Light/LightWindy count clamp (:751): 225 on the MAP7_S03
+         * endings compile, 150 on every other. */
+        for (int j = 0; j < S->countMax / 2; j++) {
             S->spawnCount = 0;
             randv = (uint16_t)snow_rand16(S);
             *count += spawnMult;
             if (snowType == 0 || snowType == 2) {
-                if (*count > SNOW_SPAWN_COUNT_MAX) *count = SNOW_SPAWN_COUNT_MAX;
+                if (*count > S->countMax / 2) *count = S->countMax / 2;
             } else {
-                if (*count > SNOW_COUNT_MAX) *count = SNOW_COUNT_MAX;
+                if (*count > S->countMax) *count = S->countMax;
             }
             /* bank 1 (rain) lives at [addedCount0, addedCount0+addedCount1) */
             int base = (bank == 0) ? 0 : S->addedCount;
@@ -782,7 +794,8 @@ static void snow_tick(Snow *S, v3 camPos, v3 camFwd, int dtQ12) {
     int32_t deltaZ1 = S->prevViewZ - curViewZ;
 
     /* ---- pass 0: SNOW bank [0, addedCount) ---- */
-    for (int i = 0; i < S->addedCount && i < SNOW_COUNT_MAX; i++) {
+    for (int i = 0; i < S->addedCount &&
+                    i < WEATHER_PARTICLE_COUNT_MAX; i++) {
         SnowPart *p = &S->p[i];
         p->type %= 240;                            /* curPart->type_1F %= 0xF0 */
         p->hide  = 0;
@@ -822,7 +835,8 @@ static void snow_tick(Snow *S, v3 camPos, v3 camFwd, int dtQ12) {
     /* post-fixup: Particle_SnowDraw's state mutations, exactly once per
      * tick (the engine applies them during its 30Hz draw pass; our render
      * may run more often, so they are folded here and the render is pure) */
-    for (int i = 0; i < S->addedCount && i < SNOW_COUNT_MAX; i++) {
+    for (int i = 0; i < S->addedCount &&
+                    i < WEATHER_PARTICLE_COUNT_MAX; i++) {
         SnowPart *p = &S->p[i];
         if (p->hide) {
             p->type = (uint8_t)(p->type + 16);    /* engine u8 wrap        */
@@ -847,7 +861,8 @@ static void snow_tick(Snow *S, v3 camPos, v3 camFwd, int dtQ12) {
     int32_t rainDX = S->sewerRain ? deltaX : deltaX1;
     int32_t rainDZ = S->sewerRain ? deltaZ : deltaZ1;
     for (int i = S->addedCount;
-         i < S->addedCount + S->addedCount1 && i < SNOW_COUNT_MAX; i++) {
+         i < S->addedCount + S->addedCount1 &&
+         i < WEATHER_PARTICLE_COUNT_MAX; i++) {
         SnowPart *p = &S->p[i];
         p->type %= 240;
         if (p->type < 2 || p->type > 3) {         /* pass-1 policing       */
@@ -892,7 +907,8 @@ static void snow_tick(Snow *S, v3 camPos, v3 camFwd, int dtQ12) {
      *   type 2/242 (splash): state >= 17 -> respawn
      *   type 3     (drip):   state >= 49 -> respawn                        */
     for (int i = S->addedCount;
-         i < S->addedCount + S->addedCount1 && i < SNOW_COUNT_MAX; i++) {
+         i < S->addedCount + S->addedCount1 &&
+         i < WEATHER_PARTICLE_COUNT_MAX; i++) {
         SnowPart *p = &S->p[i];
         if ((p->type == 2 || p->type == 242) && p->state >= 17)
             p->state = 0;
@@ -914,8 +930,8 @@ static void snow_tick(Snow *S, v3 camPos, v3 camFwd, int dtQ12) {
      * Spawn state instead of resurrecting with stale state. */
     {
         int tail = S->addedCount + S->addedCount1;
-        if (tail > SNOW_COUNT_MAX) tail = SNOW_COUNT_MAX;
-        for (int i = tail; i < SNOW_COUNT_MAX; i++)
+        if (tail > S->countMax) tail = S->countMax;
+        for (int i = tail; i < S->countMax; i++)
             S->p[i].state = 0;
     }
 
@@ -1297,6 +1313,17 @@ static void snow_init(Snow *S, const Scene *sc, const CamTrack *trk) {
      * "MAP7_S03"). */
     S->mapIdxGate = sc && sc->sh1x.envOverlay[0] &&
                     !strcmp(sc->sh1x.envOverlay, "MAP7_S03");
+    /* W221: WEATHER_PARTICLE_COUNT_MAX is a PER-COMPILE constant
+     * (particle.h:6-10: #if defined(MAP7_S03) 450 #else 300) — the
+     * endings overlay's own bank bound. The runtime active bound rides
+     * the SAME mapIdxGate set above (the one binary's per-map "compile"),
+     * so the endings room's warm-up runs 225 iterations x spawnMult 2 =
+     * 450 flakes engine-true (SnowInit SNOW_COUNT_MAX /
+     * SNOW_SPAWN_COUNT_MAX, particle.c:659-660) and every count law
+     * (the sine driver, the 800DD592 thresholds, the tail zero) scales
+     * with it; every other overlay keeps the byte-identical 300-family
+     * path. */
+    S->countMax = S->mapIdxGate ? 450 : 300;
     /* W221: the MAP_PARTICLE_HAS_800D0690 compile gate (particle.c:76) as
      * the per-overlay runtime flag — the 7 rain overlays minus
      * MAP0_S00/MAP1_S02/MAP4_S03 (the sym.map census: exactly

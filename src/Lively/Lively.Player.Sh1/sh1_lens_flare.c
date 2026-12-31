@@ -34,7 +34,7 @@
  * by default (the room-load attribs), NULLed by the cutscene LIGH
  * takeover and re-armed by its restore (sh1_playback_selfview.c). The
  * DIRECTION half keeps its documented stand-in — the verbatim -15 deg,
- * 0, 0 constant in the Custom default (sh1_billboard.c:380-381) rotated
+ * 0, 0 constant in the Custom default (sh1_billboard.c:398-399) rotated
  * by the camera frame, and the authored beam of the --userlight / camdat
  * light.rot free-world light. The schema-side contract is documented in
  * tools/camtrack.html's doc string (the CUSTOM FLARE PATH paragraph) —
@@ -81,7 +81,7 @@ static int fx_div_fast(int a, int b) {             /* DIV_FAST
 }
 static int fx_min(int a, int b) { return a < b ? a : b; }
 
-/* vwOresenHokan — vw_calc.c:878-905 (0x8004A7C8) VERBATIM (fixed C1):
+/* vwOresenHokan — vw_calc.c:878-919 (0x8004A7C8) VERBATIM (fixed C1):
  * kukan_w = (max-min)/(n-1) truncating; amari = (x-min) % kukan_w;
  * kukan_no = (x-min) / kukan_w; out = (y[k]*(w-amari) + y[k+1]*amari)/w.
  * The v30 body rounded t = ((x-x0)*(n-1)+span/2)/span with an INTEGER
@@ -144,10 +144,14 @@ void sh1_lens_flare_enable(void)
  * VERBATIM (`g_LensFlareWork.flare_inhibit_f = true`). The drivers' case
  * BODIES call it (36 sites over 18 corpus fns, 0 guarded): 12 drivers
  * disable at their first case so the `if (!flare_inhibit_f)` gate at
- * lens_flare.c:63-64 keeps the flare (AND, through the same flag, the
- * water-shimmer walk) off for the whole cutscene, and the driver's own
- * default clause re-enables. The PoC had only the Enable half, so every
- * one of those cutscenes drew the flare the engine held off. */
+ * lens_flare.c:63-64 keeps the flare off for the whole cutscene (the
+ * water-shimmer branch is OUTSIDE that gate, lens_flare.c:83-98 — under
+ * the flag the flare block incl. Gate-2's early return at :77-80 is
+ * skipped and the water KEEPS RUNNING, owned by Gate 1
+ * (bodyprog_80055028.c:102) + water_inhibit_f at :84 alone), and the
+ * driver's own default clause re-enables. The PoC had only the Enable
+ * half, so every one of those cutscenes drew the flare the engine held
+ * off. */
 void sh1_lens_flare_disable(void)
 {
     g_flaresys.flareInhibit = 1;

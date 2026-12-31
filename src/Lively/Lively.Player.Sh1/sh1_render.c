@@ -571,10 +571,15 @@ static void gte_cmp_report(void) {
  *  - fog OFF + enum-1: vcolor = dpcs(tint, 4096 - light<<5) = tint*light/128
  *    with NO fog factor; light < 8 -> BLACK (0x3C000000)
  *  - fog ON + enum-0: vcolor = tintEff * (1 - f)  [dpcs chain, v4-exact]
- *  - the additive fog veil (fogColor * f): STP prims ONLY (semi-trans G4
- *    drawn ON TOP, ABR=1 additive); for OPAQUE prims the engine draws the
- *    veil BELOW the textured quad (visible only through per-texel holes —
- *    none in glTF OPAQUE materials) => skipped
+ *  - the additive fog veil (fogColor * f): EVERY textured prim — W221
+ *    (R1-A1b1-F1) re-corrected against bodyprog_80056D8C.c:1005-1179:
+ *    BOTH the STP (:1153-1169) and non-STP (:1171-1179) branches emit
+ *    the fog G4, and the non-STP textured quad is set SEMI-TRANS
+ *    (setSemiTrans(poly3, 1)) so the veil below shows through it —
+ *    the v5-v10 'STP prims ONLY / veil skipped for OPAQUE' reading
+ *    was the MISREADING the in-function v11 note (:1455-1480) already
+ *    retracted (it faded distant opaque geometry to black instead of
+ *    the fog color); this header bullet is now aligned with the code
  *  - enum-1 runs with the light intensity blend even at flashlight-OFF:
  *    with spot=0 the func_80057658 math yields light = wLI>>5 (the ambient
  *    term) — exactly how preset 7's 0.44 ambient reaches the screen
@@ -2012,7 +2017,14 @@ static void rain_blit_splash(Frame *fb, const RainFlakeDraw *rd,
                          rd->clutRow, quantize, dither);
 }
 
-/* ---- W77: the FIRE family draw entry (fire.c func_64/func_68, the
+/* ---- W77: the FIRE family draw entry (W221/R1-A1b2-F1: the engine's
+ * sharedFunc_800CB040_1_s05 (fire.c:156) / sharedFunc_800CB884_1_s05
+ * (fire.c:320, 0x800CCF50) — the old 'func_64/func_68' names are
+ * g_MapOverlayHdr function-pointer field SLOTS (env_effects.c:595/:600
+ * invoke them; map3_s05/header.c:71 assigns .func_64 =
+ * sharedFunc_800CB040_1_s05, map1_s05/map4_s01 the same class) — the
+ * misattributed invocation slots for these very functions, not phantoms;
+ * the laws cited below are theirs) — the
  * projection/OT half) — one affine-textured semi-trans POLY_FT4 from the
  * FIRE sheet (g_fireTexIdx/g_fireTexClut: the VRAM (832,120) 4bpp image +
  * CLUT rows (224,8)/(224,9)), joined to the OT at bucket SZ>>3 (the mesh /
