@@ -7,9 +7,11 @@ static v3 v3_add(v3 a, v3 b) { v3 r = {a.x + b.x, a.y + b.y, a.z + b.z}; return 
 static v3 v3_scale(v3 a, float s) { v3 r = {a.x * s, a.y * s, a.z * s}; return r; }
 static float v3_dot(v3 a, v3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 /* W139: cam_normal_from_tangent now runs its cross chain in double (the
- * JS's cross3, camtrack.html:7495), so this float32 twin has no caller
+ * JS's cross3, camtrack.html:7523), so this float32 twin has no caller
  * in the unity build — kept for the v3 API's completeness (the same
- * __attribute__((unused)) pattern as sh1_drool.c:664-665). */
+ * __attribute__((unused)) pattern as sh1_drool.c's drool_init /
+ * drool_sync_live block — W229: re-anchored from the old :664-665
+ * line cite, drift-prone under edit). */
 __attribute__((unused))
 static v3 v3_cross(v3 a, v3 b) {
     v3 r = {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
@@ -23,7 +25,7 @@ static v3 v3_norm(v3 a) {
     return d;
 }
 /* W184: the TurnFilter jump test now runs its distance in double (the
- * JS's dist3, camtrack.html:7491, Math.hypot — sh1_camera.c's W139 law),
+ * JS's dist3, camtrack.html:7519, Math.hypot — sh1_camera.c's W139 law),
  * so this float32 twin has no caller in the unity build — kept for the
  * v3 API's completeness (the same __attribute__((unused)) pattern as
  * v3_cross above). */
@@ -62,7 +64,7 @@ static Quat quat_id(void) { Quat q = {0, 0, 0, 1}; return q; }
  *             + z * qb._z;                      (float64 — W191: this
  *             W-FIRST accumulate is inlined at quat_slerp's own call
  *             site below; quat_dot64 models dot()/the norm laws only)
- * and camtrack.html's quat-norm law (:9423-9424, inlined in the basis->quat
+ * and camtrack.html's quat-norm law (:9458-9459, inlined in the basis->quat
  * tail of engineLookAtQuat — the file has no quatNorm function) Math.sqrt's
  * the float64 accumulate. The float32 accumulate rounds to exactly 1.0f for
  * pairs closer than ~4.9e-4 rad (2*acos(1 - 2^-25) — the round-to-nearest
@@ -77,7 +79,7 @@ static Quat quat_neg(Quat q) {
     return r;
 }
 static Quat quat_norm(Quat q) {
-    /* W142: the JS quat-norm law verbatim (camtrack.html:9423-9424 —
+    /* W142: the JS quat-norm law verbatim (camtrack.html:9458-9459 —
      * inlined in the basis->quat tail of engineLookAtQuat, not a
      * named function):
      *   const l = Math.sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
@@ -115,10 +117,22 @@ static double quat_angle_to(Quat a, Quat b) {
  * (s = this._w, n = this._x, i = this._y, r = this._z; a = s*t._w +
  * n*t._x + i*t._y + r*t._z, left-assoc), a DIFFERENT float64 sum from
  * dot()'s xyzw order (quat_dot64 above models dot()/the camtrack norm
- * law, stays xyzw) — the verbatim form restored for fidelity. */
-static Quat quat_slerp(Quat a, Quat b, float t) {
-    if (t <= 0.0f) return a;
-    if (t >= 1.0f) return b;
+ * law, stays xyzw) — the verbatim form restored for fidelity.
+ * W229: the remaining float32 boundaries restored — (1) the factor t
+ * is a DOUBLE (the editor law computes Math.min(maxStep / ang, 1) in
+ * float64 and passes it straight into slerp, camtrack.html:9500; the
+ * old float parameter truncated it at the API boundary, ~6e-8 rel);
+ * (2) the endpoint guards are r170's EXACT equalities (slerp(t,e){
+ * if(0===e)return this;if(1===e)return this.copy(t);} — the old <=/>=
+ * clamps diverge on out-of-range t, unreachable from the sole
+ * caller but not the verbatim form); (3) the EPSILON lerp branch's
+ * blend runs in float64, meeting the float32 store only at the
+ * struct boundary (r170: const t=1-e; this._w=t*s+e*this._w,... ,
+ * this.normalize() — all float64 JS numbers; the old form blended
+ * into the float32 struct fields first). */
+static Quat quat_slerp(Quat a, Quat b, double t) {
+    if (t == 0.0) return a;
+    if (t == 1.0) return b;
     double cosHalf = (double)a.w * b.w + (double)a.x * b.x
                    + (double)a.y * b.y + (double)a.z * b.z;
     Quat target = b;
@@ -134,22 +148,31 @@ static Quat quat_slerp(Quat a, Quat b, float t) {
      * is r170's this.normalize() twin — the dot()-order length in
      * double, 0 === l -> {0,0,0,1}, reciprocal multiply, NOT quat_norm. */
     if (sqrSinHalf <= 2.2204460492503131e-16) {
-        Quat r; float s = 1.0f - t;
-        r.x = s * a.x + t * target.x;
-        r.y = s * a.y + t * target.y;
-        r.z = s * a.z + t * target.z;
-        r.w = s * a.w + t * target.w;
-        double l = sqrt(quat_dot64(r, r));
+        /* W229: the blend in double — r170's const t=1-e;
+         * this._w=t*s+e*this._w,... runs on float64 numbers and
+         * this.normalize() reads them float64; the float32 store is
+         * the struct boundary only (the old form blended into the
+         * float32 struct fields first). */
+        double s = 1.0 - t;
+        double bx = s * a.x + t * target.x;
+        double by = s * a.y + t * target.y;
+        double bz = s * a.z + t * target.z;
+        double bw = s * a.w + t * target.w;
+        /* the W215 tail on the doubles: normalize() = the xyzw-order
+         * length() in double, 0 === l -> {0,0,0,1}, the reciprocal
+         * multiply (NOT quat_norm) */
+        double l = sqrt(bx * bx + by * by + bz * bz + bw * bw);
+        Quat r;
         if (l == 0.0) { r.x = r.y = r.z = 0.0f; r.w = 1.0f; return r; }
         double inv = 1.0 / l;
-        r.x = (float)(r.x * inv); r.y = (float)(r.y * inv);
-        r.z = (float)(r.z * inv); r.w = (float)(r.w * inv);
+        r.x = (float)(bx * inv); r.y = (float)(by * inv);
+        r.z = (float)(bz * inv); r.w = (float)(bw * inv);
         return r;
     }
     double sinHalf = sqrt(sqrSinHalf);
     double halfTheta = atan2(sinHalf, cosHalf);
     double ratioA = sin((1.0 - t) * halfTheta) / sinHalf;
-    double ratioB = sin((double)t * halfTheta) / sinHalf;
+    double ratioB = sin(t * halfTheta) / sinHalf;
     Quat r;
     r.x = (float)((double)a.x * ratioA + (double)target.x * ratioB);
     r.y = (float)((double)a.y * ratioA + (double)target.y * ratioB);
@@ -235,7 +258,15 @@ static mat4 mat4_view_from_quat(v3 pos, Quat q) {
     return r;
 }
 
-/* three.js PerspectiveCamera.updateProjectionMatrix — exact */
+/* three.js PerspectiveCamera.updateProjectionMatrix — the element
+ * formulas exact (verified element-for-element against the decoded
+ * r170 blob's makePerspective WebGL branch: o[0]=f/aspect, o[5]=f,
+ * o[10]=(zf+zn)/(zn-zf), o[11]=-1, o[14]=(2*zf*zn)/(zn-zf),
+ * column-major); the numerics are the float32 TWIN of r170's float64
+ * chain (Math.tan in float64, r170 deriving f via near*tan(fov/2)
+ * then the frustum ratios — same values in equal precision; the
+ * float32 tanf chain here diverges ~1e-7 rel. W229: the old bare
+ * "— exact" over-claimed bit-exactness). */
 static mat4 mat4_perspective(float fovYDeg, float aspect, float zn, float zf) {
     float f = 1.0f / tanf(fovYDeg * (float)M_PI / 180.0f / 2.0f);
     mat4 r; memset(&r, 0, sizeof(r));

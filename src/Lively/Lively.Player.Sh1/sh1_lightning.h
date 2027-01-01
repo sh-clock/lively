@@ -112,6 +112,11 @@ void sh1_lightning_ground_static(int on);
 void sh1_lightning_epilogue(int on, int step);   /* E37: D_800F4820 + the
                                    D_800ED8B0[step] dolly walk (the
                                    func_800E7380 case-5 arm + tail) */
+/* W231: the E62CC arm-only surface — func_800E62CC's case-11 arm
+ * (:6716-6720) + case-0 clear (:6624): the same D_800F4820 family
+ * (interference + static pool) but NO D_800ED8B0 dolly feed (the
+ * rows are func_800E7380's OWN tail, :7196-7220) */
+void sh1_lightning_epilogue_arm(int on);
 void sh1_lightning_reset(void);
 int  sh1_lightning_stats(int which);
 

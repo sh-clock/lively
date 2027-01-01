@@ -51,7 +51,7 @@ typedef struct {
     /* lookMode point */
     v3 lookAt;
     /* v31 (audit D-2): the PER-TRACK weatherTarget the camtrack editor
-     * writes (trackToJSON's per-track tail trio, camtrack.html:8355/:8363/:8372
+     * writes (trackToJSON's per-track tail trio, camtrack.html:8418/:8426/:8435
      * — line cites drift; the anchor is the function) — the engine ignored
      * it entirely. -1 = absent (no weather change); else 0..8, applied
      * through the SAME sharedFunc_800D0B18 sine cross-fade transition
@@ -303,9 +303,12 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
     if (t->lazyRateDegS < 1.0f) t->lazyRateDegS = 1.0f;
     if (t->lazyRateDegS > 720.0f) t->lazyRateDegS = 720.0f;
     t->normalDirection = !strcmp(jstr(raw, "normalDirection", "forward"), "backward") ? 1 : 0;
-    /* name cap divergence (V45 B-4/F-9): name[64] keeps up to 63 chars;
+    /* name cap divergence (V45 B-4/F-9): name[64] keeps up to 63 BYTES
+     * (a multi-byte UTF-8 name truncates earlier than 63 characters
+     * and possibly MID-SEQUENCE, leaving an invalid UTF-8 tail byte in
+     * t->name — consumed only by display/warning strings);
      * the camtrack editor twin clips at 60 (sanitizeTrack
-     * raw.name.slice(0, 60), camtrack.html:8524; input maxLength 60) —
+     * raw.name.slice(0, 60), camtrack.html:8588; input maxLength 60) —
      * a hand-edited 61-63-char name survives this parse but truncates
      * on any editor import/re-export. Display-only: --track N selection
      * is index-based (the --track parse below), never by name. */
@@ -315,7 +318,7 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
      * env one). Absent (or non-number) -> -1: no weather transition.
      * W89-C (the W87-H REAL-BUT-UNFIXED-1 engine fix, the W86-d fixCam
      * class): the editor twin's gate is present + typeof number + isFinite
-     * (camtrack.html:8536-8537
+     * (camtrack.html:8600-8601
      * `tr.weatherTarget = raw.weatherTarget != null &&
      *    typeof raw.weatherTarget === 'number' && isFinite(raw.weatherTarget)
      *    ? Math.max(-1, Math.min(8, raw.weatherTarget | 0)) : null`) — a
@@ -345,7 +348,7 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
     /* W89-f: the per-track lens flare — the parse mirrors the model env
      * one VERBATIM (the :660-665 form: JV_NUM gate, clamp 0..5, absent
      * -> -1). W89-f amendment (VerE/VerI, the w89-c weatherTarget class):
-     * the JS twin's sanitizer requires isFinite (camtrack.html:8544-8545)
+     * the JS twin's sanitizer requires isFinite (camtrack.html:8608-8609)
      * — a hostile non-finite lensFlare (JSON 1e999 -> strtod inf) must read
      * as ABSENT here too (the old JV_NUM-only gate took it: js_toint32(inf)
      * = 0 clamped to 0 = Default, against the same file the editor drops).
@@ -480,7 +483,7 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
         t->startAngleDeg = jd2f(jnumfin(raw, "startAngleDeg", 0.0));
         t->direction = !strcmp(jstr(raw, "direction", "cw"), "ccw") ? 1 : 0;
         /* REIMPLEMENT of PR #349: `turns` stays on plain num()+clamp —
-         * the twin's own rule (camtrack.html:8653 clamp(num(raw.turns,
+         * the twin's own rule (camtrack.html:8717 clamp(num(raw.turns,
          * 1.25), 0.05, 20)): a hostile 1e999 falls to the CLAMP's 20 cap
          * on both twins; the jnumfin form fell to the 1.25 default (a
          * NEW engine-vs-twin divergence in exactly the hostile class the
@@ -504,7 +507,7 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
         t->sizeZ = jd2f(jnumfin(raw, "sizeZ", 3.0));
         if (t->sizeZ < 0.05f) t->sizeZ = 0.05f;
         {   /* lanes = clamp(Math.round(num(raw.lanes,3)) || 2, 2, 64)
-             * (camtrack.html:8670). W87-E2: the round result must be
+             * (camtrack.html:8734). W87-E2: the round result must be
              * clamped IN DOUBLE before the int cast — the twin never
              * narrows first (clamp() runs on Math.round's number). A
              * hostile non-finite/huge lanes (1e999 -> strtod inf via the
@@ -557,12 +560,12 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
         /* sanitizeTrack reconstruction (same rule as the circle arc):
          *   yawBounds = raw.yawMinDeg != null && raw.yawMaxDeg != null &&
          *               num(raw.yawMaxDeg, 1) > num(raw.yawMinDeg, 0)
-         * v48 audit (A18-1): the JS `!= null` gate (camtrack.html:8725) also
+         * v48 audit (A18-1): the JS `!= null` gate (camtrack.html:8790) also
          * rejects an explicit JSON null — see the arcBounds note above. */
         t->yawBounds = jget(raw, "yawMinDeg") != NULL && jget(raw, "yawMinDeg")->type != JV_NULL &&
                        jget(raw, "yawMaxDeg") != NULL && jget(raw, "yawMaxDeg")->type != JV_NULL &&
                        jnumfin(raw, "yawMaxDeg", 1.0) > jnumfin(raw, "yawMinDeg", 0.0);
-        /* camtrack.html:8727 — same `!= null` semantics for the pitch pair. */
+        /* camtrack.html:8792 — same `!= null` semantics for the pitch pair. */
         t->pitchBounds = jget(raw, "pitchMinDeg") != NULL && jget(raw, "pitchMinDeg")->type != JV_NULL &&
                          jget(raw, "pitchMaxDeg") != NULL && jget(raw, "pitchMaxDeg")->type != JV_NULL &&
                          jnumfin(raw, "pitchMaxDeg", 1.0) > jnumfin(raw, "pitchMinDeg", 0.0);

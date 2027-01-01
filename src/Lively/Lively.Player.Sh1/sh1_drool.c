@@ -296,7 +296,16 @@
  * vyVel), and the spawn's radius / orientation bytes (field_10.s_1.field_2
  * / .field_3) persist from the droplet spawn into the splat draw. The
  * strand's endpoints are the caller's Q23.8 values stored RAW (drool.c:
- * 395-401) — no * 16 — so the strand record below carries them verbatim. */
+ * 395-401) — no * 16 — so the strand record below carries them verbatim.
+ * W229: the engine READS the splat age and the strand partner through
+ * field_C.s_2.field_0 — a q4_12 = UNSIGNED short (map.h:226, types.h:31)
+ * — at drool.c:171/:174/:186/:235 (the age) and :429 (the partner), while
+ * every WRITE goes through the SIGNED q3_12 s_0.field_0 (types.h:20); the
+ * PoC's int16_t fields read the signed form. Value-identical on every
+ * reachable state: the age dies the tick it exceeds 0x4CC0 = 19616 (max
+ * reachable 19616 + 273 < 32768) and the partner is a buffer index < 500.
+ * (The strand DRAW's 16-bit endpoint alias reads — drool.c:435/:450 — are
+ * the sh1_water.c strand block's own W229 note.) */
 typedef struct {
     int32_t  vx, vz;        /* field_0.vx_0 / field_4.vz_4 — Q19.12 (Drool2),
                                the RAW Q23.8 endpoints (the strand)        */

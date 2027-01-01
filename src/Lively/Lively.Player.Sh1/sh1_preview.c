@@ -143,8 +143,9 @@ typedef enum {
  * g_IntervalVBlanks = 2 -> the loop waits 2 VBlanks per tick (30 fps
  * in-game; menus use the screen/data.c:67 default of 1 = 60 fps), and
  * per iteration the state update (vcMoveAndSetCamera -> camera,
- * Gfx_EffectsUpdate -> Gfx_FlashlightPositionUpdate -> light pose,
- * particleSystemUpdate -> snow) and the OT build + GsDrawOt ALL run once,
+ * WorldEnv_Update -> Gfx_FlashlightPositionUpdate -> light pose,
+ * g_MapOverlayHdr.weatherParticleSystemUpdate -> snow) and the OT build +
+ * GsDrawOt ALL run once,
  * in lockstep, on the same tick state. There are NO intermediate camera
  * positions to render — a 30 fps game frame displays for 2 VBlank
  * periods.
@@ -307,14 +308,14 @@ static CamPose live_advance(LiveApp *A, double dt) {
          * sessionT = 5.9999999999999885 < 6.0 — one EXTRA tick fired
          * past the requested duration (window != --shot t=D).
          * V2b audit F1: the boundary tick fires only when it lands
-         * WHOLE — the shot terminator's own law (sh1_main.c:8258-8260
+         * WHOLE — the shot terminator's own law (sh1_main.c:8272-8273
          * "partial tick: engine never renders it"). The V42 form fired
          * the off-grid REMAINING dt as a partial step: --duration 6.016
          * advanced the camera/R2/vcam fractionally while the snow/env
          * and the particle families held on their floor(t*30) grids —
          * an engine-impossible mixed state — and the save-final frame
          * was NOT bit-identical to `--shot t=DURATION` (the documented
-         * parity, sh1_main.c:2682-2685). An off-grid remainder now
+         * parity, sh1_main.c:2093-2094, :3089-3090). An off-grid remainder now
          * HOLDS at the last whole tick (exactly what --shot renders for
          * every D); the float-epsilon landing (<= 1e-12 s past the
          * boundary) still fires the whole tick, and the boundary-aware
@@ -374,7 +375,7 @@ static CamPose live_advance(LiveApp *A, double dt) {
         /* W82: --vcam — ONE vcExecCamera per game tick (the engine's
          * vcMoveAndSetCamera discipline), Harry = this tick's body pose;
          * the env light + snow then anchor to the game camera exactly
-         * like the engine (Gfx_EffectsUpdate reads the active view). The
+         * like the engine (WorldEnv_Update reads the active view). The
          * off path is untouched — bit-identical to the pre-W82 engine. */
         if (A->vcam) {
             /* W103-C: stepT is THIS tick's step — the nominal whole tick or
@@ -532,7 +533,7 @@ static void live_render(LiveApp *A) {
      * SELF-VIEW camera (the engine renders from the ACTIVE camera every tick
      * — vcSetDataToVwSystem sets the view matrix from the self-view camera
      * while VC_MV_SELF_VIEW, 0x80085884), so the final PNG must be that pose
-     * too — with the env light + snow anchored to it (Gfx_EffectsUpdate uses
+     * too — with the env light + snow anchored to it (WorldEnv_Update uses
      * the same tick's camera), not re-anchored to the track pose. Without
      * this, `--r2ctrl reverse --save-final` wrote the TRACK pose with a
      * track-anchored light: neither the last presented frame nor the last
@@ -544,7 +545,7 @@ static void live_render(LiveApp *A) {
         cp = r2view_pose(&A->r2, &cp);
     /* advance the 30Hz snow simulation to the current track time (the
      * engine ticks Particle_Update alongside the game camera); the env
-     * (Gfx_EffectsUpdate) uses the same 30Hz tick discipline           */
+     * (WorldEnv_Update) uses the same 30Hz tick discipline           */
     A->R.snow = A->snow.enabled ? &A->snow : NULL;
     A->R.fire = A->fire.enabled ? &A->fire : NULL;
     if (A->snow.enabled)

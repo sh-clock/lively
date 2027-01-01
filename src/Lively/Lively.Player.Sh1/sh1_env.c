@@ -56,21 +56,28 @@
                                * (v9 correction: v8 had 32768 = Q12(8.0), a
                                * mis-reading of the decomp CHUNK_SIZE macro) */
 
-/* s_WorldEnvPreset — include/game.h + map_info.c (verbatim fields) */
+/* s_WorldEnvPreset — include/bodyprog/game.h:272-293 + map_info.c (verbatim
+ * fields, widths AND order: q3_12 = s16 for spotLightIntensity/
+ * worldLightIntensity/worldTint (game.h:278-282), q19_12 = s32 fogDistance
+ * (:284), 4-byte CVECTOR colors (:285-290); with natural alignment this
+ * port is layout-identical to the decomp's 44-byte s_WorldEnvPreset
+ * (STATIC_ASSERT_SIZEOF(s_WorldEnvPreset, 44), game.h:293) — the former
+ * int32/uint8_t[3] widening carried the same VALUES but not the widths) */
 typedef struct {
-    uint8_t  flags[4];        /* [0]=SpecialEnvEventFlags [1]=maxBrightness
-                               * [2]=UnkGfxEnum [3]=0                     */
-    int32_t  spotLightIntensity;  /* Q12 */
-    int32_t  worldLightIntensity; /* Q12 */
-    int32_t  worldTintQ12[3];
+    uint8_t  flags[4];        /* [0]=flags (e_WorldEnvFlags, effects.h:16-24)
+                               * [1]=lightLevelMax [2]=lightMode
+                               * (e_WorldEnvLightMode) [3]=0 (game.h:274-277)  */
+    int16_t  spotLightIntensity;  /* Q12 q3_12 */
+    int16_t  worldLightIntensity; /* Q12 q3_12 */
+    int16_t  worldTintQ12[3];    /* Q12 q3_12 */
     uint8_t  field_E;         /* 0/1 fog off/on (2 zero-dist, 3 dynamic) */
-    int32_t  fogDistance;     /* Q12 */
-    uint8_t  fogColor[3];
+    int32_t  fogDistance;     /* Q12 q19_12 (stays wide — decomp q19_12 s32) */
+    uint8_t  fogColor[4];         /* CVECTOR */
     uint8_t  enableTintLightOverlap;
-    uint8_t  pointLightTint[3];
-    uint8_t  worldTint8[3];
-    uint8_t  field_21[3];     /* particle base color (snow)              */
-    uint8_t  field_25[3];     /* particle secondary color                */
+    uint8_t  pointLightTint[4];  /* CVECTOR */
+    uint8_t  worldTint8[4];      /* CVECTOR */
+    uint8_t  field_21[4];    /* particle base color (snow)              */
+    uint8_t  field_25[4];    /* particle secondary color                */
 } ShEffectsInfo;
 
 /* WORLD_ENV_PRESETS — map_info.c: the COMPLETE 21-preset table, VERBATIM
@@ -166,12 +173,12 @@ static const ShEffectsInfo SH_MAP_EFFECTS_INFOS[21] = {
     /* ---- v9 CORRECTION (decomp-fidelity fix — LOUD) -------------------
      * v8 had the last five entries ROTATED one slot (its [16..20] read
      * THICK, spotlight, blue-night, s06, dim). The decomp source order
-     * (map_info.c raw lines 262..341) is [16]=dim(1.4) [17]=THICK(6.5m)
+     * (map_info.c raw lines 297..387) is [16]=dim(1.4) [17]=THICK(6.5m)
      * [18]=spotlight(2.5) [19]=blue-night(15m) [20]=map4_s03(0.8) — proven by
      * the entry order AND the call-site literals: {16,16} at
      * map3_s02_2.c:330 / map6_s01_2.c:268, {18,18} at map7_s03_3.c:5274,
      * {17,17} blends at map7_s03_3.c:7452/7557/7788 (+:7779), {19,4} at
-     * map1_s06.c:68, {6,20} at map4_s03.c:1830. Additionally every
+     * map1_s06.c:92, {6,20} at map4_s03.c:1830. Additionally every
      * flashlight preset with fogDistance = Q12(CHUNK_SIZE) is 40 m
      * (include/bodyprog/formats/ipd.h:19 CHUNK_SIZE = 40.0f -> 163840), NOT 8 m/32768. All
      * other fields byte-identical; engine math/state machines untouched. */
@@ -217,19 +224,27 @@ static int sh_preset_local_from_decomp(int decompIdx) {
  *       {1,1} default exterior day      {2,2} interior w/ active chunk (enum-2)
  *       {6,3} night street              {7,4} nightmare street
  *       {6,10} {6,5} {9,9} {6,6} {3,3} {5,5}
- *   - plus every WorldEnv_PresetsSet call across the maps:
+ *   - plus every WorldEnv_PresetsSet call across the maps (43 sites in 16
+ *     map files, deduped to literal pairs):
  *       {18,18} {9,9} {4,4} {16,16} {7,4} {2,2} {13,13} {1,1} {6,3}
- *       {6,12} {15,15} {19,4} {6,20} {14,14}
+ *       {6,12} {15,15} {19,4} {6,20} {14,14} {17,17}
  * --envpair A,B accepts any pair of the 21; --worldstage N applies the
  * WorldEnv_MapPresetSet switch (field_16: 1=day 2=night 3={9,9}; our room is
  * exterior so hasActiveChunk=false: {1,1} / {6,3} / {9,9}).                     */
 
 
-/* s_StructUnk3 — world/effects.c (the env slot state) */
+/* s_WorldEnvState — include/bodyprog/game.h:296-303 (the env slot state;
+ * VERBATIM field order and widths: s_WorldEnvPreset params, then
+ * flashlightLensFlareIntensity (0x2C) BEFORE brightnessIntensity (0x2E) —
+ * both q3_12 s16 — then fogDistance (0x30, q19_12 s32, stays wide);
+ * layout-identical to the decomp's 52-byte s_WorldEnvState
+ * (STATIC_ASSERT_SIZEOF(s_WorldEnvState, 52), game.h:303); the pre-port
+ * name s_StructUnk3 predates the decomp rename audit and does not exist
+ * in the current tree) */
 typedef struct {
     ShEffectsInfo effectsInfo;
-    int32_t brightnessIntensity;          /* Q12 0/1  */
-    int32_t flashlightLensFlareIntensity; /* Q12 0/1  */
+    int16_t flashlightLensFlareIntensity; /* Q12 0/1  */
+    int16_t brightnessIntensity;          /* Q12 0/1  */
     int32_t fogDistance;                  /* Q12 (field_E-adjusted) */
 } ShEnvEntry;
 
@@ -254,6 +269,18 @@ static void sh_light_build_table(ShLight *L, int intensity);
 typedef struct {
     ShEnvEntry env84[2];     /* field_84: preset pair targets      */
     ShEnvEntry env1C[2];     /* field_1C: current slot states      */
+    /* W219: the S32 progress transition (world/effects.c:340-362 +
+     * :437-453) -- transitionFrom (the snapshot at arm time), the
+     * progress var POINTER (the engine reads *(s32*)progressValue
+     * every tick; the slot itself is an env-side static keyed by the
+     * carrier id, mirroring the engine's file-scope map statics
+     * D_800D5B00/D_800D1FBC/D_800F483C), the raw start/end window and
+     * the type (0 = PrimitiveType_None, 1 = S32; the completion write
+     * returns it to 0). */
+    ShEnvEntry envFrom[2];   /* transitionFrom[2] (the arm snapshot) */
+    const int32_t *progressValPtr;   /* progressValue (the S32 arm)  */
+    int32_t progressStart, progressEnd;
+    int progressType;        /* 0 None / 1 S32                      */
     ShEnvEntry cur;          /* field_154: the live blended env    */
     int        isFlashlightOn;
     int        isFlashlightUnavailable;
@@ -434,7 +461,7 @@ static const int32_t SH_Y_ARRAY[5] = {
  * `(y[k]*(w-amari) + y[k+1]*amari) / w` (one truncating division at the
  * end). The v30 form `y[k] + (y[k+1]-y[k])*amari/w` divided the DELTA
  * first — identical for the ascending positive Y_ARRAY (its only
- * consumer, func_8003FEC0 field_10, effects.c:879-900) but 1-off for
+ * consumer, func_8003FEC0 field_10, effects.c:880-901) but 1-off for
  * descending/negative tables (e.g. y=200,100, amari=1, w=3: engine 166,
  * v30 167). The dead `kukan_no < 0` guard is kept verbatim too.       */
 static int sh_vw_oresen_hokan(const int32_t *yAry, int ySuu, int inX, int minX, int maxX) {
@@ -467,16 +494,29 @@ static void sh_env_entry_from_preset(ShEnvEntry *e, const ShEffectsInfo *p) {
     }
 }
 
-/* WorldEnv_PresetsSet / Gfx_MapEnvStepUpdate — world/effects.c (verbatim;
- * the smooth-transition driver (primitiveType S32 + func_8003F6F0
- * progress blend) is the LOAD-SCREEN path — the night transition is
- * the INSTANT map-init WorldEnv_PresetsSet, so slots swap directly).       */
+/* WorldEnv_PresetsSet — world/effects.c:301-305 (verbatim; the S32
+ * smooth-transition driver family — WorldEnv_TransitionStart(...,
+ * PrimitiveType_S32, &timer, ...) with the func_8003F6F0 progress blend
+ * (effects.c:444/:615) — is the IN-MAP CUTSCENE/EVENT family (the case
+ * bodies: map3_s02_2.c:372, map3_s05.c:443, map2_s00.c:1429,
+ * map7_s03_3.c:7452/7557/7788, map0_s00_2.c:934/1531/1645, map4_s01_2.c:854),
+ * NOT the load-screen path — the one load-screen entry,
+ * WorldEnv_LoadScreenPresetsSet (effects.c:329-333, caller load_screen.c:82),
+ * is an instant PrimitiveType_None swap just like WorldEnv_PresetsSet —
+ * the night transition is the INSTANT map-init WorldEnv_PresetsSet, so slots
+ * swap directly).       */
 static void sh_env_set_pair(ShEnv *env, int presetIdx0, int presetIdx1) {
     env->isFlashlightUnavailable = (presetIdx0 == presetIdx1);
     sh_env_entry_from_preset(&env->env84[0], &SH_MAP_EFFECTS_INFOS[presetIdx0]);
     sh_env_entry_from_preset(&env->env84[1], &SH_MAP_EFFECTS_INFOS[presetIdx1]);
+    env->envFrom[0] = env->env1C[0];   /* W219: TransitionStart's own */
+    env->envFrom[1] = env->env1C[1];   /* from-snapshot (effects.c:357) */
     env->env1C[0] = env->env84[0];     /* field_1C = field_84 (PrimitiveType_None) */
     env->env1C[1] = env->env84[1];
+    env->progressType = 0;             /* W219: PrimitiveType_None
+                                        * (effects.c:303 -- an instant
+                                        * PresetsSet kills any running
+                                        * blend, verbatim) */
 }
 
 /* W172 (world-env audit): THE CUTSCENE INSTANT-PRESET REQUEST.
@@ -491,8 +531,12 @@ static void sh_env_set_pair(ShEnv *env, int presetIdx0, int presetIdx1) {
  * mode/distance/colour, world light intensity, tints, brightness and the
  * lens-flare/brightness enables all come from the preset).
  *
- * The engine's callers are the cutscene case bodies (9 sites over 7 corpus
- * drivers, 0 guarded) and the map-default table; the port's UI/browser
+ * The PoC's DMS corpus rows are the cutscene case bodies (12 rows over 8
+ * corpus drivers in the compiled fallback, 0 guarded, literal indices); the
+ * ENGINE's callers are broader — 43 WorldEnv_PresetsSet sites across 16 map
+ * files (cutscene case bodies AND map-init/event functions, some guarded,
+ * e.g. map0_s01_events.c:977-980) plus the map-default table
+ * (WorldEnv_MapPresetSet, effects.c:221-268); the port's UI/browser
  * already routes through sh_env_set_pair() above (the verbatim port), but
  * the DRIVER rows had no carrier at all, so a cutscene that switches the
  * env mid-scene kept the room's boot pair for its whole length.
@@ -549,6 +593,109 @@ void sh1_env_cutscene_pair_apply(ShEnv *env, int idx0, int idx1) {
              SH_MAP_EFFECTS_INFOS[idx0].fogColor[2]);
 }
 
+/* ---- W219: the cutscene EASED env transition -----------------------------
+ * WorldEnv_TransitionStart(idx0, idx1, PrimitiveType_S32, &var, start,
+ * end) — world/effects.c:335-362 (TransitionStartFromPresets, verbatim):
+ * the CURRENT slot pair is snapshotted as transitionFrom, transitionTo
+ * (env84) is seeded from WORLD_ENV_PRESETS[idx0]/[idx1] and the
+ * progress points at the SCRIPT VARIABLE the driver advances in later
+ * case bodies (map4_s01_2.c:880/:894/:916, map7_s03_3.c:7463/:7468/
+ * :7564-7567/:7574-7576/:7790-3793). WorldEnv_Update (:442-453) then
+ * blends transition[0..1] from->to each tick at weight =
+ * func_8003F6F0(*var, start, end) until weight >= Q12(1.0), when the
+ * progress type returns to None (the completion write :449-452). The
+ * request/take split mirrors the instant pair seam above (the walk
+ * queues, the per-frame env sync drains — the engine's own order:
+ * the driver's case body writes, WorldEnv_Update reads the same
+ * tick). The carrier slots are the engine's file-scope map statics:
+ * one per id, persisting across arms and across the endings' shared
+ * D_800F483C — DWSTWY/ENDBA arm with NO seed and read the carried
+ * value, exactly the engine's own globals' law. */
+#define SH1_ENV_CUTTRANS_VARS 4
+static int32_t s_cutEnvTransVar[SH1_ENV_CUTTRANS_VARS];
+static int s_cutEnvTransArmed;
+static int s_cutEnvTransIdx[2], s_cutEnvTransVarId;
+static int s_cutEnvTransStart, s_cutEnvTransEnd;
+
+void sh1_env_cutscene_transition_arm(int idx0, int idx1, int varId,
+                                     int startQ12, int endQ12,
+                                     int seedQ12) {
+    if (idx0 < 0 || idx0 >= SH_PRESET_COUNT ||
+        idx1 < 0 || idx1 >= SH_PRESET_COUNT) {
+        /* the engine indexes WORLD_ENV_PRESETS unchecked; a corpus row
+         * is always in range (max 20), so this is a malformed embed —
+         * refuse it loudly (the pair seam's own law). */
+        LOG_WARN("[env] WorldEnv_TransitionStart(%d,%d): index outside "
+                 "the %d-entry WORLD_ENV_PRESETS — REFUSED\n",
+                 idx0, idx1, SH_PRESET_COUNT);
+        return;
+    }
+    s_cutEnvTransIdx[0] = idx0;
+    s_cutEnvTransIdx[1] = idx1;
+    s_cutEnvTransVarId = varId;
+    s_cutEnvTransStart = startQ12;
+    s_cutEnvTransEnd = endQ12;
+    s_cutEnvTransArmed = 1;
+    /* the site's own `VAR = Q12(x)` write — engine order AFTER the
+     * TransitionStart call (map4_s01_2.c:855, map7_s03_3.c:7454/:7559);
+     * seedQ12 < 0 = no seed (carry, the DWSTWY/ENDBA law) */
+    if (varId >= 0 && varId < SH1_ENV_CUTTRANS_VARS && seedQ12 >= 0)
+        s_cutEnvTransVar[varId] = seedQ12;
+}
+
+/* drain (returns 1 and reports the arm when one is pending) */
+int sh1_env_cutscene_transition_take(int *idx0, int *idx1, int *varId,
+                                     int *startQ12, int *endQ12) {
+    if (!s_cutEnvTransArmed) return 0;
+    s_cutEnvTransArmed = 0;
+    *idx0 = s_cutEnvTransIdx[0];
+    *idx1 = s_cutEnvTransIdx[1];
+    *varId = s_cutEnvTransVarId;
+    *startQ12 = s_cutEnvTransStart;
+    *endQ12 = s_cutEnvTransEnd;
+    return 1;
+}
+
+/* the drain side — WorldEnv_TransitionStartFromPresets's own body
+ * (effects.c:352-361, verbatim: transitionFrom = the CURRENT slots,
+ * transitionTo = StateFromPreset(idx0/idx1), progress = the var) */
+void sh1_env_cutscene_transition_apply(ShEnv *env, int idx0, int idx1,
+                                       int varId, int startQ12,
+                                       int endQ12) {
+    env->envFrom[0] = env->env1C[0];
+    env->envFrom[1] = env->env1C[1];
+    sh_env_entry_from_preset(&env->env84[0], &SH_MAP_EFFECTS_INFOS[idx0]);
+    sh_env_entry_from_preset(&env->env84[1], &SH_MAP_EFFECTS_INFOS[idx1]);
+    env->progressValPtr = (varId >= 0 && varId < SH1_ENV_CUTTRANS_VARS)
+        ? &s_cutEnvTransVar[varId] : NULL;
+    env->progressType = 1;
+    env->progressStart = startQ12;
+    env->progressEnd = endQ12;
+    LOG_INFO("[env] WorldEnv_TransitionStart(%d, %d, S32, &var, %d, %d) — "
+             "the eased blend armed (world/effects.c:335-362); from spot "
+             "%d wLI %d -> to spot %d wLI %d\n",
+             idx0, idx1, startQ12, endQ12,
+             env->envFrom[0].effectsInfo.spotLightIntensity,
+             env->envFrom[0].effectsInfo.worldLightIntensity,
+             env->env84[0].effectsInfo.spotLightIntensity,
+             env->env84[0].effectsInfo.worldLightIntensity);
+}
+
+/* the carrier's per-tick advance — the driver case body's own
+ * `VAR += Q12_MULT_FLOAT_PRECISE(g_DeltaTime, N)` write
+ * (fixed_point.h:116-117: FP_MULTIPLY((s64)a, (s64)TO_FIXED(N,12), 12)
+ * — for the corpus' integer rates the product is exact, identical to
+ * Q12_MULT_PRECISE(a, Q12(N)) = (s32)(((s64)a*(s64)b)>>12), :95-96),
+ * plus the `> Q12(x)` clamp write that follows it (ENDAA/ENDBA). */
+void sh1_env_cutscene_transition_advance(int varId, int dtQ12,
+                                         int rateQ12, int clampMaxQ12) {
+    if (varId < 0 || varId >= SH1_ENV_CUTTRANS_VARS) return;
+    s_cutEnvTransVar[varId] +=
+        (int32_t)(((int64_t)dtQ12 * rateQ12) >> 12);
+    if (clampMaxQ12 >= 0 && s_cutEnvTransVar[varId] > clampMaxQ12)
+        s_cutEnvTransVar[varId] = clampMaxQ12;
+}
+
 /* ---- W187-CULL2: the LIVE-env flashlight-allowed query -------------------
  * The engine's own gate the enemy-NPC distance culls branch on
  * (npc_main.c:335-336):
@@ -556,10 +703,11 @@ void sh1_env_cutscene_pair_apply(ShEnv *env, int idx0, int idx1) {
  *         == (g_SysWork.worldEnv.current.params.flags &
  *             WorldEnvFlag_FlashlightAllowed)      (world/effects.h:65-66)
  * — a bit of the CURRENT (live, blended) preset state, i.e. this port's
- * ShEnv.cur.effectsInfo.flags[0] & SHENV_FLAG_FLASHLIGHT (SpecialEnvEvent
- * Flags bit 1, the verbatim preset-table column MAP_EFFECTS_INFOS[].flags[0]
+ * ShEnv.cur.effectsInfo.flags[0] & SHENV_FLAG_FLASHLIGHT (the
+ * e_WorldEnvFlags bit-1 FlashlightAllowed flag, effects.h:20 — the verbatim
+ * preset-table column MAP_EFFECTS_INFOS[].flags[0]
  * carries above — e.g. the endings room ER03FD's boot pair {9,9} (room_env_
- * table.json; WorldEnv_MapPresetSet, effects.c:220-267) has the bit SET in
+ * table.json; WorldEnv_MapPresetSet, effects.c:221-268) has the bit SET in
  * both presets). NOTE this is NOT sh1_billboard.c's sh_env_flashlight_allowed
  * (that one is the INVENTORY toggle rule !isFlashlightUnavailable,
  * item_screens_2.c:1270 — a different law that never gates the cull).
@@ -571,6 +719,27 @@ static ShEnv *s_envLive = NULL;
 
 void sh1_env_live_bind(ShEnv *env) {
     s_envLive = env;
+}
+
+/* ---- W219 (the W218-A3 flashlight spec): the cutscene flashlight
+ * request — the same queue law as the pair request above. The walk's
+ * Game_TurnFlashlightOn rows drop the state write here; the live env
+ * sync (sh_env_sync_live, sh1_billboard.c) drains it BEFORE the
+ * frame's reads — the engine's own order (the case body writes
+ * isFlashlightOn, effects.c:270-274; WorldEnv_Update then seeds the
+ * frame's light/fog). -1 = no request pending. ----------------------- */
+static int s_cutFlashlightOn = -1;
+
+void sh1_env_cutscene_flashlight_request(int on) {
+    s_cutFlashlightOn = on;
+}
+
+/* drain (returns 1 and reports the state when a request is pending) */
+int sh1_env_cutscene_flashlight_take(int *on) {
+    if (s_cutFlashlightOn < 0) return 0;
+    *on = s_cutFlashlightOn;
+    s_cutFlashlightOn = -1;
+    return 1;
 }
 
 /* the preset column read — a DECOMP MAP_EFFECTS_INFOS index (0..20);
@@ -752,6 +921,70 @@ static void sh_env_blend(ShEnvEntry *target, const ShEnvEntry *es0,
 static void sh_flashlight_set(ShEnv *env, int on) { env->isFlashlightOn = on; }
 static void sh_flashlight_toggle(ShEnv *env) { env->isFlashlightOn ^= 1; }
 
+/* Lzc — the leading-zero count func_8003F6F0 feeds its shift pick
+ * (effects.c:637: leadingZeros = 32 - Lzc(max - min)). */
+static int sh_lzc32(uint32_t v) {
+    int n = 32;
+    while (v) { v >>= 1; n--; }
+    return n;
+}
+
+static int sh_clampi(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/* func_8003F6F0 — world/effects.c:615-651 (VERBATIM): the normalized
+ * progress alpha. The engine's own fixed-point division guard: the bit
+ * length of (max-min) (its "leadingZeros" = 32 - Lzc) picks a shift so
+ * the numerator shift and the divisor shift both stay in range
+ * (Q12_BITS 32, Q12_VAL_BITS 31, Q12_INT_BITS 19, Q12_SHIFT 12 — every
+ * constant exact). NOTE the curve is the engine's CLAMPED LINEAR
+ * normalization (val-min)/(max-min) in Q12 — NOT a raised cosine; the
+ * easing shoulders live in the BLEND itself (func_8003F838's weight*2
+ * and (weight-Q12(0.5))*2 clamped shoulders, already in sh_env_blend
+ * above). For the five corpus rows (0, Q12(100.0f)) the pick is
+ * shift=0: weight = (val << 12) / 409600. */
+static int sh_progress_weight(int val, int mn, int mx) {
+    int leadingZeros, shift;
+    if (mn < mx) {
+        val = sh_clampi(val, mn, mx);
+    } else if (mx < mn) {
+        val = sh_clampi(val, mx, mn);
+    } else {
+        return 4096;
+    }
+    leadingZeros = 32 - sh_lzc32((uint32_t)(mx - mn));
+    shift = 0;
+    if ((leadingZeros + 12) >= 31) {
+        shift = leadingZeros - 19;
+    }
+    shift = sh_clampi(shift, 0, 12);
+    return ((val - mn) << (12 - shift)) / ((mx - mn) >> shift);
+}
+
+/* WorldEnv_Update's progress branch — world/effects.c:437-453 (VERBA-
+ * TIM): PrimitiveType_None -> the live slots copy the targets (the old
+ * unconditional law, incl. the dynamic-fog propagation); the S32 arm
+ * -> the eased blend from the arm-time snapshot toward the target
+ * pair at weight = func_8003F6F0(*(s32*)progressValue, start, end),
+ * until the weight reaches Q12(1.0) when the progress type returns to
+ * None (the completion write :449-452). Called by sh_env_tick every
+ * 30 Hz tick, BEFORE the flashlight pair blend (effects.c:455). */
+void sh_env_progress_step(ShEnv *env) {
+    if (env->progressType != 1) {
+        env->env1C[0] = env->env84[0];
+        env->env1C[1] = env->env84[1];
+    } else {
+        int w = sh_progress_weight(
+            env->progressValPtr ? *env->progressValPtr : 0,
+            env->progressStart, env->progressEnd);
+        sh_env_blend(&env->env1C[0], &env->envFrom[0], &env->env84[0], w);
+        sh_env_blend(&env->env1C[1], &env->envFrom[1], &env->env84[1], w);
+        if (w >= 4096)
+            env->progressType = 0;
+    }
+}
+
 /* func_8003F4DC light-direction base (LensFlareType_Custom branch — the
  * flashlight case; rot0 = lightRotation = Q12_ANGLE(-15 deg, 0, 0)):
  *   vy = -sin(rot0.vx); t = cos(rot0.vx); vz = t*cos(rot0.vy); vx = t*sin(rot0.vy)
@@ -760,10 +993,14 @@ static void sh_flashlight_toggle(ShEnv *env) { env->isFlashlightOn ^= 1; }
  * v8 CORRECTION (engine-exact): Math_Sin/Math_Cos (libkmath.s) are RAW
  * LOOKUPS into the 4096-entry g_SineTable — NO interpolation — and
  * Q12_ANGLE(-15.0f) = (s32)(-15/360*4096) = -170 (truncated) = -14.9414 deg.
- * The verbatim LUT entries are sin = -1056, cos = 3958 (NOT the true-math
- * -1061/3957 the v4-v7 builds carried — a 0.4% direction error; the engine's
- * angle quantization + raw LUT wins). Verified against the table extracted
- * from libkmath.s by tools/extract_sine_table.py.                        */
+ * The verbatim LUT entries are sin = -1056, cos = 3958 (the v4-v7 builds
+ * carried -1061/3957 — a hand approximation that is the TRUE math at
+ * neither angle: at exactly 15 deg the true-math Q12 pair is
+ * sin(15)*4096 = 1060.12 -> 1060, cos(15)*4096 = 3956.43 -> 3956, and at
+ * the engine's quantized angle -170/4096*360 = -14.9414 deg it is
+ * -1056.08/3957.51; the LUT's raw entries are the rounded quantized-angle
+ * values — the engine's angle quantization + raw LUT wins). Verified against
+ * the table extracted from libkmath.s by tools/extract_sine_table.py.  */
 #define SH_SIN_M15 (-1056)
 #define SH_COS_M15   3958
 
@@ -1161,7 +1398,8 @@ static void sh_light_dir_from_rot(float pitchDeg, float yawDeg, int out[3]) {
 /* func_80055648 — build the axis-falloff light table (verbatim; used by
  * func_80055D78 position queries — characters/effects in the engine).
  * NOTE: the table consumes the ENGINE-frame (y-down) direction components;
- * the caller flips Y of the glTF-space dir before calling.                */
+ * the caller flips Y AND Z of the glTF-space dir before calling
+ * (sh1_billboard.c: sh_light_build_table's caller — engine = (x,-y,-z)*glTF). */
 static void sh_light_build_table(ShLight *L, int intensity) {
     /* D_800AE1B4 template: {vx=0, vy=204, vz=-311} */
     static const int tmpl[3] = { 0, 204, -311 };
@@ -1169,8 +1407,13 @@ static void sh_light_build_table(ShLight *L, int intensity) {
         int dir = L->dir[i];
         int t1 = (int)(((int64_t)(dir + 5324) << 12) / 9420);  /* Q12(dir + Q12(1.3)) / Q12(2.3) — the int64 forms of 5324/9420 */
         int v1 = (int)(((int64_t)(5324 - dir) << 12) / 9420);
-        int t0 = (int)(4194304 / (uint32_t)t1);
-        int lo = (int)(4194304 / (uint32_t)v1);
+        /* W230: SIGNED division — the engine's `temp_v0 = Q12(1024.0f) /
+         * temp_t1` (bodyprog_80055028.c:318-319) is s32/s32 (MIPS div), so
+         * the t1/v1 <= 0 domain divides signed too; the old uint32_t cast
+         * would wrap it. Unreachable for beam dirs (|dir| <= 4096 keeps
+         * t1/v1 in (0, 4096)), kept verbatim anyway. */
+        int t0 = (int)(4194304 / t1);
+        int lo = (int)(4194304 / v1);
         for (int j = 0; j < 2; j++) {
             int t = j ? lo : t0;
             L->field_38[i][j].vy = (int)(((int64_t)tmpl[1] * intensity) >> 12);
@@ -1305,7 +1548,13 @@ static int sh_mesh_light_vertex(const ShMeshLight *ml,
     var_a1 += ml->wliAmb;
     var_a1 += var_v1;
     if (ml->maxB < var_a1) var_a1 = ml->maxB;
-    if (var_a1 < 0) var_a1 = 0;
+    /* W230: the engine stores var_a1 straight to u8 here
+     * (`*(var_t0 - 1) = var_a1;` bodyprog_80056D8C.c:428/:458) with NO
+     * negative clamp — the old `if (var_a1 < 0) var_a1 = 0;` was a PoC-only
+     * guard. Provable dead: var_a1 >= 0 after the -16 clamp, wliAmb =
+     * worldLightIntensity>>5 >= 0 (preset/blend values 0..4710),
+     * sxC ∈ [0,2047] and dp ∈ [0,0x1000] keep var_v1 >= 0, and maxB is a
+     * u8 — so the value is always in [0, maxB] here. */
     return var_a1;
 }
 

@@ -47,6 +47,9 @@ void sh1_anm_player_set_status(int packedStatus);
  * halves (player.c:636-649; the timestep gate anim.c:17-29). */
 void sh1_anm_player_set_unlocked(int set);
 int  sh1_anm_player_playback_end(void);
+/* W219-A1: the current player anim keyframe (the model's own read the
+ * engine's case bodies poll — map6_s04_2.c:2349). */
+int  sh1_anm_player_keyframe(void);
 /* W187: the hero's OWN anim clock — the engine's
  * g_Cutscene_Timer = PLAYER_CHARA().model.anim.time -
  * Q12(Player_AnimGetSomething()) (map7_s02_2.c:1489; Player_AnimGetSomething

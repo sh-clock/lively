@@ -574,10 +574,36 @@ static LnWorld g_lnWorld[80];
  * E7380 finale path where 4838 stays 0), and D_800F3D8C/D_800F3D90
  * (set at :7356) swap D917C's update/draw forms — not modeled; no
  * storage this pass. */
+/* W231 (the D_800F4838 determination, the LAST4 window): the gate's
+ * ONLY writers are func_800E787C (:7302/:7455 = 1, :7420/:7518 = 0) and
+ * func_800E86BC (:7703 = 1, :7741 = 0) — the ENDAB/ENDBB drivers the
+ * map's event [10] runs (map_events.c:87-95, requiredFlag 580) — plus
+ * the map boot (:8177 = 0, Map_WorldObjectsInit). LAST4 (func_800E62CC)
+ * NEVER writes it, and its map event [8] (requiredFlag 578, completes
+ * with 579 — map_events.c:69-76) runs BEFORE event [10] in the chain
+ * (579 -> the [9] FMV -> 580 -> [10]), so during the whole LAST4 walk
+ * D_800F4838 == 0 — the port's UNGATED ln_interference_tick is the
+ * engine's own `if (D_800F4838 == 0) func_800D5E78()` for the E62CC
+ * window (both ENDAB/ENDBB leave it back at 0 by their later steps
+ * before any later walk could observe a 1). */
 static int32_t g_lnOverlayStatic;    /* D_800F4828 */
 static int32_t g_lnEpilogueStatic;   /* D_800F4820 */
 static int32_t g_lnEpilogueStep;      /* the E7380 driver step (the D_800ED8B0 row idx) */
 static int32_t g_lnStaticOn;         /* the DB288 arm (the driver's call) */
+/* W231: THE DOLLY FEED GATE — the E62CC/E7380 split of the ONE
+ * D_800F4820 family. The per-frame FX hook func_800E9874 (:8233-8252)
+ * runs the interference family (D5E78) + the noise grid (D7D08) + the
+ * 80-slot static pool (D917C) for EVERY driver that arms D_800F4820,
+ * but the D_800ED8B0[step] dolly walk is func_800E7380's OWN fn tail
+ * (:7196-7220 — the ONLY D_800ED8B0 walker in the whole map overlay;
+ * func_800E8D20's tail walks the OTHER table D_800ED984, :7848), so it
+ * runs ONLY while E7380 (LAST5 fn1) is the dispatched fn. func_800E62CC
+ * (LAST4) arms the same flag at its case 11 (:6718) with NO dolly
+ * feed: interference + static pool render, NO dolly rows. 1 = the
+ * E7380 tail feed is live (ONLY sh1_lightning_epilogue — the E7380
+ * surface — sets it); 0 = armed-but-unfed (the E62CC arm-only path,
+ * the reset, the clear). */
+static int32_t g_lnDollyFeedOn;      /* the E7380 tail-feed live gate */
 
 /* the 6-slot interference timers (D_800F2418[6] + D_800EB008/D_800EB00C —
  * func_800D5D48/D5E78's state, VERBATIM) */
@@ -2146,9 +2172,12 @@ static void ln_dolly_row(const LnDollyRow *row) {
 
 /* the E7380 tail walk (:7196-7220), VERBATIM: the D_800ED8B0[step] row
  * chain (the do-while flags_38 & 1 chain), the flags_38 & 2 once-per-step
- * gate (D_800ED8AC), the D_800ED8AC update. */
+ * gate (D_800ED8AC), the D_800ED8AC update. W231: the FEED GATE — the
+ * walk is func_800E7380's OWN fn tail, NOT the E9874 hook's: an arm
+ * without the feed (the E62CC case-11 path, sh1_lightning_epilogue_arm)
+ * must walk NO rows. */
 static void ln_dolly_walk(void) {
-    if (!g_lnEpilogueStatic) return;
+    if (!g_lnEpilogueStatic || !g_lnDollyFeedOn) return;
     if (g_lnEpilogueStep < 0 || g_lnEpilogueStep >= 13) {
         g_lnDollyPrev = g_lnEpilogueStep;
         return;                          /* NULL rows: the engine's walk skips */
@@ -2509,6 +2538,41 @@ void sh1_lightning_epilogue(int on, int step) {
     }
     g_lnEpilogueStatic = (on != 0) ? 1 : 0;   /* D_800F4820 */
     g_lnEpilogueStep = step;
+    /* W231: the E7380 tail-feed gate — the D_800ED8B0 dolly walk is
+     * func_800E7380's OWN fn tail (:7196-7220), live only while THIS
+     * surface's driver (LAST5 fn1) is the dispatched fn. Every call
+     * here is the E7380 path (the case-5 arm row + the per-tick tail
+     * feed), so the feed follows the arm. */
+    g_lnDollyFeedOn = (on != 0) ? 1 : 0;
+}
+
+/* sh1_lightning_epilogue_arm — the E62CC (LAST4) arm-only surface, W231:
+ * func_800E62CC's case-11 arm block (map7_s03_3.c:6716-6720 —
+ * SysWork_StateStepIncrement(0); D_800F4820 = 1 (:6718); D_800F4824 = 0
+ * (:6719); Savegame_EventFlagSet(EventFlag_593) (:6720), then the fall
+ * into case 12 the same tick) and its case-0 clear (:6624 —
+ * D_800F4820 = 0, before the increment to 1). The E62CC path arms the
+ * SAME D_800F4820 the E7380 case-5 arm (:7138-7139) does — the
+ * per-frame FX hook func_800E9874 (:8233-8252) runs the interference
+ * family (func_800D5E78, the D_800F4838 == 0 sub-gate — 0 throughout
+ * the LAST4 window, see the gates block above) + the noise grid
+ * (func_800D7D08, the open item)
+ * + the 80-slot static pool (func_800D917C) for BOTH arms — but the
+ * D_800ED8B0 dolly rows are func_800E7380's OWN tail (:7196-7220,
+ * the ONLY walker), so the E62CC arm carries NO dolly feed: the feed
+ * gate stays 0 (an arm without the feed renders interference + static
+ * pool, NO dolly rows — exactly the E62CC path). The 0 -> 1 pool
+ * re-init is the same func_800D947C clear the E7380 arm-site law
+ * (W167/F3) rides. */
+void sh1_lightning_epilogue_arm(int on) {
+    if (on && !g_lnEpilogueStatic) {
+        for (int i = 0; i < 80; i++) {     /* func_800D947C's pool clear */
+            g_lnWorld[i].active = 0;
+            g_lnWorld[i].pending = 0;
+        }
+    }
+    g_lnEpilogueStatic = (on != 0) ? 1 : 0;   /* D_800F4820 */
+    g_lnDollyFeedOn = 0;                      /* NO E7380 tail feed */
 }
 
 /* sh1_lightning_reset — func_800E16FC (map7_s03_3.c:4390-4410), VERBATIM
@@ -2569,6 +2633,7 @@ void sh1_lightning_reset(void) {
     g_lnOverlayStatic = 0;             /* D_800F4828 = 0 */
     g_lnEpilogueStatic = 0;            /* D_800F4820 = 0 */
     g_lnEpilogueStep = 0;
+    g_lnDollyFeedOn = 0;               /* W231: the E7380 tail-feed gate */
     g_lnStaticOn = 0;
     g_lnDollyPrev = -1;                /* D_800ED8AC = -1 (BIN 0x24334) */
     g_lnQuads = g_lnBeamQuads = g_lnBoltQuads = g_lnSprites = 0;

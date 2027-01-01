@@ -2726,6 +2726,21 @@ static int sh1x_drool_fx_collect(const Renderer *R, const CamPose *cam,
              * which the W120 death-frame law removed — the freed splat
              * record now carries drawState=1 and reaches its own
              * branch). */
+            /* W229 (the strand's 16-bit ALIAS READS, drool.c:434-437/
+             * :449-452): the engine feeds the endpoints to rtps through
+             * the particle union's low-half members — x via field_0.
+             * s_1.field_0 (a u16 aliasing the s32 vx_0's LOW 16 bits,
+             * map.h:185/:193), z via field_4.s_0.field_0 (an s16 aliasing
+             * vz_4's low half, map.h:199/:202) — while the |AB| magnitude
+             * at :480-481 reads the FULL s32 vx_0/vz_4. The PoC feeds
+             * the full s32 records to BOTH (p->dx/bx/dz/bz << 4 here).
+             * Value-identical on every engine-reachable strand: the
+             * endpoints are Q12_TO_Q8(bonePos) room-scale values (a few
+             * thousand Q8, split_head.c:1743-1745), far inside the
+             * aliases' ±32767 wrap point (= ±128 m in Q8) — the engine's
+             * truncation only bites beyond that, which no Split-Head
+             * bone reaches. Do NOT "fix" the full-s32 feed without
+             * re-deriving the wrap behavior of the truncated reads. */
             int32_t rxA, ryA, SZa, rxB, ryB, SZb;
             if (!sh_acidsmoke_project(R, viewProj, view, gteViewP, fb,
                                       p->dx << 4, (int32_t)p->dy << 4,

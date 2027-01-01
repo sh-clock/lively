@@ -6020,6 +6020,72 @@ void sh1_anm_chara_spawn_pending(const char *charaName) {
                 " instance%s held off)\n", c, n, n == 1 ? "" : "s");
 }
 
+/* W227: THE BOOT VISIBILITY LAW — the engine-verbatim absent-until-
+ * spawned pass, generalized beyond the W187 kind-0 class. THE ENGINE'S
+ * LAW: at a cutscene's boot EVERY NPC slot is empty (g_SysWork.npcs
+ * zeroes whole at the map boot — Game_NpcUpdate skips a slot while
+ * model.charaId == Chara_None, npc_main.c:256-260, so NOTHING draws),
+ * and a chara enters the world ONLY through a slot write: Chara_Spawn
+ * (spawn.c:95-121: first-free-slot + charaId + `anim.flags |=
+ * AnimFlag_Visible`) or the ending family's func_800E9444 (the bzero +
+ * charaId + Visible pair, map7_s03_3.c:8078-8085). Chara_Load /
+ * func_800E9260 is a REGISTRATION only (Fs_CharaAnimDataAlloc +
+ * WorldGfx_CharaLoad, map7_s03_3.c:8033-8070 — the model is staged for
+ * a LATER slot write; the engine never draws from a load alone). The
+ * port's boot stages the roster ∪ load-row GLBs as LIVE instances
+ * (W97/W130 — flags = Unlocked|Visible at the instance creation), so
+ * every staged chara rendered from frame 0; the W187 pass held off only
+ * the kind-0 Chara_Spawn rows' charas. The un-covered classes — the
+ * func_800E9444 slot-spawn charas (the ending family: the god is born
+ * at its case step, not at boot) and the charas whose ONLY row is a
+ * Chara_Load/modelLoad or the plain DMS roster (LAST5's farewell loads
+ * EndingCybil's model at case 5 but NEVER writes her into a slot on the
+ * no-flags path — the engine never draws her once; the port drew her
+ * from frame 0 through the whole chain — the owner's "characters that
+ * are supposed to be visible only at a specific time are visible at the
+ * wrong times / never disappear" defect class).
+ *
+ * THE PASS: at the walk's first tick (once per arm), despawn EVERY
+ * staged non-player instance. keep[] = the charas named by a
+ * firing-capable spawn row of THIS walk (the walk's own kind-0 rows +
+ * the 9444 slotSpawn rows + every chain segment driver's rows + the
+ * master's own chain slotSpawn rows — guards INCLUDED: a guard-protected
+ * row is a real engine row; on the headless flags-FALSE default it never
+ * fires and the chara stays off, exactly like the PS1). A keep-hit is
+ * "spawn-pending" (the W170 slot_spawn at the row's fire un-despawns it
+ * at the engine's exact step); everything else is held off END-TO-END
+ * (no row in this walk ever writes its slot — the engine's Chara_None
+ * from boot to END). The player instance is exempt (PLAYER_CHARA is
+ * always live; its own AnimFlag_Visible gate rides the W155 rows). */
+int sh1_anm_chara_spawn_pending_boot(const char *const *keep, int nKeep) {
+    int n = 0;
+    for (int k = 0; k < g_anmInstCount; k++) {
+        AnmCharaInst *inst = &g_anmInsts[k];
+        if (!inst->c || inst->c->isPlayer) continue;
+        int hit = 0;
+        for (int t = 0; t < nKeep && !hit; t++) {
+            const char *kn = keep[t];
+            if (!kn || !kn[0]) continue;
+            if (!strncmp(kn, "Chara_", 6) && kn[6]) kn += 6;
+            if (!strcmp(inst->c->name, kn)) { hit = 1; break; }
+            for (int r = 0; r < inst->c->aliasRowCount; r++)
+                if (!strcmp(inst->c->aliasRows[r].name, kn)) { hit = 1; break; }
+        }
+        inst->despawned = 1;
+        n++;
+        if (sh1_log_verbose())
+            LOG_DBG("[anm-chara] %s: %s (W227 — the engine's slot is"
+                    " Chara_None at the boot; npc_main.c:256-260%s)\n",
+                    inst->c->name,
+                    hit ? "spawn-pending until its slot row fires" :
+                          "NO spawn row in this walk — held off end-to-end",
+                    hit ? "; func_800E9444/spawn.c:95-121 writes the slot"
+                        : "");
+    }
+    if (n > 0) g_anmDespawnAny = 1;
+    return n;
+}
+
 /* W205: the 9444 SLOT-SPAWN'S CONTROLLER SEED — the split the twin needs.
  * The engine's func_800E9444 (map7_s03_3.c:8078-8085) zeroes the slot and
  * hands the anim seed to the chara's OWN controller: the first

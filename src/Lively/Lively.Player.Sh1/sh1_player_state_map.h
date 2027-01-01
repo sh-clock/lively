@@ -163,6 +163,7 @@ static const Sh1PlayerStateRow k_playerStateMap[] = {
     { "PARK", 2, 52, 52, "HBM6_S4B.ANM" },   /* direct */
     { "PARK", 2, 162, 126, "HBM6_S4B.ANM" },   /* fb94 437 */
     { "PARK", 3, 52, 52, "HBM6_S4B.ANM" },   /* direct */
+    { "PARK", 4, 52, 52, "HBM6_S4B.ANM" },   /* direct */
     { "POOL1", 0, 51, 101, "HB_M5S02.ANM" },   /* fc48 400 */
     { "POOL1", 0, 52, 52, "HB_M5S02.ANM" },   /* direct */
     { "POOL1", 0, 70, 98, "HB_M5S02.ANM" },   /* fb94 342 */
@@ -208,7 +209,12 @@ static const Sh1PlayerStateRow k_playerStateMap[] = {
  * (the wait fire, sh1_dms.c's W190 gate block), not the step entry;
  * consumed for kinds 4/5 (kinds 0-3 record it only -- OPEN's
  * skip-steered default pair / UFO5 fn0's else unfreeze keep their
- * end-fire law). */
+ * end-fire law). gate 2 (W219-A1): the KEYFRAME gate -- the
+ * engine's own case-body test `player->model.anim.keyframeIdx
+ * > N`; the row fires at the step's OWN entry when the current
+ * player keyframe is past the k_playerKfGates threshold (the
+ * same-breath read -- the driver body runs before
+ * Player_Update, the W187 tick order). */
 typedef struct { const char *name; int fnGroup, step, kind, gate; } Sh1PlayerCallRow;
 static const Sh1PlayerCallRow k_playerControlCalls[] = {
     { "AMUSE1", 0, 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2457 */
@@ -285,10 +291,14 @@ static const Sh1PlayerCallRow k_playerControlCalls[] = {
     { "PARK", 1, 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2030 */
     { "PARK", 1, -1, 2, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2098 */
     { "PARK", 2, 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2315 */
+    { "PARK", 2, 4, 4, 2 },   /* src/maps/map6_s04/map6_s04_2.c:2351 */
+    { "PARK", 2, 5, 4, 2 },   /* src/maps/map6_s04/map6_s04_2.c:2361 */
     { "PARK", 2, 6, 5, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2367 */
     { "PARK", 2, -1, 2, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2386 */
     { "PARK", 3, 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2151 */
     { "PARK", 3, 1, 2, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2201 */
+    { "PARK", 4, 0, 0, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2219 */
+    { "PARK", 4, -1, 2, 0 },   /* src/maps/map6_s04/map6_s04_2.c:2279 */
     { "POOL1", 0, 0, 0, 0 },   /* src/maps/map5_s02/map5_s02_2.c:512 */
     { "POOL1", 0, 1, 4, 0 },   /* src/maps/map5_s02/map5_s02_2.c:552 */
     { "POOL1", 0, 2, 5, 0 },   /* src/maps/map5_s02/map5_s02_2.c:557 */
@@ -314,6 +324,18 @@ static const Sh1PlayerCallRow k_playerControlCalls[] = {
     { "UFO5", 2, 0, 0, 0 },   /* src/maps/map6_s02/map6_s02_2.c:1790 */
     { "UFO5", 2, 0, 4, 0 },   /* src/maps/map6_s02/map6_s02_2.c:1791 */
     { 0, 0, 0, 0, 0 }
+};
+/* W219-A1: the keyframe-gate companions -- a k_playerControlCalls
+ * gate=2 row's threshold: the engine's own case-body test
+ * `player->model.anim.keyframeIdx > N` (PARK-2 CybilDeath cases
+ * 4/5, map6_s04_2.c:2349/:2359), polled at the step entry on the
+ * CURRENT player keyframe (the same-breath read -- the driver
+ * body runs BEFORE Player_Update, the W187 tick order). */
+typedef struct { const char *name; int fnGroup, step, kf; } Sh1PlayerKfGateRow;
+static const Sh1PlayerKfGateRow k_playerKfGates[] = {
+    { "PARK", 2, 4, 1282 },   /* src/maps/map6_s04/map6_s04_2.c:2351 */
+    { "PARK", 2, 5, 1282 },   /* src/maps/map6_s04/map6_s04_2.c:2361 */
+    { 0, 0, 0, 0 }
 };
 /* a state that goes on to another one by itself, at a keyframe */
 typedef struct { const char *name; int fnGroup, state, keyframe, next; } Sh1PlayerNextRow;
