@@ -206,6 +206,9 @@ static void user_light_aim(LiveApp *A, int axis, float d) {
 #include <dirent.h>   /* W95-P4b: the .DMS enumeration (opendir/readdir)   */
 #endif
 #include "sh1_anm.h"  /* W134-A3: the ANM runtime's public API (the alias/finale-swap surface — the boot's --anm-swap/--anm-restore debug twins call it; the sh1_dms.c driver wires the same face) */
+#include "sh1_lightning.h"  /* W231: the scene-load map-boot reset — the
+                             * Map_WorldObjectsInit stand-in below calls
+                             * sh1_lightning_reset (func_800E16FC) */
 
 /* ==================================================================== */
 /* W95-P4b — THE CUTSCENE MODE (the user-facing surface)                   */
@@ -1744,8 +1747,12 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
          * re-enters Map_WorldObjectsInit -> func_800CB0D8 on every map
          * load, so the restart re-runs the ripple spawn AFTER the fresh
          * stream resets above (the fresh-load order: seed=1, then spawn —
-         * the same order as the per-shot site). */
+         * the same order as the per-shot site). W231: the map-boot
+         * lightning reset rides the same re-entry (Map_WorldObjectsInit
+         * :8172-8175 — the scene-load stand-in's own law; the restart ==
+         * fresh-session contract extends to the finale FX family). */
         sh1x_water_ripple_spawn((Sh1x *)&A->R.sc->sh1x);
+        sh1_lightning_reset();
         break;
     case K_PLUS:  if (A->play.speed < 8.0)    A->play.speed *= 2.0; break;
     case K_MINUS: if (A->play.speed > 0.125)  A->play.speed *= 0.5; break;
@@ -1762,7 +1769,8 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         break;
     case K_N:
         /* NIGHT SEQUENCE — INSTANT slot swap (engine behavior; the smooth
-         * blend driver is the load-screen path only). N cycles through the
+         * S32 blend driver is the IN-MAP cutscene/event family only — see
+         * sh1_env.c's sh_env_set_pair note). N cycles through the
          * engine's authentic night street pairs:
          *   {6,3} — the early night street (map0_s01_events.c:979 — the
          *           street where the flashlight is picked up; 14 m black
@@ -1795,7 +1803,8 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
          * (item_screens_2.c:1267) — i.e. on every MIXED preset pair; an
          * identical pair ({1,1} day, {9,9}, ...) is refused up front AND
          * auto-off'd by the engine rule while it stays active
-         * (bodyprog_effects_8005E0DC.c:650). */
+         * (gfx/env_effects.c:672-674, inside func_8005E89C: the
+         * isFlashlightUnavailable && sysState==0 auto-off). */
         if (sh_env_flashlight_allowed(&A->env)) {
             sh_flashlight_toggle(&A->env);
             LOG_DBG("[env] flashlight %s (Game_FlashlightToggle; fade %d/4096)\n",
@@ -1803,7 +1812,7 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         } else {
             LOG_WARN("[env] flashlight REFUSED — identical env pair: the engine "
                    "marks the flashlight unavailable (item_screens_2.c:1267; "
-                   "auto-off rule bodyprog_effects_8005E0DC.c:650)\n");
+                   "auto-off rule gfx/env_effects.c:672-674)\n");
         }
         break;
     case K_M:     /* fog debug override (moved from F; engine has no user
@@ -1857,7 +1866,7 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
          * (old|temp)*8 & 0xE38 is old-dependent) and the cross-fade
          * starts from the fresh warm-up, exactly like the engine's event.
          * v12 VERBATIM (D6): D0B18 itself is GATED by g_SysWork.field_234A
-         * (particle.c:3870) — always true here (the case-0 arm re-armed it
+         * (particle.c:3886) — always true here (the case-0 arm re-armed it
          * one call earlier, exactly like map6_s00.c:185-186). The count
          * thresholds keep the verbatim snow-spawn-type (800DD592)
          * switching live during the ramps. */
@@ -1890,7 +1899,7 @@ static int live_action(LiveApp *A, LiveKey k, int down) {
         } else {
             LOG_WARN("[weather] REFUSED — transition lock (g_SysWork.field_234A "
                    "false): a 512-tick cross-fade is still in flight "
-                   "(particle.c:3870)\n");
+                   "(particle.c:3886)\n");
         }
         break;
     case K_L:
@@ -2110,8 +2119,24 @@ static int live_save_final(LiveApp *A) {
          * exactly like `--shot t=6.016` (the documented parity holds
          * for every D); an on-grid duration lands on D itself,
          * bit-identical to the old raw-duration form.                  */
-        double s = floor((A->duration + 1e-12) * 30.0) / 30.0
+        double s;
+        if (sh1_dms_cutscene_domain(A->ovr.cut)) {
+            /* W227: the cutscene domain's own tick grid — the last whole
+             * 68-Q12 tick inside the duration (live_done's own boundary
+             * above, the --shot terminator's domain-aware law at
+             * :8270-8273). The flat 1/30 grid forced a 30-grid phase the
+             * loop never reached — a mixed state (camera at
+             * floor(D*30)/30, the render-bridge-synced families one
+             * floor(t*30) tick past the loop's held state, the anims at
+             * the un-forced sessionT) — the save could never equal
+             * `--shot t=D` in this domain. */
+            const double tickDt = sh1_dms_cutscene_tick_nominal();
+            s = floor((A->duration + 1e-12) / tickDt) * tickDt
+                   * A->play.speed;
+        } else {
+            s = floor((A->duration + 1e-12) * 30.0) / 30.0
                        * A->play.speed;
+        }
         double T = camtrack_cycle_duration(A->track);
         if (isfinite(T) && T > 0) {
             A->play.t = (A->track && A->track->loopMode == LOOP_ONCE)
@@ -7518,6 +7543,24 @@ int main(int argc, char **argv) {
      * map). GLBs without a waterRipple anim consume NOTHING (the loop
      * finds no driver-21 entry) — shipped rooms are unaffected. */
     sh1x_water_ripple_spawn(&sc.sh1x);
+    /* W231: THE MAP-BOOT LIGHTNING RESET — the engine's own call site
+     * chain, verbatim: GameBoot_InGameInit (game_boot.c:297) calls
+     * func_8005E650 (env_effects.c:283-308), which invokes the loaded
+     * overlay's g_MapOverlayHdr.initWorldObjects (env_effects.c:305-
+     * 307) — for map7_s03 that is Map_WorldObjectsInit
+     * (map7_s03_3.c:8142, registered at header.c:61), whose body
+     * resets the whole finale FX family at every map load:
+     * D_800F4820 = 0 (:8172 — the epilogue-static gate) +
+     * func_800D5D24 (:8174) + func_800E16FC (:8175 — the port's
+     * sh1_lightning_reset, the verbatim map7_s03 boot init) +
+     * D_800F4838/D_800F4830 = 0 (:8177-8178). This is the ONE
+     * production reset site (NOT sem_end — the W220 law: the family
+     * deliberately SURVIVES the walk END into the ending screens; NOT
+     * the per-driver arm — the endings chain runs several drivers on
+     * ONE map load, LAST5 -> LAST4 -> ENDAB/ENDBB as separate map
+     * events): a fresh scene load boots the family dead, exactly as
+     * the engine's every-map-load init does. */
+    sh1_lightning_reset();
     /* W80 (MapDataRun): the chara spawn exec — Game_NpcRoomInitSpawn's
      * slot derivation (npc_main.c:58-161) placing the ACTOR INSTANCES
      * engine-fresh (charaId/group resolve, stateStep = the spawn flags,

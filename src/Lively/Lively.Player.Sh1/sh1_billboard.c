@@ -587,18 +587,19 @@ static void sh_env_update_pose(ShEnv *env, v3 camPos, Quat camQ) {
  * — see the WorldEnv_Apply knob comment at its use below (--brightness N). */
 static int g_cfgBrightness = 3;
 
-static void sh_env_tick(ShEnv *env, int dtQ12, v3 camPos, Quat camQ) {
-    /* v49: the LINE light's travel clock — the camtrack twin rides
-     * state.t, its FRAME clock (t += min(dt,0.1)*rate, tickPlayback
-     * camtrack.html:8540-8544 — the light phase is a pure function of
-     * it; rate != 1 scales it). The PoC's own playback advances play.t
-     * by exactly 1.0/30.0 per tick (live_advance). SHENV_DT30 (136) is the Q12-TRUNCATED
-     * engine dt = 255/256 of the real tick — accumulating it left the
-     * travel 1 tick behind every 256 (v49-audit A2-2). Advance the exact
-     * tick dt; frozen when paused (no ticks fire) exactly like the
-     * twin's state.t.                                                    */
-    if (g_userLightLine && dtQ12 > 0)
-        g_userLightLineT += 1.0 / 30.0;
+/* WorldEnv_Update — world/effects.c:404-488, VERBATIM (flashlight ramp,
+ * auto-force-off, FollowLight fog, slot copy, blend, the flashEffect
+ * one-shot, field_10, the fog/lighting params, the light pose, the
+ * dump). W230: this update BODY is also run OUTSIDE the 30 Hz tick grid
+ * by the cutscene env-pair fire (sh_env_sync_live below) — the engine's
+ * WorldEnv_PresetsSet (effects.c:301-305) is TransitionStart + an
+ * IMMEDIATE WorldEnv_Update, and a driver-fired frame (the :139
+ * updateWorldObjects call) gets a SECOND update from the loop's own
+ * :164 WorldEnv_Update in the SAME iteration, so a fired frame's ramp
+ * advances TWO dt-steps (2x544 Q12). The grid wrapper sh_env_tick adds
+ * only the twin's frame-clock advance and the ticksDone++ (the engine
+ * has no such clock/counter). */
+static void sh_env_update(ShEnv *env, int dtQ12, v3 camPos, Quat camQ) {
     /* WorldEnv_Update (world/effects.c:404) — flashlight ramp + blend + fog params + light */
     if (env->isFlashlightOn)
         env->flashlightIntensity += (int)(((int64_t)dtQ12 * 16384) >> 12); /* dt*4.0 */
@@ -608,6 +609,9 @@ static void sh_env_tick(ShEnv *env, int dtQ12, v3 camPos, Quat camQ) {
 
     /* engine: auto-force-off when the pair is identical (the day street
      * has no flashlight effect — gfx/env_effects.c:672-674)             */
+    /* NOTE: the engine gate also requires g_SysWork.sysState == 0
+     * (SysState_Gameplay; gfx/env_effects.c:672) — dropped here, always-true
+     * in the viewer (see the sysState==0 note at the F-key gate below).  */
     if (env->isFlashlightUnavailable && env->isFlashlightOn)
         env->isFlashlightOn = 0;
 
@@ -652,8 +656,14 @@ static void sh_env_tick(ShEnv *env, int dtQ12, v3 camPos, Quat camQ) {
      * idempotent for static pairs, REQUIRED for the dynamic fog above to
      * propagate into the blend). The PoC previously copied only at pair-set
      * time — same result while field_84 never changed; now verbatim.)      */
-    env->env1C[0] = env->env84[0];
-    env->env1C[1] = env->env84[1];
+    /* W219: the progress branch moved into sh_env_progress_step
+     * (src/sh1_env.c) — WorldEnv_Update :437-453 verbatim: the None
+     * path keeps this old unconditional copy (the dynamic-fog
+     * propagation above depends on it), the S32 path runs the eased
+     * from->to blend at weight = func_8003F6F0(*progressValue, start,
+     * end) until the weight reaches Q12(1.0) (the completion write
+     * clears the type). */
+    sh_env_progress_step(env);
 
     sh_env_blend(&env->cur, &env->env1C[0], &env->env1C[1], env->flashlightIntensity);
 
@@ -770,6 +780,24 @@ static void sh_env_tick(ShEnv *env, int dtQ12, v3 camPos, Quat camQ) {
             env->light.pos[0], env->light.pos[1], env->light.pos[2], env->light.dqa,
             probe);
     }
+}
+
+/* the 30 Hz grid tick — one WorldEnv_Update + the frame bookkeeping.
+ * v49: the LINE light's travel clock — the camtrack twin rides
+ * state.t, its FRAME clock (t += min(dt,0.1)*rate, tickPlayback
+ * camtrack.html:8540-8544 — the light phase is a pure function of
+ * it; rate != 1 scales it). The PoC's own playback advances play.t
+ * by exactly 1.0/30.0 per tick (live_advance). SHENV_DT30 (136) is the Q12-TRUNCATED
+ * engine dt = 255/256 of the real tick — accumulating it left the
+ * travel 1 tick behind every 256 (v49-audit A2-2). Advance the exact
+ * tick dt; frozen when paused (no ticks fire) exactly like the
+ * twin's state.t. W230: the clock rides the FRAME (one advance per
+ * 30 Hz frame, never per update call — the engine's fired frame runs
+ * TWO WorldEnv_Updates but is still ONE frame on the twin's clock). */
+static void sh_env_tick(ShEnv *env, int dtQ12, v3 camPos, Quat camQ) {
+    if (g_userLightLine && dtQ12 > 0)
+        g_userLightLineT += 1.0 / 30.0;
+    sh_env_update(env, dtQ12, camPos, camQ);
     env->ticksDone++;
 }
 
@@ -794,7 +822,7 @@ static const uint8_t *sh_env_rain_base(const ShEnv *env) {
  *       ... show the OnOff command ...
  * so the player can toggle iff !isFlashlightUnavailable (set by
  * the preset-pair set, world/effects.c:343-350). The FlashlightAllowed
- * env flag (game.h SpecialEnvEventFlags bit 1) gates BGM layers
+ * env flag (e_WorldEnvFlags bit 1, effects.h:20) gates BGM layers
  * (Map_RoomBgmInit_*), monster AI (stalker/nurse/romper/creeper/...),
  * and the lightning +0.3 spot (world/effects.c:470) — it NEVER gates the
  * player toggle (verified across every FlashlightAllowed use site).
@@ -817,6 +845,14 @@ static int sh_env_flashlight_allowed(const ShEnv *env) {
 /* W172: the cutscene env-preset request from src/sh1_env.c */
 int  sh1_env_cutscene_pair_take(int *idx0, int *idx1);
 void sh1_env_cutscene_pair_apply(ShEnv *env, int idx0, int idx1);
+/* W219: the cutscene eased env-transition arm from src/sh1_env.c */
+int  sh1_env_cutscene_transition_take(int *idx0, int *idx1, int *varId,
+                                      int *startQ12, int *endQ12);
+void sh1_env_cutscene_transition_apply(ShEnv *env, int idx0, int idx1,
+                                       int varId, int startQ12,
+                                       int endQ12);
+/* W219: WorldEnv_Update's progress branch (effects.c:437-453) */
+void sh_env_progress_step(ShEnv *env);
 
 static void sh_env_sync_live(ShEnv *env, double t, v3 camPos, Quat camQ,
                              int forceTick) {
@@ -834,11 +870,62 @@ static void sh_env_sync_live(ShEnv *env, double t, v3 camPos, Quat camQ,
      * engine's order (the driver runs, WorldEnv_Update then seeds the
      * frame's light/fog). No request = nothing happens (the room keeps its
      * boot pair, exactly the engine's own law for a driver that never
-     * switches). */
+     * switches).
+     * W230 (cadence): WorldEnv_PresetsSet's body is TransitionStart + an
+     * IMMEDIATE WorldEnv_Update (effects.c:301-305) — and the driver fires
+     * it inside the :139 updateWorldObjects call, while the loop's own
+     * :164 WorldEnv_Update runs a SECOND update in the SAME iteration
+     * (game_sys_states.c:139/:164). So the fired frame's ramp advances
+     * TWO dt-steps (2x544 Q12, not one): the internal update runs the
+     * full body with the frame's own g_DeltaTime (136), the tick grid
+     * below then supplies the frame's regular update. The internal run
+     * is NOT a grid tick (ticksDone counts the :164 family only — the
+     * engine's clock advances once per frame however many updates ran). */
     {
         int p0 = 0, p1 = 0;
-        if (sh1_env_cutscene_pair_take(&p0, &p1))
+        if (sh1_env_cutscene_pair_take(&p0, &p1)) {
             sh1_env_cutscene_pair_apply(env, p0, p1);
+            sh_env_update(env, SHENV_DT30, camPos, camQ); /* effects.c:305 */
+        }
+    }
+    /* W219: the driver's EASED transition arm (the same one-frame
+     * drain order as the instant pair above — the engine's driver
+     * writes, WorldEnv_Update reads in the same tick; the from-state
+     * snapshot happens here, AFTER any same-step instant pair apply,
+     * matching the case body's own statement order — DWSTWY's default
+     * clause runs PresetsSet(2,2) then TransitionStart(7,7),
+     * map3_s02_2.c:371-372). */
+    {
+        int t0 = 0, t1 = 0, tv = 0, ts = 0, te = 0;
+        if (sh1_env_cutscene_transition_take(&t0, &t1, &tv, &ts, &te))
+            sh1_env_cutscene_transition_apply(env, t0, t1, tv, ts, te);
+    }
+    /* W219 (the W218-A3 flashlight spec): THE DRIVER'S FLASHLIGHT
+     * FORCE-ON — the same drop-then-drain law as the pair switch: the
+     * cutscene case body's Game_TurnFlashlightOn() (effects.c:270-274)
+     * flips the ramp direction of the off/on preset crossfade before
+     * this frame's tick. GATED by the inventory rule
+     * (!isFlashlightUnavailable, item_screens_2.c:1270 — the engine's
+     * own identical-pair auto-off makes the write a no-op there,
+     * effects.c:343-350). No request = nothing happens — the user
+     * toggle (the K_F surface, sh1_main.c:1799) stays the only writer
+     * outside cutscenes (the aim-#3 surface untouched). */
+    {
+        int fl = 0;
+        if (sh1_env_cutscene_flashlight_take(&fl)) {
+            if (sh_env_flashlight_allowed(env)) {
+                sh_flashlight_set(env, fl);
+                LOG_INFO("[env] the cutscene's Game_TurnFlashlight%s() — "
+                       "isFlashlightOn = %d (effects.c:270-274; the 0.25 s "
+                       "crossfade rides this frame's tick)\n",
+                       fl ? "On" : "Off", fl);
+            } else {
+                LOG_WARN("[env] the cutscene's Game_TurnFlashlight%s() — "
+                       "REFUSED (isFlashlightUnavailable: the identical "
+                       "pair's own auto-off makes the row a no-op, "
+                       "effects.c:343-350)\n", fl ? "On" : "Off");
+            }
+        }
     }
     /* v19 FIX — THE ENGINE-EXACT 30 Hz TICK GRID (integer boundary counting).
      * The v18 code advanced a double accumulator (`lastTickT += 1.0/30.0`)

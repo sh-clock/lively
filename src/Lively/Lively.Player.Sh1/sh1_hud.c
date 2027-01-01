@@ -50,8 +50,12 @@ static const char *SH_MODE_NAMES[21] = {
  * every WorldEnv_PresetsSet / WorldEnv_TransitionStart(PrimitiveType_
  * S32, ...) across the src/maps sources — world/effects.c:301/:335).
  * kind: 0 = map-default pair, 1 = direct event WorldEnv_PresetsSet,
- * 2 = load-screen blend TARGET (WorldEnv_TransitionStart with
- * PrimitiveType_S32 — the engine ramps into it via func_8003F6F0).
+ * 2 = cutscene smooth-transition TARGET (the IN-MAP event drivers'
+ * WorldEnv_TransitionStart with PrimitiveType_S32 — the engine ramps
+ * into it via func_8003F6F0, world/effects.c:444/:615; NOT a load-screen
+ * path: the one load-screen entry, WorldEnv_LoadScreenPresetsSet
+ * (effects.c:329-333, caller load_screen.c:82), is an instant
+ * PrimitiveType_None swap).
  * W126-A: the cite line numbers below drifted with the decomp tree
  * (the pre-rename Gfx_* names included); every row re-verified
  * line-by-line against the current master this session.  {6,20}'s

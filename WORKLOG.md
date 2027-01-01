@@ -683,3 +683,48 @@ notes, count-verified against the pre-carry tree: 0 new); the PoC
 clean build at 686f154 rc=0, 0 warnings. The IPC gate is not runnable
 on this host (no Windows exe/toolchain — the sh1-app.yml zig CI
 matrix owns it, per the W207 record).
+
+## SESSION W232 RECORD (2027-01-02) — THE W232 TWIN CARRY (PoC main 9ac64bb6 — the W229/W230/W231/W219 waves)
+
+THE DELTA: the twin's last engine carry was W228 (PoC-main 2806639,
+v33.412). Since then the PoC landed the W229/W230/W231 waves AND the
+backlogged W219 cutscene-feat family (25 PRs total, landed by the W232
+session): the slerp r170 float64 boundaries + the snow boot-seed law +
+the D0B18 case-2 data_190 write (W229); the env verbatim-hygiene pair +
+the exact decomp struct widths (s_WorldEnvPreset 44 / s_WorldEnvState
+52) + the env-pair double-tick cadence (W230); the UFO5 merged-case
+waits + the double-fade multi-row law + the LAST4 epilogue-static
+lifecycle + the Sfx_WithFalloffAndPitchPlay row class (W231); the
+chain-boot lensflare Disable (kind 19) + the chain-boot env pair
+(18,18) (kind 20) + the Game_TurnFlashlightOn rows (21 census rows) +
+the five eased WorldEnv transitions (the verbatim func_8003F6F0
+weight law) + the PARK 5th consumer fn as fnGroup 4 with the
+CybilDeath keyframe-gated lock rows (the W219 family, drafts since
+2026-12-31, primary-verified against the live decomp again this
+session before every merge).
+
+CARRIED: 20 engine TUs into src/Lively/Lively.Player.Sh1/ — 19
+byte-copies (md5 == PoC main 9ac64bb6: sh1_anm.c/.h, sh1_billboard.c,
+sh1_camdat.c, sh1_camera.c, sh1_dms.c, sh1_dms_dr_tab.h, sh1_drool.c,
+sh1_env.c, sh1_fog.c, sh1_hud.c, sh1_lightning.c/.h, sh1_math.c,
+sh1_player_state_map.h, sh1_preview.c, sh1_rain.c, sh1_snow.c,
+sh1_water.c) + sh1_main.c three-way grafted (base = the PoC 2806639
+the twin mirrored, ours = the PoC HEAD, theirs = the twin's seamed
+copy): the LIVELY_PLAYER 10-region seam re-grafted, the delta vs the
+PoC HEAD == 1840 lines exactly (the same 1840 as the W228 carry — the
+seam content byte-identical, only the offsets move with the engine's
+new hunks). fog_poc.c untouched this window (the D5-1 silencer
+prelude stands).
+
+PROOFS: the plain gcc build (gcc -O2 -std=c99 -Wall -Wextra
+-Wno-unused-parameter, no -DLIVELY_PLAYER) is md5-IDENTICAL to the
+PoC HEAD build at 9ac64bb6 (869b03633a903f41f4a95a33d083ba17 both
+sides; rc=0; 0 warnings); the seam build (-DLIVELY_PLAYER
+-DLP_POSIX_STUB) compiles rc=0, 0 errors; the render byte-identity on
+the committed corpus rooms: THRF9FD --shot t=2.0 md5
+cb63be6860a4202cbc987393b606f665 BOTH SIDES (the same hash the PoC's
+own #1251 gate recorded), DRU0100 --shot t=2.0 md5
+1e5538d702a9ee4ff9ef4f43492f3442 BOTH SIDES.
+
+REMAINS: the wallpaper cpp twin rides its own carry branch this same
+session; the next PoC waves (the W232 randomized audit) follow.

@@ -39,7 +39,14 @@ typedef struct {
     uint8_t tintEff[3];           /* worldTint * field_20 (PS1 vertex color units) */
 } EngineFog;
 
-static int lzc32(uint32_t v) {            /* count leading zeros */
+/* GTE Lzc — the LZCS/LZCR law, SIGN-AWARE (libgte smp_00.o's Lzc: mtc2
+ * $a0,$30 = LZCS; mfc2 $v0,$31 = LZCR; swanstation gte.cpp:33-40
+ * CountLeadingBits + :307-311 the LZCS write): a negative input counts
+ * leading ONES (value ^= 0xFFFFFFFF first); 0 and -1 both return 32.
+ * The engine call: bodyprog_80055028.c:362 fog.depthShift =
+ * 0x20 - Lzc(nearDist - 1). */
+static int lzc32(uint32_t v) {            /* GTE CountLeadingBits */
+    if (v & 0x80000000u) v ^= 0xFFFFFFFFu;
     if (v == 0) return 32;
     int n = 0;
     while (!(v & 0x80000000u)) { v <<= 1; n++; }
@@ -60,12 +67,18 @@ static void engine_fog_set_distances(EngineFog *f, int nearQ12, int farQ12) {
     f->farQ8 = farQ12 >> 4;
     f->depthShift = 0x20 - lzc32((uint32_t)(nearDist - 1));
 
-    /* W191: the engine's own form is SIGNED (bodyprog_80055028.c:364 —
-     * temp = (0x10 << (depthShift + 1)) / nearDist); the pre-W191
-     * unsigned form was identical on every reachable input (nearDist
-     * > 0 — all PoC presets/feeds) but diverged in the FollowLight
-     * corner (a negative fogDistance's OOB walk — the engine's own
-     * signed-division quirk, preserved by the verbatim form) */
+    /* W191: the engine's own division form is SIGNED
+     * (bodyprog_80055028.c:364 — temp = (0x10 << (depthShift + 1)) /
+     * nearDist), and depthShift comes from the GTE's sign-aware Lzc
+     * (the law at lzc32 above: LZCS/LZCR, engine call :362) so it is
+     * ALWAYS in [0,31]. On a negative nearDist (a negative fogDistance
+     * reaching FogDistanceSet — no shipped preset has one; the
+     * FollowLight tick's value feeds only the func_80055814 intensity
+     * path, effects.c:482) temp goes NEGATIVE and the fill walk steps
+     * var_t0 down through FOG_CURVE[negative] — the engine's own OOB
+     * quirk, now faithfully ported (nearDist == 0 is the console's
+     * unpredictable divide-by-zero). Identical to the old law for
+     * every nearDist > 0 — all shipped presets/feeds are positive. */
     int temp = (0x10 << (f->depthShift + 1)) / nearDist;
     int var_t0 = 0, i = 0;
     for (; var_t0 < 4096 && i < 0x80; var_t0 += temp, i++) {
@@ -114,7 +127,12 @@ static void engine_fog_update_intensity(EngineFog *f, int fogDistanceQ12) {
  * fogRamp[negative], an engine OOB), while the `if (zQ8 < 0) zQ8 = 0;`
  * clamp below is grounded ONLY in func_80055A90
  * (bodyprog_80055028.c:468-472: arg3>>4; if (arg3 < 0) arg3 = 0) + the caller-side clamp in Gfx_FogOverlayQuadDraw (bodyprog_80056D8C.c:77-80).
- * The PoC's shared helper takes the clamped form: composed laws proven identical for all z >= 0 at every consumer (the harness E1-E5 sweeps); behind-camera geometry returns fogRamp[0], the GTE SZ-saturation value the engine itself produces there. */
+ * The PoC's shared helper takes the clamped form: the three engine site
+ * forms are algebraically identical for all z >= 0 (the clamp is a no-op
+ * there; each form reduces to the same ramp ternary — verified against
+ * the :565-567 inline, func_80055A50 :449-461 and func_80055A90
+ * :468-481); behind-camera geometry returns fogRamp[0], the GTE
+ * SZ-saturation value the engine itself produces there. */
 static int engine_fog_vertex(const EngineFog *f, int zQ8) {
     if (zQ8 < 0) zQ8 = 0;
     if (zQ8 >= (1 << f->depthShift)) return 255;
@@ -149,9 +167,12 @@ static void engine_fog_init_from_preset(EngineFog *f, const FogPreset *p) {
     engine_fog_update_intensity(f, nearQ12);
 
     /* worldTintColor = tintQ12 >> 5  (WorldEnvRender_WorldLightingParamSet,
-     * bodyprog_80055028.c:173-194, 0x80055330) */
+     * bodyprog_80055028.c:173-194, 0x80055330) — the store lands in the
+     * CVECTOR u8 field (world.h:82; u_char r,g,b,cd — libgte.h:153-155),
+     * truncating mod 256; the live path's twin store (sh1_billboard.c:695)
+     * wraps the same way */
     int tint[3];
-    for (int c = 0; c < 3; c++) tint[c] = (int)p->worldTintQ12[c] >> 5;
+    for (int c = 0; c < 3; c++) tint[c] = (uint8_t)((int)p->worldTintQ12[c] >> 5);
     /* Gfx_MeshDraw pre-pass: field_8 = dpcs(DP=4096-field_20, RGB=tint, FC=0)
      *   -> out = tint * field_20 / 4096  (saturating, DPCS 8-bit output)   */
     for (int c = 0; c < 3; c++) {

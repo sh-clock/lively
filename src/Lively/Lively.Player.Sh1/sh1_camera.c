@@ -1225,7 +1225,11 @@ static Quat turn_step_limited(Quat q, Quat target, double dt, double rateDegS) {
     double ang = quat_angle_to(q, target);
     double maxStep = (rateDegS > 0 ? rateDegS : 0) * CAM_DEG * (dt > 0 ? dt : 0);
     if (ang > maxStep && ang > 1e-7)
-        return quat_slerp(q, target, (float)(maxStep / ang < 1.0 ? maxStep / ang : 1.0));
+        /* W229: the factor in double — the editor law passes
+         * Math.min(maxStep / ang, 1) to slerp as a float64 number
+         * (camtrack.html:9500); the old (float) cast truncated it at
+         * the quat_slerp boundary (~6e-8 relative on t). */
+        return quat_slerp(q, target, maxStep / ang < 1.0 ? maxStep / ang : 1.0);
     return target;
 }
 
