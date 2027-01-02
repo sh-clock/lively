@@ -609,8 +609,10 @@ void sh1_env_cutscene_pair_apply(ShEnv *env, int idx0, int idx1) {
  * the driver's case body writes, WorldEnv_Update reads the same
  * tick). The carrier slots are the engine's file-scope map statics:
  * one per id, persisting across arms and across the endings' shared
- * D_800F483C — DWSTWY/ENDBA arm with NO seed and read the carried
- * value, exactly the engine's own globals' law. */
+ * D_800F483C — DWSTWY arms with NO seed and reads the carried value;
+ * ENDBA's USA build SEEDS Q12(70) at the case-8 head (the #if
+ * VERSION_EQUAL_OR_NEWER(USA) branch, map7_s03_3.c:7776 — the #else
+ * JAP form carries; the PoC's target is the USA SLUS-007.07 law). */
 #define SH1_ENV_CUTTRANS_VARS 4
 static int32_t s_cutEnvTransVar[SH1_ENV_CUTTRANS_VARS];
 static int s_cutEnvTransArmed;

@@ -1365,9 +1365,12 @@ typedef struct { int step, fnGroup, sfxId, initAtt, rampUpRateQ12,
  * truncating division), dist = |PLAYER - pos| Q12 (Math_Vector3Mag-
  * CalcSafe: Q6_TO_Q12(SquareRoot0(SQUARE(Q12_TO_Q6(x)) + ...)),
  * math.h:215-216); the adjVol ladder (sfx.c:268-293): vol clamped to
- * 256, unkVol = vol - 256, the (atten0 - unkVol) >= 256 || >= 0
- * branch, atten2 = atten0 - unkVol, adjVol = 256 when atten2 >= 256
- * else atten1 = (uint8_t)(atten0 - (vol + 1)) — THE u8 WRAP IS THE
+ * Q8_CLAMPED(1.0f) = 255 (fixed_point.h:303-304 — the CLAMP's own
+ * Q8(1.0f)-1 upper bound), unkVol = vol - 255, the (atten0 - unkVol)
+ * >= 255 || >= 0 branch, atten2 = atten0 - unkVol, adjVol = 255 when
+ * atten2 >= 255 (the FAR FIELD: the u16 adjVol carries 255 = MUTE in
+ * Sd's inverted domain, sd_call.c:551-552) else atten1 =
+ * (uint8_t)(atten0 - (vol + 1)) — THE u8 WRAP IS THE
  * LAW (the PS1 quirk, accuracy over modernity; AMUSE1's vol 32:
  * atten0 = 2*dist_m, atten1 = 223 + 2*dist_m for dist < 16 m).
  * posSource: 1 = npcSlot (the &NPC_CHARA(n).position live DMS
@@ -1703,6 +1706,11 @@ typedef struct Sh1DmsPlayer {
      * at a step that carries a cooldown row. */
     int32_t               semSfxPosAccQ12;
     int                   semSfxPosAccArmed;
+    /* W220 (HSPTL2's time-gated doors): the per-step stepData clock
+     * + the once-per-step-entry latch mask (the D_800D2738 counter
+     * law, map3_s06_2.c case 5/6 + case 27/28) */
+    int32_t               semSfxPosOffStep, semSfxPosOffAccQ12;
+    int32_t               semSfxPosOffFired;
     /* W197 (vfxwire): the smoke stage rows (the func_800E7944 family —
      * AMUSE1's parasite smoke: the start/re-anchor/shrink/kill stages
      * the engine's driver fires at its own case steps) */
@@ -2659,6 +2667,10 @@ static int sh1_dms_glb_tab_load(Sh1DmsPlayer *p, const char *glbPath,
                 p->semSfxPosAccQ12 = 0;   /* W208: the DRIVR cooldown
                                            * field re-arms with the fn */
                 p->semSfxPosAccArmed = 0;
+                p->semSfxPosOffStep = -1; /* W220: the offset latch
+                                           * re-arms with the fn too */
+                p->semSfxPosOffAccQ12 = 0;
+                p->semSfxPosOffFired = 0;
                 p->semSmokeStagesN = 0;  /* W197: the smoke rows re-arm
                                           * with the rest */
                 p->semWeathersN = 0;     /* W207: the weather rows re-arm
@@ -5402,6 +5414,11 @@ static void sh1_dms_sem_reset(Sh1DmsPlayer *p) {
                                * reload class the smoke rows' comment
                                * documents above) */
     p->semSfxPosAccArmed = 0;
+    p->semSfxPosOffStep = -1; /* W220: same reset law — the offset
+                              * latch re-arms on the compiled route
+                              * (the same accumulate-on-reload class) */
+    p->semSfxPosOffAccQ12 = 0;
+    p->semSfxPosOffFired = 0;
     p->semSmokeStagesN = 0;  /* W197: same reset law — the smoke rows
                               * re-arm from zero (the omission was latent:
                               * AMUSE1 loads once; the W207 ENDAA/ENDBA
@@ -5523,6 +5540,13 @@ static void sh1_dms_sem_load_compiled(Sh1DmsPlayer *p,
         m->step = sm->step; m->fnGroup = sm->fnGroup;
         m->msgIdx = sm->msgIdx; m->plain = sm->plain;
         m->hasTimerGe = sm->hasTimerGe; m->timerGeQ12 = sm->timerGeQ12;
+        /* W236: the row's driver fn — the W183-F4 same-fn branch-pair
+         * law (sem_msg_at) needs it on THIS compiled-fallback surface
+         * too (the census's vintage walk arms the fallback): the fn-less
+         * first-row pick fired GARAGE1 case-28's if-side msg 38 where
+         * the flags-FALSE engine shows the ELSE row 44
+         * (map5_s03_2.c:510-522) */
+        snprintf(m->fn, sizeof(m->fn), "%s", sm->fn);
         m->nAudio = sm->nAudio < SH1_DMS_SEM_CMDS ? sm->nAudio
                                                   : SH1_DMS_SEM_CMDS;
         for (int c = 0; c < m->nAudio; c++)
@@ -8105,7 +8129,7 @@ static int npc_state_map_seed_from(const char *charaName, int state) {
     return -1;
 }
 
-/* W206: THE NPC ANIM LOCK/UNLOCK ROWS — the corpus's 10 NPC-targeted
+/* W206: THE NPC ANIM LOCK/UNLOCK ROWS — the corpus's 13 NPC-targeted
  * CharaAnimCmd_AnimLock/Unlock rows (Event_CharaAnimCmdExecute,
  * events_util.c:135-155 -> Chara_AnimLock/Unlock, chara_util.c:72-85).
  * W219-A1: the func_800E2950 pair (PARK's fnGroup 4 — the fn plays NO
@@ -8139,6 +8163,22 @@ static const Sh1SemCNpcAnimLock k_semCNpcAnimLocks[] = {
      * the case-3 AwaitAnimEnd. */
     { "PARK",    1, 4, 1 },  /* map6_s04_2.c:2263 (Cybil, NPC0, fn4) */
     { "PARK",    2, 4, 0 },  /* map6_s04_2.c:2268 */
+    /* W204-F1: AMUSE1's default clause — Chara_AnimReset(&NPC_CHARA(0),
+     * false) (map6_s04_2.c:2666, the ONLY in-corpus NPC AnimReset site;
+     * chara_util.c:38-56). The engine writes field_F4 = 1, then the
+     * cond=false arm controlState = 0 + model.stateStep = 0, then always
+     * flags |= AnimFlag_Unlocked. The port's DMS-sample NPC model carries
+     * NONE of the controller fields (field_F4/controlState/stateStep —
+     * the honest limit: the writes land on the engine's NPC state
+     * machine, which the cutscene player does not run); the portable
+     * half IS the Unlocked flag write — this row (lock 0 at step -1,
+     * fired from sem_end between the unfreeze and the vcam return, the
+     * engine's own :2663->:2666->:2667 order). Observable effect: none
+     * in either world — the Parasite is never locked inside AMUSE1 and
+     * Chara_ModelCharaIdClear (the clears family's own -1 rows,
+     * map6_s04_2.c:2676-:2677) takes the model ten lines later. */
+    { "AMUSE1", -1, 0, 0 },  /* map6_s04_2.c:2666 (the Parasite, NPC0 —
+                              * Chara_AnimReset's Unlocked half) */
 };
 
 static void sem_npcanimlock_fire(Sh1DmsPlayer *p, int step) {
@@ -8575,6 +8615,10 @@ static void sem_sfxpos_fire(Sh1DmsPlayer *p, int step) {
          * clock, map7_s01_2.c:1691-1710: the case-0 seed Q12(0.3f)
          * runs down BEFORE the first fire). sem_sfxpos_tick owns them. */
         if (r->intervalQ12 > 0) continue;
+        /* W220: the time-gated rows never fire at the ENTRY either —
+         * the engine's stepData accumulator fires them offsetQ12 INTO
+         * the step (sem_sfxpos_offset_tick owns them). */
+        if (r->offsetQ12 > 0) continue;
         sem_sfxpos_row_fire(p, r, step);
     }
 }
@@ -8620,6 +8664,72 @@ static void sem_sfxpos_tick(Sh1DmsPlayer *p, int step, double dt) {
         if (acc < 0) acc = 0;            /* the < 0 clamp */
     }
     p->semSfxPosAccQ12 = acc;
+}
+
+/* W220 (HSPTL2's time-gated doors): THE STEPDATA TIME-GATED FIRE —
+ * the D_800D2738 counter latch over the case's own accumulator,
+ * VERBATIM (map3_s06_2.c case 6 :193-212, case 28 :323-333):
+ *   case 5/27 (the step before):  D_800D2738 = 0;
+ *                                  SysWork_StateStepIncrement(0);
+ *   case 6/28 (every tick the case holds):
+ *     if (D_800D2738 != 2/1)
+ *     {
+ *         g_SysWork.sysStateStepData[0] += g_DeltaTime;
+ *         if (D_800D2738 == 0 && !(stepData[0] <= Q12(0.3f)))
+ *         { Sfx_WithFlagsPlay(Sfx_DoorOpen0, &D_800D26F8, ...); D_800D2738++; }
+ *         else if (D_800D2738 == 1 && !(stepData[0] <= Q12(1.6f)))
+ *         { Sfx_WithFlagsPlay(Sfx_DoorClose0, &D_800D26F8, ...); D_800D2738++; }
+ *     }
+ * SysWork_StateStepIncrement(0) ZEROES sysStateStepData[0] (game.h:
+ * 448-461) and the counter re-seeds 0 in the PRECEDING case — so each
+ * fire lands offsetQ12 seconds AFTER THE STEP ENTRY, ONCE per step
+ * entry (the counter++ per fire). The if/else-if chain fires AT MOST
+ * ONE door per tick, in latchOrder sequence (case 6: OPEN at >0.3 s,
+ * then CLOSE at >1.6 s — the DUAL-FIRE same-step-hold law). Corpus:
+ * HSPTL2 steps 6 (open 1228/close 6553) + 28 (close 2457); the
+ * position = the recovered D_800D26F8 = Q12(94.6,-1.2,101.5)
+ * (MAP3_S06.BIN:0x9180 under the W120 overlay-base law). */
+static void sem_sfxpos_offset_tick(Sh1DmsPlayer *p, int step, double dt) {
+    const Sh1SemCDriver *cd = sem_cdrv(p);
+    if (!cd) return;
+    /* the step-entry reset (the increment's own stepData = 0 law) */
+    if (p->semSfxPosOffStep != step) {
+        p->semSfxPosOffStep = step;
+        p->semSfxPosOffAccQ12 = 0;
+        p->semSfxPosOffFired = 0;
+    }
+    int fn = p->semFnIdx;
+    int max_order = -1;
+    for (int i = 0; i < cd->nSfxPoses; i++) {
+        const Sh1SemCSfxPos *r = &cd->sfxPoses[i];
+        if (r->fnGroup != fn || r->step != step) continue;
+        if (r->offsetQ12 <= 0) continue;
+        if (r->latchOrder > max_order) max_order = r->latchOrder;
+    }
+    if (max_order < 0) return;          /* this step owns no offset row */
+    p->semSfxPosOffAccQ12 += DMS_DT_Q12(dt);   /* stepData[0] += dt */
+    const int32_t acc = p->semSfxPosOffAccQ12;
+    for (int ord = 0; ord <= max_order; ord++) {
+        const Sh1SemCSfxPos *hit = NULL;
+        for (int i = 0; i < cd->nSfxPoses; i++) {
+            const Sh1SemCSfxPos *r = &cd->sfxPoses[i];
+            if (r->fnGroup != fn || r->step != step) continue;
+            if (r->offsetQ12 <= 0 || r->latchOrder != ord) continue;
+            hit = r; break;
+        }
+        if (!hit || ((p->semSfxPosOffFired >> ord) & 1)) continue;
+        if (!(acc <= hit->offsetQ12)) { /* !(stepData <= T) == > T */
+            if (sh1_dms_step_trace())
+                printf("[cutscene] step %d: W220 offset fire "
+                       "Sfx_WithFlagsPlay(%d) order %d — acc %d > "
+                       "Q12(%d), %.3f s into the step\n", step,
+                       hit->sfxId, ord, acc, hit->offsetQ12,
+                       (double)acc / 4096.0);
+            sem_sfxpos_row_fire(p, hit, step);
+            p->semSfxPosOffFired |= 1 << ord;  /* the counter++ latch */
+            break;                    /* the if/else-if: ONE fire/tick */
+        }
+    }
 }
 
 /* W137: THE STEP-EXIT CALLS (k_semCExits) — is this step row one of the
@@ -10320,21 +10430,23 @@ static void sem_hum_tick(Sh1DmsPlayer *p, int step, double dt) {
  * gate, W203-B).
  *
  * The adjVol ladder, field by field (sfx.c:268-293):
- *   vol      clamped to Q8_CLAMPED(1.0f) = 256 (a vol < 0 returns
+ *   vol      clamped to Q8_CLAMPED(1.0f) = 255 (fixed_point.h:303-304:
+ *            CLAMP(Q8(x), Q8(0.0f), Q8(1.0f) - 1) — a vol < 0 returns
  *            WITHOUT any update, :273-276);
  *   atten0   AttenuationCalc(vol, pos, falloff) = (vol * dist) /
  *            falloff — the s32 TRUNCATING division (C semantics);
- *   unkVol   vol - 256;
- *   the gate (atten0 - unkVol) >= 256 || (…same…) >= 0;
- *   atten2   atten0 - unkVol; adjVol = 256 when atten2 >= 256 (the
- *            u16 adjVol KEEPS 256 — the q0_8 PARAM truncates it to 0 =
- *            FULL volume in Sd's inverted domain), else
+ *   unkVol   vol - 255;
+ *   the gate (atten0 - unkVol) >= 255 || (…same…) >= 0;
+ *   atten2   atten0 - unkVol; adjVol = 255 when atten2 >= 255 (the
+ *            FAR-FIELD law: the u16 adjVol carries 255 = MUTE in Sd's
+ *            inverted domain, sd_call.c:551-552 — convertedVol =
+ *            volumeLeft - (volumeLeft*vol)/255), else
  *   atten1   (u8)(atten0 - (vol + 1)) — THE u8 WRAP IS THE LAW (the
  *            PS1 quirk: AMUSE1's vol 32 at dist 1.62 m gives atten0 3
  *            and adjVol (u8)(3 - 33) = 226; at 0.40 m atten0 0 and
  *            adjVol 223 — the trace's own key-on contrast is 191,
  *            evidence/w182s1/eng_out/AMUSE1.0.txt.gz T 312);
- *   else     adjVol = Q8(0.0f) = 0 (unreachable for vol <= 256 — the
+ *   else     adjVol = Q8(0.0f) = 0 (unreachable for vol <= 255 — the
  *            honest verbatim branch).
  * dist = |PLAYER_CHARA().position - pos| in Q12 — Math_Vector3Mag-
  * CalcSafe VERBATIM (math.h:215-216: Q6_TO_Q12(SquareRoot0(SQUARE(
@@ -10401,15 +10513,17 @@ static void sem_falloff_row_fire(Sh1DmsPlayer *p,
                                                pp[2] - sp[2]);
     /* THE ENGINE LADDER (sfx.c:268-293) — VERBATIM */
     int32_t vol = r->volQ8;
-    if (vol > 256) vol = 256;                 /* Q8_CLAMPED(1.0f) */
+    if (vol > 255) vol = 255;                 /* Q8_CLAMPED(1.0f) =
+                                              * CLAMP(256, 0, 255) */
     if (vol < 0) return;                      /* :273-276 — no update */
     const int32_t atten0 = vol * dist / r->falloffQ12;  /* s32 / trunc */
-    const int32_t unkVol = vol - 256;
+    const int32_t unkVol = vol - 255;
     int32_t adjVol;
-    if ((atten0 - unkVol) >= 256 || (atten0 - unkVol) >= 0) {
+    if ((atten0 - unkVol) >= 255 || (atten0 - unkVol) >= 0) {
         const int32_t atten2 = atten0 - unkVol;
-        adjVol = 256;                         /* Q8_CLAMPED(1.0f) */
-        if (atten2 < 256)
+        adjVol = 255;                         /* Q8_CLAMPED(1.0f) — the
+                                              * FAR FIELD: 255 = MUTE */
+        if (atten2 < 255)
             adjVol = (int32_t)(uint8_t)(atten0 - (vol + 1)); /* THE u8
                                                   * WRAP — the PS1 law */
     } else {
@@ -10418,7 +10532,8 @@ static void sem_falloff_row_fire(Sh1DmsPlayer *p,
     /* balance 0: the port's MONO mixer (the hum family's own law —
      * Vc_StereoBalanceGet is the engine's stereo-config path only);
      * the (uint8_t) re-cast spells the q0_8 param's own truncation
-     * (adjVol 256 -> 0 = FULL in Sd's inverted domain) */
+     * (the u16 adjVol carries at most 255 — the far-field MUTE in
+     * Sd's inverted domain, sd_call.c:551-552) */
     sh1_audio_sfx_attributes_update(r->sfxId, 0,
                                     (int)(uint8_t)adjVol, r->pitch);
     if (sh1_dms_step_trace())
@@ -11848,6 +11963,13 @@ static void sem_end(Sh1DmsPlayer *p) {
            "Player_ExtraStateSet(None), the driver's own default-clause "
            "row"
            : "the engine's own default clause");
+    /* 1b. W204-F1: the default clause's Chara_AnimReset rows — the
+     *     engine fires them between the unfreeze and the vcam return
+     *     (AMUSE1's Chara_AnimReset(&NPC_CHARA(0), false),
+     *     map6_s04_2.c:2663->:2666->:2667); the -1 rows ride the SAME
+     *     sem_npcanimlock_fire (the Unlocked-flag half — the table's
+     *     own W204-F1 note documents the unmodeled controller fields). */
+    sem_npcanimlock_fire(p, -1);
     /* 2. vcReturnPreAutoCamWork(true) — :5496: the user flags clear, the
      *     warp flags re-arm, the projection resets (W134-A6's stack, now
      *     at the natural END — the Z-key disarm keeps its own fire) */
@@ -13717,6 +13839,11 @@ static void sh1_dms_sem_walk(Sh1DmsPlayer *p, double dt) {
          * advance, map7_s01_2.c:1691-1704), in the same per-tick slot
          * as the blood family. */
         sem_sfxpos_tick(p, step, dt);
+        /* (b1.45b) W220 (HSPTL2's time-gated doors): THE STEPDATA
+         * TIME-GATED FIRE — the offsetQ12 rows fire offsetQ12 into
+         * the step on the case's own accumulator (the D_800D2738
+         * latch), in the same per-tick slot as the cooldown family. */
+        sem_sfxpos_offset_tick(p, step, dt);
 
         /* (b1.45b) W231 (the sfx falloff-law audit): THE PER-TICK
          * FALLOFF STREAM — the case bodies' Sfx_WithFalloffAndPitchPlay

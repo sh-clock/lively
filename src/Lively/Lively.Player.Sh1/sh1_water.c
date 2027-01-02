@@ -4585,6 +4585,15 @@ static void render_frame(Frame *fb, const Renderer *R, const CamPose *cam) {
                  * color row ((field_2 << 6) | 0x13, :1364) — the old
                  * code put the color row on all four quads (the pool's
                  * own stack was already correct). */
+                /* W237 (the DR_PRIO law, documented-not-emitted): the
+                 * engine emits one SetPriority packet per quad pair
+                 * (env_effects.c:1369-1371 — ptr->field_12C =
+                 * &(*poly)[4]; SetPriority(&field_12C[0], 0, 0);
+                 * SetPriority(&field_12C[1], 1, 1); addPrim'd
+                 * interleaved with the quads) — draw-priority control
+                 * prims with no software-framebuffer twin (the smoke
+                 * site's twin note below, ~:4981; the lit-branch gate
+                 * is the W104b veil hole-gate, sh1_raster.c:1228-1276). */
                 struct { int abl; int clut; int prim; } passes[4] = {
                     { 1, 2, 0 }, { 2, color, 1 }, { 2, 2, 0 }, { 1, 2, 0 } };
                 for (int k = 0; k < 4 && nPost < nPostCap; k++) {
