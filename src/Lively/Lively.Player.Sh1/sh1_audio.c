@@ -393,14 +393,14 @@ typedef struct {
                                    * into the mix, ApplyVolume(cd, vol) —
                                    * NO voice interpolator, NO pitch
                                    * counter, NO ADSR): a 1:1 flag */
-    int reverbOn;                 /* W136-T3: the per-voice reverb gate —
-                                   * SpuSetReverbVoice(true/false, voice)
-                                   * from VagAtr.mode & (1<<2)
-                                   * (smf_snd.c:1520-1527): data only
-                                   * (the port's bus carries no convolver;
-                                   * swanstation m_reverb_on_register,
-                                   * spu.h:313-316, is the renderer's
-                                   * own consumption of this same bit) */
+    int reverbOn;                 /* W136-T3/W236: the per-voice reverb
+                                   * gate — SpuSetReverbVoice(true/false,
+                                   * voice) from VagAtr.mode & (1<<2)
+                                   * (smf_snd.c:1520-1527): swanstation's
+                                   * m_reverb_on_register (spu.h:313-316)
+                                   * — when set, the voice's frame
+                                   * contribution feeds g_revAcc (the
+                                   * convolver input, mix_frame_at)     */
 } Sh1AudioVoice;
 
 #define SH1_AUDIO_MAX_VOICES 16
@@ -1272,6 +1272,16 @@ static int bed_rows_parse(const JValue *bed) {
                     int sr = jint(vj, "sampleRate", 0);
                     if (sr > 0) v->rate = sr;
                 }
+                /* W236: the voice's reverb gate — the emitted `mode` is
+                 * the VagAtr mode byte of the tone the engine keys this
+                 * bed voice on (the same field the SFX dispatch reads
+                 * from the bank's VagAtr, smf_snd.c:1520-1527:
+                 * VagAtr.mode & (1<<2) -> SpuSetReverbVoice(true,
+                 * voice) -> the 0x1F801D98/9A reverb_on bit, spu.c:1765-
+                 * 1766). The bed path predates the convolver and never
+                 * consumed the bit; it feeds g_revAcc (mix_frame_at)
+                 * now. */
+                v->reverbOn = (jint(vj, "mode", 0) & 4) ? 1 : 0;
                 /* W122: the volumeMin BASE-VOLUME term the emitted gain
                  * omits.  The engine's caller-side volume is built BEFORE
                  * the key-on: sd_call.c:427-428 targetVol = volumeSe(127,
@@ -3158,13 +3168,21 @@ int sh1_audio_sfx_pitch_play_at_world(int sfxId, int volQ8,
 /*                         f880) — the per-mode work-area start; mode 1  */
 /*                         (ROOM) = 0xFB28.                              */
 /*   sd_reverb_area_size[10]  smf_tables.h:1-4 — the per-mode work-area  */
-/*                         size; ROOM = 0x26C0. (The mBASE register =    */
-/*                         the byte address >> 2 — swanstation's own    */
-/*                         m_reverb_base_address = value << 2,          */
-/*                         spu.cpp:427-429.)                             */
+/*                         size; ROOM = 0x26C0. (W236, disassembly-     */
+/*                         verified: the game writes the RAW startaddr  */
+/*                         to mBASE 0x1F801DA2 — s_srmp.o :0x46c-0x478  */
+/*                         loads _spu_rev_startaddr[mode], calls _spu_  */
+/*                         FsetRXX(0xD1, value, 0), which writes it at  */
+/*                         0x1F801800 + 0xD1*2 (spu.o:0x90c); startaddr */
+/*                         is in 8-BYTE units — startaddr[m]*8 +        */
+/*                         area_size[m] = 0x80000 exactly, every work   */
+/*                         area ends at the 512K top (ROOM 0xFB28*8 =   */
+/*                         0x7D940); swanstation's write law:           */
+/*                         base_address = value << 2, current = base,   */
+/*                         spu.c:1767-1771.)                            */
 /*   g_Sd_ReverbDepths[36]  sd_dat.c:31-37 — the ambient task depths.    */
 /*                                                                        */
-/* WHAT THE RENDERER WOULD DO (the law the data serves — swanstation     */
+/* WHAT THE CONVOLVER DOES (the law the data serves — swanstation     */
 /* src/core/spu.cpp:1553-1633, SPU::ProcessReverb):                      */
 /*   - the input pair (voice sum + the reverb-enabled voices' output)    */
 /*     downsamples 44100 -> 22050 (Reverb4422, spu.cpp:1489-1513) through */
@@ -3180,9 +3198,9 @@ int sh1_audio_sfx_pitch_play_at_world(int sfxId, int volQ8,
 /*   - the result upsamples 22050 -> 44100 (Reverb2244, spu.cpp:1516-    */
 /*     1528) and the OUTPUT applies vLOUT/vROUT (ApplyVolume(out,        */
 /*     vLOUT/vROUT) — the depth registers, :1631-1632).                  */
-/*   The port's bus carries no convolver: this block holds the exact      */
-/*   register data + per-voice gate so a future renderer consumes the     */
-/*   same bytes the SPU would.                                           */
+/*   W236: the convolver IS wired (src/sh1_reverb.h, included below) —   */
+/*   this block is the exact register data it consumes, and the per-voice */
+/*   reverbOn gate (VagAtr.mode & 4) is its input bit.                    */
 /* ==================================================================== */
 static const unsigned int SH1_SPU_REV_PARAM[172] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
@@ -3249,6 +3267,47 @@ static void spu_reverb_room_regs16(unsigned short out32[32]) {
     }
 }
 
+/* W236 — THE REVERB CONVOLVER (the wiring of the data above; the law
+ * map: the convolver itself is transcribed VERBATIM from swanstation
+ * src/core/spu.c:806-951 at HEAD b3ba834 — the C89 core commit 01a6ed6,
+ * cross-verified identical to the old C++ SPU::ProcessReverb
+ * spu.cpp:1551-1633; the algorithm is Mednafen's, spu.c:803 — in
+ * src/sh1_reverb.h, the swanstation GPL-3.0 attribution kept). The
+ * attach point is swanstation's own make_frame (spu.c:1133-1199):
+ * reverb_in = the reverb_on voices' per-frame sum (CLAMP16'd on entry,
+ * spu.c:1185), reverb_out ADDED to the dry voice sum BEFORE the DAC's
+ * Clamp16 + main-volume — the same mix law the W110 accumulator
+ * carries. Double-verified by the law gate (tools/rev_law_gate.py: this
+ * exact header vs the INDEPENDENT Python transcription, 96 cases x 2048
+ * frames, per-frame post-volume outputs + the final-RAM FNV; make
+ * rev_law_gate). The state sits here (before spu_reverb_boot_dump and
+ * the two parse sites) because C requires declare-before-use; the
+ * accumulator is the same 2048-frame chunk contract as the mix's
+ * SH1_AUDIO_MIX_CHUNK. The push/pop below keeps the header BYTE-IDENTI-
+ * CAL to the law-gate-verified transcription: sh1_reverb_set_volumes
+ * (the fuzz gate's raw-register path, tools/rev_law_gate.c) is the one
+ * helper unused in this TU — the repo's unused-static precedent is
+ * sh1_math.c:12's __attribute__ pattern, applied here at the include
+ * site instead so the verbatim file stays untouched. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "sh1_reverb.h"
+#pragma GCC diagnostic pop
+#define SH1_REV_MIX_CHUNK 2048   /* == SH1_AUDIO_MIX_CHUNK (mix_frame_at) */
+static Sh1ReverbState g_rev;     /* spu.c:336-368: the regs union, base/
+                                  * current address, resample position,
+                                  * vLOUT/vROUT, the down/upsample windows,
+                                  * the 512K work RAM                    */
+static int g_revArmed = 0;       /* the once-per-process boot arm          */
+static int g_revLastDepth = 20;  /* the boot depth (SdUtSetReverbDepth(20,
+                                  * 20), sd_call.c:334) — the PERSIST law's
+                                  * fallback (gSDVolConfig.reverbDepth,
+                                  * sd_call.c:1314-1321)                  */
+static int g_revAcc[SH1_REV_MIX_CHUNK];  /* the reverb_on voices' per-frame
+                                  * sum — the 0x1F801D98/9A reverb_on
+                                  * register's contribution set
+                                  * (spu.c:1765-1766)                     */
+
 /* the boot reverb dump — the once-per-process SD_InitStruct law
  * (sd_call.c:322-345): the ROOM mode registers the game writes, data
  * only (the print IS the record: every value above carries its cite). */
@@ -3262,11 +3321,13 @@ static void spu_reverb_boot_dump(void) {
     printf("[reverb] the boot law: mode 1 = SPU_REV_MODE_ROOM "
            "(SdUtSetReverbType(1), sd_call.c:327; libspu.h:197) — the "
            "game's own preset block, smf_tables.h:6-29 block 1\n");
-    printf("[reverb]   mBASE 0x%X (the work area at byte 0x%X, size "
-           "0x%X — _spu_rev_startaddr[1] / sd_reverb_area_size[1]; the "
-           "mBASE register = byte >> 2, spu.cpp:427-429)\n",
-           (int)(SH1_SPU_REV_STARTADDR[1] >> 2),
+    printf("[reverb]   mBASE 0x%X (the RAW _spu_rev_startaddr[1] the "
+           "game writes to 0x1F801DA2, s_srmp.o :0x46c-0x478; the work "
+           "area at byte 0x%X, size 0x%X — the W236 units law: "
+           "startaddr*8 + size = 0x80000, every area ends at the 512K "
+           "top; swanstation base = value << 2, spu.c:1767-1771)\n",
            (int)SH1_SPU_REV_STARTADDR[1],
+           (int)(SH1_SPU_REV_STARTADDR[1] * 8u),
            (int)SH1_SPU_REV_AREA_SIZE[1]);
     printf("[reverb]   depth L/R 0x1400 (SdUtSetReverbDepth(20, 20), "
            "sd_call.c:334 — (20 << 0x10) >> 8, smf_snd.c:1129-1138)\n");
@@ -3276,10 +3337,22 @@ static void spu_reverb_boot_dump(void) {
     printf("[reverb]   master ON (SdUtReverbOn, sd_call.c:329); the "
            "serial-input reverb OFF (Sd_SetReverbEnable(0), "
            "sd_call.c:335)\n");
-    printf("[reverb]   data only — the renderer would run the ProcessReverb "
-           "law (spu.cpp:1553-1633: the 22.05k downsample, the IIR/ACC/"
-           "FB/MIX network, the 44.1k upsample, ApplyVolume(out, "
-           "vLOUT/vROUT))\n");
+    printf("[reverb]   the CONVOLVER IS WIRED (W236): the verbatim "
+           "process_reverb (spu.c:806-951, swanstation GPL-3.0; the old "
+           "C++ form spu.cpp:1551-1633) ticks per 44.1 kHz frame at the "
+           "mix — the wet term adds BEFORE the DAC clamp (make_frame, "
+           "spu.c:1133-1199)\n");
+    printf("[reverb]   convolver live at this dump: armed %d, mBASE raw "
+           "0x%X -> base byte 0x%X (size 0x%X), vLOUT/vROUT 0x%X/0x%X, "
+           "current_address 0x%X (halfword units), resample pos %d\n",
+           g_revArmed,
+           (int)SH1_SPU_REV_STARTADDR[1],
+           (int)(g_rev.base_address * 2u),
+           (int)SH1_SPU_REV_AREA_SIZE[1],
+           (int)(unsigned short)g_rev.vLOUT,
+           (int)(unsigned short)g_rev.vROUT,
+           (int)g_rev.current_address,
+           g_rev.resample_buffer_position);
 }
 
 /* the room's own depth — the ambient task's g_Sd_ReverbDepths row
@@ -3477,9 +3550,31 @@ int sh1_audio_parse(const JValue *json) {
      * proof: the player NAMES the embed it is playing (sh1_audio_status). */
     snprintf(g_audioFormat, sizeof(g_audioFormat), "%s",
              jstr(aud, "format", ""));
-    /* W136-T3: the reverb data-only laws — the once-per-process boot
-     * state (SD_InitStruct, sd_call.c:322-345) + this room's depth
-     * (the ambient task's g_Sd_ReverbDepths row, sd_call.c:1314-1321) */
+    /* W136-T3/W236: the reverb laws — the once-per-process convolver
+     * ARM (the boot state: SD_InitStruct's SpuSetReverbModeParam +
+     * SpuClearReverbWorkArea(1) + SdUtReverbOn, sd_call.c:327-329: the
+     * ROOM preset registers the block above holds, mBASE = the RAW
+     * _spu_rev_startaddr[1], the work-area clear) runs BEFORE the dump
+     * so the extended boot line prints the true live state. Re-arming
+     * is guarded OFF: the engine never re-inits the SPU per room — the
+     * work area + current address PERSIST across rooms, the tail bleeds
+     * into the next room exactly like the hardware. */
+    if (!g_revArmed) {
+        unsigned short revRegs[32];
+        spu_reverb_room_regs16(revRegs);
+        sh1_reverb_arm(&g_rev, revRegs, SH1_SPU_REV_STARTADDR[1]);
+        g_revArmed = 1;
+    }
+    /* W236: THE DEPTH-PERSIST LAW (sd_call.c:1314-1321): a row that
+     * differs sets it (Sd_SetReverbDepth -> SdUtSetReverbDepth ->
+     * vLOUT/vROUT, smf_snd.c:1129-1138); an ABSENT row PERSISTS the
+     * previous depth (gSDVolConfig.reverbDepth) — never reverts to the
+     * boot 20. Runs at every room parse. */
+    {
+        int d = g_reverbDepth >= 0 ? g_reverbDepth : g_revLastDepth;
+        if (g_reverbDepth >= 0) g_revLastDepth = g_reverbDepth;
+        sh1_reverb_set_depth(&g_rev, d);
+    }
     spu_reverb_boot_dump();
     spu_reverb_room_depth(g_reverbDepth);
     /* W118: the room's SFX BANK — the GLB's own embedded vabBytes (the
@@ -5637,6 +5732,20 @@ int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
           if (vn[0]) snprintf(g_vabName, sizeof(g_vabName), "%s", vn);
           g_reverbDepth = jint(src, "reverbDepth", g_reverbDepth);
       } }
+    /* W236: the cutscene row rides the SAME convolver laws as the room
+     * parse — the once-per-process arm (a cutscene-direct boot parses
+     * here first) + the depth-persist law (sd_call.c:1314-1321) */
+    if (!g_revArmed) {
+        unsigned short revRegs[32];
+        spu_reverb_room_regs16(revRegs);
+        sh1_reverb_arm(&g_rev, revRegs, SH1_SPU_REV_STARTADDR[1]);
+        g_revArmed = 1;
+    }
+    {
+        int d = g_reverbDepth >= 0 ? g_reverbDepth : g_revLastDepth;
+        if (g_reverbDepth >= 0) g_revLastDepth = g_reverbDepth;
+        sh1_reverb_set_depth(&g_rev, d);
+    }
     /* W178: does THIS program carry a song? The ripper emits the bgm
      * block for every program; the UpdateTrack data-only class carries
      * track=BgmCmd_UpdateTrack with NO src payload (the same arming
@@ -6823,6 +6932,9 @@ static void mix_frame_at(short *out, int nOut) {
     if (!g_muted) {
         int *acc = g_mixAcc;
         memset(acc, 0, (size_t)nOut * sizeof(int));
+        /* W236: the convolver input accumulator — cleared with the dry
+         * bus every chunk (the reverb_on bitfield's own voice sum) */
+        memset(g_revAcc, 0, (size_t)nOut * sizeof(int));
         /* W117: the MAP-EVENT machine clock — the state-machine playback
          * port's own cadence (the engine's machine steps at the frame
          * rate; the audio cadence is the PoC's single clock).  The rows
@@ -6876,6 +6988,11 @@ static void mix_frame_at(short *out, int nOut) {
                         break;
                     }
                     acc[f] += (int)((double)v->pcm[ctr] * (double)v->gain);
+                    /* W236: NO reverb contribution on this path — the
+                     * CD-audio serial reverb input is OFF at boot
+                     * (Sd_SetReverbEnable(0), sd_call.c:335; swanstation
+                     * adds CD audio to reverb_in only under
+                     * SPUCNT.cd_audio_reverb, spu.c:1185-1187) */
                     ctr++;
                 }
                 v->counter = ctr;
@@ -6910,7 +7027,15 @@ static void mix_frame_at(short *out, int nOut) {
                  * W110 mix.                                              */
                 if (v->adsr.on)
                     smp = (smp * v->adsr.level) >> 15;
-                acc[f] += (int)((double)smp * (double)v->gain);
+                {   /* W236: the frame contribution — the dry bus AND,
+                     * when the voice's bit is set in the reverb_on
+                     * register (spu.c:1765-1766: VagAtr.mode & (1<<2) ->
+                     * SpuSetReverbVoice, smf_snd.c:1520-1527), the
+                     * convolver input accumulator */
+                    int contrib = (int)((double)smp * (double)v->gain);
+                    acc[f] += contrib;
+                    if (v->reverbOn) g_revAcc[f] += contrib;
+                }
                 /* TickADSR AFTER the frame's sample (spu.cpp:1395-1396:
                  * the level ticks once per output frame; frame f sounds
                  * the level left by frame f-1's tick)                     */
@@ -6955,6 +7080,20 @@ static void mix_frame_at(short *out, int nOut) {
                 g_beepPhase = 0.0;
             }
         }
+        /* W236: THE WET TERM — the convolver output ADDED to the dry
+         * sum exactly where swanstation's make_frame puts it (spu.c:
+         * 1133-1199: the reverb outputs sum with the voice sum BEFORE
+         * the Clamp16 + main-volume DAC). The tick is the verbatim
+         * process_reverb at the 44.1 kHz frame rate (spu.c:910-951) on
+         * the mono bus (left_in = right_in = the CLAMP16'd reverb-on
+         * sum, the plain L+R downmix added — the ONE documented port
+         * interpretation, src/sh1_reverb.h's header). Never-armed rooms
+         * (no audio parse) skip everything; armed + depth 0 adds
+         * exactly (out * 0) >> 15 = 0 — the OFF-path BYTE-IDENTITY is
+         * the law itself (SdUtSetReverbDepth, smf_snd.c:1129-1138). */
+        if (g_revArmed)
+            for (int f = 0; f < nOut; f++)
+                acc[f] += sh1_reverb_tick_mono(&g_rev, g_revAcc[f]);
         /* W110: the DAC saturation — sum-then-Clamp16 (spu.cpp:1726,
          * Clamp16 spu.h:307). The master volume applies AFTER the clamp
          * (the SPU's own order: ApplyVolume(Clamp16(sum), main_vol)). */

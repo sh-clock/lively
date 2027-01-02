@@ -775,3 +775,68 @@ unused-var class, no errors).
 
 REMAINS: the C# host layer's own surface follows its own cadence;
 the next PoC waves follow.
+
+## SESSION W237 RECORD (2027-01-02) — THE W237 TWIN CARRY (PoC main e2b6d9c2, v33.436 — the post-W236 waves) + THE CORPUS FEED VERDICT
+
+THE DELTA: the twin's last engine carry was W236 (PoC-main v33.430).
+Since then the PoC landed the W220 HSPTL2 time-gated door SFX finish
+(#1306 — the semSfxPosOff* step-latch fields + sem_sfxpos_offset_tick
+in sh1_dms.c, the offsetQ12/latchOrder columns in sh1_dms_dr_tab.h),
+the GARAGE1 same-fn branch-pair fn fix (#1315 — the fn[] column), the
+SPU REVERB CONVOLVER (#1321 — src/sh1_reverb.h, the NEW verbatim
+swanstation TU + the sh1_audio.c wiring: the once-per-process arm at
+both parse sites, the g_revAcc per-frame voice sum, the wet term
+before the DAC clamp, the depth-persist law, the bed-path reverbOn
+mode-bit fix, the disasm-verified mBASE units law), the ENDBA USA
+env-transition seed (#1314 — sh1_env.c's comment + the regenerated
+row), the W204 cite sweep + the AMUSE1 default-clause AnimReset
+(#1317/#1318 — the sh1_dms.c self-cite re-pins + the sem_npcanimlock
+family row, the v33.436 regen), and the W237 DR_PRIO
+documented-not-emitted comment (sh1_water.c's spray-site law note).
+
+CARRIED: 6 files into src/Lively/Lively.Player.Sh1/ — 5 byte-copies
+(md5 == PoC main e2b6d9c2: sh1_audio.c, sh1_dms.c, sh1_dms_dr_tab.h,
+sh1_env.c, sh1_water.c) + the NEW sh1_reverb.h (byte-copy; the unity
+TU picks it up via sh1_audio.c's #include). fog_poc.c and sh1_main.c
+NOT touched: the PoC base of both is UNCHANGED since v33.430 — the
+twin's seams verified intact against the new base (the W236 context
+patches lv_main_seam.patch/lv_fog_seam.patch apply clean to e2b6d9c2
+content and reproduce the twin's files BYTE-EXACT; sh1_main.c delta
+== 1840 lines EXACT across all 10 LIVELY_PLAYER regions, fog_poc.c
+the D5-1 silencer prelude delta == 29 lines — the same deltas as the
+W236 carry).
+
+THE CORPUS FEED VERDICT (the USERPATH W237 audit's #1 owner fix, the
+lively half): NOTHING TO BUMP HERE BY DESIGN — tools/
+sh1_factory_feed.py selects the NEWEST glbc- release of sh-clock/PoC
+at build time (no recorded fingerprint pin exists in this twin), so
+the factory's fresh corpus (glbc-8e23caffbaf8, created 2027-01-02
+10:58Z — the first rebuild since the stale pre-audio era the owner
+consumed) is staged automatically at this twin's next build: the
+current-main rips whose room GLBs carry the SH1X.audio +
+audio.cutscenes blocks (the NURSE1/LAST5 dialogue-arm surface). The
+staged subset (61 rooms via camdat.json models[] + the 10-name W118
+ILM-stem chara law) is unchanged; no manifest edit needed.
+
+PROOFS: the plain gcc build (gcc -O2 -std=c99 -Wall -Wextra
+-Wno-unused-parameter, no -DLIVELY_PLAYER) is md5-IDENTICAL to the
+PoC HEAD (e2b6d9c2) build of the same window
+(2abd05d1a6dc094cf33f00285a274d23 both sides, rc=0) — binary
+identity makes the render byte-identity true BY CONSTRUCTION; the
+seam build (-DLIVELY_PLAYER -DLP_POSIX_STUB, the full unity TU)
+compiles rc=0, 0 errors (seam-region diagnostics only — the LIVELY
+window stubs' own unused-var class). WARNINGS NOTE (honest, the same
+finding as the wallpaper twin's gate-1 report): 23 of the plain
+build's warnings are the PoC HEAD's OWN fn[16]-truncation class
+(char fn[16] vs the long MapEvent_* fn names the #1315/#1317-era
+table regens emit — silent 15-char truncation; all 8 truncated fns
+stay mutually distinct, so the W183-F4 same-fn pair law discriminates
+unharmed; the identical 23 fire on the PoC e2b6d9c2 build with the
+same flags). The twin carries the table BYTE-IDENTICAL (the md5
+proof above) — the truncation is a PoC-side follow-up (widen
+Sh1SemCMsg.fn + regen through gen_driver_semantics ->
+gen_cutscene_drivers), NOT a twin divergence.
+
+REMAINS: the C# host layer's own surface follows its own cadence;
+the next PoC waves follow; the fn[16] widening belongs to the PoC
+repo.
