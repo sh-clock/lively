@@ -728,3 +728,50 @@ own #1251 gate recorded), DRU0100 --shot t=2.0 md5
 
 REMAINS: the wallpaper cpp twin rides its own carry branch this same
 session; the next PoC waves (the W232 randomized audit) follow.
+
+## SESSION W236 RECORD (2027-01-02) — THE W236 TWIN CARRY (PoC main v33.430 — the post-W232 waves: W233/W234/W234p/W235)
+
+THE DELTA: the twin's last engine carry was W232 (PoC-main 9ac64bb6).
+Since then the PoC landed the W233 fire live-geom-screen law (#1275,
+the per-tick s2C carrier read via sh1_vcam_cutscene_projection),
+the mapdata speed-zone/OBB-region laws (#1291/#1292/#1293), the W234
+LAST5 black-window close + the chara mean-cull + the BGM persist
+family (#1278/#1279/#1280/#1288 — the g_csPersistBgm consult in
+sh1_main.c's cutscene disarm, sh1_audio_cutscene_persist_bgm), the
+storm/envfx wave + the weaponfx split (#1290/#1296-class: the
+sh1_blood.c boot-reset func_8005E650 + the NEW sh1_weaponfx.c TU —
+the weapon families 4-6 riding the blood module's ONE shared
+particle buffer, unity-included by fog_poc.c AFTER sh1_blood.c),
+the lightning family wave (#1299, sh1_lightning.c/.h), the perf
+counter rows (#1301, sh1_perf.c/.h), the anm/dms cite+law wave
+(#1302), the bgm express row class (#1303), the TIM header rows
+(blood_bld_data.h), and #1304's camtrack.html fire-path port (the
+JS twin — NOT an engine TU, not carried here).
+
+CARRIED: all 24 changed src/ files into src/Lively/Lively.Player.Sh1/
+— 22 byte-copies (md5 == PoC main v33.430: blood_bld_data.h,
+sh1_anm.c, sh1_audio.c, sh1_bgm.c, sh1_blood.c, sh1_camdat.c,
+sh1_dms.c, sh1_dms_dr_tab.h, sh1_env.c, sh1_fire.c,
+sh1_lightning.c/.h, sh1_mapdata.c, sh1_perf.c/.h, sh1_preview.c,
+sh1_render.c, sh1_scene.c, sh1_smoke.c, sh1_vcam.c [the PoC HEAD
+now carries the ratan2(dx,dz) yaw form — the byte-copy brings the
+twin to the same law the wallpaper's #411 twin-sync fixed],
+sh1_water.c, + the NEW sh1_weaponfx.c) + fog_poc.c and sh1_main.c
+the PoC base + the twin's documented seams re-applied via the
+context patch: sh1_main.c the LIVELY_PLAYER 10-region IPC seam —
+the delta vs the PoC HEAD == 1840 lines EXACTLY (the same 1840 as
+the W228/W232 carries, all 10 patch hunks clean at offsets +19..+31,
+no fuzz); fog_poc.c the D5-1 silencer prelude re-grafted at its
+documented slot after the platform TU (delta 29 lines, clean).
+
+PROOFS: the plain gcc build (gcc -O2 -std=c99 -Wall -Wextra
+-Wno-unused-parameter, no -DLIVELY_PLAYER) is md5-IDENTICAL to the
+PoC HEAD build of the same tree (78cd6a54f24ed7e64146997bc6ba1e1e
+both sides, rc=0, 0 warnings — binary identity makes the render
+byte-identity true BY CONSTRUCTION); the seam build
+(-DLIVELY_PLAYER -DLP_POSIX_STUB, the full unity TU) compiles rc=0
+(seam-region diagnostics only — the LIVELY window stubs' own
+unused-var class, no errors).
+
+REMAINS: the C# host layer's own surface follows its own cadence;
+the next PoC waves follow.

@@ -117,6 +117,21 @@ void sh1_lightning_epilogue(int on, int step);   /* E37: D_800F4820 + the
  * (interference + static pool) but NO D_800ED8B0 dolly feed (the
  * rows are func_800E7380's OWN tail, :7196-7220) */
 void sh1_lightning_epilogue_arm(int on);
+/* W227/W233: THE E62CC GOD-BIRTH STORM — func_800E62CC's own D_800F4820
+ * tail (map7_s03_3.c:6935-7006): the D_800F4824 weather machine + the
+ * D7D74 seeder, the D7D08 200-speck CA noise grid, the D_800ED7E0[step]
+ * row walk and the D_800F4830 screen bolts. sh1_lightning_storm is the
+ * walk's per-tick state feed (the LAST5 epilogue feed's mirror); the
+ * grid_init/clear pair are the case-9 (:6695-6696, func_800D7E50 +
+ * func_800D947C) and case-36 (:6879, func_800D7ED0) hooks; rng_seed is
+ * the case-0 Rng_SetSeed(0) surface (:6626). */
+void sh1_lightning_storm(int on, int step, int32_t timerQ12);
+void sh1_lightning_storm_grid_init(const int32_t *posQ12);  /* NULL = the
+                                   D_800ED244 anchor fallback (the inst
+                                   list resolves NPC_CHARA(2)/Chara_Incubus
+                                   at the sh1_dms.c dispatch) */
+void sh1_lightning_storm_grid_clear(void);
+void sh1_lightning_rng_seed(uint32_t seed);
 void sh1_lightning_reset(void);
 int  sh1_lightning_stats(int which);
 

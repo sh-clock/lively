@@ -3,7 +3,8 @@
  *
  * WHAT THIS IS: the engine's own camera system, ported tick for tick in
  * the engine's fixed point — the code that runs ONCE PER GAME TICK from
- * vcMoveAndSetCamera (vc_util.c:93-150): the near-road array build, the
+ * vcMoveAndSetCamera (vc_util.c:85-172; the per-tick
+ * system fires via vcExecCamera() at :149): the near-road array build, the
  * cur-road selection WITH hysteresis, the ideal camera position, the
  * clamped target movement, the spring/velocity follow of the camera, the
  * base + offset angle smoothing, the camera matrix and the per-frame lens
@@ -157,8 +158,14 @@ static inline int16_t vc_s16(int32_t v) { return (int16_t)v; }
  *                     in between, which is only meaningful for a signed
  *                     return; the SETTLE cameras look DOWN at Harry (the
  *                     target below the camera), so the sign must work.
- *                     All other consumers are sin/cos (mod 4096) or
- *                     normalized differences — identical either way.
+ *                     The remaining consumers are sin/cos (mod 4096) or
+ *                     normalized differences — identical either way —
+ *                     EXCEPT the gimbal-equality tests (vwMatrixToAngleYXZ
+ *                     :446/:449, vw_calc.c:247/:252: ang->vx ==
+ *                     Q12_ANGLE(90.0f)/(-90.0f)): a hypothetical unsigned
+ *                     0..4095 ratan2 would read -90 deg as 3072 and miss
+ *                     the -90 branch, so the equality class needs the
+ *                     signed form too (W232-A)
  *   SquareRoot0(a)   floor(sqrt(a)) on u32 (the GTE unsigned sqrt).
  *   ApplyMatrixSV    v1 = M * v0 per row, >> 12 (truncation), s16 stores.
  *   TransposeMatrix  m1 = m0^T (the t vector is cleared).
@@ -2614,7 +2621,7 @@ int vcam_zone_from_json(const float sw[4], const float rd[4], const char *flags,
 }
 
 /* boot the runtime: the zone table + the map-load camera warp
- * (vcSetCameraUseWarp, vc_util.c:33-59: 1.5 m behind Harry at the
+ * (vcSetCameraUseWarp, vc_util.c:33-56: 1.5 m behind Harry at the
  * character's feet height - 1.7, facing Harry's yaw). use_through_door_cam_f
  * is SysFlag_SetCameraRail at that call (vc_util.c:51 — set by the room
  * event's setCameraRail, game_sys_states.c:646-653, cleared right after):
@@ -2720,8 +2727,12 @@ CamPose vcam_tick_pose(Sh1Vcam *V, v3 feetGlb, v3 fwdGlb, double stepSec) {
         V->prevYaw = yaw; V->hasPrev = 1;
     }
     /* the player's moveSpeed is m/s (q19.12 — the position update multiplies
-     * it by g_DeltaTime, player_control.c:6887); rotationSpeed.vy is the
-     * per-second Q12 angle rate ((D << 8) / dt, :2524)                     */
+     * it by g_DeltaTime, player_control.c:6887). rotationSpeed.vy: the
+     * engine's own writer is INPUT-derived ((D_800C454C << 8) / dt with
+     * D_800C454C = speed*dt*turning/64, :2524/:685-695 -- i.e. speed*64,
+     * never a measured dyaw); the section-E glue here substitutes the
+     * MEASURED dyaw/dt rate (the same input-substitution class as mvSpd)
+     * -- a documented glue divergence, not the cited engine law (W232-A)                     */
     {
         int32_t dist = vc_ret_3d_length(px - V->prevPosQ12[0], py - V->prevPosQ12[1], pz - V->prevPosQ12[2]);
         int32_t dyaw = vc_angle_normalize(yaw - V->prevYaw);
@@ -3019,8 +3030,19 @@ int vcam_zone_flare_follow(const VcRoadData *roads, v3 posGlb) {
      * vc_main.c:1150-1158). The game receives the player's heading every
      * tick; standing still keeps the last one, so the heading only updates
      * when the subject actually moves (> 1 cm), mirroring the player state.
-     * The glTF motion (dx, dz) -> engine yaw = ratan2(dx, -dz) (the same
-     * form vcam_boot resolves Harry's facing in, sh1_vcam.c:2611).           */
+     * W232-A: px/pz are ALREADY the engine frame (pz = VC_Q12F(-posGlb.z)
+     * — the ipd2gltf map applied above), so the engine heading of the
+     * motion is ratan2(dx, dz): the engine yaw of a vector is
+     * ratan2(x, z) at every section-C/D heading site (:332 vw velocity,
+     * :436 vwVectorToAngle, :1527/:1571 target vectors). The old
+     * ratan2(dx, -dz) re-applied the glTF-side -z map (the form the r2
+     * twin (sh1_playback_selfview.c:1440) and vcam_boot (:2635/:2712) use
+     * on glTF-FRAME deltas) to engine-frame deltas, storing the z-mirror
+     * 2048-h of the true heading. Latent-only: the sole consumer (the
+     * ofs_ang_y fold, :795-798) is mirror-invariant for both road axes —
+     * verified exhaustively, f(h) == f(2048-h) for all 4096 headings at
+     * rd = VC_ANGF(0)/VC_ANGF(90) — the same W194 invariance the r2
+     * twin's note at :3066-3071 documents; renders byte-identical.       */
     if (!g_zone_has_prev) {
         g_zone_prev_q12[0] = px; g_zone_prev_q12[1] = py; g_zone_prev_q12[2] = pz;
         g_zone_has_prev = 1;
@@ -3030,7 +3052,7 @@ int vcam_zone_flare_follow(const VcRoadData *roads, v3 posGlb) {
          * two large Q12 deltas can overflow int32)                      */
         if ((int64_t)dx * dx + (int64_t)dz * dz >
             (int64_t)VC_Q12F(0.01f) * (int64_t)VC_Q12F(0.01f)) {
-            g_zone_work.chara_mv_ang_y = vc_s16(vc_ratan2(dx, -dz));
+            g_zone_work.chara_mv_ang_y = vc_s16(vc_ratan2(dx, dz));
             g_zone_prev_q12[0] = px; g_zone_prev_q12[1] = py; g_zone_prev_q12[2] = pz;
         }
     }

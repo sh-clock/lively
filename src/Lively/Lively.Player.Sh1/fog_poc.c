@@ -127,6 +127,18 @@
                           * queue pending requests (the #869 fire PR's
                           * discipline — sh1_dms.c precedes this file, the
                           * prototypes hoist above the walk's first use). */
+#include "sh1_weaponfx.c" /* W233 (families 4-6, the weapon families):
+                          * env_effects.c's func_8006342C (the muzzle
+                          * flash + smoke spawn) + the
+                          * func_80063A50/func_80064334 advance halves +
+                          * func_80064F04 (the type-31 flare ring) — the
+                          * weapon particles ride the BLOOD module's
+                          * buffer (the engine's ONE shared
+                          * particleBuffer), so this lands AFTER
+                          * sh1_blood.c (the tick's forward-declared
+                          * advances) and BEFORE sh1_render.c (the
+                          * sheet-10/11/12 switch) and sh1_water.c (the
+                          * three collects). */
 #include "sh1_raster.c"
 #include "sh1_lens_flare.c"
 #include "sh1_lightning.c" /* W134-A5 (lightning): the map7_s03 finale's OWN

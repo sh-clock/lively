@@ -184,7 +184,8 @@ typedef struct {
 /* ---- W80 (MapDataRun): SH1X.mapData — the decomp map-overlay tables
  * packed in the VERBATIM decomp layouts (include/bodyprog/map/map.h +
  * include/bodyprog/collision/trigger.h; the full runtime-consumption
- * model: fleet_w80/mapdatarun_findings.md). The data side is W76-W78
+ * model: src/sh1_mapdata.c's own header + the worklog's W80 record
+ * — the fleet-w80 findings file never landed). The data side is W76-W78
  * (tools/gen_map_data.py -> tools/map_data_table.json -> the GLB's
  * scenes[0].extras.SH1X.mapData); this is the parse into engine state.
  * The units are the decomp's own: positions q19_12 (meters<<12, decomp

@@ -2195,8 +2195,20 @@ static void fire_blit_tri(Frame *fb, const FireDraw *fd,
     const int bloodSpraySheet  = (fd->sheet == 7);  /* W181 (S6) */
     const int bloodSplatSheet  = (fd->sheet == 8);  /* W181 (S6) */
     const int bloodPoolSheet   = (fd->sheet == 9);  /* W181 (S6) */
+    /* W233 (families 4-6, the weaponfx families): 10 = the BLD MUZZLE
+     * cell (u 224..255 v 128..159, clut row 3 via the blood rows);
+     * 11 = the FLARE CORE 64x64 (kFlareCore/kFlareClutCore, the
+     * type-31 ring's tpage-44 sheet); 12 = the BLD SMOKE region read
+     * through g_smokeTexIdx (the SAME texels as sheet 3 — the smoke
+     * family's own sheet) but through the BLOOD clut rows (the lit
+     * second pass's clut 0x93 = (304,2) override, func_80064334
+     * :2572-2576). */
+    const int bloodMuzzleSheet = (fd->sheet == 10);   /* W233 */
+    const int flareCoreSheet   = (fd->sheet == 11);   /* W233 */
+    const int bldSmokeSheet    = (fd->sheet == 12);   /* W233 */
     const int bloodSheet = bloodSpraySheet || bloodSplatSheet ||
-                           bloodPoolSheet;
+                           bloodPoolSheet || bloodMuzzleSheet ||
+                           bldSmokeSheet;
     /* W181 (S6): the blood sheets' clut row = the func_8005F55C color
      * remap 0..9 (the FULL row index); the fire/acid sheets carry their
      * own 0/1 row pair. */
@@ -2211,6 +2223,9 @@ static void fire_blit_tri(Frame *fb, const FireDraw *fd,
     else if (bloodSpraySheet) { sheetW = BLOOD_TIM_SPRAY_W; sheetH = BLOOD_TIM_SPRAY_H; }
     else if (bloodSplatSheet) { sheetW = BLOOD_TIM_SPLAT_W; sheetH = BLOOD_TIM_SPLAT_H; }
     else if (bloodPoolSheet)  { sheetW = BLOOD_TIM_POOL_W;  sheetH = BLOOD_TIM_POOL_H;  }
+    else if (bloodMuzzleSheet) { sheetW = BLOOD_TIM_MUZZLE_W; sheetH = BLOOD_TIM_MUZZLE_H; }
+    else if (flareCoreSheet)  { sheetW = 64; sheetH = 64; }  /* kFlareCore */
+    else if (bldSmokeSheet)   { sheetW = SMOKE_TEX_W; sheetH = SMOKE_TEX_H; }
     for (int y = miny; y <= maxy; y++) {
         for (int x = minx; x <= maxx; x++) {
             long w0 = (long)(x1 - x) * (y2 - y) - (long)(x2 - x) * (y1 - y);
@@ -2262,6 +2277,25 @@ static void fire_blit_tri(Frame *fb, const FireDraw *fd,
                 entry = g_bloodBldClut[row][idx & 0xF];
             } else if (bloodPoolSheet) {               /* W181 (S6) */
                 idx = g_bloodPoolIdx[v][u];
+                entry = g_bloodBldClut[row][idx & 0xF];
+            } else if (bloodMuzzleSheet) {            /* W233: clut
+                                                       * (304,3) — the
+                                                       * blood rows */
+                idx = g_bloodMuzzleIdx[v][u];
+                entry = g_bloodBldClut[row][idx & 0xF];
+            } else if (flareCoreSheet) {              /* W233: the type-31
+                                                       * ring — clut
+                                                       * 0x018C = (192,6),
+                                                       * ONE row */
+                idx = kFlareCore[v][u];
+                entry = kFlareClutCore[idx & 0xF];
+            } else if (bldSmokeSheet) {               /* W233: the smoke
+                                                       * region's texels,
+                                                       * the BLOOD clut
+                                                       * rows (the lit
+                                                       * pass-1 clut
+                                                       * (304,2)) */
+                idx = g_smokeTexIdx[v][u];
                 entry = g_bloodBldClut[row][idx & 0xF];
             } else {
                 idx = g_fireTexIdx[v][u];

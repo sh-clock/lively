@@ -5050,6 +5050,62 @@ int sh1_anm_player_anim_clock_q12(int32_t *outClockQ12,
     return 0;
 }
 
+/* W233: THE SYNTHESIZED HERO CLOCK — the no-instance stand-in for the
+ * walk's own seeded status. THE ENGINE LAW (map7_s02_2.c:1549-1556,
+ * KITCHEN1 case 7): g_Cutscene_Timer = PLAYER_CHARA().model.anim.time -
+ * Q12(Player_AnimGetSomething()); the SetState's func_8007FC48 write
+ * (player_control.c:8852-8886) seeds anim.time = Q12(startKeyframeIdx)
+ * for the status's HARRY_BASE_ANIM_INFOS row (the map tables staged at
+ * [76+i] by sh1_anm_map_table_arm), so the clock = the kf elapsed past
+ * the row start, advancing anm_timestep_get per tick (sh1_anm.c:328-333
+ * — Unlocked: info->duration * dt, the Q12 kf/s rate; KITCHEN1's driver
+ * never locks the player — no AnimLock row anywhere in func_800DD2D4).
+ * The headless census walk stages NO player instance, so
+ * sh1_anm_player_anim_clock_q12 returns 0 and the animTimer consumer
+ * took the documented never-stall hold (the 1.0 s nominal) — the cap
+ * test NEVER ran and step 7's SD_Call(4731) never fired (the W226
+ * census row: 221 ticks, XA 0/0). This seam synthesizes the SAME clock
+ * from the walk's own seed: the caller passes the walk's current
+ * player status (p->semPlStatus — the k_playerStateMap write class,
+ * the fc48 419 row { "KITCHEN1", 0, 144, 107, "HB_M7S02.ANM" }); a
+ * status CHANGE re-seeds the clock to 0 (each SetState re-seeds
+ * anim.time = Q12(start), player_control.c:8852-8886), and each call
+ * advances it by dt * duration (the Unlocked timestep law). Only a
+ * MAP-TABLE status (>= 76 — the armed [76+i] class) with a live armed
+ * row synthesizes; every other case returns 0 and the caller keeps the
+ * never-stall hold exactly as before (the boot's status-52 default and
+ * the unseeded walks are untouched). KNOWN SKEW (documented): the
+ * accumulator advances on the caller's ticks only (the animTimer rows'
+ * own steps — KITCHEN1 4/6/7/8), so the fall-through ticks at the
+ * SetState case and the one-tick spawn case 5 (~2-3 ticks ≈ 1 kf of
+ * the 96 kf window) lag the engine's continuous anim.time by the same
+ * order as the engine's own first-read hold (the W187-T2 semPlNew law:
+ * the SetState tick's case-4 read sees the PRE-write status and the
+ * timer holds Q12(0) — the port's hold is verbatim). */
+int sh1_anm_player_clock_synth_q12(int status, double dt,
+                                   int32_t *outClockQ12,
+                                   int *outActiveBit) {
+    static int s_status = -1;
+    static int32_t s_clockQ12 = 0;
+    if (status < 76 ||
+        status >= (int)(sizeof(HARRY_BASE_ANIM_INFOS) / sizeof(AnmInfo)))
+        return 0;
+    const AnmInfo *info = &HARRY_BASE_ANIM_INFOS[status];
+    if (!info->playbackFunc || info->startKeyframeIdx < 0)
+        return 0;   /* no armed map row for this status */
+    if (status != s_status) {
+        s_status = status;
+        s_clockQ12 = 0;   /* the SetState's Q12(start) re-seed */
+    }
+    /* the Unlocked timestep (anm_timestep_get, sh1_anm.c:328-333):
+     * Q12_MULT_PRECISE(info->duration, dtQ12) — dt seconds * the Q12
+     * kf/s duration = the Q12 kf advance */
+    s_clockQ12 += (int32_t)(dt * (double)info->duration);
+    if (outClockQ12) *outClockQ12 = s_clockQ12;
+    if (outActiveBit) *outActiveBit = status & 1;
+    return 1;
+}
+
 /* W190: Player_AnimLock/Unlock (player.c:636-649) via
  * Player_AnimFlagsClear/Set (include/bodyprog/player/player.h:523-538)
  * — the write on BOTH models (chara + extra = the port's lower + upper
@@ -5781,6 +5837,14 @@ int sh1_anm_chara_slot_spawn(const char *charaName) {
             AnmCharaInst *inst = &g_anmInsts[k];
             if (!inst->c || inst->c != host || inst->idRow >= 0) continue;
             inst->despawned = 0;
+            /* W234: the engine's 9444 sets AnimFlag_Visible
+             * UNCONDITIONALLY (map7_s03_3.c:8084, the bzero + charaId +
+             * `flags |= Visible` triple :8078-8085) — a chara a prior
+             * HIDE row cleared (a hide with no restore row of its own)
+             * is VISIBLE again the tick its slot row spawns it, exactly
+             * like the PS1.  The one-line W227 VIS-report follow-up. */
+            inst->lower.flags |= AnmFlag_Visible;
+            inst->upper.flags |= AnmFlag_Visible;
             /* W187: the spawn bzero's OWN words — the SubCharacter is
              * zeroed whole (func_800E9444, map7_s03_3.c:8079), so the
              * NPC controlState AND the properties.npc.flags latch
@@ -5808,6 +5872,10 @@ int sh1_anm_chara_slot_spawn(const char *charaName) {
         if (!inst->c || inst->c != host) continue;
         if (row >= 0 && inst->idRow != row) continue;
         inst->despawned = 0;
+        /* W234: the same unconditional Visible re-SET on the row-keyed
+         * rebind path (map7_s03_3.c:8084 — the W227 follow-up) */
+        inst->lower.flags |= AnmFlag_Visible;
+        inst->upper.flags |= AnmFlag_Visible;
         /* W187: the same bzero words on the row-keyed rebind path (the
          * func_800E9444 twin — the controlState + the SfxActive latch
          * zero with the rest of the SubCharacter). */

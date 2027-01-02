@@ -21,6 +21,17 @@
 /* time-to-first-frame measurement).  Same env convention as               */
 /* FOGPOC_STALLTAB (the FOGPOC_STEPTRACE pattern).                          */
 /*                                                                          */
+/* W234 (FOGPOC_PERFTICK=1): the PER-TICK form — each loop body (one tick   */
+/* of the live/benchmark path) closes into three component walls binned    */
+/* at the cutscene-freeze scale (playback_step / render / audio-mix in     */
+/* <=1/<=2/<=4/<=8/<=16/>16 ms bins) plus the worst-10 tick digests,        */
+/* printed once at exit.  Answers "which component dominates the slow      */
+/* ticks, and is any component >16 ms in >1% of ticks" with the actual     */
+/* histogram.  audio-mix = the CS_AUDIO + XA register/bind zones — on the  */
+/* live path they nest INSIDE playback_step, so audio is step's share,     */
+/* never added on top.  Same env-gate law: unset -> the hooks early-out    */
+/* on the same g_perfOn int; zero prints, zero allocation.                  */
+/*                                                                          */
 /* Zones are INCLUSIVE (a parent zone's total contains its child zones'     */
 /* time — FRAME ⊃ ADVANCE ⊃ PB_STEP/DMS_STEP...), so the deepest rows are   */
 /* the exclusive costs; read the table top-down for the composition and    */

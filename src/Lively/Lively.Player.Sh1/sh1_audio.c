@@ -1104,6 +1104,9 @@ void sh1_bgm_fade_to_silence(void);
  * ramp), and the [768,1279] channel-set family (Sd_SetupBgmMidiChannels
  * -> the pool task 7's song-start step). See sh1_bgm.c's W153-A block. */
 void sh1_bgm_stop_task_add(void);
+int  sh1_dms_sem_bgm_stop_rows(const char *base);   /* W234: the walk's
+                                 * own END stop-row census (sh1_dms.c —
+                                 * the persist-family verdict key) */
 void sh1_bgm_fade_to_silence_speed1(void);
 void sh1_bgm_setup_midi_channels(int task);
 /* W149: the XA voice-line duck — sd_call.c:861-866 (the line started, the
@@ -3849,6 +3852,10 @@ static int    g_csBgm = 0;                    /* the cutscene carries a song */
  * torn down at the room restore — the flag below is the ownership
  * verdict the disarm/restore consult. */
 static int    g_csOwnsBgm = 0;               /* the cutscene owns the song */
+static int    g_csPersistBgm = 0;  /* W234: the persist family — the walk's
+                                    * own rows carry NO end stop row (the
+                                    * engine keeps the song sounding past
+                                    * the cutscene end) */
 
 /* W181 (S3/BGM): THE STICKY MAP-HEADER SONG CHANGE — the driver's own
  * Bgm_SongChange(bgmIdx) write (bgm_update.c:361-367) latched at the
@@ -5579,6 +5586,7 @@ static int cs_walk_covered_ids(const JValue *rootJson, const char *want,
 int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
                             const char *csName) {
     if (g_disabled || !aud || aud->type != JV_OBJ) return 0;
+    g_csPersistBgm = 0;   /* W234: fresh verdict per arm (set below) */
     const JValue *cs = jget(aud, "cutscenes");
     if (!cs || cs->type != JV_OBJ) return 0;
     /* the name normalization: a path/OPEN.DMS/OPEN all key "OPEN" */
@@ -5648,6 +5656,21 @@ int sh1_audio_cutscene_arm(const JValue *aud, const JValue *rootJson,
                 csSong = 1;
         }
         g_csOwnsBgm = csSong;
+        /* W234 (BUG 1): THE PERSIST-FAMILY VERDICT — the walk's own END
+         * stop-row census (sh1_dms_sem_bgm_stop_rows). The engine's
+         * law: the cutscene driver NEVER stops its song at the end
+         * unless the driver's own rows carry the stop family
+         * (CAFE's SD_Call(23), map0_s01_events.c:459) or the map-event
+         * fn at the Gameplay return does it (OPEN's func_800DBE00
+         * SD_Call(22), map0_s00_2.c:1179 — OPEN has NO compiled walk
+         * entry, the census returns 0 for it and the disarm keeps the
+         * stop, modeling that map-event class). Every other driver
+         * (LAST5/ENDC/LAST12/LAST3/ENDAA/ENDBA/...) PERSISTS: the
+         * unconditional Bgm_Update(false), game_sys_states.c:143, keeps
+         * the song sounding — the stop is the NEXT room's Sd_BgmControl
+         * (song_control.c:46-89), which a single-room session never
+         * reaches. */
+        g_csPersistBgm = (csSong && sh1_dms_sem_bgm_stop_rows(want) == 0);
     }
     /* stop the ROOM program (bed + song) — the cutscene's own starts;
      * W178: the UpdateTrack class keeps the room SONG (never stopped,
@@ -5837,8 +5860,22 @@ void sh1_audio_cutscene_disarm(void) {
      * the sticky target already playing IS the seamless no-op
      * (Sd_ActiveBgmCheck false, song_control.c:91-103). The sticky
      * verdict is read BEFORE the flags clear (the restore below
-     * consumes the latch). */
-    if (g_csOwnsBgm && !sh1_audio_cutscene_sticky_active())
+     * consumes the latch).
+     * W234 (BUG 1): the THIRD keep law — the persist family. The
+     * driver's own walk carries NO end stop row (the census verdict
+     * latched at the arm, g_csPersistBgm) and the engine NEVER stops
+     * this song at the cutscene end: Bgm_Update(false) runs
+     * unconditionally (game_sys_states.c:143) and the only stop is the
+     * NEXT room's Sd_BgmControl (song_control.c:46-89) — for the
+     * ending family (LAST5/ENDC: Track35 keyed on straight through the
+     * walk end into the next map event) the song must keep sounding,
+     * layer/master state carried. The old unconditional stop here +
+     * the room restore's restart landed the song back at t=0 with the
+     * ROOM block's fresh-boot layer state (ER03FD's room bgm carries
+     * layerFlags [] — the known hard-mute form) = master 0.000
+     * forever, the measured bit-silent tail from t~204 s. */
+    if (g_csOwnsBgm && !sh1_audio_cutscene_sticky_active() &&
+        !g_csPersistBgm)
         sh1_bgm_stop();   /* the cutscene loops + the song */
     g_csArmed = 0;
     g_csBgm = 0;
@@ -5848,6 +5885,7 @@ void sh1_audio_cutscene_disarm(void) {
 }
 
 int sh1_audio_cutscene_owned_bgm(void) { return g_csOwnsBgm; }
+int sh1_audio_cutscene_persist_bgm(void) { return g_csPersistBgm; }
 
 /* W178: the keep-song room re-parse — the UpdateTrack class's cutscene
  * END restores the room program's VAB identity + bed rows WITHOUT the

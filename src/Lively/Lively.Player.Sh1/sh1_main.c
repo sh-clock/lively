@@ -313,34 +313,53 @@ static void cutscene_audio_room_restore_now(int ownedBgm, int sticky) {
     if (g_audioRoomGlb[0]) {
         Glb g;
         if (glb_open(&g, g_audioRoomGlb)) {
+            /* W234 (BUG 1): the persist-family consult — the walk's own
+             * rows carried NO end stop row (the census verdict latched
+             * at the arm; g_csPersistBgm survives the disarm like
+             * g_csOwnsBgm). The engine's law for that family is the
+             * SEAMLESS PERSIST: neither stop (the disarm stands down —
+             * Bgm_Update(false) keeps the song sounding,
+             * game_sys_states.c:143) NOR restart (the song's clock, the
+             * layer and master state, all carry — the next room's own
+             * Sd_BgmControl pass on the SAME target is the seamless
+             * no-op, song_control.c:91-103). */
+            int persist = sh1_audio_cutscene_persist_bgm();
             /* W178/W181 composition: the keep-form fires when the
              * sticky write latched (the song was HANDED to the map — the
              * NURSE1 class carries its own crossfaded song AND latches
              * the sticky write: both laws true at once, sticky wins) OR
              * the cutscene never owned a song (the UpdateTrack data-only
-             * class — the room track played straight through); the
-             * complement (owned && !sticky) is the plain re-parse +
-             * restart of the map's own track. */
+             * class — the room track played straight through) OR W234:
+             * the persist family (owned, no sticky, no stop row); the
+             * complement (owned && !sticky && !persist) is the plain
+             * re-parse + restart of the map's own track. */
             if (sticky)
                 /* W181: the keep-BGM re-parse — the VAB identity + the
                  * bed rows restore, the BGM teardown gated (the song
                  * never stopped; no re-decision, no restart) */
                 sh1_audio_parse_keep_room_bgm(g.json);
-            else if (!ownedBgm)
+            else if (!ownedBgm || persist)
                 /* W178: the keep-song re-parse — the VAB identity + the
                  * bed rows restore, the BGM teardown stays gated (the
-                 * song never stopped) */
+                 * song never stopped). W234: the persist family rides
+                 * the SAME keep form — the room block's own bgm parse
+                 * would restart the song from clock 0 under the ROOM's
+                 * fresh-boot layerFlags (ER03FD's room row is the
+                 * EMPTY-flags hard-mute form), i.e. restart-with-
+                 * master-zero, the W226 measured silence-from-t~204
+                 * class. */
                 sh1_audio_parse_keep_song(g.json);
             else
                 sh1_audio_parse(g.json);
             glb_close(&g);
             int bclass = (int)((g_bootWeatherBits >> 14) & 3u);
             sh1_audio_bed_start(bclass & 2 ? 1 : 0);
-            /* W178/W181: the restart only in the complement (owned &&
-             * !sticky) — the sticky target and the never-stopped room
-             * track both keep playing (the engine never restarts the
-             * map track at a cutscene end) */
-            if (ownedBgm && !sticky) sh1_bgm_start();
+            /* W178/W181/W234: the restart only in the complement (owned
+             * && !sticky && !persist) — the sticky target, the
+             * never-stopped room track, and the persisting cutscene
+             * song all keep playing (the engine never restarts the map
+             * track at a cutscene end) */
+            if (ownedBgm && !sticky && !persist) sh1_bgm_start();
         }
     }
     LOG_DBG("[audio] the room's own program restored%s\n",
@@ -6160,8 +6179,10 @@ int main(int argc, char **argv) {
             /* W80 (MapDataRun): the SH1X.mapData debug overlay — the
              * collision trigger rects / speed zones / map points +
              * event trigger shapes / the exec'd chara spawn instances
-             * at the decomp world positions (src/sh1_mapdata.c; the
-             * findings: fleet_w80/mapdatarun_findings.md). */
+             * at the decomp world positions (src/sh1_mapdata.c — the
+             * findings live in the module header's own exclusion list
+             * + the worklog's W80 record; the old fleet-w80 findings
+             * file never landed). */
             g_mapdataDebug = 1;
         }
         else if (!strcmp(a, "--fixcam") && i + 1 < argc) {
@@ -9371,6 +9392,16 @@ int main(int argc, char **argv) {
      * bloodSplash/bloodPool/bloodClear rows) or a combat hit (out of the
      * corpus scope) spawns one. */
     blood_init(&A.blood);
+    /* W233 (family 2): func_8005E650 — the engine's own per-boot room
+     * reset (GameBoot_InGameInit calls it right after the world/env
+     * boot, game_boot.c:297, with the map overlay id): EVERY particle
+     * slot freed (the UNFILTERED clear — stronger than the walk's
+     * bloodClear rows, the type-filtered func_8005E70C), every
+     * bloodSplat NO_VALUE, g_Particle_ActiveCount 0, D_800C4414 0, then
+     * the overlay's initWorldObjects (the PoC's documented no-op — no
+     * map-overlay world-object callbacks in the room-only rip). Runs
+     * AFTER blood_init exactly like the engine's boot order. */
+    sh1_blood_boot_reset(&A.blood);
     if (g_verbose)
     LOG_INFO("[blood] %s (buffer=%d, splats=%d, seed=%u)\n",
            A.blood.enabled ? "enabled" : "disabled",

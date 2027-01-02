@@ -78,6 +78,40 @@ static double    g_perfFrameSum = 0.0;
 static double    g_perfFrameMax = 0.0;
 static long long g_perfFrameMaxAt = -1;
 
+/* W234: FOGPOC_PERFTICK — the per-tick wall histogram.  The W128-F/W-PERF2
+ * meters report per-zone TOTALS and per-second DELTAS but never the SHAPE
+ * of a single tick; the freeze complaint's last unmeasured residual is the
+ * LIVE path's per-tick wall composition (the W226 stall triage proved the
+ * DETERMINISTIC walk engine-faithful — the realtime window/benchmark was
+ * never measured per tick).  This instrument bins each tick's three leaf
+ * components — the playback_step wall (SH1_PERF_PB_STEP), the render wall
+ * (SH1_PERF_RENDER), the audio-mix wall (SH1_PERF_CS_AUDIO + the XA
+ * payload register/bind; on the live path audio nests INSIDE playback_step,
+ * so it is reported as step's audio share, never ADDED to it) — into the
+ * cutscene-freeze scale bins <=1/<=2/<=4/<=8/<=16/>16 ms, and keeps the
+ * worst-10 tick digests (tick index, the components, the frame wall).
+ * Zero overhead when unset (the FOGPOC_STEPTRACE env-gate law: one int
+ * test per sh1_perf_exit, one block per sh1_perf_frame; no prints, no
+ * allocation, the timeline untouched — clock reads only).             */
+static int    g_perfTickOn = 0;               /* FOGPOC_PERFTICK           */
+static double g_perfTickAcc[SH1_PERF_ZONE_N]; /* this tick's per-zone ms    */
+enum { SH1_PT_STEP = 0, SH1_PT_RENDER, SH1_PT_AUDIO, SH1_PT_N };
+static const char *const g_perfTickName[SH1_PT_N] = {
+    "playback_step", "render", "audio-mix"
+};
+#define SH1_PERF_TICK_B 6
+static const double kPerfTickBinMs[SH1_PERF_TICK_B] = { 1, 2, 4, 8, 16, 1e18 };
+static const char *const kPerfTickBinName[SH1_PERF_TICK_B] = {
+    "<=1ms", "<=2ms", "<=4ms", "<=8ms", "<=16ms", ">16ms"
+};
+static long long g_perfTickHist[SH1_PT_N][SH1_PERF_TICK_B];
+static double    g_perfTickSum[SH1_PT_N];
+static long long g_perfTickN = 0;
+/* the worst-10 tick digests: ms[0..2] = step/render/audio, ms[3] = frame */
+typedef struct { long long tick; double ms[4]; } Sh1PerfTickDigest;
+static Sh1PerfTickDigest g_perfTickWorst[10];
+static int g_perfTickWorstN = 0;
+
 static double perf_now(void) {
 #ifdef _WIN32
     /* W130-A1: QueryPerformanceCounter — monotonic on every Windows since  */
@@ -97,9 +131,11 @@ static double perf_now(void) {
 }
 
 void sh1_perf_init(void) {
-    if (getenv("FOGPOC_STALLTAB") || getenv("FOGPOC_PERFTRACE")) {
+    if (getenv("FOGPOC_STALLTAB") || getenv("FOGPOC_PERFTRACE") ||
+        getenv("FOGPOC_PERFTICK")) {   /* W234: PERFTICK arms the same table */
         g_perfOn = 1;
         g_perfTrace = getenv("FOGPOC_PERFTRACE") ? 1 : 0;
+        g_perfTickOn = getenv("FOGPOC_PERFTICK") ? 1 : 0;
         g_perfWall0 = perf_now();
         g_perfTraceNext = g_perfWall0 + 1.0;
         atexit(sh1_perf_report);
@@ -126,6 +162,8 @@ void sh1_perf_exit(void) {
         g_perfTraceCalls[z]++;
         g_perfTraceMs[z] += ms;
     }
+    if (g_perfTickOn)                  /* W234: this tick's component wall  */
+        g_perfTickAcc[z] += ms;
 }
 
 /* W-PERF2: the per-second trace line — the zones that RAN in the second,  */
@@ -165,6 +203,36 @@ void sh1_perf_frame(double ms) {
     int b = 0;
     while (b < SH1_PERF_NB && ms >= kPerfBucketMs[b]) b++;
     g_perfHist[b]++;
+    if (g_perfTickOn) {          /* W234: close the tick's component walls  */
+        double comp[SH1_PT_N];
+        comp[SH1_PT_STEP]   = g_perfTickAcc[SH1_PERF_PB_STEP];
+        comp[SH1_PT_RENDER] = g_perfTickAcc[SH1_PERF_RENDER];
+        comp[SH1_PT_AUDIO]  = g_perfTickAcc[SH1_PERF_CS_AUDIO] +
+                              g_perfTickAcc[SH1_PERF_XA_REG] +
+                              g_perfTickAcc[SH1_PERF_XA_BIND];
+        for (int z = 0; z < SH1_PERF_ZONE_N; z++) g_perfTickAcc[z] = 0.0;
+        g_perfTickN++;
+        for (int c = 0; c < SH1_PT_N; c++) {
+            g_perfTickSum[c] += comp[c];
+            int tb = 0;
+            while (tb < SH1_PERF_TICK_B && comp[c] >= kPerfTickBinMs[tb]) tb++;
+            g_perfTickHist[c][tb]++;
+        }
+        /* the worst-10 digests, sorted descending by the frame wall */
+        int w = g_perfTickWorstN < 10 ? g_perfTickWorstN : 10;
+        while (w > 0 && g_perfTickWorst[w - 1].ms[3] < ms) w--;
+        if (w < 10) {
+            int end = g_perfTickWorstN < 10 ? g_perfTickWorstN : 9;
+            for (int m = end; m > w; m--)
+                g_perfTickWorst[m] = g_perfTickWorst[m - 1];
+            g_perfTickWorst[w].tick = g_perfFrames;
+            g_perfTickWorst[w].ms[0] = comp[SH1_PT_STEP];
+            g_perfTickWorst[w].ms[1] = comp[SH1_PT_RENDER];
+            g_perfTickWorst[w].ms[2] = comp[SH1_PT_AUDIO];
+            g_perfTickWorst[w].ms[3] = ms;
+            if (g_perfTickWorstN < 10) g_perfTickWorstN++;
+        }
+    }
     if (!g_perfTrace) return;
     double now = perf_now();
     if (g_perfFirstFrame) {
@@ -221,4 +289,29 @@ void sh1_perf_report(void) {
             printf("[perf]   %10g-%-6g ms : %lld\n", kPerfBucketMs[b - 1],
                    kPerfBucketMs[b], g_perfHist[b]);
     }
+    if (!g_perfTickOn) return;
+    printf("\n[perf] ==== per-tick wall histogram (FOGPOC_PERFTICK) ====\n");
+    printf("[perf] %lld ticks; audio-mix nests INSIDE playback_step on the "
+           "live path (step's audio share — never added to step)\n",
+           g_perfTickN);
+    for (int c = 0; c < SH1_PT_N; c++) {
+        printf("[perf] %-12s mean %7.3f ms |", g_perfTickName[c],
+               g_perfTickN > 0 ? g_perfTickSum[c] / (double)g_perfTickN
+                               : 0.0);
+        for (int tb = 0; tb < SH1_PERF_TICK_B; tb++) {
+            long long n = g_perfTickHist[c][tb];
+            double pct = g_perfTickN > 0
+                       ? 100.0 * (double)n / (double)g_perfTickN : 0.0;
+            printf(" %s=%lld(%.2f%%)", kPerfTickBinName[tb], n, pct);
+        }
+        printf("\n");
+    }
+    printf("[perf] worst-%d ticks (tick idx, playback_step / render / "
+           "audio-mix ms, frame wall ms):\n", g_perfTickWorstN);
+    for (int m = 0; m < g_perfTickWorstN; m++)
+        printf("[perf]   tick %-8lld step %8.2f render %8.2f audio %7.2f "
+               "| frame %8.2f ms\n",
+               g_perfTickWorst[m].tick, g_perfTickWorst[m].ms[0],
+               g_perfTickWorst[m].ms[1], g_perfTickWorst[m].ms[2],
+               g_perfTickWorst[m].ms[3]);
 }

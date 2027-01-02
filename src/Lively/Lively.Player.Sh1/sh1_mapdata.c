@@ -3,7 +3,7 @@
 /*                                                                      */
 /* The data side is W76-W78: tools/gen_map_data.py ->                   */
 /* tools/map_data_table.json -> scenes[0].extras.SH1X.mapData on the   */
-/* 92 GLBs (ipd2gltf.py:_room_mapdata 8905, build_sh1x 8951).          */
+/* 92 GLBs (ipd2gltf.py:_room_mapdata 9103, build_sh1x 9149).          */
 /* The PLAYERS did not consume it — this component is the verbatim      */
 /* consumption path for the render engine (no player controller):      */
 /*                                                                      */
@@ -21,16 +21,25 @@
 /*      checks and the chase-camera speed hints.                       */
 /*  (c) the chara spawn exec — Game_NpcRoomInitSpawn's slot derivation  */
 /*      (npc_main.c:58-161) placing the ACTOR INSTANCES engine-fresh   */
-/*      (the 22 m player proximity npc_main.c:113-120 and the          */
-/*      difficulty gate :108 are gameplay-only — no player position /  */
-/*      savegame in a render engine; the floor height :149-150 needs   */
-/*      the IPD collision surface — the render mesh carries no floor   */
-/*      query; both documented in mapdatarun_findings.md).              */
+/*      (the gameplay-only skips, all engine-fresh by construction:   */
+/*      :91/:93-96/:99-101 the vblank + npcFlags + savegame gates,     */
+/*      :108 the difficulty gate, :113-120 the 22 m player proximity,  */
+/*      :122-125 the free-slot search, :149-150 the floor height via   */
+/*      Collision_SurfaceGet — the W188 render-mesh floor probe        */
+/*      stands in, sh1x_mapdata_floor_at below; ALSO the :79-85       */
+/*      cond==false arm's Game_RadioNoiseReset + the npcSpawnEvent     */
+/*      callback chain (gameplay callbacks — no radio/spawn-event     */
+/*      runtime in a render engine) and the :154-157 SET_FLAG         */
+/*      (npcFlags)/field_228C/AnimFlag_Visible write-backs (engine      */
+/*      bookkeeping for the spawned NPC's own update, which the       */
+/*      render engine does not run — the actor instances are drawn     */
+/*      from the exec'd slot state itself). The worklog's W80 record   */
+/*      carries the audit).                                            */
 /*                                                                      */
 /* COORDINATE FRAME: the mapData units are the decomp's own (q19_12     */
 /* meters in the decomp world frame). The GLB's vertices are the SAME   */
-/* world mapped (x,-y,-z) (ipd2gltf.py:_instance_marker_matrix 8161-    */
-/* 8175: R*local + t + MAP_CELL*chunk, then (x,-y,-z)*SCALE), so this   */
+/* world mapped (x,-y,-z) (ipd2gltf.py:_instance_marker_matrix 8359-    */
+/* 8373: R*local + t + MAP_CELL*chunk, then (x,-y,-z)*SCALE), so this   */
 /* component draws/queries at glTF (X, y, -Z).                          */
 /* ==================================================================== */
 
@@ -122,7 +131,7 @@ static int sh1x_activation_type(const char *tok) {
     if (!strcmp(tok, "EventActivationType_Item"))     return 3;
     return 0;
 }
-/* e_SysState (game.h:136-152) */
+/* e_SysState (game.h:135-152) */
 static int sh1x_sys_state(const char *tok) {
     if (!tok) return 0;
     if (!strcmp(tok, "SysState_OptionsMenu"))    return 1;
@@ -585,12 +594,26 @@ static int sh1x_collision_triggers_nearby(const Sh1xMapData *md,
 /* Map_SpeedZoneTypeGet (draw.c:146-175, 0x8003BF60) — zoneType starts
  * Slow (0) and the HIGHEST-type zone containing the position wins
  * (draw.c:163-167 `zoneType < curZone->type`). The MAP0_S00 hardcoded
- * Normal branch (draw.c:153-156) keys on the savegame mapIdx — a render
- * engine evaluates the table only (the intro alley has no zones, so it
- * lands Slow — documented in mapdatarun_findings.md §3). */
+ * Normal branch (draw.c:153-156) keys on the savegame mapIdx — the
+ * CURRENT OVERLAY — which the PoC's room-scoped mapData knows by name
+ * (md->overlay, the ripper's injected key, ipd2gltf.py _room_mapdata):
+ * the branch is ported VERBATIM (return Normal before the table walk).
+ * The intro alley's own table (SPEED_ZONES_THR, map_info.c:403-406:
+ * three zones — Fast over x[-320,280] z[-240,200], Fast over the
+ * z[200,240] bridge strip, Normal over x[-280,-80] z[200,400]) DOES
+ * cover the alley proper (the alley spawn at (-29.5, 128.7) sits
+ * inside the first Fast zone) — without the hardcoded branch the
+ * table-only verdict there is Fast, NOT the engine's Normal, so the
+ * branch is load-bearing for the alley, not cosmetic.) */
 static int sh1x_speed_zone_type_get(const Sh1xMapData *md,
                                     float posX, float posZ) {
     int zoneType = 0; /* SpeedZoneType_Slow */
+    /* draw.c:153-156: `if (g_SavegamePtr->mapIdx == MapIdx_MAP0_S00)
+     * return SpeedZoneType_Normal;` — the savegame mapIdx is the current
+     * overlay; the render engine's room-scoped stand-in is md->overlay */
+    if (!strcmp(md->overlay, "MAP0_S00")) {
+        return 1; /* SpeedZoneType_Normal (e_SpeedZoneType map.h:132-137) */
+    }
     for (int i = 0; i < md->nSpeedZones; i++) {
         const Sh1xSpeedZone *z = &md->speedZones[i];
         /* the decomp compares q19_12 vs Q4_TO_Q12 (v<<8) — the q11_4
@@ -680,7 +703,7 @@ float g_mapdataPlaneY = -1e30f; /* the main room's own floor: set in
                                  * (pre-neighbor-merge) */
 
 /* world (GLB frame) -> fb pixel; 0 when behind the camera (the same
- * projection as the snow flake path, sh1_water.c:2892-2919) */
+ * projection as the snow flake path — sh_wspr_project, sh1_water.c:731-752) */
 static int sh1x_md_project(const mat4 *vp, float wx, float wy, float wz,
                            const Frame *fb, float *sx, float *sy) {
     float cx = vp->m[0] * wx + vp->m[4] * wy + vp->m[8] * wz + vp->m[12];
@@ -822,7 +845,7 @@ static const char *SH1X_SPEED_ZONE_NAMES[3] = { "Slow", "Normal", "Fast" };
  * spawn sits on Collision_SurfaceGet's floor npc_main.c:149-150, the
  * touch events fire at the player's walkable position; the render
  * mesh's up-facing opaque surface is the proxy — snow_gnd_at,
- * sh1_snow.c:182-196, the same probe the snow ground datum uses).
+ * sh1_snow.c:287, the same probe the snow ground datum uses).
  * The band is bmin.y-1 .. bmin.y+10 (the HIGHEST walkable surface in
  * it — a bridge wins over the pit below); a far-town shape (outside
  * the scene bounds + 40 m) or a NOHIT skips the probe and keeps the
@@ -866,7 +889,7 @@ static void sh1x_md_shape_floors(Sh1xMapData *md, const Scene *sc,
  * plane (the main room's own lowest geometry, g_mapdataPlaneY) when the
  * point is off-mesh / a NOHIT. This stands in for Collision_SurfaceGet's
  * floorHeight at the destination map point: Game_PlayerHeightUpdate
- * (player_pos_update.c:52-60) sets Harry's feet on it after the room load,
+ * (player_pos_update.c:45-56) sets Harry's feet on it after the room load,
  * and the through-door rail start is that feet height - 1.95
  * (vcSetTHROUGH_DOOR_CAM_PARAM_in_VC_WORK, vc_main.c:849).                   */
 /* W188: THE SPAWN-FLOOR PROBE SEAM -- sh1_anm.c's Chara_Spawn twin needs
@@ -1012,10 +1035,15 @@ static void sh1_mapdata_debug_draw(Frame *fb, const Renderer *R,
             }
             sh1x_md_poly(fb, vp, yk, cx, cz, 12, 0, 200, 120);
         } else {
-            /* the OBB family. Local frame (events_main.c:358-371): the
-             * q3_12 angle = -(triggerParam0 << 4) (Q12_ANGLE_FROM_Q8 —
-             * Event_CollideObbCheck's angle at :374, the negated form);
-             * the box's v half-extent = triggerParam1/16 m. */
+            /* the OBB family. Local frame: the two DISTINCT engine
+             * angle conversions — TouchObbFacing uses Q12_ANGLE_FROM_Q8
+             * (+(triggerParam0 << 4), events_main.c:284/:309, the
+             * non-negated form) while Event_CollideObbCheck uses its own
+             * odd negated form (-(param0 << 20) >> 16, :374 — the decomp's
+             * own TODO: "Q12_ANGLE_FROM_Q8 doesn't match here"); the
+             * overlay's boxes use only |cos|/|sin| so the drawn geometry
+             * is identical either way); the box's v half-extent =
+             * triggerParam1/16 m. */
             float ang = -((float)pr0 * 16.0f) * (3.14159265f * 2.0f / 4096.0f);
             float s = sinf(ang), c = cosf(ang);
             float len = (float)pr1 / 16.0f;
@@ -1032,21 +1060,58 @@ static void sh1_mapdata_debug_draw(Frame *fb, const Renderer *R,
                 sh1x_md_rect(fb, vp, yk, x - hx, z - hz, x + hx, z + hz,
                              255, 200, 0);
             } else {
-                /* TouchObb (events_main.c:346-393): the one-sided slab
-                 * |v| <= len across the door, u <= Q12(4.0) along the
-                 * approach (no lower u bound — :377-378 temp > 4 rejects
-                 * only u > 4). Drawn symmetric ±4 m for legibility; the
-                 * engine's -u tail is unbounded (documented). The corner
-                 * map: [u;v] = [[-s,c],[c,s]]*[dx;dz] (its own inverse),
-                 * so a corner (u,v) sits at dx = -s*u + c*v, dz = c*u +
-                 * s*v. */
-                float xs[4], zs[4], us[4] = { -4, 4, 4, -4 }, vs[4] =
-                    { -len, -len, len, len };
+                /* TouchObb (events_main.c:346-393): the trigger region is
+                 * the ONE-SIDED slab |v| <= len across the door, u <=
+                 * Q12(4.0) along the approach (:377-378 `temp > Q12(4.0f)`
+                 * rejects only u > 4), INTERSECTED with the world-axis
+                 * rough-rejection box |dx| <= param1/8 m and |dz| <=
+                 * param1/8 m (:361-368 — `param1 << 9 < ABS(deltaX)` and
+                 * `shift8Field_7 * 2 < ABS(deltaZ)`, both thresholds
+                 * param1*512 q12 = param1/8 m = 2*len): the -u tail is
+                 * BOUNDED by the pre-clip (param1 = 16 -> 2 m), never
+                 * unbounded. The corner map [u;v] = [[-s,c],[c,s]]*[dx;dz]
+                 * (its own inverse): u = -s*dx + c*dz, v = c*dx + s*dz.
+                 * The drawn quad = the EXACT intersection: the world box
+                 * clipped by the three half-planes u <= 4, |v| <= len (a
+                 * Sutherland-Hodgman pass per plane — the center (u,v) =
+                 * (0,0) is always inside, so the region is never empty). */
+                float P = (float)pr1 / 8.0f;  /* the pre-clip half-extent */
+                float px[8], pz[8]; int np = 4;
+                const float bx[4] = { -P, P, P, -P }, bz[4] = { -P, -P, P, P };
                 for (int q2 = 0; q2 < 4; q2++) {
-                    xs[q2] = x + (-s * us[q2] + c * vs[q2]);
-                    zs[q2] = z + ( c * us[q2] + s * vs[q2]);
+                    px[q2] = x + bx[q2]; pz[q2] = z + bz[q2];
                 }
-                sh1x_md_poly(fb, vp, yk, xs, zs, 4, 255, 140, 0);
+                /* the three clip planes (a, b, lim): keep a*dx + b*dz <= lim */
+                const float cl[3][3] = {
+                    { -s,  c, 4.0f },   /* u <= +4.0 m */
+                    {  c,  s, len    }, /* v <= +len   */
+                    { -c, -s, len    }, /* -v <= +len  */
+                };
+                for (int k2 = 0; k2 < 3; k2++) {
+                    float nx[8], nz[8]; int nn = 0;
+                    for (int q2 = 0; q2 < np; q2++) {
+                        int qn = (q2 + 1) % np;
+                        float d1 = cl[k2][0] * (px[q2] - x) +
+                                  cl[k2][1] * (pz[q2] - z);
+                        float d2 = cl[k2][0] * (px[qn] - x) +
+                                  cl[k2][1] * (pz[qn] - z);
+                        int in1 = d1 <= cl[k2][2], in2 = d2 <= cl[k2][2];
+                        if (in1) { nx[nn] = px[q2]; nz[nn] = pz[q2]; nn++; }
+                        if (in1 != in2) {
+                            float t = (cl[k2][2] - d1) / (d2 - d1);
+                            nx[nn] = px[q2] + (px[qn] - px[q2]) * t;
+                            nz[nn] = pz[q2] + (pz[qn] - pz[q2]) * t;
+                            nn++;
+                        }
+                    }
+                    for (int q2 = 0; q2 < nn; q2++) {
+                        px[q2] = nx[q2]; pz[q2] = nz[q2];
+                    }
+                    np = nn;
+                    if (np == 0) break;
+                }
+                if (np >= 3)
+                    sh1x_md_poly(fb, vp, yk, px, pz, np, 255, 140, 0);
             }
         }
     }

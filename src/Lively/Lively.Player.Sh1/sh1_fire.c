@@ -9,21 +9,34 @@
 /*                 MAP3_S05 cutscene step 10 (map3_s05.c:520-536)         */
 /*                 MAP4_S01 cutscene step 0 (map4_s01_2.c:828-843)        */
 /*               then sharedFunc_800CAAD0_1_s05 primes the buffer.        */
-/*   spawn      sharedFunc_800CABF8_1_s05(idx, arg1) (fire.c:79-141)     */
+/*   spawn      sharedFunc_800CABF8_1_s05(idx, arg1) (fire.c:78-155)     */
 /*               = header.func_60                                       */
-/*   flame      sharedFunc_800CB040_1_s05(poly, idx) (fire.c:143-302)    */
+/*   flame      sharedFunc_800CB040_1_s05(poly, idx) (fire.c:156-318)    */
 /*               = header.func_64, states 8 (flame) / 10 (puff)          */
-/*   ember/smoke sharedFunc_800CB884_1_s05(poly, idx) (fire.c:304-436)   */
+/*   ember/smoke sharedFunc_800CB884_1_s05(poly, idx) (fire.c:320-436)   */
 /*               = header.func_68, states 9 (ember) / 11 (smoke)         */
 /*   per frame  func_8005E89C (env_effects.c:382-600): the D_800C4414 & 1 */
 /*               branch fills the scratch (field_C4 gravity, C6 spin,    */
 /*               C8/CA/CC the rise-in ramp, CE the age step, D0/D4 the    */
 /*               emitter origin, D8 the flame size numerator, field_2C = */
-/*               gte_ReadGeomScreen = SCREEN_GEOM_DIST = 224) and runs    */
+/*               gte_ReadGeomScreen — the LIVE per-frame projection, not  */
+/*               a constant: the same tick's border update (game_sys_     */
+/*               states.c:142) and vcMoveAndSetCamera -> vcExecCamera ->  */
+/*               SetGeomScreen (game_sys_states.c:151 -> vc_main.c:314)   */
+/*               wrote the GTE register from vcWork.geom_screen_dist      */
+/*               BEFORE func_8005E89C (:184) reads it — 224 (SCREEN_GEOM_ */
+/*               DIST, screen/data.h:49) in a plain room, but the no-flag */
+/*               letterbox zoom 224 + 153*shade = 377 at full shade       */
+/*               (cutscene_border.c:181) during the bordered map1/map3    */
+/*               fire cutscenes, and the DMS-driven projectionDistance    */
+/*               (the per-step vcChangeProjectionValue feed, map4_s01_2   */
+/*               .c:659/:781/:1281/:1093) during the flag-set AQRM        */
+/*               cutscene) and runs                                       */
 /*               the field_1 mode state machine, then dispatches every   */
 /*               particle: 8/10 -> func_64, 9/11 -> func_68 (env_eff-     */
 /*               ects.c:560-600). It runs from GameState_InGame_Update   */
-/*               BEFORE WorldGfx_Draw (game_sys_states.c:184-185) at the */
+/*               BEFORE WorldGfx_Draw (game_sys_states.c:184/:186 —       */
+/*               func_8005E89C() :184, WorldGfx_Draw(1) :186) at the      */
 /*               30 Hz logic rate (g_DeltaTime = TIMESTEP_30_FPS = 136), */
 /*               so the fire prims join the OT before the mesh quads.    */
 /*   buffer     g_Particle_Buffer[MAP_PARTICLE_COUNT_MAX]: 500 (map1_s05.h:9),
@@ -89,9 +102,14 @@
  *              room render keeps the sustained stand-in above (the
  *              documented approximation).
  *   NOTE (decomp behaviour, ported as-is): every spawn has a 1-in-4
- *              chance (flags & (1<<4), set by all three maps) to go
- *              dormant; only modes 0/3 re-activate dormant slots, so a
- *              mode-1 fire decays over time.
+ *              chance (flags & (1<<4)) to go dormant — the bit is set by
+ *              MAP3_S05 (map3_s05.c:521, flags = 0x18) and MAP4_S01
+ *              (map4_s01_2.c:829, (1<<4)|(1<<0)) but NOT MAP1_S05
+ *              (map1_s05.c:289, flags = (1<<3)|(1<<0) = 0x09 — no bit 4:
+ *              the map1 spawns never take the dormant chance and never
+ *              draw the +Rand(0,1023) age term, fire.c:120-127); only
+ *              modes 0/3 re-activate dormant slots, so a mode-1 fire
+ *              decays over time.
  *
  * PoC architecture: the decomp's func_64/func_68 fuse the per-particle
  * advance (gravity, orbit, age, death/respawn) with the GTE projection
@@ -107,11 +125,21 @@
 #define FIRE_COUNT_MAX      500   /* MAP_PARTICLE_COUNT_MAX (map1_s05.h:9)  */
 #define FIRE_TS30           136   /* TIMESTEP_30_FPS = g_DeltaTime Q12(1/30) */
 #define FIRE_TS30_STALL     273   /* the V_BLANKS_MAX stall dt (snow parity) */
-#define FIRE_GEOM_SCREEN    224   /* field_2C = SCREEN_GEOM_DIST (screen/data.h:49 — NTSC
+#define FIRE_GEOM_SCREEN    224   /* SCREEN_GEOM_DIST (screen/data.h:49 — NTSC
                                  * g_GameWork.gsScreenHeight; :47 is the PAL
                                  * SCREEN_HEIGHT=240 branch; the 224 value =
                                  * FRAMEBUFFER_HEIGHT_PROGRESSIVE, :17, via
-                                 * draw.c:35)                              */
+                                 * draw.c:35) — the FALLBACK for the live
+                                 * field_2C (env_effects.c:410's gte_ReadGeomScreen
+                                 * of the SAME tick's SetGeomScreen, vc_main.c:314):
+                                 * 224 only in a plain room; 224+153*shade up to
+                                 * 377 in the no-flag bordered cutscenes
+                                 * (cutscene_border.c:181), the DMS projection-
+                                 * Distance during the flag-set ones. The carrier
+                                 * is 0 only when the camera runtime never
+                                 * booted (the engine's vcStartCameraSystem
+                                 * invariant, vc_main.c:99 — the PoC's unbooted
+                                 * static), hence the <=0 fallback below.      */
 #define FIRE_OT_SIZE        2048  /* ORDERING_TABLE_SIZE                      */
 #define FIRE_SEED_DEFAULT   1u    /* fixed RNG seed (see header)              */
 
@@ -121,7 +149,8 @@
 #define FIRE_Q12_ANGLE(deg)      ((int32_t)((deg) / 360.0f * 4096.0f))  /* Q12_ANGLE */
 #define FIRE_MAX(a, b)           ((a) > (b) ? (a) : (b))
 
-/* the s_Particle fields fire.c touches (map.h:181-205) */
+/* the s_Particle fields fire.c touches (map.h:181-257 — through the    */
+/* field_10 union at :230-256) */
 typedef struct {
     int32_t  vx, vz;        /* field_0.vx_0 / field_4.vz_4 (q19_12)       */
     int16_t  vy;            /* vy_8 (q3_12, s16 store)                    */
@@ -163,7 +192,11 @@ typedef struct {
     FireCfg  cfg;
     int      count;              /* particleBufferSize (per overlay)       */
     FirePart p[FIRE_COUNT_MAX];
-    /* the func_8005E89C scratch, per frame */
+    /* the func_8005E89C scratch, per frame (field_2C = the s32 the engine
+     * reads at the func head, env_effects.h:64/:410 — carried through the
+     * tick so the collect's size paths consume THIS tick's value exactly
+     * like func_64/func_68 consume ptr->field_0.field_2C) */
+    int32_t  s2C;
     int32_t  sC4, sC6, sC8, sCA, sCC, sCE, sD0, sD4, sD8;
     uint32_t rngSeed;            /* g_RngSeed                              */
     int      enabled;            /* user toggle (default on for Fire rooms) */
@@ -178,7 +211,12 @@ typedef struct {
  * for the Q12 literals: Q12(19.7f)=80691, Q12(-19.1f)=-78233, Q12(21.6f)=
  * 88473, Q12(-20.0f)=-81920, Q12(-0.2f)=-819, Q12(0.05f)=204, Q12(0.6f)=
  * 2457. field_18/1A for MAP3_S05 are set before the start (cutscene step
- * 10) and overwritten by it (flags & 1). */
+ * 10, both Q12(0.6)) and KEPT by it: map3's flags = 0x18 has bit 0
+ * CLEAR, so the emitter start takes the ELSE arm (fire.c:37-40) —
+ * field_1C = DIV_FAST(field_18 + field_1A, 2) = 2457, the pair itself
+ * untouched. The (flags & 1) overwrite (field_1A = field_1C*2,
+ * field_18 = field_1A, fire.c:31-36) belongs to MAP1_S05 (0x09) and
+ * MAP4_S01 (0x11), the rooms that DO set bit 0. */
 static const FireCfg kFireCfgMap1S05 = {
     (1 << 3) | (1 << 0), 2, 8, 0x40, 0x80, 0xC4, 0x3C, 0,
     0x200, 0x400, 0x12C, -0x1000, 0,
@@ -334,11 +372,33 @@ static void fire_emitter_start(Fire *F) {
     }
 }
 
+/* ---- W233: the live projection source — gte_ReadGeomScreen's carrier ----
+ * The engine reads the GTE register the SAME tick's camera chain wrote
+ * (env_effects.c:410 gte_ReadGeomScreen(&ptr->field_2C), read at the
+ * func head, AFTER game_sys_states.c:142's border update (:151's
+ * vcMoveAndSetCamera -> vc_main.c:314 SetGeomScreen) — the value the
+ * DMS feed + the no-flag border zoom left in vcWork.geom_screen_dist).
+ * The PoC's carrier is sh1_vcam.c's vc_work.geom_screen_dist, exported
+ * as sh1_vcam_cutscene_projection (the W134-A6/D1 getter — "the live
+ * vcWork.geom_screen_dist the tick wrote"); sh1_vcam.c is included
+ * AFTER this file in the unity TU, so the declaration rides here per the
+ * sh1_playback_selfview.c:36-38 forward-declaration discipline. The
+ * component harnesses that include this file without sh1_vcam.c stub
+ * the symbol inert (return 0 = the never-booted camera runtime — the
+ * fire's FIRE_GEOM_SCREEN fallback below, the engine's own
+ * vcStartCameraSystem invariant, vc_main.c:99). */
+int32_t sh1_vcam_cutscene_projection(void);
+
 /* ---- func_8005E89C: the D_800C4414 & 1 branch (the fire scratch + the
  * field_1 mode state machine), 1:1 (env_effects.c:416-474) --------------- */
 static void fire_frame_begin(Fire *F, int32_t dt) {
     FireCfg *c = &F->cfg;
 
+    /* env_effects.c:410: field_2C = gte_ReadGeomScreen — the LIVE value,
+     * never the constant (the <=0 unbooted-carrier fallback is the
+     * FIRE_GEOM_SCREEN law above; the sD8 consumer is :426) */
+    F->s2C = sh1_vcam_cutscene_projection();
+    if (F->s2C <= 0) F->s2C = FIRE_GEOM_SCREEN;
     F->sC4 = fire_q12mult_precise(dt, c->field_E);
     F->sC8 = (int32_t)c->field_4 * 16;
     F->sCA = (int32_t)c->field_5 * 16;
@@ -347,7 +407,7 @@ static void fire_frame_begin(Fire *F, int32_t dt) {
     F->sC6 = (int32_t)(uint16_t)c->field_A >> 2;
     F->sD0 = c->field_20;
     F->sD4 = c->field_24;
-    F->sD8 = (int32_t)c->field_6 * (2 * FIRE_GEOM_SCREEN);
+    F->sD8 = (int32_t)c->field_6 * (2 * F->s2C);   /* env_effects.c:426: field_6 * (2 * field_2C) */
 
     switch (c->field_1) {
         case 0:

@@ -144,6 +144,7 @@ void sh1_bgm_setup_midi_channels(int task);
  * sh1_bgm_parse before its definition */
 static void bgm_selfcheck(void);
 static void bgm_all_off(void);   /* W2-D: the stop-fade tick lands it early */
+static void bgm_stat_reset(void);  /* W234: the trace walk's cleanup */
 /* W135-A6: the pending-song machinery (defined in the lifecycle section
  * below) — the tick's crossfade-completion branch consumes them */
 static int  g_bgmHavePending(void);
@@ -258,6 +259,14 @@ typedef struct {
                          * the CC64 pedal gate (0 ctrl-0x40 rows in all
                          * 40 KDTs — the pedal's deferred-key-off
                          * branch is the corpus-dead class)          */
+    /* W234: the LIVE bend law's per-voice PORT state (key_on writes
+     * center_1E/shift_1F/bend_min_1D/bend_max_1C/note_wk_8 at
+     * smf_io.c:1085-1095; pitch_calc :448-474 re-reads them per bend
+     * event). The baked path never writes them (its pitchBend rows are
+     * data-only) — 0/0x40 keeps a baked voice's re-pitch a no-op.    */
+    int bendMin, bendMax;    /* VagAtr.pbmin/pbmax (smf_io.c:1089-1090) */
+    int center, shift;       /* VagAtr.center/shift (:1087-1088)       */
+    int noteWk;              /* the key-on note (:1095)               */
 } BgmLiveVoice;
 
 /* ==================================================================== */
@@ -661,6 +670,27 @@ static int bgm_pcm_cache(int vag, int pitch, const char *b64) {
     return g_bgmCacheCount++;
 }
 
+/* W234: the RAW-bytes twin — the live key_on resolves its VAG payload
+ * straight from the in-memory VAB body (the key_on address law,
+ * smf_io.c:1057-1062), not from an emitted base64 string. The cache
+ * key and the decode law are identical, so a (vag,pitch) the baked
+ * parse already cached DEDUPES here (the A/B smoke's cache line). */
+static int bgm_pcm_cache_raw(int vag, int pitch,
+                             const unsigned char *raw, int nb) {
+    for (int i = 0; i < g_bgmCacheCount; i++)
+        if (g_bgmCache[i].vag == vag && g_bgmCache[i].pitch == pitch)
+            return i;
+    if (g_bgmCacheCount >= BGM_CACHE_MAX) return -1;
+    BgmPcm dst;
+    int ok = (nb > 0) ? bgm_decode_vag(raw, nb, &dst) : 0;
+    if (!ok) return -1;
+    g_bgmCache[g_bgmCacheCount] = dst;
+    g_bgmCache[g_bgmCacheCount].vag = vag;
+    g_bgmCache[g_bgmCacheCount].pitch = pitch;
+    g_bgmCache[g_bgmCacheCount].vagBytes = nb;
+    return g_bgmCacheCount++;
+}
+
 /* the stable (time, file-order) sort — the scheduler's monotone cursor
  * requires time order (the engine fires in its own walk order; ties
  * follow the file's track order).                                       */
@@ -749,6 +779,726 @@ static void bgm_release(int channel, int note) {
                         * instead — corpus-dead, 0 CC64 rows)          */
         g_bgmStatKeyoffs++;
     }
+}
+
+/* ==================================================================== */
+/* W234: THE LIVE KDT SEQUENCER (the KdtLive module — the libsd walk    */
+/* verbatim; the last NOT-PORTED audio item, CUTSCENE_LOADER_DESIGN.md  */
+/* §6 item 14: "BGM as a live KDT interpreter — the port plays the      */
+/* pre-baked event stream; tempo drift/NRPN loops are frozen at         */
+/* emission").                                                           */
+/*                                                                       */
+/* THE LAW (the decomp, src/bodyprog/libsd/): the per-60Hz-vsync loop   */
+/* runs midi_smf_main EXACTLY 10 times (smf_main.c:131-157); each run   */
+/* adds tempo2 to every live track's tempo_14 accumulator and a TICK    */
+/* fires when it exceeds 0xFF (smf_mid.c:873-877) — tick rate =         */
+/* 600*tempo2/256 Hz, the accumulator grid. At a tick, delta-- ; at 0   */
+/* the readtrack2 batch fires (the chain rule: a 2-byte event whose     */
+/* operand carries bit7 chains the next event at the SAME tick,         */
+/* :890-919). The NRPN loop law: chanmessage CC 0x63/0x14 sets          */
+/* loop_start_flag=2 (smf_mid.c:443-446), 0x63/0x1E sets 1 (:473-476);  */
+/* CC6 while nrpn_msb==0x14 sets loop_count on ALL tracks (:511-528);   */
+/* the flag block at the END of the tick (:931-973) captures (flag 2:   */
+/* loop_count=127 + the per-track byte offset/delta/hosei/eof/status    */
+/* quad, AFTER the batch read+decremented the next delta — the saved    */
+/* pair reproduces the exact mid-tick state) or jumps (flag 1: restore  */
+/* every track — song-global, per-track eof stays dead, the loop-start  */
+/* tick's events do NOT replay). The NRPN 0x10 boilerplate rows (CC63=  */
+/* 0x10 / CC62=0x0F|0x10 / CC6) are ENGINE NO-OPS (the lsb values fall  */
+/* outside both smf_data_entry switch ranges, smf_io.c:1289-1432) —     */
+/* NOT ported (documented).                                             */
+/*                                                                       */
+/* THE SOURCE (W127's law, no ripper change): every room GLB carries    */
+/* bgm.kdt.kdtBytes (the byte-exact raw .KDT) + bgm.vab.vabBytes (the   */
+/* whole MusicKeys .VAB) — bgm_kdt_load decodes both at parse; the      */
+/* events[] path stays as the fallback + the FOGPOC_KDTLIVE=0 A/B       */
+/* harness. Default ON (the owner's standing law: BGM live, closest to  */
+/* the PS1 format); FOGPOC_KDTLIVE=0 forces the baked stream.           */
+/* ==================================================================== */
+
+/* the SMF mirror — libsd.h:82-104 field-for-field (mf_data_loc_0,
+ * mf_loop_point_4, mf_track_size_C, mf_tempo_14/_2_16, time_hosei_18/
+ * wk_1A, mf_delta_time_1C/wk_1E, mf_eof_flag_20/wk_21, mf_loop_count_22,
+ * status_value_25/wk_26, midi_ch_27), plus the trace's shadow tick
+ * (the engine has no tick counter — the bake-compare key is the
+ * accumulated converted delta, kdt_bgm.py:589-674; the shadow adds it
+ * at every readvarinum and save/restores with the capture quad, so
+ * pass-2 shadow ticks == pass-1's exactly).                            */
+typedef struct {
+    unsigned dataLoc, loopPoint, trackEnd;
+    unsigned tempo14, tempo2;
+    unsigned delta, deltaWk, hosei, hoseiWk;
+    unsigned char eof, eofWk, loopCount;
+    unsigned char statusVal, statusWk;
+    unsigned char midiCh;
+    unsigned tick, tickWk;      /* the trace shadow (the bake's tick)  */
+} KdtTrack;
+
+typedef struct {
+    unsigned char *kdt; int kdtSize;   /* bgm.kdt.kdtBytes (the whole
+                                        * raw file, malloc'd, owned)   */
+    unsigned char *vab; int vabSize;   /* bgm.vab.vabBytes (the whole
+                                        * .VAB, malloc'd, owned)       */
+    KdtTrack tr[32];
+    int tracks, division;
+    int dataSize;                /* mf_data_size_518 = size_4 (the
+                                  * egetc bound — UFO.KDT's duplicated
+                                  * tail lives past it and never walks)*/
+    int dataStart;               /* 0x10+2*tracks (KDT1) / 0x50        */
+    unsigned short trSize[32];   /* seqh->tr_size_10[]                 */
+    double acc;                  /* the 600 Hz accumulator             */
+    int loopFlag;                /* loop_start_flag_52D                */
+    unsigned beat, beatWk;       /* mf_seq_beat_51C/_wk_520            */
+    int prog[16];                /* smf_midi[].prog_no_0               */
+    int pbend[16];               /* smf_midi[].pbend_7 (seed 0x40)     */
+    int nrpnMsb[16], nrpnLsb[16];/* CC63/CC62 trackers (the CC6 law)   */
+    /* the VAB view (the KdtVab parse, kdt_bgm.py:750-812): all
+     * offsets into vab[], bounds-gated at load                        */
+    int vabPs;                   /* VabHdr.ps (0x12)                   */
+    int vabBodyOff;              /* 0xA20 + ps*0x200 (smf_snd.c:558)   */
+    unsigned short vabSizeTab[256];
+    unsigned char vabProgTones[128];  /* ProgAtr[i].tones (0x20+i*16)  */
+} KdtLive;
+static KdtLive g_kdt;
+static int g_bgmKdtLive = 0;     /* the armed song plays the live walk */
+
+/* the trace state (FOGPOC_KDTDUMP — the gates' fired-event trace) */
+static int g_kdtTrace = 0;
+static int g_kdtPass = 1;        /* the loop pass (1 = the first pass)  */
+static long g_kdtSteps = 0;      /* the accumulation steps (=600/s)     */
+static long g_kdtTraceEvents = 0;
+static int g_kdtTraceTr = 0;     /* the firing track (the trace)        */
+static unsigned g_kdtCurTick = 0;/* the shadow tick (the trace)         */
+
+/* the PitchTbl[12][128] ground truth (smf_tables.h:31; the identical
+ * hex packing as tools/kdt_bgm.py:348-435 — do NOT regenerate with the
+ * closed form: 775/1536 entries differ by 1; the shipped table is the
+ * law). Runtime-unpacked once (12*128 u16, 6144 hex chars).           */
+static const char *KDT_PITCH_HEX = "0010011003100510071009100b100c100e101010121014101610181019101b101d101f10211023102510271028102a102c102e103010321034103510371039103b103d103f10411043104410461048104a104c104e105010521054105510571059105b105d105f10611063106510661068106a106c106e107010721074107610781079107b107d107f10811083108510871089108b108d108e10901092109410961098109a109c109e10a010a210a410a510a710a910ab10ad10af10b110b310b510b710b910bb10bd10bf10c010c210c410c610c810ca10cc10ce10d010d210d410d610d810da10dc10de10e010e110e310e510e710e910eb10ed10ef10f110f310f510f710f910fb10fd10ff10011103110511071109110b110d110f11111113111411161118111a111c111e11201122112411261128112a112c112e11301132113411361138113a113c113e11401142114411461148114a114c114e11501152115411561158115a115c115e11601162116411661168116a116c116e11701172117411761178117a117c117e11801182118411861188118a118d118f11911193119511971199119b119d119f11a111a311a511a711a911ab11ad11af11b111b311b511b711b911bb11bd11bf11c211c411c611c811ca11cc11ce11d011d211d411d611d811da11dc11de11e011e211e511e711e911eb11ed11ef11f111f311f511f711f911fb11fd11ff1102120412061208120a120c120e12101212121412161219121b121d121f12211223122512271229122b122d12301232123412361238123a123c123e12401243124512471249124b124d124f1251125312561258125a125c125e12601262126412671269126b126d126f1271127312751278127a127c127e12801282128412871289128b128d128f1291129312961298129a129c129e12a012a212a512a712a912ab12ad12af12b212b412b612b812ba12bc12be12c112c312c512c712c912cc12ce12d012d212d412d612d912db12dd12df12e112e312e612e812ea12ec12ee12f112f312f512f712f912fc12fe12001302130413061309130b130d130f1311131413161318131a131d131f1321132313251328132a132c132e13301333133513371339133c133e13401342134413471349134b134d13501352135413561359135b135d135f1361136413661368136a136d136f1371137313761378137a137c137f1381138313851388138a138c138e1391139313951397139a139c139e13a113a313a513a713aa13ac13ae13b013b313b513b713ba13bc13be13c013c313c513c713ca13cc13ce13d013d313d513d713da13dc13de13e013e313e513e713ea13ec13ee13f113f313f513f713fa13fc13fe1301140314051408140a140c140f1411141314161418141a141d141f1421142314261428142a142d142f1431143414361438143b143d143f1442144414471449144b144e14501452145514571459145c145e1460146314651467146a146c146e1471147314761478147a147d147f1481148414861489148b148d14901492149414971499149c149e14a014a314a514a714aa14ac14af14b114b314b614b814bb14bd14bf14c214c414c714c914cb14ce14d014d314d514d714da14dc14df14e114e314e614e814eb14ed14f014f214f414f714f914fc14fe1400150315051508150a150d150f1511151415161519151b151e1520152315251527152a152c152f1531153415361539153b153d1540154215451547154a154c154f1551155415561559155b155d1560156215651567156a156c156f1571157415761579157b157e1580158315851588158a158d158f1592159415971599159c159e15a115a315a615a815ab15ad15b015b215b515b715ba15bc15bf15c115c415c615c915cb15ce15d015d315d515d815da15dd15df15e215e415e715e915ec15ef15f115f415f615f915fb15fe1500160316051608160a160d1610161216151617161a161c161f1621162416271629162c162e1631163316361638163b163e1640164316451648164a164d1650165216551657165a165d165f1662166416671669166c166f1671167416761679167c167e1681168316861689168b168e1690169316961698169b169e16a016a316a516a816ab16ad16b016b216b516b816ba16bd16c016c216c516c716ca16cd16cf16d216d516d716da16dd16df16e216e416e716ea16ec16ef16f216f416f716fa16fc16ff160217041707170a170c170f171217141717171a171c171f172217241727172a172c172f173217341737173a173c173f174217441747174a174d174f175217551757175a175d175f176217651768176a176d1770177217751778177a177d1780178317851788178b178e1790179317961798179b179e17a117a317a617a917ac17ae17b117b417b617b917bc17bf17c117c417c717ca17cc17cf17d217d517d717da17dd17e017e217e517e817eb17ed17f017f317f617f917fb17fe1701180418061809180c180f181218141817181a181d181f182218251828182b182d1830183318361839183b183e1841184418471849184c184f185218551857185a185d1860186318661868186b186e1871187418761879187c187f188218851887188a188d1890189318961898189b189e18a118a418a718aa18ac18af18b218b518b818bb18be18c018c318c618c918cc18cf18d218d418d718da18dd18e018e318e618e918eb18ee18f118f418f718fa18fd1800190219051908190b190e191119141917191a191d191f192219251928192b192e193119341937193a193d193f194219451948194b194e195119541957195a195d1960196319651968196b196e197119741977197a197d1980198319861989198c198f199219951998199b199d19a019a319a619a919ac19af19b219b519b819bb19be19c119c419c719ca19cd19d019d319d619d919dc19df19e219e519e819eb19ee19f119f419f719fa19fd19001a031a061a091a0c1a0f1a121a151a181a1b1a1e1a211a241a271a2a1a2d1a301a331a361a391a3c1a3f1a421a451a481a4b1a4e1a511a551a581a5b1a5e1a611a641a671a6a1a6d1a701a731a761a791a7c1a7f1a821a851a881a8b1a8f1a921a951a981a9b1a9e1aa11aa41aa71aaa1aad1ab01ab31ab71aba1abd1ac01ac31ac61ac91acc1acf1ad21ad51ad91adc1adf1ae21ae51ae81aeb1aee1af11af51af81afb1afe1a011b041b071b0a1b0e1b111b141b171b1a1b1d1b201b231b271b2a1b2d1b301b331b361b391b3d1b401b431b461b491b4c1b4f1b531b561b591b5c1b5f1b621b661b691b6c1b6f1b721b751b791b7c1b7f1b821b851b891b8c1b8f1b921b951b981b9c1b9f1ba21ba51ba81bac1baf1bb21bb51bb81bbc1bbf1bc21bc51bc81bcc1bcf1bd21bd51bd81bdc1bdf1be21be51be91bec1bef1bf21bf51bf91bfc1bff1b021c061c091c0c1c0f1c131c161c191c1c1c201c231c261c291c2d1c301c331c361c3a1c3d1c401c431c471c4a1c4d1c511c541c571c5a1c5e1c611c641c671c6b1c6e1c711c751c781c7b1c7e1c821c851c881c8c1c8f1c921c961c991c9c1c9f1ca31ca61ca91cad1cb01cb31cb71cba1cbd1cc11cc41cc71ccb1cce1cd11cd51cd81cdb1cdf1ce21ce51ce91cec1cef1cf31cf61cf91cfd1c001d031d071d0a1d0d1d111d141d171d1b1d1e1d221d251d281d2c1d2f1d321d361d391d3d1d401d431d471d4a1d4d1d511d541d581d5b1d5e1d621d651d691d6c1d6f1d731d761d7a1d7d1d801d841d871d8b1d8e1d911d951d981d9c1d9f1da31da61da91dad1db01db41db71dbb1dbe1dc11dc51dc81dcc1dcf1dd31dd61dda1ddd1de01de41de71deb1dee1df21df51df91dfc1d001e031e061e0a1e0d1e111e141e181e1b1e1f1e221e261e291e2d1e301e341e371e3b1e3e1e421e451e491e4c1e501e531e571e5a1e5e1e611e651e681e6c1e6f1e731e761e7a1e7d1e811e841e881e8b1e8f1e931e961e9a1e9d1ea11ea41ea81eab1eaf1eb21eb61eb91ebd1ec11ec41ec81ecb1ecf1ed21ed61ed91edd1ee11ee41ee81eeb1eef1ef21ef61efa1efd1e011f041f081f0c1f0f1f131f161f1a1f1d1f211f251f281f2c1f2f1f331f371f3a1f3e1f421f451f491f4c1f501f541f571f5b1f5e1f621f661f691f6d1f711f741f781f7b1f7f1f831f861f8a1f8e1f911f951f991f9c1fa01fa41fa71fab1faf1fb21fb61fba1fbd1fc11fc51fc81fcc1fd01fd31fd71fdb1fde1fe21fe61fe91fed1ff11ff41ff81ffc1f";
+static unsigned short g_kdtPitchTbl[12 * 128];
+static int g_kdtPitchInit = 0;
+static void kdt_pitch_init(void) {
+    if (g_kdtPitchInit) return;
+    for (int i = 0; i < 12 * 128; i++) {
+        /* the hex is the LITTLE-ENDIAN byte packing of the u16 table
+         * (struct.unpack("<1536H"), kdt_bgm.py:438-440): chars [0:2]
+         * are the LOW byte, [2:4] the HIGH byte                        */
+        unsigned lo = 0, hi = 0;
+        for (int j = 0; j < 4; j++) {
+            char c = KDT_PITCH_HEX[i * 4 + j];
+            unsigned n = (unsigned)((c >= '0' && c <= '9') ? c - '0'
+                                    : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+                                    : 0);
+            if (j < 2) lo = (lo << 4) | n;
+            else hi = (hi << 4) | n;
+        }
+        g_kdtPitchTbl[i] = (unsigned short)((hi << 8) | lo);
+    }
+    g_kdtPitchInit = 1;
+}
+
+/* Note2Pitch verbatim (smf_io.c:27-57; the kdt_bgm.py:843-854 twin) */
+static unsigned kdt_note2_pitch(int note, int cent, int sampleNote,
+                                int sampleCent) {
+    int totalCent = cent + sampleCent;
+    int pitchSteps = (totalCent < 0) ? (totalCent + 127) : totalCent;
+    pitchSteps = pitchSteps >> 7;
+    int finalNote = note + pitchSteps;
+    int centOffset = totalCent - (pitchSteps << 7);
+    int noteDiff = finalNote - sampleNote;
+    if (noteDiff >= 0)
+        return (unsigned)g_kdtPitchTbl[(noteDiff % 12) * 128 + centOffset]
+               << (noteDiff / 12);
+    int absDiff = -noteDiff;
+    return (unsigned)g_kdtPitchTbl[((12 - (absDiff % 12)) % 12) * 128 +
+                                   centOffset] >> ((absDiff + 11) / 12);
+}
+
+/* pitch_bend_calc verbatim (smf_io.c:413-446) — the bendMultiplier = 2
+ * is the decomp's own "@hack" constant (:415). pit is pbend_7 (0..127).*/
+static int kdt_pitch_bend_calc(int pbmin, int pbmax, int pit) {
+    short pitch;
+    if (pit < 0x40) {
+        if (!pbmin) return 0;
+        pitch = (short)-((pbmin * 2) * (0x40 - pit));
+    } else if (pit == 0x40) {
+        return 0;
+    } else {
+        if (!pbmax) return 0;
+        pitch = (short)(pbmax * 2) * (pit - 0x3F);
+    }
+    return pitch;
+}
+
+/* the SPU pitch cap (spu.c:672-673 — the port's fire law) */
+static unsigned kdt_pitch_cap(int p) {
+    if (p < 0) return 0;
+    if (p > 0x3FFF) return 0x3FFFu;
+    return (unsigned)p;
+}
+
+/* egetc (smf_mid.c:88-103): the engine reads THEN flags (data_size <
+ * loc); the port guards first — behaviorally identical on well-formed
+ * data, hostile-safe on a lying size_4 (the W102 reject-not-crash law;
+ * dataSize was clamped to the real buffer at load).                  */
+static int kdt_getc(KdtTrack *p) {
+    if (p->dataLoc >= (unsigned)g_kdt.dataSize ||
+        p->dataLoc >= (unsigned)g_kdt.kdtSize) {
+        p->eof = 1;
+        return -1;
+    }
+    return g_kdt.kdt[p->dataLoc++];
+}
+
+/* readvarinum (smf_mid.c:105-137). HOSTILE DEVIATION: the engine's
+ * continuation loop spins forever on an EOF mid-varlen (c = -1 keeps
+ * bit7); the port breaks (eof + a bounded guard) — documented.        */
+static unsigned kdt_readvar(KdtTrack *p) {
+    int c = kdt_getc(p);
+    if (c == 0) return 0;
+    if (c == -1) { p->eof = 1; return 0; }
+    int value = c, guard = 0;
+    if (c & 0x80) {
+        value = c & 0x7F;
+        do {
+            c = kdt_getc(p);
+            value = (value << 7) + (c & 0x7F);
+            if (++guard > 5) { p->eof = 1; break; }
+        } while (c & 0x80);
+    }
+    return (unsigned)value;
+}
+
+/* delta_time_conv (smf_mid.c:700-747) verbatim — the whole switch */
+static void kdt_delta_conv(KdtTrack *p) {
+    unsigned d = p->delta, h = p->hosei;
+    switch (g_kdt.division) {
+        case 48:  d = d * 10 + h; h = d & 3; d /= 4; break;
+        case 96:  d = d * 5 + h;  h = d & 3; d /= 4; break;
+        case 192:
+        case 240: d += h; h = d & 1; d /= 2; break;
+        case 288:
+        case 360: d /= 3; break;
+        case 480:
+        case 384: d += h; h = d & 3; d /= 4; break;
+        case 768:
+        case 960: d += h; h = d & 7; d /= 8; break;
+        default: break;
+    }
+    p->delta = d & 0xFFFFu;      /* mf_delta_time_1C is u16            */
+    p->hosei = h & 0xFFFFu;
+}
+
+/* the trace's event line (the gates' parse format) */
+static void kdt_trace_ev(const char *ty, int ch, int note, int vel,
+                         int ctrl, int val, int prog) {
+    if (!g_kdtTrace) return;
+    printf("[kdtlive] ev p=%d t=%d tr=%d ty=%s ch=%d n=%d v=%d c=%d "
+           "val=%d pr=%d\n", g_kdtPass, (int)g_kdtCurTick, g_kdtTraceTr,
+           ty, ch, note, vel, ctrl, val, prog);
+    g_kdtTraceEvents++;
+}
+
+/* W234: the held-voice re-volume (the vol_flag walk, smf_io.c:1783-1793
+ * — the W219 CC11 machinery generalized to the live CC7/CC11 dispatch;
+ * the gain recompute is from gainBase, never compounding).           */
+static void bgm_revolume_held(int ch) {
+    for (int i = 0; i < BGM_MAX_VOICES; i++) {
+        BgmLiveVoice *v = &g_bgmVoice[i];
+        if (!v->inUse || !v->held || v->channel != ch) continue;
+        v->gain = v->gainBase * bgm_stream_cc7_factor(v->channel) *
+                  bgm_express_factor(v->channel);
+    }
+}
+
+/* pitch_bend (smf_io.c:1803-1807) + the sounding-voice re-pitch
+ * (pitch_calc :448-474 with the mod/vib/porta terms at their 0
+ * defaults — phase 2 — so the re-pitch lands AT the event; the engine
+ * re-runs per 60 Hz frame but the value only changes at events).     */
+static void kdt_pitch_bend_ev(int ch, int val) {
+    ch &= 15;
+    g_kdt.pbend[ch] = val & 0x7F;
+    for (int i = 0; i < BGM_MAX_VOICES; i++) {
+        BgmLiveVoice *v = &g_bgmVoice[i];
+        if (!v->inUse || !v->playing || v->channel != ch) continue;
+        int temp = ((v->noteWk & 0x7F) << 7) +
+                   kdt_pitch_bend_calc(v->bendMin, v->bendMax,
+                                       g_kdt.pbend[ch]);
+        v->pitch = kdt_pitch_cap((int)kdt_note2_pitch(
+            temp >> 7, temp & 0x7F, v->center, v->shift));
+    }
+}
+
+/* key_off → the port's release (the bgm_release twin — the pedal gate
+ * is corpus-dead, 0 CC64 rows)                                       */
+static void kdt_key_off_ev(int ch, int note) { bgm_release(ch & 15, note); }
+
+/* the live key_on (smf_io.c:905-1219): the compaction (:918-924), the
+ * per-tone key-range pick (:928-933 — EVERY tone fires, the
+ * SdVoKeyOn every-tone law), the VAG address (:1057-1062), the ADSR
+ * pair (:1070-1084), the key-on pitch WITH the standing bend
+ * (:1163-1173 — bend_mode_10 is 0 on the corpus, the < 0x40 arm), the
+ * gain law (the documented player simplification — the baked twin,
+ * sh1_bgm.c:1904-1905) — landing on the port's own slot law.          */
+static void kdt_key_on(int ch, int note, int vel) {
+    ch &= 15;
+    int progNo = g_kdt.prog[ch];
+    int cp = 0;
+    if (progNo > 0 && progNo < 128)
+        for (int i = 0; i < progNo; i++)
+            if (g_kdt.vabProgTones[i] != 0) cp++;
+    int tones = (progNo >= 0 && progNo < 128) ? g_kdt.vabProgTones[progNo] : 0;
+    int keyOnSeq = ++g_bgmKeyOnSeq;
+    for (int tone = 0; tone < tones && tone < 16; tone++) {
+        int idx = cp * 16 + tone;
+        if (idx >= 16 * g_kdt.vabPs) break;   /* past the on-disk VagAtr
+                                               * array (never shipped)  */
+        const unsigned char *atr = g_kdt.vab + 0x820 + idx * 32;
+        int vag = (int)(atr[22] | (atr[23] << 8));
+        int mn = atr[6], mx = atr[7];
+        if (vag == 0 || note < mn || note > mx) continue;
+        int center = atr[4], shift = atr[5];
+        int pbmin = atr[12], pbmax = atr[13];
+        int adsr1 = atr[16] | (atr[17] << 8);
+        int adsr2 = atr[18] | (atr[19] << 8);
+        int toneVol = atr[2];
+        /* the key-on pitch: (note_wk<<7) + pitch_bend_calc (:1166-1169) */
+        int temp = ((note & 0x7F) << 7) +
+                   kdt_pitch_bend_calc(pbmin, pbmax, g_kdt.pbend[ch]);
+        int pitch = (int)kdt_note2_pitch(temp >> 7, temp & 0x7F,
+                                         center, shift);
+        /* the payload: the VAG slice (smf_io.c:1057-1062) */
+        long off = (long)g_kdt.vabBodyOff;
+        long len;
+        if (vag < 1 || vag > 255) continue;
+        for (int i = 0; i < vag; i++) off += 8L * g_kdt.vabSizeTab[i];
+        len = 8L * g_kdt.vabSizeTab[vag];
+        int ci = (off + len <= (long)g_kdt.vabSize && len > 0)
+            ? bgm_pcm_cache_raw(vag, pitch, g_kdt.vab + off, (int)len) : -1;
+        if (ci < 0) { g_bgmStatDrops++; continue; }  /* payload-less    */
+        int stolen = 0;
+        int slot = bgm_voice_alloc(ch, note, keyOnSeq, &stolen);
+        BgmLiveVoice *v = &g_bgmVoice[slot];
+        if (v->inUse && v->playing) {
+            if (stolen) g_bgmStatSteals++;
+            else g_bgmStatRekeys++;
+        }
+        v->inUse = 1;
+        v->playing = 1;
+        v->channel = ch;
+        v->note = note;
+        v->evSeq = keyOnSeq;
+        v->startSeq = ++g_bgmSeq;
+        v->pcm = &g_bgmCache[ci];
+        v->pitch = kdt_pitch_cap(pitch);
+        v->gainBase = ((double)vel / 127.0) * ((double)toneVol / 127.0) *
+                      (1.0 / 32.0);
+        v->gain = v->gainBase * bgm_stream_cc7_factor(ch) *
+                  bgm_express_factor(ch);
+        v->held = 1;
+        v->counter = 0;
+        v->bendMin = pbmin;
+        v->bendMax = pbmax;
+        v->center = center;
+        v->shift = shift;
+        v->noteWk = note;
+        sh1_adsr_set_regs(&v->adsr, (unsigned)adsr1, (unsigned)adsr2);
+        sh1_adsr_key_on(&v->adsr);
+        v->looping = (v->pcm->sustain && v->pcm->loopStart >= 0 &&
+                      v->pcm->loopEnd > v->pcm->loopStart) ? 1 : 0;
+        g_bgmStatStarts++;
+        if (g_kdtTrace)
+            printf("[kdtlive] vo p=%d t=%d tr=%d vag=%d tone=%d "
+                   "pitch=%d vol=%d adsr=%d,%d\n", g_kdtPass,
+                   (int)g_kdtCurTick, g_kdtTraceTr, vag, tone,
+                   (int)v->pitch, toneVol, adsr1, adsr2);
+    }
+    g_bgmStatNoteOns++;
+}
+
+/* chanmessage 0xB0's CC family (smf_mid.c:438-531 + the control_change
+ * consumers, smf_io.c:1437-1794). The NRPN 0x10 boilerplate rows land
+ * in the default no-op arm exactly as the engine no-ops them.         */
+static void kdt_control_ev(KdtTrack *p, int ctrl, int val) {
+    int ch = p->midiCh & 15;
+    if (ctrl == 0x63) {
+        if (val == 0x14) g_kdt.loopFlag = 2;   /* the capture request  */
+        else if (val == 0x1E) g_kdt.loopFlag = 1;  /* the jump request */
+    }
+    if (ctrl == 0x06 && g_kdt.nrpnMsb[ch] == 0x14) {
+        /* the finite-loop count law (smf_mid.c:511-528): CC6 while the
+         * 0x14 select stands writes loop_count on ALL tracks          */
+        for (int tr = 0; tr < g_kdt.tracks; tr++)
+            g_kdt.tr[tr].loopCount = (unsigned char)val;
+    }
+    switch (ctrl) {
+        case 0x62: g_kdt.nrpnLsb[ch] = val; break;  /* smf_io.c:1731-1737 */
+        case 0x63: g_kdt.nrpnMsb[ch] = val; break;
+        case 0x07: g_bgmCc7[ch] = val & 0x7F; bgm_revolume_held(ch); break;
+        case 0x0B: g_bgmExpress[ch] = val; bgm_revolume_held(ch); break;
+        default: break;  /* data-only: CC91 (the convolver is unported,
+                          * W136-T3), CC118 (no consumer), CC10/CC15/16
+                          * (the mono mix, sh1_audio.c:7283), CC1 (phase
+                          * 2), CC12, CC126/CC64 (0 corpus rows), the
+                          * CC6 data-entry rows (smf_data_entry NOT
+                          * ported — the documented NRPN 0x10 no-op)   */
+    }
+}
+
+/* readtrack2 (smf_mid.c:614-684) — returns the chain flag. On EOF the
+ * engine's egetc -1 flows through the same bit tests (c&0x80 true,
+ * c&0x7F == 0x7F → the end-of-track arm) — mirrored verbatim.         */
+static int kdt_readtrack2(KdtTrack *p, int tr) {
+    int c = kdt_getc(p);
+    int c1 = 0;
+    g_kdtTraceTr = tr;
+    g_kdtCurTick = p->tick;
+    g_bgmStatFired++;   /* the walk-stat twin of the baked cursor walk */
+    if (!(c & 0x80)) {
+        c1 = kdt_getc(p);
+        if ((c1 & 0x7F) != 0) {
+            kdt_key_on(p->midiCh, c & 0x7F, c1 & 0x7F);
+            kdt_trace_ev("noteOn", p->midiCh & 15, c & 0x7F, c1 & 0x7F,
+                         -1, -1, g_kdt.prog[p->midiCh & 15]);
+        } else {
+            kdt_key_off_ev(p->midiCh, c & 0x7F);
+            kdt_trace_ev("noteOff", p->midiCh & 15, c & 0x7F, 0, -1, -1,
+                         g_kdt.prog[p->midiCh & 15]);
+        }
+        p->statusVal = (unsigned char)c;
+        return (c1 & 0x80) > 0;
+    }
+    switch (c & 0x7F) {
+        case 0x4A:
+            kdt_key_off_ev(p->midiCh, p->statusVal);
+            kdt_trace_ev("keyOff", p->midiCh & 15, p->statusVal, -1, -1,
+                         -1, -1);
+            return 0;
+        case 0x4B:
+            kdt_key_off_ev(p->midiCh, p->statusVal);
+            kdt_trace_ev("keyOff", p->midiCh & 15, p->statusVal, -1, -1,
+                         -1, -1);
+            return 1;
+        case 0x47: {
+            c1 = kdt_getc(p);
+            int t2 = ((c1 & 0x7F) * 2) + 2;
+            if (t2 < 1) {   /* unreachable via the law (min 2) — the
+                            * defensive clamp: the engine would hang   */
+                LOG_WARN("[bgm] kdt: tempo2 %d clamped to 1 (a hostile "
+                         "0x47 operand)\n", t2);
+                t2 = 1;
+            }
+            for (int k = 0; k < g_kdt.tracks; k++)
+                g_kdt.tr[k].tempo2 = (unsigned)t2;
+            kdt_trace_ev("tempo", -1, -1, -1, -1, c1 & 0x7F, -1);
+            break;
+        }
+        case 0x48:
+            c1 = kdt_getc(p);
+            kdt_pitch_bend_ev(p->midiCh, c1 & 0x7F);
+            kdt_trace_ev("pitchBend", p->midiCh & 15, -1, -1, -1,
+                         c1 & 0x7F, -1);
+            break;
+        case 0x49:
+            c1 = kdt_getc(p);
+            g_kdt.prog[p->midiCh & 15] = c1 & 0x7F;
+            kdt_trace_ev("programChange", p->midiCh & 15, -1, -1, -1,
+                         c1 & 0x7F, -1);
+            break;
+        case 0x46:
+            c1 = kdt_getc(p);
+            p->midiCh = (unsigned char)(c1 & 0xF);   /* file_no 0      */
+            kdt_trace_ev("midiChannel", p->midiCh, -1, -1, -1, -1, -1);
+            break;
+        case 0x7F:
+            c1 = kdt_getc(p);
+            p->eof = 1;
+            kdt_trace_ev("endOfTrack", -1, -1, -1, -1, -1, -1);
+            break;
+        default:
+            c1 = kdt_getc(p);
+            kdt_control_ev(p, c & 0x7F, c1 & 0x7F);
+            kdt_trace_ev("controlChange", p->midiCh & 15, -1, -1,
+                         c & 0x7F, c1 & 0x7F, -1);
+            break;
+    }
+    return (c1 & 0x80) > 0;
+}
+
+/* the midi_file_out KDT arm (smf_mid.c:806-846) — the SdSeqPlay
+ * re-init. loop_count resets to 0 (the fresh session; the engine's
+ * global would leak across songs — the corpus always re-arms it via
+ * the CC6/capture laws before the end marker, so this is exact).      */
+static void kdt_seq_start(void) {
+    int loc = g_kdt.dataStart;
+    g_kdt.acc = 0.0;
+    g_kdt.loopFlag = 0;
+    g_kdt.beat = g_kdt.beatWk = 0;
+    for (int tr = 0; tr < g_kdt.tracks; tr++) {
+        KdtTrack *p = &g_kdt.tr[tr];
+        p->dataLoc = (unsigned)loc;
+        p->trackEnd = (unsigned)(loc + g_kdt.trSize[tr]);
+        loc += g_kdt.trSize[tr];
+        p->tempo14 = p->tempo2 = 104;        /* smf_mid.c:827          */
+        p->loopPoint = p->dataLoc;
+        p->eof = p->eofWk = 0;
+        p->statusVal = p->statusWk = 0;
+        p->hosei = p->hoseiWk = 0;
+        p->loopCount = 0;
+        p->midiCh = 0;             /* the SMF zero-init (:602-604 twin) */
+        p->delta = kdt_readvar(p);
+        p->tick = p->tickWk = 0;
+        if (g_kdt.division) kdt_delta_conv(p);
+        p->tick += p->delta;   /* the shadow (the bake's first delta
+                                * add, kdt_bgm.py:607-609 — the raw
+                                * delta when time_flag == 0)           */
+    }
+}
+
+/* midi_smf_main (smf_mid.c:852-979) — ONE accumulator step (one of the
+ * 10 per-vsync runs). mf_format_524 == 1 for KDT (readheader :277) —
+ * the beat counter bumps on track 1's wrap.                            */
+static void kdt_accum_step(void) {
+    for (int tr = 0; tr < g_kdt.tracks; tr++) {
+        KdtTrack *p = &g_kdt.tr[tr];
+        if (p->eof) continue;                 /* :871                 */
+        p->tempo14 += p->tempo2;              /* :873 (u16 domain; the
+                                               * values stay < 512)   */
+        if (p->tempo14 > 0xFF) {              /* :875                 */
+            p->tempo14 &= 0xFFu;
+            if (tr == 1) g_kdt.beat++;        /* :879-882             */
+            if (p->delta != 0) {
+                p->delta--;                   /* :884-887             */
+            } else {
+                do {                          /* :890-919             */
+                    if (!kdt_readtrack2(p, tr)) {
+                        if (p->eof) break;
+                        p->delta = kdt_readvar(p);
+                        if (g_kdt.division) kdt_delta_conv(p);
+                        p->tick += p->delta;  /* the shadow            */
+                    } else if (p->eof) {
+                        break;
+                    }
+                } while (p->delta == 0);
+                if (p->delta != 0) p->delta--;     /* :921-924        */
+            }
+        }
+    }
+    /* the loop-flag block (:931-973) — runs at the END of the step in
+     * which the marker fired                                             */
+    if (g_kdt.loopFlag == 2) {
+        for (int tr = 0; tr < g_kdt.tracks; tr++) {
+            KdtTrack *p = &g_kdt.tr[tr];
+            p->loopCount = 127;               /* :939                 */
+            p->loopPoint = p->dataLoc;        /* :940 (AFTER the batch
+                                               * read+decremented the
+                                               * next delta)          */
+            p->deltaWk = p->delta;
+            p->hoseiWk = p->hosei;
+            p->eofWk = p->eof;
+            p->statusWk = p->statusVal;
+            p->tickWk = p->tick;              /* the shadow save       */
+        }
+        g_kdt.beatWk = g_kdt.beat;            /* :963-965              */
+        if (g_kdtTrace)
+            printf("[kdtlive] cap p=%d t=%d step=%ld\n", g_kdtPass,
+                   (int)g_kdt.tr[0].tickWk, g_kdtSteps);
+    } else if (g_kdt.loopFlag == 1) {
+        int jumped = 0;
+        for (int tr = 0; tr < g_kdt.tracks; tr++) {
+            KdtTrack *p = &g_kdt.tr[tr];
+            if (p->loopCount != 0) {          /* :948                 */
+                if (p->loopCount < 127) p->loopCount--;  /* :950-953  */
+                p->dataLoc = p->loopPoint;
+                p->delta = p->deltaWk;
+                p->hosei = p->hoseiWk;
+                p->eof = p->eofWk;
+                p->statusVal = p->statusWk;
+                p->tick = p->tickWk;          /* the shadow restore    */
+                jumped = 1;
+            }
+        }
+        g_kdt.beat = g_kdt.beatWk;            /* :967-970 (unconditional)*/
+        if (jumped && g_kdtTrace)
+            printf("[kdtlive] jump p=%d at=%d step=%ld\n", g_kdtPass,
+                   (int)g_kdtCurTick, g_kdtSteps);
+        if (jumped) {
+            g_bgmLoops++;
+            g_kdtPass++;
+        }
+    }
+    g_kdt.loopFlag = 0;                       /* :972                  */
+}
+
+/* the smf_vsync twin (smf_main.c:131-157): dt seconds of the 600 Hz
+ * accumulator grid — 10 steps per 60 Hz vsync; the fractional acc
+ * carries the remainder (the documented sub-2 ms jitter divergence,
+ * zero long-term drift).                                               */
+static void bgm_kdt_tick(double dt) {
+    g_kdt.acc += dt * 600.0;
+    if (g_kdt.acc > 600.0) g_kdt.acc = 600.0;   /* a huge-dt clamp     */
+    while (g_kdt.acc >= 1.0) {
+        g_kdt.acc -= 1.0;
+        kdt_accum_step();
+        g_kdtSteps++;
+        if (!g_bgmPlaying) break;
+    }
+}
+
+/* the per-track live-state probe (the live no-loop exhaustion — the
+ * midi_smf_stat SEQ_END law's twin, smf_mid.c:992-1005) */
+static int kdt_all_eof(void) {
+    for (int tr = 0; tr < g_kdt.tracks; tr++)
+        if (!g_kdt.tr[tr].eof) return 0;
+    return 1;
+}
+
+/* bgm_kdt_load — the SdSeqOpen + midi_file_out twin at parse: decode
+ * the embed, validate the headers (the W102 reject-not-crash law — a
+ * hostile block falls back to the baked events[] path, loudly), build
+ * the VAB view. aud->bgm = the bgm node. Returns 1 = live armed.     */
+static int bgm_kdt_load(const JValue *bgm) {
+    const JValue *kj = jget(bgm, "kdt");
+    const JValue *vj = jget(bgm, "vab");
+    const char *kb = kj ? jstr(kj, "kdtBytes", "") : NULL;
+    const char *vb = vj ? jstr(vj, "vabBytes", "") : NULL;
+    if (!kb || !kb[0] || !vb || !vb[0]) return 0;   /* no live source */
+    int kn = (int)(strlen(kb) * 3 / 4) + 4;
+    int vn = (int)(strlen(vb) * 3 / 4) + 4;
+    unsigned char *kbuf = (unsigned char *)malloc((size_t)kn);
+    unsigned char *vbuf = (unsigned char *)malloc((size_t)vn);
+    if (!kbuf || !vbuf) { free(kbuf); free(vbuf); return 0; }
+    int ksz = sh_b64_decode(kb, kbuf, kn);
+    int vsz = sh_b64_decode(vb, vbuf, vn);
+    if (ksz < 0x50 || vsz < 0x40) goto reject;
+    if (memcmp(kbuf, "KDT1", 4) != 0 && memcmp(kbuf, "KDT ", 4) != 0)
+        goto reject;                      /* the magic (libsd.h:22-23)  */
+    {
+        unsigned size4 = kbuf[4] | (kbuf[5] << 8) | (kbuf[6] << 16) |
+                         ((unsigned)kbuf[7] << 24);
+        unsigned div = kbuf[8] | (kbuf[9] << 8) | (kbuf[10] << 16) |
+                       ((unsigned)kbuf[11] << 24);
+        unsigned trk = kbuf[12] | (kbuf[13] << 8) | (kbuf[14] << 16) |
+                       ((unsigned)kbuf[15] << 24);
+        if (trk < 1) goto reject;         /* a degenerate header        */
+        if (trk > 32) trk = 32;           /* the cap, smf_mid.c:271-274 */
+        int kdt1 = (kbuf[3] == '1');
+        int dataStart = kdt1 ? 0x10 + (int)trk * 2 : 0x50;
+        int dataSize = (size4 < (unsigned)ksz) ? (int)size4 : ksz;
+        if (size4 > (unsigned)ksz)
+            LOG_WARN("[bgm] kdt: size_4 %u > kdtBytes %d — clamped "
+                     "(a hostile embed; the engine would read past its "
+                     "buffer)\n", size4, ksz);
+        if (dataStart > dataSize) goto reject;
+        if (memcmp(vbuf, "pVAB", 4) != 0 &&
+            memcmp(vbuf, "pBAV", 4) != 0) goto reject;   /* the VAB —
+                                              * the MusicKeys banks ship
+                                              * the byte-swapped magic
+                                              * (KdtVab, kdt_bgm.py:753)*/
+        {
+            unsigned fsize = vbuf[12] | (vbuf[13] << 8) | (vbuf[14] << 16) |
+                             ((unsigned)vbuf[15] << 24);
+            int ps = vbuf[0x12] | (vbuf[0x13] << 8);
+            if (fsize > (unsigned)vsz) goto reject;      /* hostile     */
+            if (ps < 1 || 0xA20 + ps * 0x200 + 0x200 > (int)fsize)
+                goto reject;               /* the VH bounds (KdtVab)    */
+            /* commit */
+            memset(&g_kdt, 0, sizeof g_kdt);
+            g_kdt.kdt = kbuf; g_kdt.kdtSize = ksz;
+            g_kdt.vab = vbuf; g_kdt.vabSize = (int)fsize;
+            g_kdt.tracks = (int)trk;
+            g_kdt.division = (int)div;
+            g_kdt.dataStart = dataStart;
+            g_kdt.dataSize = dataSize;
+            for (int i = 0; i < (int)trk; i++) {
+                int o = 16 + i * 2;
+                if (o + 1 >= ksz) goto reject_late;
+                g_kdt.trSize[i] = (unsigned short)(kbuf[o] |
+                                                   (kbuf[o + 1] << 8));
+            }
+            long sum = dataStart;
+            for (int i = 0; i < (int)trk; i++) sum += g_kdt.trSize[i];
+            if (sum > (long)dataSize) {
+                LOG_WARN("[bgm] kdt: tr_size sum %ld > size_4 %d — the "
+                         "reject (a hostile embed)\n", sum, dataSize);
+                goto reject_late;
+            }
+            g_kdt.vabPs = ps;
+            g_kdt.vabBodyOff = 0xA20 + ps * 0x200;
+            for (int i = 0; i < 128; i++)
+                g_kdt.vabProgTones[i] = vbuf[0x20 + i * 16];
+            {
+                int so = 0x820 + ps * 0x200;
+                if (so + 512 > (int)fsize) goto reject_late;
+                for (int i = 0; i < 256; i++)
+                    g_kdt.vabSizeTab[i] = (unsigned short)(
+                        vbuf[so + i * 2] | (vbuf[so + i * 2 + 1] << 8));
+            }
+            for (int c = 0; c < 16; c++) {  /* the smf_midi boot seeds  */
+                g_kdt.prog[c] = 0;          /* (smf_io.c:680-704: pbend
+                                              * 0x40, prog 0)         */
+                g_kdt.pbend[c] = 0x40;
+                g_kdt.nrpnMsb[c] = g_kdt.nrpnLsb[c] = 0;
+            }
+            kdt_pitch_init();
+            kdt_seq_start();
+            return 1;
+        }
+    }
+reject_late:
+    free(g_kdt.kdt);
+    free(g_kdt.vab);
+    memset(&g_kdt, 0, sizeof g_kdt);
+    return 0;
+reject:
+    free(kbuf);
+    free(vbuf);
+    LOG_WARN("[bgm] kdt: the live source REJECTED (a hostile kdtBytes/"
+             "vabBytes block) — the baked events[] path stays armed "
+             "(the W102 reject-not-crash law)\n");
+    return 0;
+}
+
+/* the FOGPOC_KDTDUMP trace walk (the bgm_selfcheck pattern): start +
+ * tick at the 60 Hz cadence (10 accumulator steps per call — the
+ * engine's own vsync form) until the pass cap (FOGPOC_KDTPASSES,
+ * default 2 loop passes), the wall cap (FOGPOC_KDTWALK seconds,
+ * default 620 — the 600 s session cap inside sh1_bgm_tick stops an
+ * infinite loop first), or every track's EOF. Leaves the song stopped
+ * + the stats zeroed (the integrator's own start re-arms it).        */
+static void kdt_trace_walk(void) {
+    const char *ws = getenv("FOGPOC_KDTWALK");
+    const char *ps = getenv("FOGPOC_KDTPASSES");
+    double walkS = ws ? atof(ws) : 620.0;
+    int passCap = ps ? atoi(ps) : 2;
+    if (!(walkS > 0.0)) walkS = 620.0;
+    if (passCap < 1) passCap = 2;
+    printf("[kdtlive] kdt live=%d tracks=%d div=%d size_4=%d kdtBytes=%d "
+           "vabBytes=%d\n", g_bgmKdtLive, g_kdt.tracks, g_kdt.division,
+           g_kdt.dataSize, g_kdt.kdtSize, g_kdt.vabSize);
+    g_kdtTrace = 1;
+    g_kdtTraceEvents = 0;
+    g_kdtSteps = 0;
+    sh1_bgm_start();
+    double dt = 1.0 / 60.0;
+    double simS = 0.0;
+    while (g_bgmPlaying && simS < walkS && g_kdtPass <= passCap &&
+           !kdt_all_eof()) {
+        sh1_bgm_tick(dt);
+        simS += dt;
+    }
+    int loops = g_bgmLoops;
+    printf("[kdtlive] walk steps=%ld secs=%.3f loops=%d events=%ld "
+           "pass=%d eofall=%d playing=%d\n", g_kdtSteps, simS, loops,
+           g_kdtTraceEvents, g_kdtPass, kdt_all_eof(), g_bgmPlaying);
+    g_kdtTrace = 0;
+    sh1_bgm_stop();
+    bgm_all_off();
+    bgm_stat_reset();
+    g_kdtPass = 1;
+    g_bgmLoops = 0;
+    g_bgmClock = 0.0;
+    g_bgmSession = 0.0;
 }
 
 static void bgm_fire(const BgmEvent *ev) {
@@ -958,6 +1708,25 @@ void sh1_bgm_tick(double dt) {
             g_bgmLayerVol[s] = v;
         }
     }
+    /* W234: the LIVE source's walk — the smf_vsync accumulator twin
+     * replaces the baked cursor walk (the divergence-closure item 1:
+     * ticks, not emitted seconds; item 2: the capture/jump with
+     * loop_count — finite loops, byte-offset precision, per-track eof).
+     * The layer/master/stop machinery above is shared; the mixer and
+     * the whole volume stack are untouched.                          */
+    if (g_bgmKdtLive) {
+        bgm_kdt_tick(dt);
+        /* the live no-loop exhaustion (the baked law's twin — the
+         * midi_smf_stat SEQ_END form, smf_mid.c:992-1005): every track
+         * at EOF and nothing sounding */
+        if (kdt_all_eof()) {
+            int live = 0;
+            for (int i = 0; i < BGM_MAX_VOICES; i++)
+                if (g_bgmVoice[i].inUse && g_bgmVoice[i].playing) live++;
+            if (!live) g_bgmPlaying = 0;
+        }
+        return;
+    }
     /* one monotone pass: fire every event whose time <= clock, bounded by
      * the loop end. The loop body is (startTick, endTick] on every track:
      * the marker tick's events play ONCE (0x63/0x14 is the RETURN point
@@ -1015,7 +1784,7 @@ static void bgm_all_off(void) {          /* note-off all — the key_on law */
 }
 
 void sh1_bgm_start(void) {
-    if (g_bgmDisabled || g_bgmEventCount == 0) return;
+    if (g_bgmDisabled || (g_bgmEventCount == 0 && !g_bgmKdtLive)) return;
     /* W149: a new song resets BOTH master variables to full scale —
      * func_80046A70 (the SdSeqPlay task) writes volumeBgm = 40 and
      * volumeBgmToSet = 40 (sd_call.c:726-727), clearing any duck that
@@ -1029,6 +1798,11 @@ void sh1_bgm_start(void) {
     g_bgmCursor = 0;           /* the head; t=0 events fire on tick #1   */
     g_bgmSession = 0.0;
     g_bgmLoops = 0;
+    /* W234: the SdSeqPlay twin — the live tracks re-init (the
+     * midi_file_out KDT arm, smf_mid.c:806-846) on every fresh
+     * session; the channel trackers (cc7/express/prog/pbend) keep
+     * their parse/session values exactly as the baked path's do.      */
+    if (g_bgmKdtLive) kdt_seq_start();
     /* W109: the fresh-boot layer state — Bgm_LayerGlobalVariablesMute
      * (events/bgm_update.c:54-63; the song-change case Sd_BgmControl
      * song_control.c:68-70) zeroes every layer volume before the
@@ -1267,6 +2041,15 @@ typedef struct {
     double         layerVol[BGM_LAYER_SLOTS];
     int             stopping;
     double          stopVol, stopRate;
+    /* W234: the LIVE source state — the whole KdtLive (the kdt/vab
+     * buffers ride as OWNED pointers, moved exactly like events/
+     * voices: the stash-out zeroes the globals, the restore frees the
+     * outgoing pair and moves the stashed pair in) + the armed flag.
+     * The crossfade/pending queue round-trips a LIVE song exactly as
+     * it round-trips the baked one today.                              */
+    KdtLive         live;         /* (named `live` — the stash's own
+                                   * `kdt[24]` is the src identity)    */
+    int             liveOn;
 } BgmSongStash;
 static BgmSongStash g_bgmPending[2];   /* W181: the two-slot queue */
 static int g_bgmPendingN = 0;
@@ -1312,6 +2095,12 @@ static void bgm_stash_save(BgmSongStash *s, int keepLive) {
     s->stopping = g_bgmStopping;
     s->stopVol = g_bgmStopVol;
     s->stopRate = g_bgmStopRate;
+    /* W234: the live source moves out with the song (the kdt/vab
+     * buffers' ownership transfers to the stash; the globals zero)     */
+    s->live = g_kdt;
+    s->liveOn = g_bgmKdtLive;
+    memset(&g_kdt, 0, sizeof g_kdt);
+    g_bgmKdtLive = 0;
     /* zero the globals WITHOUT freeing the moved ownership */
     memset(g_bgmCache, 0, sizeof(g_bgmCache));
     g_bgmCacheCount = 0;
@@ -1373,6 +2162,11 @@ static void bgm_stash_restore(const BgmSongStash *s, int keepLive) {
     for (int i = 0; i < g_bgmCacheCount; i++) free(g_bgmCache[i].pcm);
     free(g_bgmEvents);
     free(g_bgmEventVoices);
+    /* W234: the outgoing song's live buffers (the ownership law — the
+     * same free-the-current/move-the-stash-in form as events/voices)   */
+    free(g_kdt.kdt);
+    free(g_kdt.vab);
+    memset(&g_kdt, 0, sizeof g_kdt);
     g_bgmCacheCount = 0;
     g_bgmEvents = NULL;
     g_bgmEventVoices = NULL;
@@ -1411,6 +2205,9 @@ static void bgm_stash_restore(const BgmSongStash *s, int keepLive) {
     g_bgmStopping = s->stopping;
     g_bgmStopVol = s->stopVol;
     g_bgmStopRate = s->stopRate;
+    /* W234: the stashed song's live source moves in */
+    g_kdt = s->live;
+    g_bgmKdtLive = s->liveOn;
     /* W189-H: the swap-in's own note-off — the FIRE's law (the engine's
      * Sd_BgmSet moment stops the old seq, bgm_utils.c:51-58; the fire
      * path bgm_pending_swap passes keepLive = 0; sh1_bgm_start's own
@@ -1691,7 +2488,16 @@ void sh1_bgm_mix(int *acc, int nOut) {
 /* ==================================================================== */
 int sh1_bgm_parse(const JValue *aud) {
     sh1_bgm_free();
-    return bgm_parse_body(aud);
+    int n = bgm_parse_body(aud);
+    /* W234: the FOGPOC_KDTDUMP trace walk (the gates' harness — the
+     * fired-event trace + the loop E2E). The FULL-parse path only: the
+     * pending-parse round trip never passes through here, so a staged
+     * crossfade target's parse never runs the walk.                    */
+    if (g_bgmKdtLive) {
+        const char *e = getenv("FOGPOC_KDTDUMP");
+        if (e && e[0]) kdt_trace_walk();
+    }
+    return n;
 }
 
 /* W181: the parse BODY alone — the payload parse inside sh1_bgm_pending_
@@ -2000,6 +2806,18 @@ static int bgm_parse_body(const JValue *aud) {
     g_bgmLoopEndTime = loopEnd;
     g_bgmHaveLoop = (loopStart >= 0.0 && loopEnd > loopStart) ? 1 : 0;
 
+    /* W234: the LIVE source arm — bgm.kdt.kdtBytes present selects the
+     * live walk (the owner's standing law: BGM live, closest to the PS1
+     * format); FOGPOC_KDTLIVE=0 forces the baked events[] path (the A/B
+     * harness). A hostile kdtBytes/vabBytes block REJECTS loudly and
+     * falls back to the baked stream (the W102 reject-not-crash law). */
+    g_bgmKdtLive = 0;
+    {
+        const char *e = getenv("FOGPOC_KDTLIVE");
+        if (!(e && e[0] == '0' && e[1] == '\0'))
+            g_bgmKdtLive = bgm_kdt_load(bgm);
+    }
+
     { const char *e = getenv("FOGPOC_BGMDUMP");   /* the integrator's test */
       if (e && e[0]) bgm_selfcheck(); }
     return n;
@@ -2010,6 +2828,12 @@ void sh1_bgm_free(void) {
         free(g_bgmCache[i].pcm);
         g_bgmCache[i].pcm = NULL;
     }
+    /* W234: the armed song's live buffers (the parse's sh1_bgm_free
+     * prologue frees the outgoing song before the new parse loads)     */
+    free(g_kdt.kdt);
+    free(g_kdt.vab);
+    memset(&g_kdt, 0, sizeof g_kdt);
+    g_bgmKdtLive = 0;
     /* W137 (Finding 5 — the pending-slot lifecycle): a staged-but-
      * never-swapped pending song owns pcm/events/voices that only
      * bgm_pending_swap ever released — the next sh1_bgm_parse called
@@ -2027,6 +2851,8 @@ void sh1_bgm_free(void) {
             free(g_bgmPending[q].cache[i].pcm);
         free(g_bgmPending[q].events);
         free(g_bgmPending[q].voices);
+        free(g_bgmPending[q].live.kdt);   /* W234: the slot's live pair */
+        free(g_bgmPending[q].live.vab);
         memset(&g_bgmPending[q], 0, sizeof g_bgmPending[q]);
     }
     g_bgmPendingN = 0;

@@ -1,7 +1,13 @@
 #include "sh1_log.h" /* W155: the canonical log law */
 /* ==================================================================== */
 /* CAMDAT — the CamTrack Editor camera-track format (camdat.json)         */
-/* verbatim model of camtrack.html's trackToJSON()/sanitizeTrack() fields */
+/* verbatim model of camtrack.html's trackToJSON()/sanitizeTrack() fields,
+ * EXCEPT the v13 per-track envDay/envNight pair (sanitizeTrack
+ * camtrack.html:8615-8618, trackToJSON :8439-8440): both editor twins
+ * round-trip it (CamtrackDoc.java:795-796) and the WALLPAPER HOST resolves
+ * it pre-engine (Sh1WallpaperService v9.6: track envDay > model
+ * env.dayEnv > ENV_DAY), but the engine has no day/night-phase consumer
+ * -- the desktop engine ignores the pair by design (W232-B)            */
 /* ==================================================================== */
 enum { TRK_LINE = 0, TRK_CIRCLE = 1, TRK_CURVE = 2, TRK_FIXED = 3,
        TRK_POLYLINE = 4, TRK_SPIRAL = 5, TRK_ZIGZAG = 6, TRK_FIGURE8 = 7 };
@@ -59,7 +65,8 @@ typedef struct {
      * the active one.                                                */
     int weatherTarget;
     /* W89-f (the §6.3 item 2 spec — the lost audit/w88 worldobjects.md;
-     * surviving anchors camtrack.html:7444 + :8363-8365/:8544-8545):
+     * surviving anchors camtrack.html:5848-5849 (the panel spec)
+     * + :8426-8428/:8608-8609):
      * the PER-TRACK LENS FLARE (tracks[].lensFlare). Before this the
      * camdat schema had no per-track flare at all — only the model env
      * (models[].env.lensFlare, parsed at :660-665 below) and the IMPLICIT
@@ -237,8 +244,8 @@ static const char *camtrack_look_name(int look) {
 
 /* V45 (H1-F1): the W87-H non-finite-counts-as-absent gates for the
  * camdat MEASUREMENT fields — the camtrack twin's fin()/vec3() element
- * rules (camtrack.html:8468 `fin(v,def) = (typeof v === 'number' &&
- * isFinite(v)) ? v : def` and the W87-H note at :8445-8461: a non-finite
+ * rules (camtrack.html:8531 `fin(v,def) = (typeof v === 'number' &&
+ * isFinite(v)) ? v : def` and the W87-H note at :8526-8530: a non-finite
  * counts as ABSENT, the field's own default). The C mini parser accepts
  * the e/E charset (sh1_json.c) and strtod("1e999") = inf as JV_NUM, so
  * the old plain jnum gates kept it: "speedMS": 1e999 -> inf speed
@@ -331,7 +338,7 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
      * exactly like the fixCam isFinite rule below (well-formed camdats
      * never carry it; finite values map identically). NOTE: the ENV-level
      * weatherTarget has NO isFinite on EITHER side (the editor's
-     * sanitizeEnv num() gate is typeof-number only, camtrack.html:8428;
+     * sanitizeEnv num() gate is typeof-number only, camtrack.html:8491;
      * both coerce inf to 0) — parity holds there; the track-level field
      * is the only divergent one.                                        */
     t->weatherTarget = -1;
@@ -411,7 +418,7 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
         t->speedDegS = jd2f(jnumfin(raw, "speedDegS", 6.0));
         /* v41 audit (B-1): camtrack.html sanitizeTrack clamps the circle
          * speedDegS to >= 0.001 (Math.max(fin(raw.speedDegS, 6), 0.001),
-         * camtrack.html:8578) — the spiral/figure8 parses below already
+         * camtrack.html:8642) — the spiral/figure8 parses below already
          * mirror their editor clamps; the missing circle clamp made a
          * hand-authored -6 spin 6 deg/s here but near-freeze in the editor
          * preview (and the editor's export silently rewrote -6 -> 0.001).
@@ -424,7 +431,7 @@ static int camdat_load_track(const JValue *raw, CamTrack *t) {
          *   arcBounds = raw.arcMinDeg != null && raw.arcMaxDeg != null &&
          *               num(raw.arcMaxDeg, 1) > num(raw.arcMinDeg, 0)
          * v48 audit (A18-1): the JS `!= null` gate rejects an EXPLICIT JSON
-         * null too (camtrack.html:8579; the Java twin CamtrackDoc.java:1596-1598
+         * null too (camtrack.html:8643; the Java twin CamtrackDoc.java:1666-1668
          * `if (mn == null || mx == null) return false;` likewise), but the C
          * presence gate jget()!=NULL passes a JV_NULL node through — so
          * {"arcMinDeg": null, "arcMaxDeg": null} parsed as arcBounds=TRUE
@@ -638,8 +645,8 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
      * it via docToJSON -> sanitizeEnv; see camtrack_v2's export code.
      * W195 (audit BUG-1): PRESENCE is the twin's own law, not bare
      * JV_OBJ-ness — sanitizeEnv keeps the block only when at least one
-     * whitelisted field validates (camtrack.html:8437
-     * `return Object.keys(e).length ? e : null;`; docToJSON :8395 then
+     * whitelisted field validates (camtrack.html:8500
+     * `return Object.keys(e).length ? e : null;`; docToJSON :8458 then
      * exports env:null for an empty/unknown-keys object). The old
      * `hasEnv = 1` on ANY JV_OBJ armed an "env":{} that the twin drops.  */
     {
@@ -648,7 +655,7 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
             int envPresent = 0;   /* Object.keys(e).length — the twin's gate */
             const JValue *pair = jarr(env, "pair");
             /* v43 (audit E-04-1): camtrack.html sanitizeEnv is STRICT
-             * length===2 (camtrack.html:8413-8415: Array.isArray(raw.pair)
+             * length===2 (camtrack.html:8476-8477: Array.isArray(raw.pair)
              * && raw.pair.length === 2) — a 3+-element pair is DROPPED
              * (falls back to the consumer default) by the editor; the old
              * >= 2 KEPT the first two and the two sides booted different
@@ -714,7 +721,7 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
             cd->envAnimsDemo    = jbool(env, "animsDemo", -1);
             if (cd->envAnimsDemo >= 0) envPresent = 1;
             /* the twin's whitelist also carries dayEnv/nightEnv
-             * (camtrack.html:8424-8425, typeof-number only) — the C folds
+             * (camtrack.html:8487-8488, typeof-number only) — the C folds
              * neither value (no consumer), but PRESENCE must match the
              * twin's law or the boot report would deny an env the editor
              * exports. */
@@ -734,8 +741,8 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
      * every field optional; "follow" defaults to the camera anchor.
      * W195 (audit BUG-1): PRESENCE is the twin's own law, not bare
      * JV_OBJ-ness — sanitizeLight keeps the block only when at least one
-     * whitelisted field validates (camtrack.html:8498
-     * `return Object.keys(l).length ? l : null;`; docToJSON :8396 then
+     * whitelisted field validates (camtrack.html:8562
+     * `return Object.keys(l).length ? l : null;`; docToJSON :8459 then
      * exports light:null for an empty/unknown-keys object). The old
      * `hasLight = 1` on ANY JV_OBJ armed a bare "light":{} — live A/B on
      * DRU0100 --vcam: g_userLightMode 2 ("CAMERA+AHEAD"), 1.06% of pixels
@@ -750,14 +757,14 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
             const char *follow = jstr(lt, "follow", "camera");
             cd->lightFollow = (follow && !strcmp(follow, "world")) ? 1 : 0;
             {   /* the twin keeps follow only for 'world'|'camera'
-                 * (camtrack.html:8476) — a kept value counts for presence */
+                 * (camtrack.html:8539) — a kept value counts for presence */
                 const JValue *fw = jget(lt, "follow");
                 if (fw && fw->type == JV_STR &&
                     (!strcmp(fw->str, "world") || !strcmp(fw->str, "camera")))
                     ltPresent = 1;
             }
             {   /* the twin keeps mode for 'fixed'|'rotate'|'line'
-                 * (camtrack.html:8479) — the C folds only 'line' (the
+                 * (camtrack.html:8542) — the C folds only 'line' (the
                  * travel detect below), but presence is the twin's law */
                 const JValue *md = jget(lt, "mode");
                 if (md && md->type == JV_STR &&
@@ -765,7 +772,7 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
                      !strcmp(md->str, "line")))
                     ltPresent = 1;
             }
-            {   /* loopMode 'loop'|'pingPong'|'once' (camtrack.html:8494)
+            {   /* loopMode 'loop'|'pingPong'|'once' (camtrack.html:8558)
                  * — folded only when the line arms, but present for the
                  * twin whenever the string matches */
                 const JValue *lpm = jget(lt, "loopMode");
@@ -776,7 +783,7 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
             }
             const JValue *lp = jarr(lt, "pos");
             /* V45 (H1-F1): the twin's sanitizeLight element gate — every
-             * element typeof number && isFinite (camtrack.html:8484-8485
+             * element typeof number && isFinite (camtrack.html:8548
              * raw.pos.slice(0,3).every(x => typeof x === 'number' &&
              * isFinite(x))) — a non-finite element (JSON 1e999 ->
              * strtod inf) drops the field there; the old all-JV_NUM gate
@@ -814,7 +821,7 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
                 ltPresent = 1;
             }
             /* ahead: the twin keeps any finite number (clamped >= 0,
-             * camtrack.html:8497) — the same JV_NUM+isfinite gate jnumfin
+             * camtrack.html:8561) — the same JV_NUM+isfinite gate jnumfin
              * applies, so a kept value is exactly a non-default read */
             cd->lightAhead = jd2f(jnumfin(lt, "ahead", 0.0));
             if (cd->lightAhead < 0.0f) cd->lightAhead = 0.0f;
@@ -822,7 +829,8 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
                 isfinite(jget(lt, "ahead")->num)) ltPresent = 1;
             /* v49 (task 3): the LINE light — the camtrack editor twin's
              * travel surface (mode "line", or the start/end/speedMS>0
-             * auto-detect exactly like camtrack.html:16941/:16942). The
+             * auto-detect exactly like camtrack.html:18027 (lightModeOf; the same
+             * test rides lightWorldPos :18045)). The
              * camtrack lightWorldPos math (dur = len/speedMS; loop /
              * once / pingPong) is mirrored by sh_user_light_world_pos.  */
             {
@@ -838,7 +846,7 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
                     jat(len2, 2)->type == JV_NUM && isfinite(jat(len2, 2)->num));
                 double lineSpeed = jnumfin(lt, "speedMS", 0.0);
                 /* the twin keeps speedMS only when finite AND > 0
-                 * (camtrack.html:8492) — the same rule as the presence
+                 * (camtrack.html:8556) — the same rule as the presence
                  * gate; the stored value is unchanged (the travel's own
                  * >0 test re-applies it below) */
                 if (lineSpeed > 0.0) ltPresent = 1;
@@ -846,11 +854,11 @@ static int camdat_load(Camdat *cd, const char *path, const char *glbName) {
                  * floor belongs in the DOUBLE domain, BEFORE the jd2f
                  * demotion. The twin keeps a sub-float speed verbatim
                  * (sanitizeLight: finite && > 0, NO floor —
-                 * camtrack.html:8521-8522), arms the travel on
-                 * `+l.speedMS > 0` (lightWorldPos, camtrack.html:17882)
+                 * camtrack.html:8556-8557), arms the travel on
+                 * `+l.speedMS > 0` (lightWorldPos, camtrack.html:18045)
                  * and only THEN floors the denominator —
                  * dur = len / Math.max(1e-6, +l.speedMS)
-                 * (camtrack.html:17888) — so a legal JSON double like
+                 * (camtrack.html:18051) — so a legal JSON double like
                  * 1e-300 arms a GLACIALLY-CRAWLING line there. The C
                  * demoted it to exactly +0.0f (jd2f's in-range cast:
                  * 1e-300 is below half the smallest denormal), and the
