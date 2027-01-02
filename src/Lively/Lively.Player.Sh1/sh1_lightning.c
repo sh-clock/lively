@@ -2138,7 +2138,8 @@ static void ln_dolly_spawn(const LnDollyRow *row) {
  * count from the area*timer law, the fractional Rng gate, the > 50
  * Rng_SetSeed(0), the field_28 == 99 terminator row (Rng_SetSeed(0) + the
  * pool clear — func_800DA04C). */
-static void ln_dolly_row(const LnDollyRow *row) {
+static void ln_dolly_row(const LnDollyRow *row, const char *table,
+                         const char *cite) {
     if (row->field_28 == 99) {
         g_lnRngSeed = 0;                    /* Rng_SetSeed(0) */
         for (int i = 0; i < 80; i++) {     /* func_800DA04C */
@@ -2161,11 +2162,12 @@ static void ln_dolly_row(const LnDollyRow *row) {
 
     /* W148: the E2E evidence line — the row's own spawn verdict (the
      * engine's per-tick god-fx walk; count 0 ticks are the engine's own
-     * RNG-rejected ticks) */
+     * RNG-rejected ticks). W233: the table/cite label — the E7380 tail's
+     * D_800ED8B0 walk (:7209) vs the E62CC storm's D_800ED7E0 walk (:6996). */
     if (count > 0 && getenv("FOGPOC_CUTTRACE"))
-        fprintf(stderr, "[cuttrace] the D_800ED8B0 row walks: %d god-fx "
+        fprintf(stderr, "[cuttrace] the %s row walks: %d god-fx "
                 "static patch spawn(s) (func_800DA774, map7_s03_3.c:"
-                "7209)\n", count);
+                "%s)\n", table, count, cite);
 
     for (int i = 0; i < count; i++) ln_dolly_spawn(row);
 }
@@ -2187,7 +2189,7 @@ static void ln_dolly_walk(void) {
         int32_t flags;
         do {
             if (!(ptr->flags_38 & 2) || g_lnEpilogueStep != g_lnDollyPrev) {
-                ln_dolly_row(ptr);
+                ln_dolly_row(ptr, "D_800ED8B0", "7209");
             }
             flags = ptr->flags_38;
             ptr++;
@@ -2466,6 +2468,701 @@ static void ln_world_walk(void) {
 }
 
 /* ========================================================================== */
+/* 15. THE GOD-BIRTH STORM — func_800E62CC's OWN D_800F4820 TAIL (W227/W233)  */
+/* ========================================================================== */
+/* THE OWNER'S #1 NAMED ISSUE this closes: "the majority of the end of the     */
+/* cutscene doesn't play (where god is supposed to be born and lightning       */
+/* effects)" — the E62CC (LAST4) storm: the D_800ED7E0[step] row walk (row7's  */
+/* per-tick faller spray over the whole storm + the one-shot reset/burst rows  */
+/* at steps 34/39/41), the D7D74 weather-machine seeder + its 200-speck        */
+/* D71B0 spawn law, the D7D08 CA noise grid (the full-screen static) and the   */
+/* D_800F4830 screen bolts (the D82AC radial burst + the D8454 32-spoke ray    */
+/* star) — the whole tail map7_s03_3.c:6935-7006 plus the func_800E9874        */
+/* draw-phase families it drives (:8233-8252). EVERY function below is         */
+/* VERBATIM from the decomp (the cite on each body); every table is            */
+/* byte-extracted from VIN/MAP7_S03.BIN at the W120-A1 overlay law offset      */
+/* (VA - 0x800C9578) and byte-verified by tools/tests/lightning_table_check.py.*/
+/*                                                                            */
+/* THE W227 EXTRACTION CORRECTIONS carried here (both noted in the PR):        */
+/*  - THE BOLT GATE is func_800D822C's RETURN — the SCALE                       */
+/*    (ReadGeomScreen()*200)/(otz+1), :1389-1406 — vs 100 (func_800D87D4        */
+/*    :1540), NOT the raw otz; the same scale is the burst/ray size arg         */
+/*    (D82AC arg3 / D8454 arg s: px radii, Q12M(scale, 5000) etc.).            */
+/*  - the storm rows' density field_34 is 40 = Q12(0.01f) exactly (the W227    */
+/*    note's "41" is a misread; the BIN word is 40).                           */
+/*  - D_800EC018 is VECTOR[3] — the 16-BYTE stride (the 4th word of each is    */
+/*    the pad 0); the anchors are ABSOLUTE world Q12 (func_800D7BF4 applies    */
+/*    GsWSMATRIX directly, :1199-1222 — no origin add). At (10, ~0, -4.4) m    */
+/*    etc. they sit ~130 m from the ritual-room camera cluster; the gate       */
+/*    passes there (scale ~5) but the projection lands off-frame, so the       */
+/*    bolts paint nothing visible — the ENGINE's own behavior at this data     */
+/*    (the visible storm is the noise grid + the row spray).                   */
+/* The noise grid is the SHARED D_800F4820 family: func_800E9874 runs          */
+/* func_800D7D08 for the E7380 arm too (:8239-8243), but the seeder that       */
+/* fills it is E62CC-only — the LAST5 grid stays empty (all cells 0 -> every   */
+/* quad skips on the LUT[0] sentinel), the engine's own law.                   */
+
+/* ---- 15.1 THE EXTRACTED STORM TABLES (BIN offsets = VA - 0x800C9578) ---- */
+
+/* THE STORM ROW BLOCK — D_800CC320[8] (BIN 0x2DA8, 8 x 60 bytes): the row    */
+/* set the D_800ED7E0 walk consumes. VERBATIM words (the decomp's own const   */
+/* dump map7_s03_3.c:6590-6599 matches byte-for-byte); field_34 = 40 =        */
+/* Q12(0.01f). flags_38: bit0 = the chain CONTINUE (walk ptr++), bit1 = the   */
+/* first-frame-only gate (vs the D_800EDA0C prev latch). field_28 = 99 = the  */
+/* DA774 terminator/reset row (Rng_SetSeed(0) + the 80-slot pool clear).      */
+static const LnDollyRow g_lnStormRow[8] = {
+    /* row 0 — the type-99 reset (flags 2: first-frame, chain end) -> step 41 */
+    { { 0, 0, 0 }, 0, 0, 0, 0, 0, 0, 0, 99, 0, 0, 0, 2 },
+    /* row 1 — the type-99 reset (flags 3: first-frame, CONTINUES to row 2) -> step 39 */
+    { { 0, 0, 0 }, 0, 0, 0, 0, 0, 0, 0, 99, 0, 0, 0, 3 },
+    /* row 2 — the (134.7, 0, -104.6) burst: ring 2..6 m, sizes 0..4, type 1 */
+    { { 551731, 0, -428441 }, 8192, 24576, 0, 16384, 2048, 4096, 0, 1, 0, 0, 40, 2 },
+    /* row 3 — the (144.7, -10, -104.6) per-tick rate row -> steps 35-37 */
+    { { 592691, -40960, -428441 }, 8192, 40960, 0, 0, 2048, 4096, 0, 0, 0, 0, 40, 0 },
+    /* row 4 — the type-99 reset (flags 3: first-frame, CONTINUES to row 5) -> step 34 */
+    { { 0, 0, 0 }, 0, 0, 0, 0, 0, 0, 0, 99, 0, 0, 0, 3 },
+    /* row 5 — the (144.7, -10, -104.6) burst (flags 3: first-frame, CONTINUES to row 6) */
+    { { 592691, -40960, -428441 }, 8192, 40960, 0, 8192, 2048, 4096, 0, 0, 0, 0, 40, 3 },
+    /* row 6 — the (144.7, 0, -104.6) burst (flags 2: first-frame, chain end) */
+    { { 592691, 0, -428441 }, 8192, 24576, 0, 16384, 2048, 4096, 0, 1, 0, 0, 40, 2 },
+    /* row 7 — the (139.7, -10, -99.6) per-tick faller spray -> steps 12-33 */
+    { { 572211, -40960, -407961 }, 8192, 40960, 0, 0, 2048, 4096, 0, 0, 0, 0, 40, 0 },
+};
+
+/* THE ROW-POINTER TABLE — D_800ED7E0[43] (BIN 0x24268; 0x24268 + 43*4 =
+ * 0x24314 = D_800ED88C, sym.map). Non-NULL entries VERBATIM: [12..33] =
+ * 0x800CC4C4 (row 7), [34] = 0x800CC410 (row 4), [35..37] = 0x800CC3D4
+ * (row 3), [39] = 0x800CC35C (row 1), [41] = 0x800CC320 (row 0); every
+ * other slot NULL. 43 entries cover the machine's whole step range (the
+ * default clause exits past 41; [42] is the last read). */
+static const LnDollyRow *const g_lnStormPtr[43] = {
+    NULL, NULL, NULL, NULL, NULL, NULL,         /* [0..5]   */
+    NULL, NULL, NULL, NULL, NULL, NULL,         /* [6..11]  */
+    &g_lnStormRow[7], &g_lnStormRow[7], &g_lnStormRow[7],
+    &g_lnStormRow[7], &g_lnStormRow[7], &g_lnStormRow[7],
+    &g_lnStormRow[7], &g_lnStormRow[7], &g_lnStormRow[7],
+    &g_lnStormRow[7], &g_lnStormRow[7], &g_lnStormRow[7],
+    &g_lnStormRow[7], &g_lnStormRow[7], &g_lnStormRow[7],
+    &g_lnStormRow[7], &g_lnStormRow[7], &g_lnStormRow[7],
+    &g_lnStormRow[7], &g_lnStormRow[7], &g_lnStormRow[7],
+    &g_lnStormRow[7],                           /* [12..33] — row 7, the per-tick spray */
+    &g_lnStormRow[4],                           /* [34] — the reset + row5/6 burst */
+    &g_lnStormRow[3], &g_lnStormRow[3], &g_lnStormRow[3],   /* [35..37] */
+    NULL,                                       /* [38] */
+    &g_lnStormRow[1],                           /* [39] — the reset + row 2 burst */
+    NULL,                                       /* [40] */
+    &g_lnStormRow[0],                           /* [41] — the final reset */
+    NULL,                                       /* [42] */
+};
+
+/* THE SPECK SPHERE RADIUS — D_800EB810 (BIN 0x22298) = 4096 = Q12(1.0 m). */
+#define LN_SPECK_RADIUS 4096
+
+/* THE CA CELL -> POLY_G4 WORD LUT — D_800EB814[256] (BIN 0x2229C..0x2269C).
+ * VERBATIM words: [0] = 0x3A000000 (the draw's skip sentinel == func_800D77E4's
+ * running `col`), [255] = 0x3A00BBFF (r=255, g=187, b=0 — the bright static
+ * is amber, fading to black through the ramp). */
+static const uint32_t g_lnCaLut[256] = {
+    0x3A000000, 0x3A000001, 0x3A000002, 0x3A000104, 0x3A000105, 0x3A000107,
+    0x3A000208, 0x3A00020A, 0x3A00030B, 0x3A00030D, 0x3A01030E, 0x3A010410,
+    0x3A010411, 0x3A010513, 0x3A010514, 0x3A010516, 0x3A010617, 0x3A010619,
+    0x3A01071A, 0x3A01071C, 0x3A02071D, 0x3A02081F, 0x3A020820, 0x3A020922,
+    0x3A020923, 0x3A020924, 0x3A020A26, 0x3A020A27, 0x3A020B29, 0x3A030B2A,
+    0x3A030B2C, 0x3A030C2D, 0x3A030C2F, 0x3A030D30, 0x3A030D32, 0x3A030D33,
+    0x3A030E35, 0x3A030E36, 0x3A030F38, 0x3A040F39, 0x3A040F3B, 0x3A04103C,
+    0x3A04103E, 0x3A04113F, 0x3A041141, 0x3A041142, 0x3A041244, 0x3A041245,
+    0x3A051347, 0x3A051447, 0x3A051548, 0x3A051648, 0x3A051749, 0x3A051849,
+    0x3A05194A, 0x3A051A4A, 0x3A051B4B, 0x3A051C4B, 0x3A051E4C, 0x3A051F4C,
+    0x3A05204D, 0x3A05214E, 0x3A05224E, 0x3A05234F, 0x3A04244F, 0x3A042550,
+    0x3A042650, 0x3A042751, 0x3A042951, 0x3A042A52, 0x3A042B52, 0x3A042C53,
+    0x3A042D54, 0x3A042E54, 0x3A042F55, 0x3A043055, 0x3A043156, 0x3A043356,
+    0x3A043457, 0x3A043557, 0x3A033658, 0x3A033758, 0x3A033859, 0x3A033959,
+    0x3A033A5A, 0x3A033B5B, 0x3A033C5B, 0x3A033E5C, 0x3A033F5C, 0x3A03405D,
+    0x3A03415D, 0x3A03425E, 0x3A03435E, 0x3A03445F, 0x3A03455F, 0x3A034660,
+    0x3A024861, 0x3A024861, 0x3A024962, 0x3A024A63, 0x3A024A64, 0x3A024B65,
+    0x3A024C66, 0x3A024D67, 0x3A024D68, 0x3A024E69, 0x3A024F6A, 0x3A024F6B,
+    0x3A02506C, 0x3A02516D, 0x3A02526E, 0x3A02526F, 0x3A025370, 0x3A025471,
+    0x3A025572, 0x3A025573, 0x3A025674, 0x3A025775, 0x3A025776, 0x3A025877,
+    0x3A025978, 0x3A025A79, 0x3A025A7A, 0x3A025B7B, 0x3A025C7C, 0x3A025C7D,
+    0x3A025D7E, 0x3A025E7F, 0x3A025F80, 0x3A025F81, 0x3A026082, 0x3A026183,
+    0x3A026284, 0x3A026285, 0x3A026386, 0x3A026487, 0x3A026488, 0x3A026589,
+    0x3A02668A, 0x3A02678B, 0x3A02678C, 0x3A02688D, 0x3A02698E, 0x3A02698F,
+    0x3A026A90, 0x3A026B91, 0x3A026C92, 0x3A026C93, 0x3A026D94, 0x3A026E95,
+    0x3A026F96, 0x3A026F97, 0x3A027098, 0x3A027199, 0x3A02719A, 0x3A02729B,
+    0x3A02739C, 0x3A02749D, 0x3A02749E, 0x3A02759F, 0x3A0276A0, 0x3A0277A1,
+    0x3A0277A2, 0x3A0278A3, 0x3A0279A4, 0x3A0279A5, 0x3A027AA6, 0x3A027BA7,
+    0x3A027CA8, 0x3A027CA9, 0x3A027DAA, 0x3A027EAB, 0x3A027EAC, 0x3A027FAD,
+    0x3A0280AE, 0x3A0281AF, 0x3A0181B0, 0x3A0182B1, 0x3A0183B2, 0x3A0184B3,
+    0x3A0184B4, 0x3A0185B5, 0x3A0186B6, 0x3A0186B7, 0x3A0187B8, 0x3A0188B9,
+    0x3A0189BA, 0x3A0189BB, 0x3A018ABC, 0x3A018BBD, 0x3A018BBE, 0x3A018CBF,
+    0x3A018DC0, 0x3A018EC1, 0x3A018EC2, 0x3A018FC3, 0x3A0190C4, 0x3A0191C5,
+    0x3A0191C6, 0x3A0192C7, 0x3A0193C8, 0x3A0193C9, 0x3A0194CA, 0x3A0195CB,
+    0x3A0196CC, 0x3A0196CD, 0x3A0197CE, 0x3A0198CF, 0x3A0199D0, 0x3A0199D1,
+    0x3A019AD2, 0x3A019BD3, 0x3A019BD4, 0x3A019CD5, 0x3A019DD6, 0x3A019ED7,
+    0x3A019ED8, 0x3A019FD9, 0x3A01A0DA, 0x3A01A0DB, 0x3A01A1DC, 0x3A01A2DD,
+    0x3A01A3DE, 0x3A01A3DF, 0x3A01A4E0, 0x3A01A5E1, 0x3A01A6E2, 0x3A01A6E3,
+    0x3A01A7E4, 0x3A01A8E5, 0x3A01A8E6, 0x3A01A9E7, 0x3A01AAE8, 0x3A01ABE9,
+    0x3A01ABEA, 0x3A01ACEB, 0x3A01ADEC, 0x3A01ADED, 0x3A01AEEE, 0x3A01AFEF,
+    0x3A01B0F0, 0x3A01B0F1, 0x3A01B1F2, 0x3A01B2F3, 0x3A01B3F4, 0x3A01B3F5,
+    0x3A01B4F6, 0x3A01B5F7, 0x3A01B5F8, 0x3A01B6F9, 0x3A01B7FA, 0x3A01B8FB,
+    0x3A01B8FC, 0x3A01B9FD, 0x3A01BAFE, 0x3A00BBFF,
+};
+
+/* THE RAY SEGMENT LUT — D_800EBC18[256] (BIN 0x226A0..0x22AA0, abuts the
+ * anchors). VERBATIM: [255] = 0x3AD1EDFF (r=255, g=237, b=209 — the warm
+ * white ray core). D_800EBC14 (BIN 0x2269C) = 0 = the spin's .data image. */
+static const uint32_t g_lnRayLut[256] = {
+    0x3A000000, 0x3A010000, 0x3A020001, 0x3A030001, 0x3A040102, 0x3A050102,
+    0x3A060103, 0x3A070103, 0x3A080204, 0x3A090204, 0x3A0A0205, 0x3A0B0205,
+    0x3A0C0306, 0x3A0D0307, 0x3A0E0307, 0x3A0F0408, 0x3A100408, 0x3A110409,
+    0x3A120409, 0x3A13050A, 0x3A14050A, 0x3A15050B, 0x3A16050B, 0x3A17060C,
+    0x3A18060C, 0x3A19060D, 0x3A1A070E, 0x3A1B070E, 0x3A1C070F, 0x3A1D070F,
+    0x3A1E0810, 0x3A1F0810, 0x3A200811, 0x3A210811, 0x3A220912, 0x3A230912,
+    0x3A240913, 0x3A250913, 0x3A260A14, 0x3A270A15, 0x3A280A15, 0x3A290B16,
+    0x3A2A0B16, 0x3A2B0B17, 0x3A2C0B17, 0x3A2D0C18, 0x3A2E0C18, 0x3A2F0C19,
+    0x3A300C19, 0x3A310D1A, 0x3A320D1A, 0x3A330D1B, 0x3A340E1C, 0x3A350E1C,
+    0x3A360E1D, 0x3A370E1D, 0x3A380F1E, 0x3A390F1E, 0x3A3A0F1F, 0x3A3B0F1F,
+    0x3A3C1020, 0x3A3D1020, 0x3A3E1021, 0x3A401122, 0x3A401122, 0x3A411223,
+    0x3A411324, 0x3A421425, 0x3A431526, 0x3A431627, 0x3A441728, 0x3A441829,
+    0x3A45192A, 0x3A461A2B, 0x3A461B2C, 0x3A471C2D, 0x3A471D2D, 0x3A481E2E,
+    0x3A491F2F, 0x3A492030, 0x3A4A2131, 0x3A4A2232, 0x3A4B2333, 0x3A4C2434,
+    0x3A4C2535, 0x3A4D2636, 0x3A4D2737, 0x3A4E2838, 0x3A4F2838, 0x3A4F2939,
+    0x3A502A3A, 0x3A502B3B, 0x3A512C3C, 0x3A522D3D, 0x3A522E3E, 0x3A532F3F,
+    0x3A533040, 0x3A543141, 0x3A553242, 0x3A553343, 0x3A563443, 0x3A563544,
+    0x3A573645, 0x3A583746, 0x3A583847, 0x3A593948, 0x3A593A49, 0x3A5A3B4A,
+    0x3A5B3C4B, 0x3A5B3D4C, 0x3A5C3E4D, 0x3A5D3F4E, 0x3A5D3F4E, 0x3A5E404F,
+    0x3A5E4150, 0x3A5F4251, 0x3A604352, 0x3A604453, 0x3A614554, 0x3A614655,
+    0x3A624756, 0x3A634857, 0x3A634958, 0x3A644A59, 0x3A644B59, 0x3A654C5A,
+    0x3A664D5B, 0x3A664E5C, 0x3A674F5D, 0x3A67505E, 0x3A68515F, 0x3A695260,
+    0x3A695361, 0x3A6A5462, 0x3A6A5563, 0x3A6B5664, 0x3A6C5664, 0x3A6C5765,
+    0x3A6D5866, 0x3A6D5967, 0x3A6E5A68, 0x3A6F5B69, 0x3A6F5C6A, 0x3A705D6B,
+    0x3A705E6C, 0x3A715F6D, 0x3A72606E, 0x3A72616F, 0x3A73626F, 0x3A736370,
+    0x3A746471, 0x3A756572, 0x3A756673, 0x3A766774, 0x3A766875, 0x3A776976,
+    0x3A786A77, 0x3A786B78, 0x3A796C79, 0x3A7A6D7A, 0x3A7A6E7B, 0x3A7B6F7C,
+    0x3A7C717E, 0x3A7D727F, 0x3A7E7380, 0x3A7F7582, 0x3A807683, 0x3A817785,
+    0x3A827986, 0x3A837A87, 0x3A837B89, 0x3A847D8A, 0x3A857E8C, 0x3A867F8D,
+    0x3A87818E, 0x3A888290, 0x3A898391, 0x3A8A8592, 0x3A8B8694, 0x3A8C8795,
+    0x3A8D8997, 0x3A8D8A98, 0x3A8E8B99, 0x3A8F8D9B, 0x3A908E9C, 0x3A918F9E,
+    0x3A92919F, 0x3A9392A0, 0x3A9493A2, 0x3A9595A3, 0x3A9696A4, 0x3A9797A6,
+    0x3A9799A7, 0x3A989AA9, 0x3A999BAA, 0x3A9A9DAB, 0x3A9B9EAD, 0x3A9C9FAE,
+    0x3A9DA1B0, 0x3A9EA2B1, 0x3A9FA3B2, 0x3AA0A5B4, 0x3AA0A6B5, 0x3AA1A7B6,
+    0x3AA2A9B8, 0x3AA3AAB9, 0x3AA4ABBB, 0x3AA5ADBC, 0x3AA6AEBD, 0x3AA7AFBF,
+    0x3AA8B1C0, 0x3AA9B2C2, 0x3AAAB3C3, 0x3AAAB5C4, 0x3AABB6C6, 0x3AACB7C7,
+    0x3AADB9C8, 0x3AAEBACA, 0x3AAFBBCB, 0x3AB0BDCD, 0x3AB1BECE, 0x3AB2BFCF,
+    0x3AB3C1D1, 0x3AB4C2D2, 0x3AB4C3D4, 0x3AB5C5D5, 0x3AB6C6D6, 0x3AB7C7D8,
+    0x3AB8C9D9, 0x3AB9CADA, 0x3ABACBDC, 0x3ABBCDDD, 0x3ABCCEDF, 0x3ABDCFE0,
+    0x3ABDD1E1, 0x3ABED2E3, 0x3ABFD3E4, 0x3AC0D5E6, 0x3AC1D6E7, 0x3AC2D7E8,
+    0x3AC3D9EA, 0x3AC4DAEB, 0x3AC5DBEC, 0x3AC6DDEE, 0x3AC7DEEF, 0x3AC7DFF1,
+    0x3AC8E1F2, 0x3AC9E2F3, 0x3ACAE3F5, 0x3ACBE5F6, 0x3ACCE6F8, 0x3ACDE7F9,
+    0x3ACEE9FA, 0x3ACFEAFC, 0x3AD0EBFD, 0x3AD1EDFF,
+};
+
+/* THE BOLT ANCHORS — D_800EC018[3] (BIN 0x22AA0): VECTOR[3], the 16-byte
+ * stride (the 4th word of each = the pad 0, not part of the position).
+ * Static .data, never written. VERBATIM Q12. */
+static const int32_t g_lnBoltAnchor[3][3] = {
+    { 40960,   -256, -17920 },   /* (10,    -0.0625, -4.375)  m */
+    { 35840,   -256, -14080 },   /* (8.75,  -0.0625, -3.4375) m */
+    { 25600,   -307, -25600 },   /* (6.25,  -0.0749, -6.25)   m */
+};
+
+/* ---- 15.2 THE NOISE-GRID STATE (FS_BUFFER_25 — s_func_800D71B0) ---------- */
+
+typedef struct {   /* s_func_800D71B0_498 (map7_s03.h:216-226) — the live fields */
+    int32_t pos[3];    /* field_0 — the spawn point, CENTER-RELATIVE Q12 */
+    int32_t vel[3];    /* field_10 — Q12 m/s */
+    int32_t alive;     /* field_20 */
+    int32_t bright;    /* field_28 — 0xFFF at the spawn */
+    int32_t life;      /* field_30 — Q12(1.0) at the spawn */
+    int32_t delay;     /* field_34 — 0 at the spawn; live when < 0 */
+} LnSpeck;
+
+/* The engine's zero rings field_34[41] / field_45E[41] (the 41-byte rows the
+ * CA decay's tab[j-41] / tab[j+41] edge reads hit, map7_s03.h:233-241) are
+ * modeled as the i==0 / i==24 zero guards in ln_ca_decay: func_800D7B78
+ * zeroes them and nothing ever writes them again (the decay loop covers
+ * rows 0..24 only) — the same net law. */
+static struct {
+    int32_t centerQ8[3];       /* field_4 — the D7E50 center (Q12_TO_Q8) */
+    int32_t rotY;              /* field_494 — 0 (D7E50's write; never re-armed) */
+    int32_t depthOt;           /* field_490 — func_800D7CB4()+0x140 (the OT parity — no OT in the port) */
+    uint8_t cells[41 * 25];    /* field_5D — the CA grid */
+    LnSpeck speck[200];        /* field_498[200] */
+} g_lnNoise;
+
+/* ---- 15.3 THE STORM GATES (the .bss/.data law) --------------------------- */
+/* D_800F4820 itself is the module's g_lnEpilogueStatic (the shared family
+ * gate, section 13); the storm state below is the E62CC tail's own half,
+ * fed per tick by sh1_lightning_storm (the sh1_dms.c walk feed). */
+static int32_t g_lnStormOn;      /* the tail gate (the fed on) */
+static int32_t g_lnStormStep;    /* g_SysWork.sysStateSteps[0] (the fed step) */
+static int32_t g_lnStormTimer;   /* g_Cutscene_Timer, Q12 playback frames (fed) */
+static int32_t g_lnStormPrev;    /* D_800EDA0C — the first-frame latch (.bss 0) */
+static int32_t g_lnStormWeather; /* D_800F4824 — the weather machine state */
+static int32_t g_lnBoltMode;     /* D_800F4830 — 0 off / 1 anchor 0 / 2 anchor 1 */
+static int32_t g_lnBoltSpin;     /* D_800EBC14 — .data 0; += 4 per D82AC call */
+static int32_t g_lnThunderVol;   /* D_800F2430 — .bss 0; D7B78 -> 0xFF, the tail -> 32 */
+static int32_t g_lnNoisePause;   /* D_800F2434 — .bss 0; the writers D7CEC/D7CF8
+                                  * (:1235-1243) never run on the E62CC path */
+
+/* ---- 15.4 THE NOISE-GRID LAWS (D7B78/D71B0/D7D74/D74F4/D75D0/D7AD0/       */
+/* D77E4/D7D08/D7E50) -------------------------------------------------------- */
+
+/* func_800D7B78 (:1177-1197) — the clear, VERBATIM: the cells (+ the zero
+ * rings) zeroed, all 200 specks dead, the thunder vol 0xFF (D71A4). */
+static void ln_noise_clear(void) {
+    memset(g_lnNoise.cells, 0, sizeof(g_lnNoise.cells));
+    for (int i = 0; i < 200; i++) g_lnNoise.speck[i].alive = 0;
+    g_lnThunderVol = 0xFF;               /* func_800D71A4(0xFF) (:839) */
+}
+
+/* func_800D7E50 (:1288-1302) — the grid init, VERBATIM law: the 0xA7 whole-
+ * struct memset + func_800D7B78 (the net zeros — the 0xA7 garbage is never
+ * read: D7B78 kills the specks, D7D08 refreshes field_490 before any
+ * draw), field_494 = 0, the center = Q12_TO_Q8(pos). */
+static void ln_noise_init(const int32_t *posQ12) {
+    ln_noise_clear();
+    g_lnNoise.rotY = 0;
+    g_lnNoise.centerQ8[0] = LN_Q12_TO_Q8(posQ12[0]);
+    g_lnNoise.centerQ8[1] = LN_Q12_TO_Q8(posQ12[1]);
+    g_lnNoise.centerQ8[2] = LN_Q12_TO_Q8(posQ12[2]);
+}
+
+/* func_800D71B0 (:842-910) — THE SPECK SPAWNER, VERBATIM: the free-slot scan
+ * capped at arg1, the sphere point (cosA*sin(r2), sinA, cosA*cos(r2)) *
+ * D_800EB810, bright 0xFFF, vel = (pos-seed)*4 + sphere2*Q12(0.6), delay 0,
+ * life Q12(1.0), alive — SIX Rng_Rand16 draws per speck (draws 5/6 dead but
+ * consumed; the delay write sits BETWEEN them — the stream law). */
+static void ln_specks_add(const int32_t pos[3], int max) {
+    LnSpeck *ptr = g_lnNoise.speck;
+    int j = 0;
+    for (int i = 0; i < 200; i++, ptr++) {
+        int32_t sinAngle, cosAngle, temp_v0_4, temp_v0_6, randAngle;
+        if (ptr->alive != 0) continue;
+        if (j >= max) break;
+        j++;
+
+        randAngle = ln_rng16();
+        sinAngle = ln_sin(randAngle);
+        cosAngle = ln_cos(randAngle);
+        randAngle = ln_rng16();
+        temp_v0_4 = LN_Q12_MULT_PRECISE(cosAngle, ln_sin(randAngle));
+        temp_v0_6 = LN_Q12_MULT_PRECISE(cosAngle, ln_cos(randAngle));
+
+        ptr->pos[0] = pos[0] + LN_Q12_MULT_PRECISE(temp_v0_4, LN_SPECK_RADIUS);
+        ptr->pos[1] = pos[1] + LN_Q12_MULT_PRECISE(sinAngle, LN_SPECK_RADIUS);
+        ptr->pos[2] = pos[2] + LN_Q12_MULT_PRECISE(temp_v0_6, LN_SPECK_RADIUS);
+        ptr->bright = 0xFFF;
+
+        randAngle = ln_rng16();
+        sinAngle = ln_sin(randAngle);
+        cosAngle = ln_cos(randAngle);
+        randAngle = ln_rng16();
+        temp_v0_4 = LN_Q12_MULT_PRECISE(ln_sin(randAngle), cosAngle);
+        temp_v0_6 = LN_Q12_MULT_PRECISE(ln_cos(randAngle), cosAngle);
+
+        ptr->vel[0] = ((ptr->pos[0] - pos[0]) * 4) +
+                      LN_Q12_MULT_PRECISE(temp_v0_4, LN_Q12(0.6f));
+        ptr->vel[1] = ((ptr->pos[1] - pos[1]) * 4) +
+                      LN_Q12_MULT_PRECISE(sinAngle, LN_Q12(0.6f));
+        ptr->vel[2] = ((ptr->pos[2] - pos[2]) * 4) +
+                      LN_Q12_MULT_PRECISE(temp_v0_6, LN_Q12(0.6f));
+
+        (void)ln_rng16();               /* the 5th draw — dead, consumed */
+        ptr->delay = 0;
+        (void)ln_rng16();               /* the 6th draw — dead, consumed */
+        ptr->life = LN_Q12(1.0f);
+        ptr->alive = 1;
+    }
+}
+
+/* func_800D7D74 (:1260-1286) — THE SEEDER, VERBATIM: the D_800F2434 pause
+ * gate, the sky point (rand-0x3FFF, (rand>>2)+0x4801, rand*2-0x7FFF) Q12
+ * CENTER-RELATIVE, the func_800D5D48 interference arm (ln_interference_arm
+ * — the module's own verbatim port, section 13; its RNG draws are the
+ * law), the Sfx_Unk1694 play at vol D_800F2430 (the AUDIO-LAYER ambient —
+ * the port's audio table carries the 1694-flutter; the module stores the
+ * vol + consumes the arm's draws), then up to 30 specks. */
+static void ln_speck_seed(void) {
+    int32_t pos[3];
+    if (g_lnNoisePause != 0) return;
+    pos[0] = ln_rng16() - 0x3FFF;
+    pos[1] = (ln_rng16() >> 2) + 0x4801;
+    pos[2] = ln_rng16() * 2 - 0x7FFF;
+    if (ln_interference_arm()) {
+        /* Sfx_WithFlagsPlay(Sfx_Unk1694, pos + center*0x10, vol) — the
+         * audio layer's; the CUTTRACE line is the module's evidence surface */
+        if (getenv("FOGPOC_CUTTRACE"))
+            fprintf(stderr, "[cuttrace] the storm seeder fires: the thunder "
+                    "ambient Sfx_Unk1694 vol %d (func_800D7D74, "
+                    "map7_s03_3.c:1281)\n", g_lnThunderVol);
+    }
+    ln_specks_add(pos, 0x1E);
+}
+
+/* func_800D74F4 (:912-942) — THE STAMP, VERBATIM: col = (x+164), row =
+ * (y+100), the +-4-then-/8 rounding, the bounds 0<col<41 / 0<row<25, the
+ * cell = min(val>>4, 0xFF). x/y are the projection's CENTER-RELATIVE
+ * engine px. */
+static void ln_stamp(int32_t x, int32_t y, int32_t val) {
+    int32_t col = x + 164;
+    int32_t row = y + 100;
+    col += (col > 0) ? 4 : -4;
+    col /= 8;
+    row += (row > 0) ? 4 : -4;
+    row /= 8;
+    if (col > 0 && col < 41 && row > 0 && row < 25) {
+        int32_t v = val >> 4;
+        g_lnNoise.cells[col + (41 * row)] =
+            (uint8_t)(v < 0x100 ? v : 0xFF);
+    }
+}
+
+/* func_800D75D0 (:944-989) — THE SPECK UPDATE, VERBATIM: the delay tick, the
+ * project+stamp BEFORE the move, the vel*dt move, the bright decay
+ * dt*0x1000 clamp 0, the life decay (dead < 0). THE PROJECTION LAW: the
+ * engine projects through func_800D7BF4's center-relative matrix (rot =
+ * view*rotY(0), trans = R*centerQ8 + t), so the projected point is the
+ * world point (center + speck.pos) — the port composes it directly:
+ * world Q12 = (centerQ8 << 4) + speck.pos. The engine gates on NO flag
+ * here (RotTransPers's outputs feed the stamp raw). */
+static void ln_speck_update(void) {
+    for (int i = 0; i < 200; i++) {
+        LnSpeck *p = &g_lnNoise.speck[i];
+        if (p->alive == 0) continue;
+        if (p->delay < 0) {
+            int32_t sx = 0, sy = 0, sz = 0;
+            int32_t world[3] = {
+                (g_lnNoise.centerQ8[0] << 4) + p->pos[0],
+                (g_lnNoise.centerQ8[1] << 4) + p->pos[1],
+                (g_lnNoise.centerQ8[2] << 4) + p->pos[2],
+            };
+            ln_project(world, &sx, &sy, &sz);
+            ln_stamp(sx, sy, p->bright);
+            p->pos[0] += LN_Q12_MULT_PRECISE(p->vel[0], g_lnDt);
+            p->pos[1] += LN_Q12_MULT_PRECISE(p->vel[1], g_lnDt);
+            p->pos[2] += LN_Q12_MULT_PRECISE(p->vel[2], g_lnDt);
+            p->bright -= LN_Q12_MULT_PRECISE(g_lnDt, 0x1000);
+            if (p->bright < 0) p->bright = 0;   /* MAX(bright, 0) */
+            p->life -= g_lnDt;
+            if (p->life < 0) p->alive = 0;
+        } else {
+            p->delay -= g_lnDt;
+        }
+    }
+}
+
+/* func_800D7AD0 (:1125-1175) — THE CA DECAY, VERBATIM: the IN-PLACE row
+ * sweep (rows 0..24, cols 0..40) — above (row i-1) and left are the NEW
+ * values, right and below (row i+1) the OLD; the j==0 / j==40 branches
+ * RESET val to 0 (the j==40 one DISCARDS the above+left sum — the engine's
+ * own quirk, carried); the zero rings at i==0 / i==24; val>>=2; val-=1;
+ * clamp > 0. */
+static void ln_ca_decay(void) {
+    uint8_t *cells = g_lnNoise.cells;
+    for (int i = 0; i < 25; i++) {
+        uint8_t *tab = &cells[i * 41];
+        for (int j = 0; j < 41; j++) {
+            int32_t val;
+            val = (i == 0) ? 0 : tab[j - 41];   /* row above — NEW (the field_34 ring at i==0) */
+            if (j == 0) {
+                val = 0;
+            } else {
+                val += tab[j - 1];              /* left — NEW */
+            }
+            if (j == 40) {
+                val = 0;                        /* discards above+left (the quirk) */
+            } else {
+                val = val + tab[j + 1];         /* right — OLD */
+            }
+            val += (i == 24) ? 0 : tab[j + 41]; /* row below — OLD (the field_45E ring at i==24) */
+            val >>= 2;
+            val -= 1;
+            if (val <= 0) tab[j] = 0;
+            else           tab[j] = (uint8_t)val;
+        }
+    }
+}
+
+/* func_800D77E4 (:1000-1123) — THE GRID DRAW, VERBATIM: the fixed -164/-100
+ * window (CENTER-RELATIVE engine px — the full 320x200 frame), i=1..24,
+ * j=1..40, the 4-corner LUT walk, the skip when all four == 0x3A000000
+ * (LUT[0] == the running sentinel), the (j+i)&1 corner-order swap,
+ * setPolyG4 + setSemiTrans(1) in BOTH arms (the decomp's own identical-
+ * arms hack :1100-1108) = the port's ln_blit_g4 semi=1 (ABR-1; the
+ * SetDrawMode(0,1,42,NULL) tail's tpage 42 -> ABR (42>>5)&3 = 1 — the same
+ * law). The per-row ot -= 10 walk = the paint ORDER (no OT in the port —
+ * the quads paint in the emission order). Colors = the LUT word's low 3
+ * bytes {r, g, b}. */
+static void ln_noise_draw(void) {
+    const int32_t x = -0xA4, y = -0x64;
+    const uint32_t sentinel = 0x3A000000;    /* == g_lnCaLut[0] */
+    for (int i = 1; i < 25; i++) {
+        uint32_t col1 = g_lnCaLut[g_lnNoise.cells[(i - 1) * 41 + 0]];
+        uint32_t col3 = g_lnCaLut[g_lnNoise.cells[i * 41 + 0]];
+        for (int j = 1; j < 41; j++) {
+            uint32_t col0 = col1, col2 = col3;
+            col1 = g_lnCaLut[g_lnNoise.cells[(i - 1) * 41 + j]];
+            col3 = g_lnCaLut[g_lnNoise.cells[i * 41 + j]];
+            if (col0 == sentinel && col1 == sentinel &&
+                col2 == sentinel && col3 == sentinel)
+                continue;
+            int c0[3] = { (int)(col0 & 0xFF), (int)((col0 >> 8) & 0xFF),
+                          (int)((col0 >> 16) & 0xFF) };
+            int c1[3] = { (int)(col1 & 0xFF), (int)((col1 >> 8) & 0xFF),
+                          (int)((col1 >> 16) & 0xFF) };
+            int c2[3] = { (int)(col2 & 0xFF), (int)((col2 >> 8) & 0xFF),
+                          (int)((col2 >> 16) & 0xFF) };
+            int c3[3] = { (int)(col3 & 0xFF), (int)((col3 >> 8) & 0xFF),
+                          (int)((col3 >> 16) & 0xFF) };
+            int px = x + j * 8, py = y + i * 8;
+            if ((j + i) & 1) {
+                ln_blit_g4(px, py, c0, px + 8, py, c1,
+                           px, py + 8, c2, px + 8, py + 8, c3, 1);
+            } else {
+                ln_blit_g4(px + 8, py, c1, px, py, c0,
+                           px + 8, py + 8, c3, px, py + 8, c2, 1);
+            }
+        }
+    }
+}
+
+/* func_800D7D08 (:1245-1258) — THE DRIVE, VERBATIM order: the D7BF4 center
+ * matrix (rot = view * rotY(field_494 = 0) — the port composes center+pos at
+ * the projection, the derived law), field_490 = D7CB4() + 0x140 (the
+ * center's own projection — OT-bucket parity only, kept for the law), the
+ * D_800F2434-gated D75D0, then D7AD0, then D77E4. */
+static void ln_noise_drive(void) {
+    int32_t sx = 0, sy = 0, sz = 0;
+    int32_t centerWorld[3] = {
+        g_lnNoise.centerQ8[0] << 4,    /* Q8 -> Q12 (the engine's Q8 feed) */
+        g_lnNoise.centerQ8[1] << 4,
+        g_lnNoise.centerQ8[2] << 4,
+    };
+    (void)g_lnNoise.rotY;              /* field_494 = 0 — the matrix's rotY */
+    ln_project(centerWorld, &sx, &sy, &sz);
+    g_lnNoise.depthOt = (sz >> 2) + 0x140;   /* func_800D7CB4's return + 0x140 */
+    if (g_lnNoisePause == 0) ln_speck_update();   /* func_800D75D0 */
+    ln_ca_decay();                    /* func_800D7AD0 */
+    ln_noise_draw();                  /* func_800D77E4 */
+}
+
+/* ---- 15.5 THE SCREEN BOLTS (D8858/D87D4/D822C/D82AC/D8454/D7F2C) --------- */
+
+/* func_800D7F2C (:1324-1387) — THE FAN, VERBATIM: sp14 = Q12(1)/n/2 (the
+ * half-angle step), the blades' alternating radii dist1/dist0, the last
+ * blade closing at the start angle, r0 = r2 = r3 = 0 with r1 = the color
+ * word (the CENTER vertex carries the color), semi 1. The dists are RAW px
+ * radii; the screen coords are CENTER-RELATIVE engine px. */
+static void ln_bolt_fan(int n, int32_t angle, int32_t dist0, int32_t dist1,
+                        int32_t x1, int32_t y1, uint32_t colorWord) {
+    int32_t sp14 = LN_Q12_ONE / n;
+    sp14 = sp14 / 2;
+    int32_t angle0 = angle;
+    int c0[3] = { 0, 0, 0 };
+    int c1[3] = { (int)(colorWord & 0xFF), (int)((colorWord >> 8) & 0xFF),
+                  (int)((colorWord >> 16) & 0xFF) };
+    for (int i = 0; i < n; i++) {
+        int32_t x0 = LN_Q12_MULT_PRECISE(ln_sin(angle0), dist1);
+        int32_t y0 = LN_Q12_MULT_PRECISE(ln_cos(angle0), dist1);
+        angle0 += sp14;
+        int32_t x2 = LN_Q12_MULT_PRECISE(ln_sin(angle0), dist0);
+        int32_t y2 = LN_Q12_MULT_PRECISE(ln_cos(angle0), dist0);
+        angle0 += sp14;
+        if (i == (n - 1)) angle0 = angle;
+        x0 += x1;  x2 += x1;  y0 += y1;  y2 += y1;
+        int32_t x3 = LN_Q12_MULT_PRECISE(ln_sin(angle0), dist1) + x1;
+        int32_t y3 = LN_Q12_MULT_PRECISE(ln_cos(angle0), dist1) + y1;
+        ln_blit_g4(x0, y0, c0, x1, y1, c1, x2, y2, c0, x3, y3, c0, 1);
+    }
+}
+
+/* func_800D82AC (:1408-1424) — THE BURST, VERBATIM: the 16-blade star at the
+ * live spin, the 12-blade star at 0, the spin += 4 (per CALL — the steps
+ * 33-39 double-paint advances it +8/tick), then the 4-blade cross flare at
+ * -512. The dists = Q12M(scale, K) px radii. */
+static void ln_bolt_burst(int32_t x, int32_t y, int32_t scale) {
+    int32_t val1 = LN_Q12_MULT_PRECISE(scale, 3000);
+    int32_t val2 = LN_Q12_MULT_PRECISE(scale, 5000);
+    ln_bolt_fan(16, g_lnBoltSpin, val2, val1, x, y, 0x141414);
+    ln_bolt_fan(12, 0, val2, val1, x, y, 0x141414);
+    g_lnBoltSpin += 4;                        /* D_800EBC14 += 4 (:1419) */
+    ln_bolt_fan(4, -512, LN_Q12_MULT_PRECISE(scale, 15000),
+                LN_Q12_MULT_PRECISE(scale, 1500), x, y, 0x102020);
+}
+
+/* func_800D8454 (:1431-1517) — THE 32-SPOKE RAY STAR, VERBATIM: x/y in Q12
+ * px, s = Q12M(scale, Q12(1.5)); the per-spoke w0 = (sin*s)/8 RAW 32-bit
+ * product; 8 segments per spoke; the quad v0=(x0,y0) LUT[var_s1>>12],
+ * v1=(x0+w0, y0+h0) LUT[(var_s1 - Q12(25))>>12], v2/v3 the next spoke's
+ * pair; var_s1 walks Q12(200) down by Q12(25)/segment (the indices 200,
+ * 175, ... 25, 0 — never negative); the blit takes x>>12; semi 1. */
+static void ln_bolt_rays(int32_t x, int32_t y, int32_t s) {
+    const int32_t sp34 = LN_Q12(25.0f);
+    int32_t angle = 0;
+    int temp = 8;
+    x = LN_Q12(x);
+    y = LN_Q12(y);
+    s = LN_Q12_MULT_PRECISE(s, LN_Q12(1.5f));
+    for (int i = 0; i < 32; i++) {
+        int32_t w0 = ln_sin(angle), h0 = ln_cos(angle);
+        angle = angle + LN_Q12_ANGLE(11.25f);
+        int32_t w1 = ln_sin(angle), h1 = ln_cos(angle);
+        w0 = (w0 * s) / temp;    /* the RAW 32-bit product (:1469) */
+        h0 = (h0 * s) / temp;
+        w1 = (w1 * s) / temp;
+        h1 = (h1 * s) / temp;
+        int32_t var_s1 = LN_Q12(200.0f);
+        int32_t x0 = x, y0 = y, x1 = x, y1 = y;
+        for (int j = 0; j < temp; j++) {
+            uint32_t cw0 = g_lnRayLut[var_s1 >> 12];
+            uint32_t cw1 = g_lnRayLut[(var_s1 - sp34) >> 12];
+            int c0[3] = { (int)(cw0 & 0xFF), (int)((cw0 >> 8) & 0xFF),
+                          (int)((cw0 >> 16) & 0xFF) };
+            int c1[3] = { (int)(cw1 & 0xFF), (int)((cw1 >> 8) & 0xFF),
+                          (int)((cw1 >> 16) & 0xFF) };
+            ln_blit_g4(x0 >> LN_Q12_SHIFT, y0 >> LN_Q12_SHIFT, c0,
+                       (x0 + w0) >> LN_Q12_SHIFT, (y0 + h0) >> LN_Q12_SHIFT, c1,
+                       x1 >> LN_Q12_SHIFT, y1 >> LN_Q12_SHIFT, c0,
+                       (x1 + w1) >> LN_Q12_SHIFT, (y1 + h1) >> LN_Q12_SHIFT, c1, 1);
+            x0 += w0;  x1 += w1;
+            y0 += h0;  y1 += h1;
+            var_s1 -= sp34;
+        }
+    }
+}
+
+/* func_800D8858 + func_800D87D4 + func_800D822C (:1530-1562/:1389-1406) —
+ * THE SCREEN BOLT, VERBATIM: mode < 3; the anchor -> the world->view
+ * transform (func_800D7BF4 applies GsWSMATRIX — the port projects the
+ * anchor's world Q12 raw, the module's W219 frame law); depth = the
+ * RotTransPers RETURN = SZ3>>2 (the established otz law); scale =
+ * (ReadGeomScreen()*200)/(depth+1) — D822C's return; THE GATE: scale <= 100
+ * (the W227 note's "otz <= 100" reading is corrected here — the decomp
+ * assigns D822C's RETURN, the scale, and the SAME scale is the burst/ray
+ * size arg). The engine gates on NO projection flag (the raw SZ3 wrap for
+ * behind-camera anchors feeds through exactly as the GTE leaves it). */
+static void ln_bolt_screen(int mode) {
+    int32_t sx = 0, sy = 0, sz = 0;
+    if (mode >= 3) return;
+    ln_project(g_lnBoltAnchor[mode], &sx, &sy, &sz);
+    int32_t depth = sz >> 2;                      /* RotTransPers's return */
+    int32_t scale = (g_lnCtx ? g_lnCtx->viewH : 224) * 200 / (depth + 1);
+    if (scale <= 100) {
+        if (getenv("FOGPOC_CUTTRACE"))
+            fprintf(stderr, "[cuttrace] the D_800F4830 bolt paints: anchor %d "
+                    "otz=%d scale=%d screen=(%d,%d) (func_800D8858, "
+                    "map7_s03_3.c:6976/:8250)\n", mode, depth, scale, sx, sy);
+        ln_bolt_burst(sx, sy, scale);             /* func_800D82AC */
+        ln_bolt_rays(sx, sy, scale);              /* func_800D8454 */
+        /* func_800D8738(ot, 1) — the DR_MODE ABR-1 tail == ln_blit_g4's
+         * semi=1 (the same ABR law the noise draw documents) */
+    }
+}
+
+/* ---- 15.6 THE TAIL — func_800E62CC's storm block (:6935-7006), VERBATIM -- */
+/* The weather machine (D_800F4824): case 0 watches the cutscene timer for
+ * Q12(700) (playback frame 700 = wall t 70 s — mid step 26); case 1 seeds
+ * at !(rand & 0x70) (1/8 per tick) and, once the step reaches 34, sets the
+ * thunder vol 32 (func_800D71A4) and advances; case 2 seeds at
+ * !(rand & 0xF8) (1/32 per tick). The bolt gate: steps 30..39 — < 33 ->
+ * mode 1, else mode 2 + the DIRECT func_800D8858(1) paint (:6976 — the
+ * steps 33-39 DOUBLE-paint: this one + func_800E9874's D_800F4830-1 pass,
+ * spin +8/tick); else mode 0. The row walk: D_800ED7E0[step], the
+ * flags bit0 chain, the flags bit1 first-frame gate vs D_800EDA0C;
+ * D_800EDA0C = step at the end ALWAYS (NULL rows included). */
+static void ln_storm_tail(void) {
+    switch (g_lnStormWeather) {
+        case 0:
+            if (g_lnStormTimer > LN_Q12(700.0f)) g_lnStormWeather = 1;
+            break;
+        case 1:
+            if (!(ln_rng16() & 0x70)) ln_speck_seed();
+            if (g_lnStormStep >= 34) {
+                g_lnThunderVol = 32;      /* func_800D71A4(32) (:839) */
+                g_lnStormWeather++;
+            }
+            break;
+        case 2:
+            if (!(ln_rng16() & 0xF8)) ln_speck_seed();
+            break;
+    }
+
+    if (g_lnStormStep >= 30 && g_lnStormStep < 40) {
+        if (g_lnStormStep < 33) {
+            g_lnBoltMode = 1;
+        } else {
+            g_lnBoltMode = 2;
+            ln_bolt_screen(1);            /* the DIRECT :6976 paint */
+        }
+    } else {
+        g_lnBoltMode = 0;
+    }
+
+    if (g_lnStormStep >= 0 && g_lnStormStep < 43) {
+        const LnDollyRow *ptr = g_lnStormPtr[g_lnStormStep];
+        if (ptr != NULL) {
+            int32_t flags;
+            do {
+                if (!(ptr->flags_38 & 2) || g_lnStormStep != g_lnStormPrev) {
+                    ln_dolly_row(ptr, "D_800ED7E0", "6996");
+                }
+                flags = ptr->flags_38;
+                ptr++;
+            } while (flags & (1 << 0));
+        }
+    }
+    g_lnStormPrev = g_lnStormStep;
+}
+
+/* ---- 15.7 THE STORM PUBLIC API (the driver-facing surface, W227/W233) ---- */
+
+/* sh1_lightning_storm — the E62CC walk's per-tick storm feed (the sh1_dms.c
+ * mirror of the LAST5 epilogue feed): the state store the tail consumes.
+ * on-edge (0 -> 1): D_800F4824 = 0 — func_800E62CC's case-11 arm write
+ * (map7_s03_3.c:6719). The step/timer are the walk's live values; the feed
+ * is a pure store (double-calls on falls-ticks are harmless — the tail runs
+ * once per lightning tick). KNOWN ONE-TICK SKEW (documented in the PR): the
+ * walk's feed sits before its stepInc block, so the arm tick stores step 11
+ * (row[11] = NULL) where the engine's same-tick tail walks row[12] — one
+ * spray tick of grace. The stand-down is the walk END's
+ * sh1_lightning_reset (the engine never clears D_800F4820 inside E62CC —
+ * the W220 law) + the next LAST4 boot's case-0 clear (the act-4 hook). */
+void sh1_lightning_storm(int on, int step, int32_t timerQ12) {
+    if (on && !g_lnStormOn) g_lnStormWeather = 0;   /* D_800F4824 = 0 (:6719) */
+    g_lnStormOn = (on != 0);
+    g_lnStormStep = step;
+    g_lnStormTimer = timerQ12;
+}
+
+/* sh1_lightning_storm_grid_init — func_800E62CC's case-9 pair
+ * (:6695-6696): func_800D7E50(&NPC_CHARA(2).position) + func_800D947C.
+ * posQ12 NULL -> the D_800ED244 god-anchor fallback (the port's inst list
+ * has no NPC slot; the dispatch case resolves Chara_Incubus (id 22) when
+ * staged — the PR's honest list). */
+void sh1_lightning_storm_grid_init(const int32_t *posQ12) {
+    ln_noise_init(posQ12 ? posQ12 : g_lnAnchors[LN_A_ED244]);
+    for (int i = 0; i < 80; i++) {     /* func_800D947C's pool clear */
+        g_lnWorld[i].active = 0;
+        g_lnWorld[i].pending = 0;
+    }
+}
+
+/* sh1_lightning_storm_grid_clear — func_800D7ED0 (:6879, the case-36
+ * Cybil-alive call) = func_800D7B78 alone. */
+void sh1_lightning_storm_grid_clear(void) {
+    ln_noise_clear();
+}
+
+/* sh1_lightning_rng_seed — Rng_SetSeed's module surface (the engine's ONE
+ * global RNG — the module's g_lnRngSeed, section 2). func_800E62CC's case 0
+ * (:6626) and func_800DA774's own terminator/count reseed laws write it. */
+void sh1_lightning_rng_seed(uint32_t seed) {
+    g_lnRngSeed = seed;
+}
+
+
+/* ========================================================================== */
 /* 14. THE PUBLIC API (the driver-facing surface; the mission contract)        */
 /* ========================================================================== */
 /* sh1_lightning_state_set — func_800E1788 (map7_s03_3.c:4411-4421), VERBATIM:
@@ -2528,13 +3225,19 @@ void sh1_lightning_epilogue(int on, int step) {
      * entry (the step machine moves off 5 the same tick); the port's
      * driver re-calls this every tick for the E7380 tail feed (W148),
      * so the clear rides the 0 -> 1 transition of the gate.
-     * func_800D7E50 (:7135) re-inits the noise-grid family (FS_BUFFER_25
-     * -> func_800D7D08) — the documented open item, no port state. */
+     * W233: func_800D7E50 (&PLAYER_CHARA().position, :7135) inits the SAME
+     * noise-grid family (FS_BUFFER_25 -> func_800D7D08) — PORTED (section
+     * 15). The port's ctx has no player slot; the honest fallback is the
+     * D_800ED244 anchor (Harry stands at the altar for the whole
+     * epilogue; the center is the seeder's only consumer and the E62CC-
+     * only weather machine never runs here, so the LAST5 grid stays empty
+     * exactly as the engine's does — the PR's honest list). */
     if (on && !g_lnEpilogueStatic) {
         for (int i = 0; i < 80; i++) {     /* func_800D947C's pool clear */
             g_lnWorld[i].active = 0;
             g_lnWorld[i].pending = 0;
         }
+        ln_noise_init(g_lnAnchors[LN_A_ED244]);   /* func_800D7E50 (:7135) */
     }
     g_lnEpilogueStatic = (on != 0) ? 1 : 0;   /* D_800F4820 */
     g_lnEpilogueStep = step;
@@ -2593,7 +3296,7 @@ void sh1_lightning_set_dt(double dt) {
 
 int sh1_lightning_active(void) {
     return (g_ln.state > 0) | g_lnStaticOn | g_lnOverlayStatic |
-           g_lnEpilogueStatic;
+           g_lnEpilogueStatic | g_lnStormOn;   /* W233: the storm gate */
 }
 
 void sh1_lightning_reset(void) {
@@ -2636,6 +3339,26 @@ void sh1_lightning_reset(void) {
     g_lnDollyFeedOn = 0;               /* W231: the E7380 tail-feed gate */
     g_lnStaticOn = 0;
     g_lnDollyPrev = -1;                /* D_800ED8AC = -1 (BIN 0x24334) */
+    /* W233: the storm state — the fresh-process .bss/.data image (the
+     * boot values: D_800EDA0C .bss 0, D_800EBC14 .data 0, D_800F2430
+     * .bss 0). The engine never clears these inside a walk (the W220
+     * survive law); the reset is the port's scene-load/boot model. */
+    g_lnStormOn = 0;
+    g_lnStormStep = 0;
+    g_lnStormTimer = 0;
+    g_lnStormPrev = 0;                 /* D_800EDA0C */
+    g_lnStormWeather = 0;              /* D_800F4824 */
+    g_lnBoltMode = 0;                  /* D_800F4830 */
+    g_lnBoltSpin = 0;                  /* D_800EBC14 */
+    g_lnThunderVol = 0;                /* D_800F2430 */
+    g_lnNoisePause = 0;                /* D_800F2434 */
+    /* the FS_BUFFER_25 fresh-boot image: the cells + the specks zeroed.
+     * NOT ln_noise_clear() — func_800D7B78's own D71A4(0xFF) thunder-vol
+     * write is the CLEAR's law (the case-9/case-36 hooks), not the boot's;
+     * the .bss D_800F2430 boots 0 (the same never-restore distinction as
+     * the flash cooldowns, W139). */
+    memset(g_lnNoise.cells, 0, sizeof(g_lnNoise.cells));
+    for (int i = 0; i < 200; i++) g_lnNoise.speck[i].alive = 0;
     g_lnQuads = g_lnBeamQuads = g_lnBoltQuads = g_lnSprites = 0;
     g_lnStrikes = g_lnFlashes = 0;
     g_lnGrid.positionX = g_lnGrid.positionZ = 0;
@@ -2683,8 +3406,24 @@ void sh1_lightning_tick(float dt, void *renderctx) {
     ln_static_walk();                             /* func_800DB154 */
 
     if (g_lnEpilogueStatic) {                     /* func_800E9874's block */
+        /* W233: THE E62CC STORM TAIL — func_800E62CC's own body tail
+         * (:6935-7006: the weather machine + the bolt gate with its
+         * DIRECT D8858(1) double-paint + the D_800ED7E0 row walk) runs in
+         * the UPDATE phase, BEFORE the draw-phase families below — the
+         * engine's own frame order (game_sys_states.c:119 the map-event
+         * fn, then :153-156 func_800E9874). Gated on the fed storm gate
+         * (the E7380 arm path never feeds it). */
+        if (g_lnStormOn) ln_storm_tail();
         ln_interference_tick();                   /* func_800D5E78 */
-        /* func_800D7D08 — the noise-grid paint: the open item */
+        /* W233: func_800D7D08 — THE NOISE-GRID DRIVE, now ported (section
+         * 15). The E9874 law runs it for EVERY D_800F4820 arm behind the
+         * D_800F4838 == 0 sub-gate (:8239-8243 — 0 throughout both the
+         * LAST4 and LAST5 windows, the W231 determination); the E7380 arm
+         * inits the same grid (func_800D7E50, sh1_lightning_epilogue) but
+         * its seeder never runs, so the LAST5 grid stays empty and every
+         * quad skips on the LUT[0] sentinel — the engine's own law (the
+         * old "open item" comment lived here). */
+        ln_noise_drive();                         /* func_800D7D08 */
         /* W198/F1 — the ENGINE FRAME ORDER: the E7380 dolly tail runs
          * BEFORE D917C, not after. The map-event state fn dispatch
          * (game_sys_states.c:119 -> SysState_EventCallback_Update:813
@@ -2699,6 +3438,13 @@ void sh1_lightning_tick(float dt, void *renderctx) {
          * tick late. */
         ln_dolly_walk();                          /* the E7380 tail (:119) */
         ln_world_walk();                          /* func_800D917C (:155) */
+        /* W233: THE BOLT PAINT — func_800E9874's D_800F4830 gate
+         * (:8248-8251: if (D_800F4830 > 0) func_800D8858(D_800F4830-1)).
+         * g_lnBoltMode is the storm tail's own write (E62CC only) — 0
+         * everywhere else. At steps 33-39 this paints the bolt the SECOND
+         * time (the tail's DIRECT :6976 call was the first — the
+         * double-paint quirk, spin +8/tick). */
+        if (g_lnBoltMode > 0) ln_bolt_screen(g_lnBoltMode - 1);
     }
 }
 

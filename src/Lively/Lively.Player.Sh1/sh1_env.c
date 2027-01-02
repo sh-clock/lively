@@ -1558,3 +1558,100 @@ static int sh_mesh_light_vertex(const ShMeshLight *ml,
     return var_a1;
 }
 
+/* ==================================================================== */
+/* W233 (family 1) — func_8005E414 (env_effects.c:233-281): the          */
+/* DR_AREA / DR_OFFSET draw-area + draw-offset prim pair. DEAD CODE:     */
+/* the whole decomp carries ZERO callers (only the definition at         */
+/* env_effects.c:233 and the header declaration include/bodyprog/gfx/    */
+/* env_effects.h:263 — no jump table, no function pointer, no call       */
+/* site; the function is a leftover of the double-buffer swap the        */
+/* retail boot never routes through). The PoC has NO GsOUT_PACKET_P      */
+/* packet pool and NO DR_AREA/DR_OFFSET GPU consumption (the single      */
+/* software framebuffer renders straight to the CPU-side buffer —        */
+/* the engine's GPU prim stream is replaced wholesale), so the port      */
+/* carries the tables + the transcribed law as a record with NO          */
+/* DISPATCH: nothing calls sh1_env_draw_offset_prims and nothing ever    */
+/* should (wiring it in would be an invented behavior the engine         */
+/* itself never exercises).                                             */
+/* ==================================================================== */
+
+/* D_800AE5A8[3] RECT (env_effects.c:22-26) — the three draw areas, NTSC:
+ * SCREEN_FRAMEBUFFER_Y_INTERLACED = 32, FRAMEBUFFER_HEIGHT_PROGRESSIVE =
+ * 224, SCREEN_WIDTH = 320 (include/bodyprog/screen/data.h:10-24). */
+static const int k_envDrawArea[3][4] = {
+    {   0,  32, 320, 224 },
+    {   0, 256, 320, 224 },
+    { 320, 256, 320, 224 },
+};
+/* D_800AE5C0[3][2] u16 (env_effects.c:28-38) — the draw offsets at the
+ * centre of each area, NTSC (the PAL build carries
+ * {{160,129},{160,383},{480,383}}; the port is the NTSC corpus rip). */
+static const int k_envDrawOffset[3][2] = {
+    { 160, 144 },
+    { 160, 368 },
+    { 480, 368 },
+};
+#define SH_ENV_ORDERING_TABLE_SIZE 2048   /* include/bodyprog/screen/data.h:56 */
+
+/* the transcribed law: the FOUR prims func_8005E414 builds, in the
+ * engine's own order. kind 0 = DR_AREA (rect x/y/w/h), kind 1 =
+ * DR_OFFSET (rect x/y). otSlot is the addPrim OT index
+ * (g_OrderingTable0[activeBufIdx].org[otSlot]); the leading
+ * ClearImage(&D_800AE5A8[2], 0, 0, 0) is an IMMEDIATE VRAM clear of the
+ * (320,256) 320x224 halfplane — not a prim, and the PoC's software
+ * framebuffer has no VRAM twin, so it is recorded here, not emitted. */
+typedef struct {
+    int kind;
+    int rect[4];
+    int otSlot;
+    int bufIdx;
+} ShEnvDrawOffsetPrim;
+
+void sh1_env_draw_offset_prims(int orgIdx, int activeBufIdx,
+                               ShEnvDrawOffsetPrim out[4], int *nOut) {
+    int n = 0;
+    /* DR_AREA #1: the [2] area, added at the OT's LAST slot (:239-245). */
+    out[n].kind = 0;
+    out[n].rect[0] = k_envDrawArea[2][0];
+    out[n].rect[1] = k_envDrawArea[2][1];
+    out[n].rect[2] = k_envDrawArea[2][2];
+    out[n].rect[3] = k_envDrawArea[2][3];
+    out[n].otSlot = SH_ENV_ORDERING_TABLE_SIZE - 1;
+    out[n].bufIdx = activeBufIdx;
+    n++;
+    /* DR_AREA #2: [0], or [1] when the active buffer is 0, at orgIdx
+     * (:247-255). */
+    {
+        int r = (activeBufIdx == 0) ? 1 : 0;
+        out[n].kind = 0;
+        out[n].rect[0] = k_envDrawArea[r][0];
+        out[n].rect[1] = k_envDrawArea[r][1];
+        out[n].rect[2] = k_envDrawArea[r][2];
+        out[n].rect[3] = k_envDrawArea[r][3];
+        out[n].otSlot = orgIdx;
+        out[n].bufIdx = activeBufIdx;
+        n++;
+    }
+    /* DR_OFFSET #1: the [2] offset at the last slot (:257-263). */
+    out[n].kind = 1;
+    out[n].rect[0] = k_envDrawOffset[2][0];
+    out[n].rect[1] = k_envDrawOffset[2][1];
+    out[n].otSlot = SH_ENV_ORDERING_TABLE_SIZE - 1;
+    out[n].bufIdx = activeBufIdx;
+    n++;
+    /* DR_OFFSET #2: [0], or [1] at buffer 0, at orgIdx (:265-273). */
+    {
+        int r = (activeBufIdx == 0) ? 1 : 0;
+        out[n].kind = 1;
+        out[n].rect[0] = k_envDrawOffset[r][0];
+        out[n].rect[1] = k_envDrawOffset[r][1];
+        out[n].otSlot = orgIdx;
+        out[n].bufIdx = activeBufIdx;
+        n++;
+    }
+    /* GsOUT_PACKET_P = (PACKET*)offset (:275-281) — the packet pool's
+     * own advance past the 4 prims; the PoC has no pool (the record
+     * above IS the packet stream). */
+    *nOut = n;
+}
+

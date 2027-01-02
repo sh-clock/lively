@@ -6773,9 +6773,17 @@ typedef struct { const char *name; const char *master; const char *masterCite; i
   const Sh1SemCChainSeg *segs; int nSegs;
   const Sh1SemCChainRow *rows; int nRows;
   const Sh1SemCChainBranch *branches; int nBranches;
-  const Sh1SemCChainFade *fades; int nFades; } Sh1SemCChain;
+  const Sh1SemCChainFade *fades; int nFades;
+  const Sh1SemCChainSeg *segsAlt; int nSegsAlt;
+  int16_t branchFlagIdx; } Sh1SemCChain;
 static const Sh1SemCChainSeg k_semCChainSegs[] = {
     { "LAST12", 1, "map7_s03_3.c:func_800E4714" },
+    { "LAST12", 0, "map7_s03_3.c:func_800E3F30" },
+    { "LAST12", 1, "map7_s03_3.c:func_800E4714" },
+    { "LAST12", 1, "map7_s03_3.c:func_800E4714" },
+    { "LAST5", 0, "map7_s03_3.c:func_800E70F0" },
+    { "LAST5", 1, "map7_s03_3.c:func_800E7380" },
+    { "LAST12", 0, "map7_s03_3.c:func_800E3F30" },
     { "LAST12", 1, "map7_s03_3.c:func_800E4714" },
     { "LAST5", 0, "map7_s03_3.c:func_800E70F0" },
     { "LAST5", 1, "map7_s03_3.c:func_800E7380" },
@@ -7205,20 +7213,25 @@ static const Sh1SemCChainFade k_semCChainFades[] = {
 };
 
 static const Sh1SemCChain k_semCChains[] = {
-    { "ENDAA", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 0, k_semCChainSegs + 0, 0, k_semCChainRows + 0, 39, k_semCChainBranches + 0, 3, k_semCChainFades + 0, 4 },
-    { "ENDAB", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 0, k_semCChainSegs + 0, 0, k_semCChainRows + 39, 39, k_semCChainBranches + 3, 3, k_semCChainFades + 4, 4 },
-    { "ENDBA", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 0, k_semCChainSegs + 0, 0, k_semCChainRows + 78, 39, k_semCChainBranches + 6, 3, k_semCChainFades + 8, 4 },
-    { "ENDBB", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 0, k_semCChainSegs + 0, 0, k_semCChainRows + 117, 39, k_semCChainBranches + 9, 3, k_semCChainFades + 12, 4 },
-    { "ENDC", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 0, k_semCChainSegs + 0, 0, k_semCChainRows + 156, 39, k_semCChainBranches + 12, 3, k_semCChainFades + 16, 4 },
-    { "LAST12", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 1, k_semCChainSegs + 0, 1, k_semCChainRows + 195, 39, k_semCChainBranches + 15, 3, k_semCChainFades + 20, 4 },
-    { "LAST3", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 0, k_semCChainSegs + 1, 0, k_semCChainRows + 234, 39, k_semCChainBranches + 18, 3, k_semCChainFades + 24, 4 },
-    { "LAST4", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 0, k_semCChainSegs + 1, 0, k_semCChainRows + 273, 39, k_semCChainBranches + 21, 3, k_semCChainFades + 28, 4 },
-    { "LAST5", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 1, k_semCChainSegs + 1, 3, k_semCChainRows + 312, 39, k_semCChainBranches + 24, 3, k_semCChainFades + 32, 4 },
-    { NULL, NULL, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0 }
+    { "ENDAA", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 0, k_semCChainSegs + 0, 0, k_semCChainRows + 0, 39, k_semCChainBranches + 0, 3, k_semCChainFades + 0, 4, k_semCChainSegs + 0, 0, 449 },
+    { "ENDAB", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 0, k_semCChainSegs + 0, 0, k_semCChainRows + 39, 39, k_semCChainBranches + 3, 3, k_semCChainFades + 4, 4, k_semCChainSegs + 0, 0, 449 },
+    { "ENDBA", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 0, k_semCChainSegs + 0, 0, k_semCChainRows + 78, 39, k_semCChainBranches + 6, 3, k_semCChainFades + 8, 4, k_semCChainSegs + 0, 0, 449 },
+    { "ENDBB", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 0, k_semCChainSegs + 0, 0, k_semCChainRows + 117, 39, k_semCChainBranches + 9, 3, k_semCChainFades + 12, 4, k_semCChainSegs + 0, 0, 449 },
+    { "ENDC", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 0, k_semCChainSegs + 0, 0, k_semCChainRows + 156, 39, k_semCChainBranches + 12, 3, k_semCChainFades + 16, 4, k_semCChainSegs + 0, 0, 449 },
+    { "LAST12", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 1, k_semCChainSegs + 0, 1, k_semCChainRows + 195, 39, k_semCChainBranches + 15, 3, k_semCChainFades + 20, 4, k_semCChainSegs + 1, 2, 449 },
+    { "LAST3", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 0, k_semCChainSegs + 3, 0, k_semCChainRows + 234, 39, k_semCChainBranches + 18, 3, k_semCChainFades + 24, 4, k_semCChainSegs + 3, 0, 449 },
+    { "LAST4", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 0, k_semCChainSegs + 3, 0, k_semCChainRows + 273, 39, k_semCChainBranches + 21, 3, k_semCChainFades + 28, 4, k_semCChainSegs + 3, 0, 449 },
+    { "LAST5", "func_800E3390", "src/maps/map7_s03/map7_s03_3.c:5256 (void func_800E3390 — the D_800F4805 dispatch machine)", 1, k_semCChainSegs + 3, 3, k_semCChainRows + 312, 39, k_semCChainBranches + 24, 3, k_semCChainFades + 32, 4, k_semCChainSegs + 6, 4, 449 },
+    { NULL, NULL, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, -1 }
 };
 
 /* the per-driver index: the row spans + the fn-group
- * dispatch classes (0 sequential, 1 event — A1 §6 D-2a). */
+ * dispatch classes (0 sequential, 1 event — A1 §6 D-2a;
+ * 2 event-chain — W195R: the chainLink's Tick-event
+ * hand-off is GATED ON A SAVEGAME FLAG the headless
+ * replay holds FALSE, so the walk NEVER auto-follows it
+ * either — the same END as the event class, with the
+ * flag-gate reason on the trace). */
 typedef struct { const char *name;
   const int8_t *disp; int nGroups;
   const Sh1SemCMsg *msgs; int nMsgs;
@@ -7286,7 +7299,7 @@ static const int8_t k_semCDisp[] = {
     1,-1,1,-1,1,-1,1,1,-1,1,-1,1,-1,1,-1,1,-1,1,-1,1,-1,0,-1,0,-1,0,-1,0,-1,0,-1,
     1,-1,1,-1,1,-1,1,-1,1,-1,1,-1,1,-1,1,-1,1,-1,1,-1,0,0,-1,0,-1,0,-1,0,0,-1,
     1,-1,1,-1,1,-1,1,-1,1,1,1,1,1,-1,1,-1,1,-1,1,-1,1,-1,1,-1,1,-1,1,-1,1,-1,
-    0,0,0,-1,
+    2,2,2,-1,
 };
 
 static const Sh1SemCDriver k_semCDrivers[] = {

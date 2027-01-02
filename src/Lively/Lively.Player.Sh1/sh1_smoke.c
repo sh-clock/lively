@@ -469,16 +469,42 @@ static float   g_smokeAt[3];
  * map6_s04 sharedFunc_800CB7F4_1_s01 call is func_800E7944's stage-0
  * block, map6_s04_2.c:4044). g_smokeCsPending*: the walk's smokeStage
  * row (func_800E7944's own stage + the re-anchored emitter origin, the
- * walk's DMS-track stand-in for the engine's bone probe). The request
- * is consumed at the head of the smoke sync — AFTER the backward-jump
+ * walk's DMS-track stand-in for the engine's bone probe). The requests
+ * are consumed at the head of the smoke sync — AFTER the backward-jump
  * reset, BEFORE the tick loop — the engine's own order (the driver case
  * body runs, then the same tick's func_8005E89C advances the family,
- * game_sys_states.c:110-130/:184-185). */
+ * game_sys_states.c:110-130/:184-185).
+ *
+ * W234 (amuse1-smoke): THE SAME-TICK STAGE QUEUE. The engine fires
+ * SEVERAL func_800E7944 calls in ONE driver tick — the fall-through
+ * cases: case 6 (stage 0, the 28-slot START) ends in
+ * SysWork_StateStepIncrement and falls INTO case 7 (stage 2, the
+ * re-anchor) in the same switch dispatch (map6_s04_2.c:2507-2522:
+ * `func_800E7944(0); ... SysWork_StateStepIncrement(0); case 7: ...
+ * func_800E7944(2); break;` — one tick, stage 0 THEN stage 2); case 8
+ * (stage 1) likewise falls into case 9 (stage 2), :2524-2535; case 10
+ * (stage 3) falls into case 11 (no row), :2537-2543. The port's walk
+ * fires those rows in the same sh1_dms_sem_walk call (the falls law),
+ * so a ONE-SLOT pending carrier lets the later per-tick stage-2 request
+ * OVERWRITE the one-shot stage-0 START before the family's sync ever
+ * consumes it — the AMUSE1 smoke census bug: every stage row traced,
+ * live=0 puffs=0 quads=0 everywhere (the emitter never starts; the
+ * stage-2 re-anchor lands on an all-FREE buffer and no-ops). The
+ * carrier is now a FIFO QUEUE drained whole at the sync head in fire
+ * order — the engine's own same-tick sequence 0->2 / 1->2 preserved
+ * exactly. The queue bound = the walk's own smokeStage row cap
+ * (SH1_DMS_SEM_SMOKESTAGES = 8, sh1_dms.c:1454-1456 — every row fires
+ * at most once per walk call: the one-shots once ever at entry, the
+ * per-tick rows once per call for the CURRENT step); a push past the
+ * bound is the loud reject (stderr + drop — never a silent loss). */
 static int g_smokeCsHold = 0;              /* the armed-session hold */
-static int g_smokeCsPendingStage = -1;     /* the pending smokeStage row */
-static int32_t g_smokeCsPendingX = 0;      /* the re-anchored origin x (Q12) */
-static int32_t g_smokeCsPendingY = 0;      /* the re-anchored origin y (Q12) */
-static int32_t g_smokeCsPendingZ = 0;      /* the re-anchored origin z (Q12) */
+#define SMOKE_CS_QUEUE 9                    /* 8 usable + the ring's empty-slot spare */
+static int g_smokeCsQHead = 0, g_smokeCsQTail = 0;   /* the FIFO ring */
+static int g_smokeCsQStage[SMOKE_CS_QUEUE];
+static int32_t g_smokeCsQX[SMOKE_CS_QUEUE];
+static int32_t g_smokeCsQY[SMOKE_CS_QUEUE];
+static int32_t g_smokeCsQZ[SMOKE_CS_QUEUE];
+#define SMOKE_CS_QEMPTY (g_smokeCsQHead == g_smokeCsQTail)
 
 /* the verbatim MAP1_S01 config (map1_s01.c:238-250) */
 static const SmokeCfg kSmokeCfgMap1S01 = {
@@ -605,66 +631,91 @@ void sh1_smoke_cutscene_hold(void) {
 void sh1_smoke_cutscene_stage(int overlay, int stage,
                               int32_t x, int32_t y, int32_t z) {
     (void)overlay;
-    g_smokeCsPendingStage = stage;
-    g_smokeCsPendingX = x;
-    g_smokeCsPendingY = y;
-    g_smokeCsPendingZ = z;
+    /* W234: the SAME-TICK QUEUE push — every fire of one engine frame
+     * survives to the consume (the one-slot form let the per-tick
+     * stage-2 of the fall-through case OVERWRITE the stage-0 START). */
+    if (stage < 0) return;
+    const int n = (g_smokeCsQTail - g_smokeCsQHead + SMOKE_CS_QUEUE) %
+                  SMOKE_CS_QUEUE;
+    if (n == SMOKE_CS_QUEUE - 1) {
+        /* the loud reject: > 8 live rows in ONE walk call is impossible
+         * under the loader's own row cap (SH1_DMS_SEM_SMOKESTAGES) — say
+         * it and drop, never a silent loss */
+        fprintf(stderr, "[smoke] cutscene stage queue overflow (stage %d "
+                "dropped — more than %d stage rows fired in one walk "
+                "call)\n", stage, SMOKE_CS_QUEUE - 1);
+        return;
+    }
+    g_smokeCsQStage[g_smokeCsQTail] = stage;
+    g_smokeCsQX[g_smokeCsQTail] = x;
+    g_smokeCsQY[g_smokeCsQTail] = y;
+    g_smokeCsQZ[g_smokeCsQTail] = z;
+    g_smokeCsQTail = (g_smokeCsQTail + 1) % SMOKE_CS_QUEUE;
 }
 
-static void smoke_cutscene_consume(Smoke *S) {
-    if (g_smokeCsPendingStage < 0) return;
+/* one queue entry's engine body — func_800E7944(arg0), verbatim
+ * (map6_s04_2.c:3992-4064, the W197 stage-for-stage port) */
+static void smoke_cutscene_stage_apply(Smoke *S, int stage,
+                                       int32_t x, int32_t y, int32_t z) {
     /* the row's OWN family binding must match the booted overlay (the
      * engine's driver writes ITS OWN room's sharedData table — a smoke
      * family bound to another room's config is never this driver's
      * stage; the honest no-op otherwise, the fire's own law) */
-    if (S->overlay == 1) {
-        const int stage = g_smokeCsPendingStage;
-        const int32_t x = g_smokeCsPendingX;
-        const int32_t y = g_smokeCsPendingY;
-        const int32_t z = g_smokeCsPendingZ;
-        if (stage != 3) {
-            /* the RE-ANCHOR (:3996-4028) — field_14/18 = the origin x/z,
-             * the live-puff half-follow, field_8/6 = the origin y */
-            S->cfg.field_14 = x;
-            S->cfg.field_18 = z;
-            {
-                const int32_t half = ((int32_t)S->cfg.field_8 - y) >> 1;
-                for (int i = 0; i < S->count; i++) {
-                    if (S->p[i].type == SMOKE_TYPE_PUFF)
-                        S->p[i].vy = smoke_s16((int32_t)S->p[i].vy - half);
-                }
-            }
-            S->cfg.field_8 = smoke_s16(y);
-            S->cfg.field_6 = smoke_s16(y - SMOKE_Q12F(0.2f));
-        }
-        if (stage == 0) {
-            /* the verbatim stage-0 config (the engine's own block does
-             * not rewrite the re-anchored field_14/18/8/6) + the start */
-            SmokeCfg c = kSmokeCfgMap6S04;
-            c.field_14 = S->cfg.field_14;
-            c.field_18 = S->cfg.field_18;
-            c.field_8  = S->cfg.field_8;
-            c.field_6  = S->cfg.field_6;
-            S->cfg  = c;
-            S->stage = 0;
-            smoke_start(S);
-        } else if (stage == 1) {
-            S->cfg.field_A  = 0x11E;
-            S->cfg.field_1  = 0x10;
-            S->cfg.field_12 = 0;
-            S->stage = 1;
-        } else if (stage == 3) {
-            S->flags2 = 0;                    /* D_800C4414 &= ~(1 << 1) */
+    if (S->overlay != 1) return;
+    if (stage != 3) {
+        /* the RE-ANCHOR (:3996-4028) — field_14/18 = the origin x/z,
+         * the live-puff half-follow, field_8/6 = the origin y */
+        S->cfg.field_14 = x;
+        S->cfg.field_18 = z;
+        {
+            const int32_t half = ((int32_t)S->cfg.field_8 - y) >> 1;
             for (int i = 0; i < S->count; i++) {
-                if (S->p[i].type == SMOKE_TYPE_RISE ||
-                    S->p[i].type == SMOKE_TYPE_PUFF) {
-                    S->p[i].type = 0;
-                }
+                if (S->p[i].type == SMOKE_TYPE_PUFF)
+                    S->p[i].vy = smoke_s16((int32_t)S->p[i].vy - half);
             }
-            S->stage = 3;
         }
+        S->cfg.field_8 = smoke_s16(y);
+        S->cfg.field_6 = smoke_s16(y - SMOKE_Q12F(0.2f));
     }
-    g_smokeCsPendingStage = -1;
+    if (stage == 0) {
+        /* the verbatim stage-0 config (the engine's own block does
+         * not rewrite the re-anchored field_14/18/8/6) + the start */
+        SmokeCfg c = kSmokeCfgMap6S04;
+        c.field_14 = S->cfg.field_14;
+        c.field_18 = S->cfg.field_18;
+        c.field_8  = S->cfg.field_8;
+        c.field_6  = S->cfg.field_6;
+        S->cfg  = c;
+        S->stage = 0;
+        smoke_start(S);
+    } else if (stage == 1) {
+        S->cfg.field_A  = 0x11E;
+        S->cfg.field_1  = 0x10;
+        S->cfg.field_12 = 0;
+        S->stage = 1;
+    } else if (stage == 3) {
+        S->flags2 = 0;                    /* D_800C4414 &= ~(1 << 1) */
+        for (int i = 0; i < S->count; i++) {
+            if (S->p[i].type == SMOKE_TYPE_RISE ||
+                S->p[i].type == SMOKE_TYPE_PUFF) {
+                S->p[i].type = 0;
+            }
+        }
+        S->stage = 3;
+    }
+}
+
+static void smoke_cutscene_consume(Smoke *S) {
+    /* W234: drain the whole queue in FIRE order — the engine's own
+     * same-tick sequence (stage 0 then the fall-through case's stage 2,
+     * map6_s04_2.c:2507-2522, one driver tick). */
+    while (!SMOKE_CS_QEMPTY) {
+        smoke_cutscene_stage_apply(S, g_smokeCsQStage[g_smokeCsQHead],
+                                   g_smokeCsQX[g_smokeCsQHead],
+                                   g_smokeCsQY[g_smokeCsQHead],
+                                   g_smokeCsQZ[g_smokeCsQHead]);
+        g_smokeCsQHead = (g_smokeCsQHead + 1) % SMOKE_CS_QUEUE;
+    }
 }
 
 static void smoke_sync_live(Smoke *S, double t) {

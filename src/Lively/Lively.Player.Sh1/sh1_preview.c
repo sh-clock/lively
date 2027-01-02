@@ -459,6 +459,13 @@ static CamPose live_advance(LiveApp *A, double dt) {
             else       blood_sync_live(&A->blood, A->play.t);
         }
         A->R.blood = A->blood.enabled ? &A->blood : NULL;
+        /* W233 (family 5): the muzzle flash's func_8003EDA8 side effect
+         * (func_80063A50 :2354-2357 — a flash's FIRST frame fires the
+         * env one-shot). The weaponfx advances armed the hook during
+         * the blood tick above; consume it HERE and arm the env's
+         * flashEffect — the v8 K_L precedent (sh1_main.c:1931). */
+        if (sh1_weaponfx_env_flash_take())
+            A->env.flashEffect = 1;
         sh_pose_lookat_set(&cp.ev);   /* V53: the frame's look-at */
         /* W136: the env family's stall variant — ONE WorldEnv_Update with
          * g_DeltaTime = 273 on the 2-tick catch-up frame (the same v43
